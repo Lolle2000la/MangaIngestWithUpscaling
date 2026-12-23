@@ -1,8 +1,10 @@
 @page "/libraries/edit/{LibraryId:int}"
 @using MangaIngestWithUpscaling.Data.LibraryManagement
+@using MangaIngestWithUpscaling.Helpers
 @using MangaIngestWithUpscaling.Shared.Data.LibraryManagement
 
 @inject ApplicationDbContext DbContext
+@inject CircuitDbContextGate _dbGate
 @inject NavigationManager NavigationManager
 @inject IStringLocalizer<EditLibrary> Loc
 
@@ -42,7 +44,7 @@
     <MudCardActions>
         <MudSpacer />
         <MudButton StartIcon="@Icons.Material.Filled.Save" Variant="Variant.Filled" Color="Color.Primary"
-            Disabled="@(!IsValid || _loading || Library is null)" OnClick="OnSaveLibrary">@Loc["SaveButton"]</MudButton>
+            Disabled="@(!IsValid || _loading || Library is null || _isSubmitting)" OnClick="OnSaveLibrary">@Loc["SaveButton"]</MudButton>
     </MudCardActions>
 </MudCard>
 
@@ -56,6 +58,7 @@
     public bool IsValid { get; set; } = false;
 
     private bool _loading = true;
+    private bool _isSubmitting;
     private List<UpscalerProfile> upscalerProfiles = new();
 
     protected override async Task OnInitializedAsync()
@@ -69,28 +72,43 @@
             return;
         }
 
-        Library = await DbContext.Libraries
-            .Include(l => l.IngestPaths)
-            .Include(l => l.MangaSeries)
-            .Include(l => l.FilterRules)
-            .Include(l => l.RenameRules)
-            .FirstOrDefaultAsync(l => l.Id == LibraryId.Value);
-
-        if (Library is null)
+        await _dbGate.RunAsync(async () =>
         {
-            _loading = false;
-            return;
-        }
+            Library = await DbContext.Libraries
+                .Include(l => l.IngestPaths)
+                .Include(l => l.MangaSeries)
+                .Include(l => l.FilterRules)
+                .Include(l => l.RenameRules)
+                .FirstOrDefaultAsync(l => l.Id == LibraryId.Value);
 
-        upscalerProfiles = await DbContext.UpscalerProfiles.AsNoTracking().ToListAsync();
+            if (Library is null)
+            {
+                return;
+            }
+
+            upscalerProfiles = await DbContext.UpscalerProfiles.AsNoTracking().ToListAsync();
+        });
         _loading = false;
     }
 
     private async Task OnSaveLibrary()
     {
-        if (Library == null || _loading) return;
+        if (Library == null || _loading || _isSubmitting) return;
 
-        await DbContext.SaveChangesAsync();
+        _isSubmitting = true;
+        try
+        {
+            await InvokeAsync(StateHasChanged);
+            await _dbGate.RunAsync(async () =>
+            {
+                await DbContext.SaveChangesAsync();
+            });
+        }
+        finally
+        {
+            _isSubmitting = false;
+        }
+
         NavigationManager.NavigateTo("/libraries");
     }
 }

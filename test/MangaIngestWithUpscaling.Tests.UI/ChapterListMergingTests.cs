@@ -9,6 +9,7 @@ using AngleSharp.Dom;
 using MangaIngestWithUpscaling.Components.MangaManagement.Chapters;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
@@ -22,6 +23,7 @@ using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using MangaIngestWithUpscaling.Tests.Services.Analysis;
+using MangaIngestWithUpscaling.Tests.UI.Helpers;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.AspNetCore.Hosting;
@@ -103,6 +105,9 @@ public class ChapterListMergingTests : BunitContext
         Services.AddSingleton(typeof(IStringLocalizer<>), typeof(MockStringLocalizer<>));
         Services.AddSingleton<ILogger<ChapterList>>(_chapterListLogger);
         Services.AddSingleton(_dbContext);
+        Services.AddSingleton<IDbContextFactory<ApplicationDbContext>>(
+            new TestContextFactory(() => _testDb.CreateContext())
+        );
         Services.AddSingleton(_subMergeCoordinator);
         Services.AddSingleton(_subRevertService);
         Services.AddSingleton(_subMetadataHandler);
@@ -120,6 +125,7 @@ public class ChapterListMergingTests : BunitContext
         Services.AddSingleton(_subManualSplitService);
         Services.AddSingleton(_subDialogService);
         Services.AddSingleton(_subFileSystem);
+        Services.AddSingleton(new CircuitDbContextGate());
 
         // Setup MudBlazor JavaScript interop with comprehensive coverage
         JSInterop.Mode = JSRuntimeMode.Loose;

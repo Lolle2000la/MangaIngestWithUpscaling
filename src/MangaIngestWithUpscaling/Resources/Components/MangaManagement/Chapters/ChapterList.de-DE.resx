@@ -271,6 +271,9 @@
   <data name="Snackbar_NoChaptersSelected" xml:space="preserve">
     <value>Keine Kapitel ausgewählt.</value>
   </data>
+  <data name="Snackbar_ChaptersNoLongerExist" xml:space="preserve">
+    <value>Das ausgewählte Kapitel ist nicht mehr in der Liste. Die Kapitelliste wurde aktualisiert.</value>
+  </data>
   <data name="Snackbar_NoNonMergedSelected" xml:space="preserve">
     <value>Keine nicht zusammengeführten Kapitel zum Zusammenführen ausgewählt.</value>
   </data>

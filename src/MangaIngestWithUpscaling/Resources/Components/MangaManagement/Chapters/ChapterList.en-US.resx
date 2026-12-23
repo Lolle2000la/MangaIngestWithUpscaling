@@ -250,6 +250,9 @@
   <data name="Snackbar_NoChaptersSelected" xml:space="preserve">
     <value>No chapters selected.</value>
   </data>
+  <data name="Snackbar_ChaptersNoLongerExist" xml:space="preserve">
+    <value>The selected chapter is no longer in the list. The chapter list has been refreshed.</value>
+  </data>
   <data name="Snackbar_NoNonMergedSelected" xml:space="preserve">
     <value>No non-merged chapters selected for merging.</value>
   </data>

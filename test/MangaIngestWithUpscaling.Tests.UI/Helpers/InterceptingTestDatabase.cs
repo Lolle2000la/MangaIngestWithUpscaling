@@ -71,6 +71,8 @@ internal sealed class BlockingQueryInterceptor : DbCommandInterceptor
     private readonly List<QueryGate> _gates = new();
     private readonly List<string> _commands = new();
     private int _queryCount;
+    private int _activeQueries;
+    private int _maxConcurrentQueries;
 
     /// <summary>Throws on any reader query while true.</summary>
     public bool ThrowOnQuery { get; set; }
@@ -79,6 +81,15 @@ internal sealed class BlockingQueryInterceptor : DbCommandInterceptor
     public Func<DbCommand, bool>? ThrowWhen { get; set; }
 
     public int QueryCount => Volatile.Read(ref _queryCount);
+
+    /// <summary>Reader interceptions currently between entry and exit of ReaderExecutingAsync.</summary>
+    public int ActiveQueries => Volatile.Read(ref _activeQueries);
+
+    /// <summary>
+    /// Highest number of reader interceptions that overlapped at the same time. It stays 1 when a
+    /// serialization gate keeps the second query from starting until the first operation finishes.
+    /// </summary>
+    public int MaxConcurrentQueries => Volatile.Read(ref _maxConcurrentQueries);
 
     public IReadOnlyList<string> CommandTexts
     {
@@ -97,6 +108,7 @@ internal sealed class BlockingQueryInterceptor : DbCommandInterceptor
         {
             _commands.Clear();
             Interlocked.Exchange(ref _queryCount, 0);
+            Interlocked.Exchange(ref _maxConcurrentQueries, 0);
         }
     }
 
@@ -151,12 +163,28 @@ internal sealed class BlockingQueryInterceptor : DbCommandInterceptor
         CancellationToken cancellationToken = default
     )
     {
-        QueryGate? gate = Observe(command);
-        if (gate is not null)
+        int active = Interlocked.Increment(ref _activeQueries);
+        lock (_sync)
         {
-            await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (active > _maxConcurrentQueries)
+            {
+                _maxConcurrentQueries = active;
+            }
         }
-        return result;
+
+        try
+        {
+            QueryGate? gate = Observe(command);
+            if (gate is not null)
+            {
+                await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            return result;
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _activeQueries);
+        }
     }
 
     private QueryGate? Observe(DbCommand command)

@@ -10,6 +10,7 @@
 @using Humanizer
 @using System.Globalization
 @using System.Diagnostics
+@using Microsoft.EntityFrameworkCore.ChangeTracking
 @implements IDisposable
 
 @inject ApplicationDbContext DbContext
@@ -171,13 +172,49 @@
 
     private MudTable<Manga> table = default!;
 
-    // Serializes this component's DbContext work: the circuit-scoped context is shared with other
-    // components and services, and overlapping use makes EF throw "A second operation was started
-    // on this context instance". The gate is not re-entrant, so a gated operation must call the
-    // *Core method directly instead of another gated entry point. See AsyncGate.
-    private readonly AsyncGate _dbGate = new();
+    // Serializes DbContext work on the circuit-scoped context, which is shared with other
+    // components and services, so overlapping use makes EF throw "A second operation was started
+    // on this context instance". The gate is circuit-scoped (shared by all UI components/dialogs)
+    // and not re-entrant, so a gated operation must call the *Core method directly and must never
+    // await another gated helper, a nested RunAsync, or a dialog while holding it. See
+    // CircuitDbContextGate.
+    [Inject]
+    private CircuitDbContextGate _dbGate { get; set; } = default!;
 
-    private Manga? mangaBeforeEdit;
+    // One active edit session per row, keyed by manga id, plus the cancel restores waiting for
+    // the circuit gate. MudTable can start a new edit on the same row while the previous cancel
+    // restore is still queued (or while a previous commit is awaiting preflight), so both
+    // collections are guarded and each session carries its own baseline snapshot.
+    private readonly object _rowEditLock = new();
+    private readonly Dictionary<int, RowEditSession> _rowEdits = new();
+    private readonly Dictionary<int, List<RowEditSession>> _pendingRowRestores = new();
+    private readonly Dictionary<int, RowCommitState> _rowCommits = new();
+
+    private sealed class RowEditSession
+    {
+        public required Manga Manga { get; init; }
+
+        // The pre-edit baseline that cancel/restore must put back. It stays separate from
+        // EditStart so a session opened while an earlier cancel restore was still queued restores
+        // the last persisted baseline rather than the earlier session's unrestored field values.
+        public required Manga Snapshot { get; set; }
+
+        // The values the editor showed when this session opened. Used to tell which fields the
+        // user changed in this session when an earlier queued operation reconciles underneath it.
+        public required Manga EditStart { get; set; }
+
+        // Row commit version at which Snapshot/EditStart were last synchronized with the persisted
+        // row. Properties committed at a later version are persisted truth and must not be reverted
+        // to this session's pre-edit snapshot.
+        public int BaselineVersion { get; set; }
+    }
+
+    private sealed class RowCommitState
+    {
+        public int Version;
+        public int FullSaveVersion;
+        public Dictionary<string, int> PropertyVersions { get; } = new(StringComparer.Ordinal);
+    }
 
     private CompositeDisposable disposables = new();
 
@@ -281,7 +318,7 @@
     }
 
     private Task<TableData<Manga>> GetMangas(TableState state, CancellationToken cancellationToken) =>
-        _dbGate.RunAsync(() => GetMangasCore(state, cancellationToken));
+        _dbGate.RunAsync(() => GetMangasCore(state, cancellationToken), cancellationToken);
 
     private async Task<TableData<Manga>> GetMangasCore(TableState state, CancellationToken cancellationToken)
     {
@@ -505,36 +542,683 @@
         catch (InvalidOperationException) { }
     }
 
-    private void BackupBeforeEdit(object manga)
+    private RowEditSession? GetRowEditSession(Manga manga)
     {
-        mangaBeforeEdit = ((Manga)manga).Clone();
-    }
-
-    private void RestoreOnCancel(object manga)
-    {
-        if (mangaBeforeEdit == null) return;
-        var mangaToRestore = (Manga)manga;
-        mangaToRestore.PrimaryTitle = mangaBeforeEdit.PrimaryTitle;
-        mangaToRestore.LibraryId = mangaBeforeEdit.LibraryId;
-        mangaToRestore.ShouldUpscale = mangaBeforeEdit.ShouldUpscale;
-    }
-
-    private async Task OnCommitEdit(object m)
-    {
-        bool reload = false;
-        await _dbGate.RunAsync(async () =>
+        lock (_rowEditLock)
         {
-            reload = await OnCommitEditCore(m);
-        });
+            return _rowEdits.TryGetValue(manga.Id, out RowEditSession? session) ? session : null;
+        }
+    }
 
-        if (!reload)
+    private bool IsCurrentRowEditSession(RowEditSession session)
+    {
+        lock (_rowEditLock)
+        {
+            return _rowEdits.TryGetValue(session.Manga.Id, out RowEditSession? current)
+                && ReferenceEquals(current, session);
+        }
+    }
+
+    private RowEditSession? GetNewerActiveRowEditSession(RowEditSession session)
+    {
+        lock (_rowEditLock)
+        {
+            return _rowEdits.TryGetValue(session.Manga.Id, out RowEditSession? current)
+                && !ReferenceEquals(current, session)
+                ? current
+                : null;
+        }
+    }
+
+    private bool HasActiveRowEditSession(int mangaId)
+    {
+        lock (_rowEditLock)
+        {
+            return _rowEdits.ContainsKey(mangaId);
+        }
+    }
+
+    private RowCommitState GetOrAddRowCommitStateLocked(int mangaId)
+    {
+        if (!_rowCommits.TryGetValue(mangaId, out RowCommitState? state))
+        {
+            state = new RowCommitState();
+            _rowCommits[mangaId] = state;
+        }
+
+        return state;
+    }
+
+    private int GetRowCommitVersionLocked(int mangaId) =>
+        _rowCommits.TryGetValue(mangaId, out RowCommitState? state) ? state.Version : 0;
+
+    private int RecordRowTitleCommitLocked(int mangaId)
+    {
+        RowCommitState state = GetOrAddRowCommitStateLocked(mangaId);
+        state.Version++;
+        state.PropertyVersions[nameof(Manga.PrimaryTitle)] = state.Version;
+        state.PropertyVersions[nameof(Manga.ModifiedAt)] = state.Version;
+        return state.Version;
+    }
+
+    private int RecordRowFullSaveLocked(int mangaId)
+    {
+        RowCommitState state = GetOrAddRowCommitStateLocked(mangaId);
+        state.Version++;
+        state.FullSaveVersion = state.Version;
+        return state.Version;
+    }
+
+    private bool WasPropertyCommittedSinceLocked(
+        int mangaId,
+        string propertyName,
+        int baselineVersion
+    )
+    {
+        if (!_rowCommits.TryGetValue(mangaId, out RowCommitState? state))
+        {
+            return false;
+        }
+
+        return state.FullSaveVersion > baselineVersion
+            || (
+                state.PropertyVersions.TryGetValue(propertyName, out int version)
+                && version > baselineVersion
+            );
+    }
+
+    private void RecordRowTitleCommit(int mangaId)
+    {
+        lock (_rowEditLock)
+        {
+            RecordRowTitleCommitLocked(mangaId);
+        }
+    }
+
+    private void RecordRowFullSave(int mangaId)
+    {
+        lock (_rowEditLock)
+        {
+            RecordRowFullSaveLocked(mangaId);
+        }
+    }
+
+    private void RemoveRowEditSession(RowEditSession? session)
+    {
+        if (session is null)
         {
             return;
         }
 
-        // Reload outside the gate: ReloadServerData re-enters GetMangas, which takes the gate, so it
-        // must not run while this handler still holds it (the gate is not re-entrant). RowEditCommit
-        // is Action<object?>, so this runs fire-and-forget; catches handle disposal on navigation.
+        lock (_rowEditLock)
+        {
+            if (
+                _rowEdits.TryGetValue(session.Manga.Id, out RowEditSession? current)
+                && ReferenceEquals(current, session)
+            )
+            {
+                _rowEdits.Remove(session.Manga.Id);
+            }
+        }
+    }
+
+    private void RemovePendingRowRestore(RowEditSession session)
+    {
+        lock (_rowEditLock)
+        {
+            if (
+                _pendingRowRestores.TryGetValue(
+                    session.Manga.Id,
+                    out List<RowEditSession>? pending
+                )
+            )
+            {
+                pending.Remove(session);
+                if (pending.Count == 0)
+                {
+                    _pendingRowRestores.Remove(session.Manga.Id);
+                }
+            }
+        }
+    }
+
+    private void BackupBeforeEdit(object manga)
+    {
+        var source = (Manga)manga;
+        // MudTable calls this synchronously while another gated operation may be using the
+        // circuit-scoped DbContext, so only the entity's own pre-edit scalar values are copied
+        // here (no change-tracker access). Tracker state is restored through the gate in the
+        // async handlers below.
+        lock (_rowEditLock)
+        {
+            Manga baseline = source.Clone();
+            int baselineVersion = GetRowCommitVersionLocked(source.Id);
+            if (
+                _pendingRowRestores.TryGetValue(
+                    source.Id,
+                    out List<RowEditSession>? pending
+                )
+                && pending.Count > 0
+            )
+            {
+                // A cancel restore is still queued behind the gate: the editor is displaying the
+                // cancelled edit's values, so the clean baseline is the earliest queued restore,
+                // not the current entity state.
+                baseline = pending[0].Snapshot.Clone();
+                baselineVersion = pending[0].BaselineVersion;
+            }
+            else if (_rowEdits.TryGetValue(source.Id, out RowEditSession? existing))
+            {
+                // Coalesce over an existing active session instead of losing its pre-edit
+                // baseline; its commit/cancel handler keeps its own session reference.
+                baseline = existing.Snapshot.Clone();
+                baselineVersion = existing.BaselineVersion;
+            }
+
+            _rowEdits[source.Id] = new RowEditSession
+            {
+                Manga = source,
+                Snapshot = baseline,
+                EditStart = source.Clone(),
+                BaselineVersion = baselineVersion,
+            };
+        }
+    }
+
+    private void RestoreOnCancel(object manga)
+    {
+        var source = (Manga)manga;
+        RowEditSession? session;
+        lock (_rowEditLock)
+        {
+            if (!_rowEdits.Remove(source.Id, out session))
+            {
+                return;
+            }
+
+            if (!_pendingRowRestores.TryGetValue(source.Id, out List<RowEditSession>? pending))
+            {
+                pending = new List<RowEditSession>();
+                _pendingRowRestores[source.Id] = pending;
+            }
+
+            pending.Add(session);
+        }
+
+        // RowEditCancel is a synchronous callback: queue the tracker restore through the circuit
+        // gate instead of touching the shared change tracker (or blocking the renderer) while
+        // another gated query may be in flight.
+        _ = RestoreCancelledRowEditAsync(session);
+    }
+
+    private async Task RestoreCancelledRowEditAsync(RowEditSession session)
+    {
+        try
+        {
+            await _dbGate.RunDetachedAsync(() =>
+            {
+                try
+                {
+                    RestoreRowEditFromSnapshot(session);
+                }
+                finally
+                {
+                    RemovePendingRowRestore(session);
+                }
+
+                return Task.CompletedTask;
+            });
+        }
+        catch (Exception e)
+        {
+            Logger.LogError(
+                e,
+                "Failed to restore cancelled row edit for manga {MangaId}",
+                session.Manga.Id
+            );
+        }
+        finally
+        {
+            RemovePendingRowRestore(session);
+            await RefreshAsync();
+        }
+    }
+
+    private void RestoreRowEditFromSnapshot(RowEditSession session)
+    {
+        Manga manga = session.Manga;
+        EntityEntry<Manga> entry = DbContext.Entry(manga);
+        if (entry.State is EntityState.Detached or EntityState.Added or EntityState.Deleted)
+        {
+            return;
+        }
+
+        RowEditSession? newerSession = GetNewerActiveRowEditSession(session);
+        lock (_rowEditLock)
+        {
+            // Re-read under the lock: a new editor can open between the check above and the
+            // mutation, and this restore must never apply its snapshot over that newer session.
+            newerSession = GetNewerActiveRowEditSession(session);
+            int currentCommitVersion = GetRowCommitVersionLocked(manga.Id);
+
+            // Undo the row edit's field mutations from the pre-edit snapshot, preserving any
+            // pending changes those fields already carried before the row edit began. Used where
+            // no title transaction could have committed (cancel, rejected preflight, busy
+            // component), so the persisted row is unchanged and pending work on other navigations
+            // must stay untouched.
+            foreach (PropertyEntry property in entry.Properties)
+            {
+                if (property.Metadata.IsKey() || property.Metadata.PropertyInfo is null)
+                {
+                    continue;
+                }
+
+                object? preEditValue = property.Metadata.PropertyInfo.GetValue(
+                    session.Snapshot
+                );
+                bool committedSinceBaseline = WasPropertyCommittedSinceLocked(
+                    manga.Id,
+                    property.Metadata.Name,
+                    session.BaselineVersion
+                );
+                object? restoredBaseline = committedSinceBaseline
+                    ? property.OriginalValue
+                    : preEditValue;
+                if (newerSession is null)
+                {
+                    if (committedSinceBaseline)
+                    {
+                        // A commit on this row happened while this session was stale; keep the
+                        // newer persisted/committed value instead of restoring the old snapshot.
+                        property.IsModified = !Equals(
+                            property.CurrentValue,
+                            property.OriginalValue
+                        );
+                        continue;
+                    }
+
+                    property.CurrentValue = restoredBaseline;
+                    property.IsModified = !Equals(restoredBaseline, property.OriginalValue);
+                    continue;
+                }
+
+                // Keep the newer session's fields: restore only values the user has not changed
+                // since that editor opened, and move its baseline to this restored snapshot.
+                object? editStartValue = property.Metadata.PropertyInfo.GetValue(
+                    newerSession.EditStart
+                );
+                object? currentValue = property.CurrentValue;
+                bool editedInNewerSession = !Equals(currentValue, editStartValue);
+                object? reconciledValue = editedInNewerSession ? currentValue : restoredBaseline;
+                property.CurrentValue = reconciledValue;
+                property.IsModified = !Equals(reconciledValue, property.OriginalValue);
+                property.Metadata.PropertyInfo.SetValue(
+                    newerSession.Snapshot,
+                    restoredBaseline
+                );
+                if (!editedInNewerSession)
+                {
+                    property.Metadata.PropertyInfo.SetValue(
+                        newerSession.EditStart,
+                        restoredBaseline
+                    );
+                }
+            }
+
+            if (newerSession is not null)
+            {
+                newerSession.BaselineVersion = currentCommitVersion;
+            }
+
+            MarkUnchangedIfClean(entry);
+        }
+    }
+
+    private async Task ReconcileRowEditWithPersistedStateAsync(
+        RowEditSession session,
+        string? committedTitle = null
+    )
+    {
+        Manga manga = session.Manga;
+        EntityEntry<Manga> entry = DbContext.Entry(manga);
+        if (entry.State == EntityState.Detached)
+        {
+            return;
+        }
+
+        // The title transaction runs in its own context and can commit before a post-commit
+        // cancellation/failure escapes, so read the stored row under the gate instead of trusting
+        // either the pre-edit snapshot or the incoming exception. AsNoTracking does not touch the
+        // tracked instance's state.
+        Manga? persisted = await DbContext
+            .MangaSeries.AsNoTracking()
+            .Include(m => m.OtherTitles)
+            .Include(m => m.Chapters)
+            .FirstOrDefaultAsync(m => m.Id == manga.Id);
+
+        if (persisted is null)
+        {
+            DetachDeletedRow(manga, entry);
+            return;
+        }
+
+        if (entry.State is EntityState.Added or EntityState.Deleted)
+        {
+            return;
+        }
+
+        bool titleTransactionCommitted =
+            committedTitle is not null
+            && !string.Equals(
+                committedTitle,
+                session.Snapshot.PrimaryTitle,
+                StringComparison.Ordinal
+            )
+            && string.Equals(persisted.PrimaryTitle, committedTitle, StringComparison.Ordinal);
+
+        lock (_rowEditLock)
+        {
+            RowEditSession? newerSession = _rowEdits.TryGetValue(manga.Id, out RowEditSession? current)
+                && !ReferenceEquals(current, session)
+                ? current
+                : null;
+            int currentCommitVersion = titleTransactionCommitted
+                ? RecordRowTitleCommitLocked(manga.Id)
+                : GetRowCommitVersionLocked(manga.Id);
+
+            foreach (PropertyEntry property in entry.Properties)
+            {
+                if (property.Metadata.IsKey() || property.Metadata.PropertyInfo is null)
+                {
+                    continue;
+                }
+
+                object? persistedValue = property.Metadata.PropertyInfo.GetValue(persisted);
+                object? snapshotValue = property.Metadata.PropertyInfo.GetValue(
+                    session.Snapshot
+                );
+                bool hadPreEditPendingChange = !Equals(snapshotValue, property.OriginalValue);
+                bool titleOwned =
+                    property.Metadata.Name
+                    is nameof(Manga.PrimaryTitle)
+                        or nameof(Manga.ModifiedAt);
+                // A commit after this session's baseline (this session's own successful save or
+                // a newer session's commit) already persisted the property; the post-save
+                // OriginalValue no longer reflects the pre-edit baseline, so persisted truth wins
+                // over the stale snapshot for committed fields.
+                bool committedSinceBaseline =
+                    WasPropertyCommittedSinceLocked(
+                        manga.Id,
+                        property.Metadata.Name,
+                        session.BaselineVersion
+                    )
+                    || (titleOwned && titleTransactionCommitted);
+                object? restoredBaseline = committedSinceBaseline
+                    ? persistedValue
+                    : hadPreEditPendingChange
+                        ? snapshotValue
+                        : persistedValue;
+
+                if (newerSession is null)
+                {
+                    property.OriginalValue = persistedValue;
+                    property.CurrentValue = restoredBaseline;
+                    property.IsModified = !Equals(restoredBaseline, persistedValue);
+                    continue;
+                }
+
+                // Preserve edits made in the newer session while refreshing its baseline to the
+                // persisted row so a later cancel restores the persisted values, not a stale
+                // snapshot (and a later commit starts from the reconciled state).
+                object? editStartValue = property.Metadata.PropertyInfo.GetValue(
+                    newerSession.EditStart
+                );
+                object? activeCurrentValue = property.CurrentValue;
+                bool editedInNewerSession;
+                if (committedSinceBaseline)
+                {
+                    // The property was persisted by this commit (or a newer one). Compare
+                    // against the persisted value rather than the stale EditStart so the
+                    // commit's own value (and a managed timestamp's storage precision) is not
+                    // mistaken for a pending edit in the newer session.
+                    bool isManagedTimestamp =
+                        property.Metadata.Name
+                        is nameof(Manga.CreatedAt) or nameof(Manga.ModifiedAt);
+                    editedInNewerSession =
+                        !isManagedTimestamp && !Equals(activeCurrentValue, persistedValue);
+                }
+                else
+                {
+                    editedInNewerSession = !Equals(activeCurrentValue, editStartValue);
+                }
+                object? reconciledValue = editedInNewerSession
+                    ? activeCurrentValue
+                    : restoredBaseline;
+                property.OriginalValue = persistedValue;
+                property.CurrentValue = reconciledValue;
+                property.IsModified = !Equals(reconciledValue, persistedValue);
+                property.Metadata.PropertyInfo.SetValue(
+                    newerSession.Snapshot,
+                    restoredBaseline
+                );
+                property.Metadata.PropertyInfo.SetValue(
+                    newerSession.EditStart,
+                    editedInNewerSession ? editStartValue : restoredBaseline
+                );
+            }
+
+            session.BaselineVersion = currentCommitVersion;
+            if (newerSession is not null)
+            {
+                newerSession.BaselineVersion = currentCommitVersion;
+            }
+
+            MarkUnchangedIfClean(entry);
+        }
+
+        var persistedChapters = persisted.Chapters.ToDictionary(chapter => chapter.Id);
+        foreach (
+            EntityEntry<Chapter> chapterEntry in DbContext
+                .ChangeTracker.Entries<Chapter>()
+                .Where(e =>
+                    e.Entity.MangaId == manga.Id || ReferenceEquals(e.Entity.Manga, manga)
+                )
+                .ToList()
+        )
+        {
+            if (
+                chapterEntry.State
+                is EntityState.Detached
+                    or EntityState.Added
+                    or EntityState.Deleted
+            )
+            {
+                continue;
+            }
+
+            if (!persistedChapters.TryGetValue(chapterEntry.Entity.Id, out Chapter? chapter))
+            {
+                chapterEntry.State = EntityState.Detached;
+                manga.Chapters.Remove(chapterEntry.Entity);
+                continue;
+            }
+
+            SetPersistedProperty(
+                chapterEntry.Property(nameof(Chapter.RelativePath)),
+                chapter.RelativePath
+            );
+            SetPersistedProperty(
+                chapterEntry.Property(nameof(Chapter.ModifiedAt)),
+                chapter.ModifiedAt
+            );
+            MarkUnchangedIfClean(chapterEntry);
+        }
+
+        AlternativeTitleTrackerReconciler.Reconcile(
+            DbContext,
+            manga,
+            persisted,
+            preservePendingCallerEdits: !titleTransactionCommitted
+        );
+    }
+
+    private void DetachDeletedRow(Manga manga, EntityEntry<Manga> entry)
+    {
+        foreach (
+            EntityEntry<MangaAlternativeTitle> titleEntry in DbContext
+                .ChangeTracker.Entries<MangaAlternativeTitle>()
+                .Where(e =>
+                    e.Entity.MangaId == manga.Id
+                    || ReferenceEquals(e.Entity.Manga, manga)
+                    || manga.OtherTitles.Contains(e.Entity)
+                )
+                .ToList()
+        )
+        {
+            if (titleEntry.State != EntityState.Detached)
+            {
+                titleEntry.State = EntityState.Detached;
+            }
+        }
+
+        foreach (
+            EntityEntry<Chapter> chapterEntry in DbContext
+                .ChangeTracker.Entries<Chapter>()
+                .Where(e =>
+                    e.Entity.MangaId == manga.Id
+                    || ReferenceEquals(e.Entity.Manga, manga)
+                    || manga.Chapters.Contains(e.Entity)
+                )
+                .ToList()
+        )
+        {
+            if (chapterEntry.State != EntityState.Detached)
+            {
+                chapterEntry.State = EntityState.Detached;
+            }
+        }
+
+        manga.OtherTitles.Clear();
+        manga.Chapters.Clear();
+        if (entry.State != EntityState.Detached)
+        {
+            entry.State = EntityState.Detached;
+        }
+
+        foreach (Manga selected in selectedMangas
+            .Where(selected => ReferenceEquals(selected, manga) || selected.Id == manga.Id)
+            .ToList())
+        {
+            selectedMangas.Remove(selected);
+        }
+    }
+
+    private static void SetPersistedProperty(PropertyEntry property, object? value)
+    {
+        property.OriginalValue = value;
+        property.CurrentValue = value;
+        property.IsModified = false;
+    }
+
+    private static void MarkUnchangedIfClean(EntityEntry entry)
+    {
+        if (
+            entry.State == EntityState.Modified
+            && !entry.Properties.Any(property => property.IsModified)
+        )
+        {
+            entry.State = EntityState.Unchanged;
+        }
+    }
+
+    private async Task OnCommitEdit(object m)
+    {
+        var manga = (Manga)m;
+        RowEditSession? session = GetRowEditSession(manga);
+        try
+        {
+            RenameResult? collisionResolution = null;
+            if (
+                !_isProcessing
+                && session != null
+                && manga.PrimaryTitle != session.Snapshot.PrimaryTitle
+            )
+            {
+                // Resolve the title-collision prompt before taking the circuit-wide gate: awaiting the
+                // user while holding it would block every other gated operation on the circuit. The
+                // service revalidates the title inside the gate before applying the rename.
+                collisionResolution = await MangaMetadataChanger.ResolveTitleCollisionAsync(
+                    manga.Id,
+                    manga.PrimaryTitle.Trim(),
+                    CancellationToken.None
+                );
+            }
+
+            bool reload = false;
+            await _dbGate.RunAsync(async () =>
+            {
+                reload = await OnCommitEditCore(m, collisionResolution, session);
+            });
+
+            if (!reload)
+            {
+                return;
+            }
+
+            // Reload outside the gate: ReloadServerData re-enters GetMangas, which takes the gate, so
+            // it must not run while this handler still holds it (the gate is not re-entrant).
+            // RowEditCommit is Action<object?>, so this runs fire-and-forget; catches handle disposal
+            // on navigation.
+            await ReloadTableAsync();
+        }
+        catch (OperationCanceledException)
+        {
+            await CleanupFailedRowEditAsync(session);
+            Snackbar.Add(RenameLoc["Rename_Cancelled"], Severity.Warning);
+            await ReloadTableAsync();
+        }
+        catch (Exception e)
+        {
+            await CleanupFailedRowEditAsync(session);
+            Snackbar.Add($"Error: {e.Message}", Severity.Error);
+            Logger.LogError(e, Loc["Error_ChangingTitle"], manga.Id, manga.PrimaryTitle);
+            await ReloadTableAsync();
+        }
+        finally
+        {
+            RemoveRowEditSession(session);
+        }
+    }
+
+    private async Task CleanupFailedRowEditAsync(RowEditSession? session)
+    {
+        if (session is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _dbGate.RunAsync(async () =>
+            {
+                // Reconcile even when a newer session replaced this one while the failed commit
+                // was awaiting preflight: the row may still carry the failed edit's field values,
+                // and leaving them dirty would persist on the next unrelated save.
+                await ReconcileRowEditWithPersistedStateAsync(session);
+            });
+        }
+        catch (Exception e)
+        {
+            Logger.LogError(
+                e,
+                "Failed to restore row edit state for manga {MangaId}",
+                session.Manga.Id
+            );
+        }
+    }
+
+    private async Task ReloadTableAsync()
+    {
         try
         {
             await table.ReloadServerData();
@@ -543,22 +1227,60 @@
         catch (InvalidOperationException) { }
     }
 
-    private async Task<bool> OnCommitEditCore(object m)
+    private async Task<bool> OnCommitEditCore(
+        object m,
+        RenameResult? collisionResolution,
+        RowEditSession? session
+    )
     {
-        if (_isProcessing) return false;
+        if (session == null)
+        {
+            return false;
+        }
+
+        if (_isProcessing)
+        {
+            // Do not discard the row edit's pre-edit state when another operation owns the
+            // component; restore it so the row does not remain dirty without recovery.
+            RestoreRowEditFromSnapshot(session);
+            return true;
+        }
+
         _isProcessing = true;
+        string? committedTitle = null;
         try
         {
             await RefreshAsync();
 
             Manga manga = (Manga)m;
-            if (mangaBeforeEdit == null) return false;
             // if the primary title was changed, change it back and then use the metadata changer.
-            if (manga.PrimaryTitle != mangaBeforeEdit.PrimaryTitle)
+            if (manga.PrimaryTitle != session.Snapshot.PrimaryTitle)
             {
+                if (collisionResolution is not null)
+                {
+                    // Restoring only the title left the other row-edit fields (ShouldUpscale)
+                    // tracked as modified; restore every row-edit field and its flags from the
+                    // pre-edit snapshot so a later unrelated save cannot persist the cancelled row
+                    // edit. Restore before rewriting PrimaryTitle so a newer same-row session's
+                    // title is preserved rather than clobbered with the old snapshot.
+                    RestoreRowEditFromSnapshot(session);
+
+                    switch (collisionResolution)
+                    {
+                        case RenameResult.Merged:
+                            Snackbar.Add(Loc["Rename_Merged"], Severity.Info);
+                            break;
+                        case RenameResult.Cancelled:
+                            Snackbar.Add(RenameLoc["Rename_Cancelled"], Severity.Warning);
+                            break;
+                    }
+
+                    return true;
+                }
+
                 await DbContext.Entry(manga).Collection(x => x.OtherTitles).LoadAsync();
                 var newTitle = manga.PrimaryTitle.Trim();
-                manga.PrimaryTitle = mangaBeforeEdit.PrimaryTitle;
+                manga.PrimaryTitle = session.Snapshot.PrimaryTitle;
 
                 Rename.BeginRename(string.Format(RenameLoc["Rename_Started"], newTitle));
                 // Render the progress bar, status and cancel button before awaiting the changer:
@@ -583,6 +1305,8 @@
                     switch (renameResult)
                     {
                         case RenameResult.Ok:
+                            committedTitle = newTitle;
+                            RecordRowTitleCommit(manga.Id);
                             Snackbar.Add(
                                 string.Format(
                                     Loc["Rename_Success"],
@@ -602,22 +1326,33 @@
 
                     if (renameResult is not RenameResult.Ok)
                     {
+                        await ReconcileRowEditWithPersistedStateAsync(session);
                         return true;
                     }
                 }
                 catch (OperationCanceledException)
                 {
                     stopwatch.Stop();
+                    // The title transaction may already be committed when cancellation escapes
+                    // from the file-move phase; reconcile with the stored row instead of restoring
+                    // the pre-edit title over a committed rename.
+                    await ReconcileRowEditWithPersistedStateAsync(
+                        session,
+                        committedTitle: newTitle
+                    );
                     Snackbar.Add(RenameLoc["Rename_Cancelled"], Severity.Warning);
-                    // The changer may have committed a partial rename; reload the table so the
-                    // UI reflects the persisted state instead of the in-memory guess.
                     return true;
                 }
                 catch (Exception e)
                 {
                     stopwatch.Stop();
+                    await ReconcileRowEditWithPersistedStateAsync(
+                        session,
+                        committedTitle: newTitle
+                    );
                     Snackbar.Add($"Error: {e.Message}", Severity.Error);
                     Logger.LogError(e, Loc["Error_ChangingTitle"], manga.Id, newTitle);
+                    return true;
                 }
                 finally
                 {
@@ -629,11 +1364,23 @@
             try
             {
                 await DbContext.SaveChangesAsync();
+                RecordRowFullSave(manga.Id);
             }
             catch (Exception e)
             {
                 Snackbar.Add($"Error: {e.Message}", Severity.Error);
                 Logger.LogError(e, Loc["Error_Saving"], manga.Id);
+            }
+
+            if (!IsCurrentRowEditSession(session) && HasActiveRowEditSession(manga.Id))
+            {
+                // A new edit began on the same row while this commit was awaiting preflight or
+                // the changer: move that session's baseline onto the committed persisted state
+                // without discarding edits the user made in the newer editor.
+                await ReconcileRowEditWithPersistedStateAsync(
+                    session,
+                    committedTitle: committedTitle
+                );
             }
 
             // The caller reloads the table after the gate is released so the table reflects saved
