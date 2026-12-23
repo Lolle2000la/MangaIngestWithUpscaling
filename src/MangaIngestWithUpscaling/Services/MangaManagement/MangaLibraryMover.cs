@@ -55,6 +55,46 @@ public class MangaLibraryMover(
         return ChapterMergePendingRecovery.TryCreateFreshDbContext(dbContext);
     }
 
+    private async Task<OriginalArchiveIndex> LoadFreshOriginalArchiveIndexAsync(
+        Library library,
+        CancellationToken cancellationToken
+    )
+    {
+        await using ApplicationDbContext? freshContext = TryCreateFreshContext();
+        return freshContext is null
+            ? await OriginalArchiveIndex.LoadForLibraryAsync(null!, library, cancellationToken)
+            : await OriginalArchiveIndex.LoadForLibraryAsync(
+                freshContext,
+                library,
+                cancellationToken
+            );
+    }
+
+    private async Task<ChapterMergePendingRecoverySummary> RecoverPendingMergeJournalsFreshContextAsync(
+        Library library,
+        CancellationToken cancellationToken
+    )
+    {
+        await using ApplicationDbContext? recoveryContext = TryCreateFreshContext();
+        if (recoveryContext is null)
+        {
+            return new ChapterMergePendingRecoverySummary(
+                false,
+                true,
+                [],
+                "a fresh database context is unavailable for pending merge/revert journal recovery"
+            );
+        }
+
+        return await ChapterMergePendingRecovery.RecoverLibraryAsync(
+            recoveryContext,
+            library,
+            logger,
+            cancellationToken,
+            postCommitRecoveryService is null ? null : postCommitRecoveryService.HandleAsync
+        );
+    }
+
     public async Task MoveMangaAsync(
         Manga manga,
         Library targetLibrary,
@@ -197,12 +237,9 @@ public class MangaLibraryMover(
             )
         )
         {
-            oldJournalRecovery = await ChapterMergePendingRecovery.RecoverLibraryAsync(
-                dbContext,
+            oldJournalRecovery = await RecoverPendingMergeJournalsFreshContextAsync(
                 oldLibrary,
-                logger,
-                cancellationToken,
-                postCommitRecoveryService is null ? null : postCommitRecoveryService.HandleAsync
+                cancellationToken
             );
         }
         if (oldJournalRecovery.NeedsAttention)
@@ -229,12 +266,9 @@ public class MangaLibraryMover(
             )
         )
         {
-            targetJournalRecovery = await ChapterMergePendingRecovery.RecoverLibraryAsync(
-                dbContext,
+            targetJournalRecovery = await RecoverPendingMergeJournalsFreshContextAsync(
                 targetLibrary,
-                logger,
-                cancellationToken,
-                postCommitRecoveryService is null ? null : postCommitRecoveryService.HandleAsync
+                cancellationToken
             );
         }
         if (targetJournalRecovery.NeedsAttention)
@@ -258,32 +292,45 @@ public class MangaLibraryMover(
         // shared read lease inside the helper. No exclusive planning batch is held across the index
         // load or the evaluation; writers serialize only against the brief post-validation and the
         // later mutation batches.
-        OriginalArchivePreflightEvaluation<MovePreflightOutcome> preflight =
-            await OriginalArchiveProtectionPreflight.EvaluateManyAsync(
-                dbContext,
-                async token =>
-                {
-                    if (!await ReloadMangaFromFreshAsync(manga, oldLibrary, token))
+        OriginalArchivePreflightEvaluation<MovePreflightOutcome> preflight;
+        await using (ApplicationDbContext? preflightContext = TryCreateFreshContext())
+        {
+            preflight = preflightContext is null
+                ? OriginalArchivePreflightEvaluation<MovePreflightOutcome>.Failure(
+                    OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason
+                )
+                : await OriginalArchiveProtectionPreflight.EvaluateManyAsync(
+                    preflightContext,
+                    async token =>
                     {
-                        return Array.Empty<Library>();
-                    }
+                        if (!await ReloadMangaFromFreshAsync(manga, oldLibrary, token))
+                        {
+                            return Array.Empty<Library>();
+                        }
 
-                    if (
-                        !await RefreshLibraryFromFreshAsync(oldLibrary, token)
-                        || !await RefreshLibraryFromFreshAsync(targetLibrary, token)
-                    )
-                    {
-                        return Array.Empty<Library>();
-                    }
+                        if (
+                            !await RefreshLibraryFromFreshAsync(oldLibrary, token)
+                            || !await RefreshLibraryFromFreshAsync(targetLibrary, token)
+                        )
+                        {
+                            return Array.Empty<Library>();
+                        }
 
-                    manga.Library = oldLibrary;
-                    return new Library[] { oldLibrary, targetLibrary };
-                },
-                logger,
-                (indexes, token) =>
-                    EvaluateMovePreflightAsync(manga, oldLibrary, targetLibrary, indexes, token),
-                cancellationToken
-            );
+                        manga.Library = oldLibrary;
+                        return new Library[] { oldLibrary, targetLibrary };
+                    },
+                    logger,
+                    (indexes, token) =>
+                        EvaluateMovePreflightAsync(
+                            manga,
+                            oldLibrary,
+                            targetLibrary,
+                            indexes,
+                            token
+                        ),
+                    cancellationToken
+                );
+        }
 
         if (!preflight.Succeeded || preflight.Value is null)
         {
@@ -443,7 +490,7 @@ public class MangaLibraryMover(
             indexWorkspace.CreateFreshLoaderAdapter(
                 sourceOriginalsSlot,
                 LibraryRootSet.Create(LibraryMutationValidation.ConfiguredRoots(oldLibrary)),
-                ct => OriginalArchiveIndex.LoadForLibraryAsync(dbContext, oldLibrary, ct)
+                ct => LoadFreshOriginalArchiveIndexAsync(oldLibrary, ct)
             );
         FreshOriginalArchiveIndexLoader freshTargetOriginalsLoader =
             indexWorkspace.CreateFreshLoaderAdapter(
@@ -701,8 +748,7 @@ public class MangaLibraryMover(
         CancellationToken cancellationToken
     )
     {
-        OriginalArchiveIndex reloaded = await OriginalArchiveIndex.LoadForLibraryAsync(
-            dbContext,
+        OriginalArchiveIndex reloaded = await LoadFreshOriginalArchiveIndexAsync(
             targetLibrary,
             cancellationToken
         );
@@ -900,7 +946,7 @@ public class MangaLibraryMover(
             freshOriginalsLoader: indexWorkspace.CreateFreshLoaderAdapter(
                 targetOriginalsSlot,
                 targetRoots,
-                ct => OriginalArchiveIndex.LoadForLibraryAsync(dbContext, targetLibrary, ct)
+                ct => LoadFreshOriginalArchiveIndexAsync(targetLibrary, ct)
             ),
             logger,
             cancellationToken
@@ -1056,7 +1102,7 @@ public class MangaLibraryMover(
             freshOriginalsLoader: indexWorkspace.CreateFreshLoaderAdapter(
                 sourceOriginalsSlot,
                 sourceRoots,
-                ct => OriginalArchiveIndex.LoadForLibraryAsync(dbContext, oldLibrary, ct)
+                ct => LoadFreshOriginalArchiveIndexAsync(oldLibrary, ct)
             ),
             logger,
             cancellationToken
@@ -1521,7 +1567,13 @@ public class MangaLibraryMover(
         }
     }
 
-    private static void ApplyFreshScalarsClean<TEntity>(
+    /// <summary>
+    ///     Refreshes a tracked entity's stored scalar values from a fresh row while preserving the
+    ///     caller's pending edit state: Added/Deleted entities are left untouched, modified
+    ///     properties keep their pending values, and only clean properties are refreshed and left
+    ///     Unchanged. A detached entity is attached as Unchanged with the fresh scalar values.
+    /// </summary>
+    private static void ApplyFreshScalarsPreservingPendingState<TEntity>(
         ApplicationDbContext context,
         TEntity entity,
         TEntity fresh
@@ -1529,13 +1581,45 @@ public class MangaLibraryMover(
         where TEntity : class
     {
         EntityEntry<TEntity> entry = context.Entry(entity);
+        if (entry.State is EntityState.Added or EntityState.Deleted)
+        {
+            return;
+        }
+
         if (entry.State == EntityState.Detached)
         {
             entry.State = EntityState.Unchanged;
+            foreach (PropertyEntry propertyEntry in entry.Properties)
+            {
+                var propertyInfo = propertyEntry.Metadata.PropertyInfo;
+                if (propertyInfo is null)
+                {
+                    continue;
+                }
+
+                object? value = propertyInfo.GetValue(fresh);
+                propertyEntry.CurrentValue = value;
+                propertyEntry.OriginalValue = value;
+                propertyEntry.IsModified = false;
+            }
+
+            return;
         }
 
+        bool anyModified = false;
         foreach (PropertyEntry propertyEntry in entry.Properties)
         {
+            if (propertyEntry.Metadata.IsKey())
+            {
+                continue;
+            }
+
+            if (propertyEntry.IsModified)
+            {
+                anyModified = true;
+                continue;
+            }
+
             var propertyInfo = propertyEntry.Metadata.PropertyInfo;
             if (propertyInfo is null)
             {
@@ -1556,7 +1640,7 @@ public class MangaLibraryMover(
             propertyEntry.IsModified = false;
         }
 
-        if (entry.State != EntityState.Unchanged)
+        if (entry.State == EntityState.Modified && !anyModified)
         {
             entry.State = EntityState.Unchanged;
         }
@@ -1982,7 +2066,7 @@ public class MangaLibraryMover(
             return false;
         }
 
-        ApplyFreshScalarsClean(dbContext, manga, fresh);
+        ApplyFreshScalarsPreservingPendingState(dbContext, manga, fresh);
         manga.Library = sourceLibrary;
         return true;
     }
@@ -2029,7 +2113,7 @@ public class MangaLibraryMover(
                 trackedChapters[fresh.Id] = tracked;
             }
 
-            ApplyFreshScalarsClean(dbContext, tracked, fresh);
+            ApplyFreshScalarsPreservingPendingState(dbContext, tracked, fresh);
             tracked.Manga = manga;
             freshChapters.Add(tracked);
         }
@@ -2056,7 +2140,7 @@ public class MangaLibraryMover(
             return false;
         }
 
-        ApplyFreshScalarsClean(dbContext, library, fresh);
+        ApplyFreshScalarsPreservingPendingState(dbContext, library, fresh);
         return true;
     }
 

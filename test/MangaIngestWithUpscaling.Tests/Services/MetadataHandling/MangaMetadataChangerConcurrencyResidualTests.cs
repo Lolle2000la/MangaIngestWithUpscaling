@@ -8,6 +8,7 @@ using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
@@ -1207,6 +1208,328 @@ public class MangaMetadataChangerConcurrencyResidualTests : IAsyncDisposable
         ExtractedMetadata oldMetadata = await CreateMetadata()
             .GetSeriesAndTitleFromComicInfoAsync(oldPath);
         Assert.NotEqual("Changed Chapter", oldMetadata.ChapterTitle);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ChangeChapterTitle_WithPendingChapterEditAndMidGateRowChange_PreservesPendingEditAndCleansRefreshedFields()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, Manga manga, Chapter chapter) = await SeedAsync(
+            "Old Title",
+            isUpscaled: false,
+            ct
+        );
+        string oldRelative = Path.Combine("Old Title", chapter.FileName);
+        string oldPath = Path.Combine(library.NotUpscaledLibraryPath!, oldRelative);
+        CreateCbz(oldPath, "Old Title");
+        string movedRelative = Path.Combine("Old Title", "moved.cbz");
+        string movedPath = Path.Combine(library.NotUpscaledLibraryPath!, movedRelative);
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Chapter trackedChapter = await db
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .FirstAsync(c => c.Id == chapter.Id, ct);
+        trackedChapter.UpscalerProfileId = 5;
+        db.ChangeTracker.DetectChanges();
+        Assert.Equal(EntityState.Modified, db.Entry(trackedChapter).State);
+        var changer = CreateChanger(db, CreateMetadata());
+        string?[] roots = [library.NotUpscaledLibraryPath, library.UpscaledLibraryPath];
+        LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
+        Task changeTask = changer.ChangeChapterTitle(trackedChapter, "New Chapter", ct);
+        try
+        {
+            await MutationGateTestSupport
+                .WaitForGateWaiterAsync(library.NotUpscaledLibraryPath!, expectedReferences: 2, ct)
+                .WaitAsync(TimeSpan.FromSeconds(30), ct);
+            await using ApplicationDbContext external = new ApplicationDbContext(
+                _database.CreateOptions()
+            );
+            Chapter stored = await external.Chapters.SingleAsync(c => c.Id == chapter.Id, ct);
+            stored.FileName = "moved.cbz";
+            stored.RelativePath = movedRelative;
+            await external.SaveChangesAsync(ct);
+            CreateCbz(movedPath, "Old Title");
+        }
+        finally
+        {
+            held.Dispose();
+        }
+
+        await changeTask.WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.Equal("moved.cbz", trackedChapter.FileName);
+        Assert.Equal(movedRelative, trackedChapter.RelativePath);
+        Assert.Equal(5, trackedChapter.UpscalerProfileId);
+        Assert.Equal(EntityState.Modified, db.Entry(trackedChapter).State);
+        Assert.True(db.Entry(trackedChapter).Property(c => c.UpscalerProfileId).IsModified);
+        Assert.False(db.Entry(trackedChapter).Property(c => c.FileName).IsModified);
+        Assert.False(db.Entry(trackedChapter).Property(c => c.RelativePath).IsModified);
+        Assert.False(db.Entry(trackedChapter).Property(c => c.IsUpscaled).IsModified);
+
+        ExtractedMetadata movedMetadata = await CreateMetadata()
+            .GetSeriesAndTitleFromComicInfoAsync(movedPath);
+        Assert.Equal("New Chapter", movedMetadata.ChapterTitle);
+        ExtractedMetadata oldMetadata = await CreateMetadata()
+            .GetSeriesAndTitleFromComicInfoAsync(oldPath);
+        Assert.NotEqual("New Chapter", oldMetadata.ChapterTitle);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ChangeMangaTitle_WithPendingChapterEditAndMidGateRowChange_PreservesPendingEditAndCleansCommittedFieldsOnly()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, Manga manga, Chapter chapter) = await SeedAsync(
+            "Old Title",
+            isUpscaled: false,
+            ct
+        );
+        string oldPath = Path.Combine(
+            library.NotUpscaledLibraryPath!,
+            "Old Title",
+            chapter.FileName
+        );
+        CreateCbz(oldPath, "Old Title");
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Manga trackedManga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .FirstAsync(m => m.Id == manga.Id, ct);
+        Chapter trackedChapter = trackedManga.Chapters.Single();
+        trackedChapter.UpscalerProfileId = 7;
+        db.ChangeTracker.DetectChanges();
+        Assert.Equal(EntityState.Modified, db.Entry(trackedChapter).State);
+        var changer = CreateChanger(db, CreateMetadata());
+        string?[] roots = [library.NotUpscaledLibraryPath, library.UpscaledLibraryPath];
+        LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
+        Task<RenameResult> renameTask = changer.ChangeMangaTitle(
+            trackedManga,
+            "New Title",
+            addOldToAlternative: true,
+            ct
+        );
+        try
+        {
+            await MutationGateTestSupport
+                .WaitForGateWaiterAsync(library.NotUpscaledLibraryPath!, expectedReferences: 2, ct)
+                .WaitAsync(TimeSpan.FromSeconds(30), ct);
+            await using ApplicationDbContext external = new ApplicationDbContext(
+                _database.CreateOptions()
+            );
+            Chapter stored = await external.Chapters.SingleAsync(c => c.Id == chapter.Id, ct);
+            stored.FileName = "renamed.cbz";
+            await external.SaveChangesAsync(ct);
+        }
+        finally
+        {
+            held.Dispose();
+        }
+
+        RenameResult result = await renameTask.WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        // The pending chapter edit is validated against the fresh row under the gate: the rename
+        // must refuse without overwriting the pending edit or moving files.
+        Assert.Equal(RenameResult.Cancelled, result);
+        Assert.Equal("renamed.cbz", trackedChapter.FileName);
+        Assert.Equal("Old Title", trackedChapter.Manga!.PrimaryTitle);
+        Assert.Equal(Path.Combine("Old Title", chapter.FileName), trackedChapter.RelativePath);
+        Assert.Equal(7, trackedChapter.UpscalerProfileId);
+        Assert.Equal(EntityState.Modified, db.Entry(trackedChapter).State);
+        Assert.True(db.Entry(trackedChapter).Property(c => c.UpscalerProfileId).IsModified);
+        Assert.False(db.Entry(trackedChapter).Property(c => c.FileName).IsModified);
+        Assert.False(db.Entry(trackedChapter).Property(c => c.RelativePath).IsModified);
+        Assert.False(db.Entry(trackedChapter).Property(c => c.IsUpscaled).IsModified);
+        Assert.True(File.Exists(oldPath));
+        Assert.False(
+            File.Exists(
+                Path.Combine(
+                    library.NotUpscaledLibraryPath!,
+                    ChapterArchivePath.Relative("New Title", "renamed.cbz")
+                )
+            )
+        );
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter storedChapter = await verify
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.Id == chapter.Id, ct);
+        Assert.Equal(Path.Combine("Old Title", chapter.FileName), storedChapter.RelativePath);
+        Manga storedManga = await verify
+            .MangaSeries.AsNoTracking()
+            .SingleAsync(m => m.Id == manga.Id, ct);
+        Assert.Equal("Old Title", storedManga.PrimaryTitle);
+    }
+
+    [Theory]
+    [InlineData("is-upscaled")]
+    [InlineData("upscaler-profile")]
+    [Trait("Category", "Integration")]
+    public async Task ApplyMangaTitleToUpscaled_WhenChapterUpscaledStateChangesMidGate_RefusesBeforeMovingFile(
+        string mutation
+    )
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, Manga manga, Chapter chapter) = await SeedAsync(
+            "Old Title",
+            isUpscaled: true,
+            ct
+        );
+        string oldRelative = Path.Combine("Old Title", chapter.FileName);
+        string oldUpscaled = Path.Combine(library.UpscaledLibraryPath!, oldRelative);
+        CreateCbz(oldUpscaled, "Old Title");
+        int profileId;
+        await using (ApplicationDbContext seed = await _database.CreateContextAsync(ct))
+        {
+            var profile = new UpscalerProfile
+            {
+                Name = "profile-for-gate",
+                ScalingFactor = ScaleFactor.TwoX,
+                CompressionFormat = CompressionFormat.Png,
+                Quality = 80,
+            };
+            seed.UpscalerProfiles.Add(profile);
+            await seed.SaveChangesAsync(ct);
+            profileId = profile.Id;
+        }
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Chapter trackedChapter = await db
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .FirstAsync(c => c.Id == chapter.Id, ct);
+        OriginalArchiveIndex snapshot = await OriginalArchiveIndex.LoadForLibraryAsync(
+            db,
+            trackedChapter.Manga!.Library!,
+            ct
+        );
+        var changer = CreateChanger(db, CreateMetadata());
+        string?[] roots = [library.NotUpscaledLibraryPath, library.UpscaledLibraryPath];
+        LibraryMutationBatch held = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
+        Task applyTask = changer.ApplyMangaTitleToUpscaledAsync(
+            trackedChapter,
+            "New Title",
+            oldUpscaled,
+            snapshot
+        );
+        try
+        {
+            await MutationGateTestSupport
+                .WaitForGateWaiterAsync(library.NotUpscaledLibraryPath!, expectedReferences: 2, ct)
+                .WaitAsync(TimeSpan.FromSeconds(30), ct);
+            await using ApplicationDbContext external = new ApplicationDbContext(
+                _database.CreateOptions()
+            );
+            Chapter stored = await external.Chapters.SingleAsync(c => c.Id == chapter.Id, ct);
+            if (mutation == "is-upscaled")
+            {
+                stored.IsUpscaled = false;
+            }
+            else
+            {
+                stored.UpscalerProfileId = profileId;
+            }
+
+            await external.SaveChangesAsync(ct);
+        }
+        finally
+        {
+            held.Dispose();
+        }
+
+        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            () =>
+                applyTask.WaitAsync(TimeSpan.FromSeconds(30), ct)
+        );
+        Assert.Contains(
+            "upscaled state changed",
+            exception.Message,
+            StringComparison.OrdinalIgnoreCase
+        );
+        string expectedTarget = Path.Combine(
+            library.UpscaledLibraryPath!,
+            ChapterArchivePath.Relative("New Title", chapter.FileName)
+        );
+        Assert.True(File.Exists(oldUpscaled));
+        Assert.False(File.Exists(expectedTarget));
+        Assert.Equal(oldRelative, trackedChapter.RelativePath);
+        Assert.Equal(EntityState.Unchanged, db.Entry(trackedChapter).State);
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter storedChapter = await verify
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.Id == chapter.Id, ct);
+        Assert.Equal(oldRelative, storedChapter.RelativePath);
+        if (mutation == "is-upscaled")
+        {
+            Assert.False(storedChapter.IsUpscaled);
+        }
+        else
+        {
+            Assert.Equal(profileId, storedChapter.UpscalerProfileId);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyMangaTitleToUpscaled_WithStaleCallerLibraryRoots_UsesFreshLibraryRootsAndSucceeds()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, Manga manga, Chapter chapter) = await SeedAsync(
+            "Old Title",
+            isUpscaled: true,
+            ct
+        );
+        string freshNotUpscaled = Path.Combine(_tempRoot, "fresh-not-upscaled");
+        string freshUpscaled = Path.Combine(_tempRoot, "fresh-upscaled");
+        Directory.CreateDirectory(freshNotUpscaled);
+        Directory.CreateDirectory(freshUpscaled);
+        string oldRelative = Path.Combine("Old Title", chapter.FileName);
+        string sourceUpscaled = Path.Combine(freshUpscaled, oldRelative);
+        CreateCbz(sourceUpscaled, "Old Title");
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Chapter trackedChapter = await db
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .FirstAsync(c => c.Id == chapter.Id, ct);
+        Library staleCallerLibrary = trackedChapter.Manga!.Library!;
+        Assert.Equal(library.UpscaledLibraryPath, staleCallerLibrary.UpscaledLibraryPath);
+        await using (
+            ApplicationDbContext external = new ApplicationDbContext(_database.CreateOptions())
+        )
+        {
+            Library storedLibrary = await external.Libraries.SingleAsync(
+                l => l.Id == library.Id,
+                ct
+            );
+            storedLibrary.NotUpscaledLibraryPath = freshNotUpscaled;
+            storedLibrary.UpscaledLibraryPath = freshUpscaled;
+            await external.SaveChangesAsync(ct);
+        }
+
+        var changer = CreateChanger(db, CreateMetadata());
+
+        await changer
+            .ApplyMangaTitleToUpscaledAsync(trackedChapter, "New Title", sourceUpscaled)
+            .WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        string expectedRelative = ChapterArchivePath.Relative("New Title", chapter.FileName);
+        string expectedTarget = Path.Combine(freshUpscaled, expectedRelative);
+        Assert.True(File.Exists(expectedTarget));
+        Assert.False(File.Exists(sourceUpscaled));
+        Assert.False(File.Exists(Path.Combine(library.UpscaledLibraryPath!, expectedRelative)));
+        Assert.Equal(expectedRelative, trackedChapter.RelativePath);
+        Assert.Equal(EntityState.Unchanged, db.Entry(trackedChapter).State);
+        Assert.False(db.Entry(trackedChapter).Property(c => c.RelativePath).IsModified);
+        Assert.Equal(freshUpscaled, staleCallerLibrary.UpscaledLibraryPath);
+        Assert.Equal(EntityState.Unchanged, db.Entry(staleCallerLibrary).State);
+        Assert.False(db.Entry(staleCallerLibrary).Property(l => l.UpscaledLibraryPath).IsModified);
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter storedChapter = await verify
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.Id == chapter.Id, ct);
+        Assert.Equal(expectedRelative, storedChapter.RelativePath);
     }
 
     private Library CreateLibrary(string name)

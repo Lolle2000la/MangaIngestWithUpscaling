@@ -265,6 +265,86 @@ public class MangaMetadataChanger(
             // helper refuses containment and preserves every file.
         }
 
+        // The caller's tracked library may be stale while the preflight resolved the current library
+        // from a fresh row. Recompute the protected paths and target against the resolved library
+        // roots so a stale caller root neither refuses unnecessarily nor moves files to an old root.
+        upscaledLibraryPath = currentLibrary.UpscaledLibraryPath;
+        if (string.IsNullOrEmpty(upscaledLibraryPath))
+        {
+            throw new InvalidOperationException(loc["Error_UpscaledLibraryPathNotSet"]);
+        }
+
+        notUpscaledRoot = currentLibrary.NotUpscaledLibraryPath;
+        ArchiveDecision resolvedRootDecision =
+            await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
+                notUpscaledRoot,
+                upscaledLibraryPath,
+                logger
+            );
+        if (resolvedRootDecision.Action != ArchiveMutationDecision.Proceed)
+        {
+            string message =
+                $"Refusing to apply manga title '{newTitle}' to upscaled chapter {chapter.Id}: {resolvedRootDecision.Reason}. No files or metadata were changed.";
+            logger.LogError(message);
+            throw new InvalidOperationException(message);
+        }
+
+        canonicalOriginalPath = Path.Combine(notUpscaledRoot, canonicalRelativePath);
+        legacyOriginalPath = Path.Combine(notUpscaledRoot, chapter.RelativePath);
+        rowAtCanonical = string.Equals(
+            chapter.RelativePath,
+            canonicalRelativePath,
+            StringComparison.Ordinal
+        );
+        legacyOriginalExists =
+            File.Exists(legacyOriginalPath) || fileSystem.FileExists(legacyOriginalPath);
+        canonicalOriginalExists =
+            File.Exists(canonicalOriginalPath) || fileSystem.FileExists(canonicalOriginalPath);
+        originalsCompatible =
+            canonicalOriginalExists
+            && (
+                rowAtCanonical
+                || !legacyOriginalExists
+                || UpscaledChapterFileHelper.FilesAreByteIdentical(
+                    legacyOriginalPath,
+                    canonicalOriginalPath
+                )
+            );
+        useCanonicalRelative = titleChanged || originalsCompatible || rowAtCanonical;
+        targetRelativePath = useCanonicalRelative ? canonicalRelativePath : chapter.RelativePath;
+        newChapterPath = Path.Combine(upscaledLibraryPath, targetRelativePath);
+        sourceExists = fileSystem.FileExists(origChapterPath);
+        targetExists = fileSystem.FileExists(newChapterPath) || File.Exists(newChapterPath);
+        if (!sourceExists && !targetExists)
+        {
+            throw new InvalidOperationException(loc["Error_ChapterFileNotFound"]);
+        }
+
+        if (resolvedSourceLibrary is null)
+        {
+            sourceLibraryRoot = upscaledLibraryPath;
+        }
+
+        // Keep the helper and caller graph on the same resolved current roots: sync the tracked
+        // library's configured roots from the fresh row without discarding pending edits.
+        Library? trackedCurrentLibrary = chapter.Manga?.Library;
+        if (
+            trackedCurrentLibrary is not null
+            && !ReferenceEquals(trackedCurrentLibrary, currentLibrary)
+        )
+        {
+            SyncTrackedScalarFromFresh(
+                trackedCurrentLibrary,
+                nameof(Library.NotUpscaledLibraryPath),
+                currentLibrary.NotUpscaledLibraryPath
+            );
+            SyncTrackedScalarFromFresh(
+                trackedCurrentLibrary,
+                nameof(Library.UpscaledLibraryPath),
+                currentLibrary.UpscaledLibraryPath
+            );
+        }
+
         IReadOnlyCollection<string> ownedSeriesTitles = await LoadOwnedSeriesTitlesFreshAsync(
             chapter.Manga,
             chapter.MangaId,
@@ -273,7 +353,7 @@ public class MangaMetadataChanger(
             newTitle
         );
 
-        string[] expectedCurrentRoots = BuildLibraryRoots(callerLibrary);
+        string[] expectedCurrentRoots = BuildLibraryRoots(currentLibrary);
         UscaledSourceLibrary? expectedSourceLibrary = resolvedSourceLibrary;
         FreshOriginalArchiveIndexLoader freshOriginalLoader = token =>
             LoadFreshCombinedOriginalsAsync(currentLibrary, resolvedSourceLibrary, token);
@@ -299,7 +379,9 @@ public class MangaMetadataChanger(
                         expectedMangaId,
                         expectedRelativePath,
                         expectedFileName,
-                        callerLibrary.Id,
+                        expectedIsUpscaled,
+                        expectedUpscalerProfileId,
+                        currentLibrary.Id,
                         expectedCurrentRoots,
                         expectedSourceLibrary,
                         origChapterPath,
@@ -346,8 +428,8 @@ public class MangaMetadataChanger(
         {
             string previousRelativePath = chapter.RelativePath;
             string[] graphRoots = resolvedSourceLibrary is null
-                ? BuildLibraryRoots(callerLibrary)
-                : BuildLibraryRoots(callerLibrary)
+                ? BuildLibraryRoots(currentLibrary)
+                : BuildLibraryRoots(currentLibrary)
                     .Concat(BuildLibraryRoots(resolvedSourceLibrary.Library))
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToArray();
@@ -413,7 +495,7 @@ public class MangaMetadataChanger(
                     "Failed to persist the upscaled chapter {ChapterId} relative path after reconciling its archive; scheduling integrity recovery.",
                     chapter.Id
                 );
-                await TryEnqueueIntegrityRecoveryAsync(chapter.Manga.Library);
+                await TryEnqueueIntegrityRecoveryAsync(chapter.Manga!.Library);
                 throw;
             }
         }
@@ -429,7 +511,7 @@ public class MangaMetadataChanger(
                 origChapterPath,
                 newChapterPath
             );
-            await TryEnqueueIntegrityRecoveryAsync(chapter.Manga.Library);
+            await TryEnqueueIntegrityRecoveryAsync(chapter.Manga!.Library);
         }
 
         if (handled || pathChanged)
@@ -1695,11 +1777,23 @@ public class MangaMetadataChanger(
             }
 
             Manga? callerManga = chapter.Manga;
-            chapter.FileName = freshChapter.FileName;
-            chapter.RelativePath = freshChapter.RelativePath;
-            chapter.IsUpscaled = freshChapter.IsUpscaled;
-            chapter.UpscalerProfileId = freshChapter.UpscalerProfileId;
-            chapter.MangaId = freshChapter.MangaId;
+            SyncTrackedScalarFromFresh(chapter, nameof(Chapter.FileName), freshChapter.FileName);
+            SyncTrackedScalarFromFresh(
+                chapter,
+                nameof(Chapter.RelativePath),
+                freshChapter.RelativePath
+            );
+            SyncTrackedScalarFromFresh(
+                chapter,
+                nameof(Chapter.IsUpscaled),
+                freshChapter.IsUpscaled
+            );
+            SyncTrackedScalarFromFresh(
+                chapter,
+                nameof(Chapter.UpscalerProfileId),
+                freshChapter.UpscalerProfileId
+            );
+            SyncTrackedScalarFromFresh(chapter, nameof(Chapter.MangaId), freshChapter.MangaId);
             if (freshChapter.Manga is null)
             {
                 chapter.Manga = null!;
@@ -1759,15 +1853,6 @@ public class MangaMetadataChanger(
 
                 chapter.Manga = targetManga;
             }
-
-            MarkTrackedPropertiesClean(
-                chapter,
-                nameof(Chapter.FileName),
-                nameof(Chapter.RelativePath),
-                nameof(Chapter.IsUpscaled),
-                nameof(Chapter.UpscalerProfileId),
-                nameof(Chapter.MangaId)
-            );
         }
 
         Library? library = chapter.Manga?.Library;
@@ -1843,10 +1928,26 @@ public class MangaMetadataChanger(
                 return;
             }
 
-            chapter.FileName = freshMetadataChapter.FileName;
-            chapter.RelativePath = freshMetadataChapter.RelativePath;
-            chapter.IsUpscaled = freshMetadataChapter.IsUpscaled;
-            chapter.UpscalerProfileId = freshMetadataChapter.UpscalerProfileId;
+            SyncTrackedScalarFromFresh(
+                chapter,
+                nameof(Chapter.FileName),
+                freshMetadataChapter.FileName
+            );
+            SyncTrackedScalarFromFresh(
+                chapter,
+                nameof(Chapter.RelativePath),
+                freshMetadataChapter.RelativePath
+            );
+            SyncTrackedScalarFromFresh(
+                chapter,
+                nameof(Chapter.IsUpscaled),
+                freshMetadataChapter.IsUpscaled
+            );
+            SyncTrackedScalarFromFresh(
+                chapter,
+                nameof(Chapter.UpscalerProfileId),
+                freshMetadataChapter.UpscalerProfileId
+            );
 
             Manga? freshMetadataManga = await metadataQueryContext
                 .MangaSeries.AsNoTracking()
@@ -4540,11 +4641,19 @@ public class MangaMetadataChanger(
                 }
             }
 
-            tracked.FileName = fresh.FileName;
-            tracked.RelativePath = fresh.RelativePath;
-            tracked.IsUpscaled = fresh.IsUpscaled;
-            tracked.UpscalerProfileId = fresh.UpscalerProfileId;
-            tracked.MangaId = fresh.MangaId;
+            string relativePath = fresh.RelativePath;
+            bool isUpscaled = fresh.IsUpscaled;
+            int? upscalerProfileId = fresh.UpscalerProfileId;
+            int mangaId = fresh.MangaId;
+            SyncTrackedScalarFromFresh(tracked, nameof(Chapter.FileName), fresh.FileName);
+            SyncTrackedScalarFromFresh(tracked, nameof(Chapter.RelativePath), relativePath);
+            SyncTrackedScalarFromFresh(tracked, nameof(Chapter.IsUpscaled), isUpscaled);
+            SyncTrackedScalarFromFresh(
+                tracked,
+                nameof(Chapter.UpscalerProfileId),
+                upscalerProfileId
+            );
+            SyncTrackedScalarFromFresh(tracked, nameof(Chapter.MangaId), mangaId);
             tracked.Manga ??= manga;
             freshChapters.Add(tracked);
         }
@@ -4721,6 +4830,10 @@ public class MangaMetadataChanger(
         propertyEntry.OriginalValue = value;
         propertyEntry.CurrentValue = value;
         propertyEntry.IsModified = false;
+        if (entry.State == EntityState.Modified && !entry.Properties.Any(p => p.IsModified))
+        {
+            entry.State = EntityState.Unchanged;
+        }
     }
 
     private sealed record ApplyPreflightValue(OriginalArchiveIndex? Index, string? RefusalReason);
@@ -4879,6 +4992,8 @@ public class MangaMetadataChanger(
         int expectedMangaId,
         string expectedRelativePath,
         string expectedFileName,
+        bool expectedIsUpscaled,
+        int? expectedUpscalerProfileId,
         int expectedLibraryId,
         string[] expectedCurrentRoots,
         UscaledSourceLibrary? expectedSourceLibrary,
@@ -4906,6 +5021,14 @@ public class MangaMetadataChanger(
         )
         {
             return "the chapter row changed after the library mutation gate was acquired";
+        }
+
+        if (
+            freshChapter.IsUpscaled != expectedIsUpscaled
+            || freshChapter.UpscalerProfileId != expectedUpscalerProfileId
+        )
+        {
+            return "the chapter's upscaled state changed after the library mutation gate was acquired";
         }
 
         Manga? freshManga = await freshContext
@@ -5156,20 +5279,18 @@ public class MangaMetadataChanger(
 
     private void SyncCommittedChapterScalars(Chapter chapter, Chapter committedChapter)
     {
-        chapter.RelativePath = committedChapter.RelativePath;
-        chapter.ModifiedAt = committedChapter.ModifiedAt;
-        chapter.FileName = committedChapter.FileName;
-        chapter.IsUpscaled = committedChapter.IsUpscaled;
-        chapter.UpscalerProfileId = committedChapter.UpscalerProfileId;
-        chapter.MangaId = committedChapter.MangaId;
-        MarkTrackedPropertiesClean(
+        // The title transaction commits only the chapter's relative path (and its timestamp).
+        // Other chapter columns were not written by this operation, so pending caller edits on
+        // them must not be overwritten or marked clean.
+        SyncTrackedScalarFromFresh(
             chapter,
             nameof(Chapter.RelativePath),
+            committedChapter.RelativePath
+        );
+        SyncTrackedScalarFromFresh(
+            chapter,
             nameof(Chapter.ModifiedAt),
-            nameof(Chapter.FileName),
-            nameof(Chapter.IsUpscaled),
-            nameof(Chapter.UpscalerProfileId),
-            nameof(Chapter.MangaId)
+            committedChapter.ModifiedAt
         );
     }
 

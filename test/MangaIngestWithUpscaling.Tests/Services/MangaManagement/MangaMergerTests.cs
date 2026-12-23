@@ -7,6 +7,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.MangaManagement;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
@@ -3024,6 +3025,338 @@ public class MangaMergerTests : IAsyncDisposable
                 Interlocked.Increment(ref _writeAttempts);
                 throw new InvalidOperationException("injected merge database failure");
             }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MergeAsync_WithPendingAddedPrimaryChapter_PreservesItInCallerGraph()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        Library library = CreateNamedLibrary("Pending Added Chapter");
+        Manga primaryManga = CreateTestManga(library, "Primary Manga");
+        Manga mergedManga = CreateTestManga(library, "Merged Manga");
+        Chapter chapter = CreateTestChapter(mergedManga, "chapter1.cbz");
+        mergedManga.Chapters.Add(chapter);
+        await using (ApplicationDbContext seed = await database.CreateContextAsync(ct))
+        {
+            seed.Libraries.Add(library);
+            seed.MangaSeries.AddRange(primaryManga, mergedManga);
+            await seed.SaveChangesAsync(ct);
+        }
+
+        string sourcePath = Path.Combine(library.NotUpscaledLibraryPath!, chapter.RelativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        await File.WriteAllTextAsync(sourcePath, "chapter content", ct);
+        string targetRelative = ChapterArchivePath.Relative("Primary Manga", chapter.FileName);
+        string targetPath = Path.Combine(library.NotUpscaledLibraryPath!, targetRelative);
+        _mockMetadataHandling
+            .GetSeriesAndTitleFromComicInfoAsync(sourcePath)
+            .Returns(Task.FromResult(new ExtractedMetadata("Merged Manga", "Chapter 1", "1")));
+
+        await using ApplicationDbContext db = await database.CreateContextAsync(ct);
+        Manga trackedPrimary = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .Include(m => m.OtherTitles)
+            .FirstAsync(m => m.Id == primaryManga.Id, ct);
+        Manga trackedMerged = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .Include(m => m.OtherTitles)
+            .FirstAsync(m => m.Id == mergedManga.Id, ct);
+        var pendingAdded = new Chapter
+        {
+            FileName = "pending.cbz",
+            RelativePath = Path.Combine("Primary Manga", "pending.cbz"),
+            Manga = trackedPrimary,
+            MangaId = trackedPrimary.Id,
+        };
+        trackedPrimary.Chapters.Add(pendingAdded);
+        db.ChangeTracker.DetectChanges();
+        Assert.Equal(EntityState.Added, db.Entry(pendingAdded).State);
+        var merger = new MangaMerger(
+            db,
+            _mockMetadataHandling,
+            _mockMetadataChanger,
+            _mockLogger,
+            _mockFileSystem,
+            _mockChapterChangedNotifier
+        );
+
+        await merger.MergeAsync(trackedPrimary, [trackedMerged], ct);
+
+        Assert.Contains(pendingAdded, trackedPrimary.Chapters);
+        Assert.Equal(EntityState.Added, db.Entry(pendingAdded).State);
+        Chapter committedChapter = trackedPrimary.Chapters.Single(c => c.Id == chapter.Id);
+        Assert.Equal(targetRelative, committedChapter.RelativePath);
+        Assert.True(File.Exists(targetPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MergeAsync_WhenPostCommitReadBackFails_PreservesPendingAddedTitleCreatedAt()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        Library library = CreateNamedLibrary("Readback CreatedAt");
+        Manga primaryManga = CreateTestManga(library, "Primary Manga");
+        Manga mergedManga = CreateTestManga(library, "Merged Manga");
+        await using (ApplicationDbContext seed = await database.CreateContextAsync(ct))
+        {
+            seed.Libraries.Add(library);
+            seed.MangaSeries.AddRange(primaryManga, mergedManga);
+            await seed.SaveChangesAsync(ct);
+        }
+
+        await using ApplicationDbContext db = await database.CreateContextAsync(ct);
+        Manga trackedPrimary = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .Include(m => m.OtherTitles)
+            .FirstAsync(m => m.Id == primaryManga.Id, ct);
+        Manga trackedMerged = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .Include(m => m.OtherTitles)
+            .FirstAsync(m => m.Id == mergedManga.Id, ct);
+        DateTime pendingCreatedAt = new(2022, 3, 4, 5, 6, 7, DateTimeKind.Utc);
+        var pendingAdded = new MangaAlternativeTitle
+        {
+            Title = "Merged Manga",
+            MangaId = trackedPrimary.Id,
+            Manga = trackedPrimary,
+            CreatedAt = pendingCreatedAt,
+        };
+        trackedPrimary.OtherTitles.Add(pendingAdded);
+        db.ChangeTracker.DetectChanges();
+        Assert.Equal(EntityState.Added, db.Entry(pendingAdded).State);
+        var merger = new MangaMerger(
+            db,
+            _mockMetadataHandling,
+            _mockMetadataChanger,
+            _mockLogger,
+            _mockFileSystem,
+            _mockChapterChangedNotifier
+        );
+        merger.AfterDatabaseCommitForTests = _ =>
+            Task.FromException(new InvalidOperationException("injected read-back failure"));
+
+        await merger.MergeAsync(trackedPrimary, [trackedMerged], ct);
+
+        MangaAlternativeTitle reconciled = trackedPrimary.OtherTitles.Single(t =>
+            t.Title == "Merged Manga"
+        );
+        Assert.Same(pendingAdded, reconciled);
+        Assert.Equal(pendingCreatedAt, reconciled.CreatedAt);
+        Assert.Equal(EntityState.Unchanged, db.Entry(reconciled).State);
+        await using ApplicationDbContext verify = await database.CreateContextAsync(ct);
+        Assert.True(
+            await verify.MangaAlternativeTitles.AnyAsync(
+                t => t.MangaId == primaryManga.Id && t.Title == "Merged Manga",
+                ct
+            )
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MergeAsync_WhenCommittedGraphMappingFails_CrossLibraryUpscaledTitleUsesPrimaryLibraryContextAndSchedulesRecovery()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library primaryLibrary = CreateNamedLibrary("mapping_failure_primary");
+        Library sourceLibrary = CreateNamedLibrary("mapping_failure_source");
+        Manga primaryManga = CreateTestManga(primaryLibrary, "Primary Manga");
+        Manga mergedManga = CreateTestManga(sourceLibrary, "Merged Manga");
+        Chapter chapter = CreateTestChapter(mergedManga, "chapter1.cbz", isUpscaled: true);
+        mergedManga.Chapters.Add(chapter);
+
+        await _dbContext.Libraries.AddRangeAsync([primaryLibrary, sourceLibrary], ct);
+        await _dbContext.MangaSeries.AddRangeAsync([primaryManga, mergedManga], ct);
+        await _dbContext.SaveChangesAsync(ct);
+
+        string sourceOriginal = Path.Combine(
+            sourceLibrary.NotUpscaledLibraryPath!,
+            chapter.RelativePath
+        );
+        CreateCbz(sourceOriginal, ["001.png"], ComicInfoXml("Merged Manga", "Chapter 1", "1"));
+        string sourceUpscaled = Path.Combine(
+            sourceLibrary.UpscaledLibraryPath!,
+            chapter.RelativePath
+        );
+        CreateCbz(sourceUpscaled, ["001.png"], ComicInfoXml("Merged Manga", "Chapter 1", "2"));
+        string expectedOriginal = Path.Combine(
+            primaryLibrary.NotUpscaledLibraryPath!,
+            ChapterArchivePath.Relative("Primary Manga", chapter.FileName)
+        );
+        string expectedUpscaled = Path.Combine(
+            primaryLibrary.UpscaledLibraryPath!,
+            ChapterArchivePath.Relative("Primary Manga", chapter.FileName)
+        );
+
+        var realMetadataHandling = new MetadataHandlingService(
+            Substitute.For<ILogger<MetadataHandlingService>>(),
+            new GenericFileSystem()
+        );
+        ITaskQueue taskQueue = Substitute.For<ITaskQueue>();
+        var realMetadataChanger = new MangaMetadataChanger(
+            realMetadataHandling,
+            _dbContext,
+            Substitute.For<IDialogService>(),
+            Substitute.For<ILogger<MangaMetadataChanger>>(),
+            taskQueue,
+            new GenericFileSystem(),
+            _mockChapterChangedNotifier,
+            Substitute.For<IStringLocalizer<MangaMetadataChanger>>()
+        );
+        var merger = new MangaMerger(
+            _dbContext,
+            realMetadataHandling,
+            realMetadataChanger,
+            _mockLogger,
+            new GenericFileSystem(),
+            _mockChapterChangedNotifier,
+            taskQueue: taskQueue
+        );
+        merger.BeforeMapCommittedMergeToCallerGraphForTests = () =>
+            throw new InvalidOperationException("injected committed graph mapping failure");
+
+        await merger.MergeAsync(primaryManga, [mergedManga], ct);
+
+        Assert.False(File.Exists(sourceOriginal));
+        Assert.True(File.Exists(expectedOriginal));
+        Assert.False(File.Exists(sourceUpscaled));
+        Assert.True(File.Exists(expectedUpscaled));
+        ComicInfoReadResult movedMetadata = await realMetadataHandling.ReadComicInfoAsync(
+            expectedUpscaled
+        );
+        Assert.True(movedMetadata.HasComicInfo);
+        Assert.Equal("Primary Manga", movedMetadata.Metadata.Series);
+        await taskQueue
+            .Received()
+            .EnqueueAsync(
+                Arg.Is<LibraryIntegrityCheckTask>(task => task.LibraryId == primaryLibrary.Id)
+            );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MergeAsync_PlanningAndIndexLoadsUseFreshContextsNotSharedCircuitContext()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        Library library = CreateNamedLibrary("Fresh Context Merge");
+        Manga primaryManga = CreateTestManga(library, "Primary Manga");
+        Manga mergedManga = CreateTestManga(library, "Merged Manga");
+        Chapter chapter = CreateTestChapter(mergedManga, "chapter1.cbz");
+        mergedManga.Chapters.Add(chapter);
+        await using (ApplicationDbContext seed = await database.CreateContextAsync(ct))
+        {
+            seed.Libraries.Add(library);
+            seed.MangaSeries.AddRange(primaryManga, mergedManga);
+            await seed.SaveChangesAsync(ct);
+        }
+
+        string sourcePath = Path.Combine(library.NotUpscaledLibraryPath!, chapter.RelativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        await File.WriteAllTextAsync(sourcePath, "chapter content", ct);
+        string targetRelative = ChapterArchivePath.Relative("Primary Manga", chapter.FileName);
+        string targetPath = Path.Combine(library.NotUpscaledLibraryPath!, targetRelative);
+        _mockMetadataHandling
+            .GetSeriesAndTitleFromComicInfoAsync(sourcePath)
+            .Returns(Task.FromResult(new ExtractedMetadata("Merged Manga", "Chapter 1", "1")));
+
+        var interceptor = new RejectSharedContextIndexLoadInterceptor();
+        await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
+            database,
+            interceptor
+        );
+        interceptor.SharedContext = db;
+        Manga trackedPrimary = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .Include(m => m.OtherTitles)
+            .FirstAsync(m => m.Id == primaryManga.Id, ct);
+        Manga trackedMerged = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .Include(m => m.OtherTitles)
+            .FirstAsync(m => m.Id == mergedManga.Id, ct);
+        var merger = new MangaMerger(
+            db,
+            _mockMetadataHandling,
+            _mockMetadataChanger,
+            _mockLogger,
+            _mockFileSystem,
+            _mockChapterChangedNotifier
+        );
+
+        await merger.MergeAsync(trackedPrimary, [trackedMerged], ct);
+
+        Assert.Equal(0, interceptor.Violations);
+        Assert.True(File.Exists(targetPath));
+        Assert.False(File.Exists(sourcePath));
+    }
+
+    private sealed class RejectSharedContextIndexLoadInterceptor : DbCommandInterceptor
+    {
+        private int _violations;
+
+        public ApplicationDbContext? SharedContext { get; set; }
+
+        public int Violations => Volatile.Read(ref _violations);
+
+        public override InterceptionResult<DbDataReader> ReaderExecuting(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result
+        )
+        {
+            Reject(command, eventData);
+            return result;
+        }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            Reject(command, eventData);
+            return ValueTask.FromResult(result);
+        }
+
+        private void Reject(DbCommand command, CommandEventData eventData)
+        {
+            if (
+                SharedContext is null
+                || !ReferenceEquals(eventData.Context, SharedContext)
+                || !command
+                    .CommandText.TrimStart()
+                    .StartsWith("SELECT", StringComparison.OrdinalIgnoreCase)
+                || !command.CommandText.Contains(
+                    "FROM \"Chapters\"",
+                    StringComparison.OrdinalIgnoreCase
+                )
+                || !command.CommandText.Contains(
+                    "JOIN \"MangaSeries\"",
+                    StringComparison.OrdinalIgnoreCase
+                )
+                || !command.CommandText.Contains(
+                    "\"LibraryId\"",
+                    StringComparison.OrdinalIgnoreCase
+                )
+            )
+            {
+                return;
+            }
+
+            Interlocked.Increment(ref _violations);
+            throw new InvalidOperationException(
+                "original archive index load executed on the shared circuit context"
+            );
         }
     }
 

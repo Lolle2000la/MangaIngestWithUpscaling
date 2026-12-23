@@ -3,9 +3,11 @@ using System.Linq.Expressions;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.Integrations;
+using MangaIngestWithUpscaling.Services.LibraryIntegrity;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
@@ -25,9 +27,16 @@ public class MangaMerger(
     ILogger<MangaMerger> logger,
     IFileSystem fileSystem,
     IChapterChangedNotifier chapterChangedNotifier,
-    IDbContextFactory<ApplicationDbContext>? dbContextFactory = null
+    IDbContextFactory<ApplicationDbContext>? dbContextFactory = null,
+    ITaskQueue? taskQueue = null
 ) : IMangaMerger
 {
+    /// <summary>
+    ///     Deterministic test seam invoked at the start of the committed-graph mapping so tests can
+    ///     simulate a mapping failure after the merge transaction has committed.
+    /// </summary>
+    internal Action? BeforeMapCommittedMergeToCallerGraphForTests { get; set; }
+
     /// <summary>
     ///     Deterministic test seam invoked after planning succeeds and immediately before the
     ///     database mutation batch/transaction starts. Tests use it to simulate an external row
@@ -64,6 +73,95 @@ public class MangaMerger(
         }
 
         return ChapterMergePendingRecovery.TryCreateFreshDbContext(dbContext);
+    }
+
+    private async Task<OriginalArchiveIndex> LoadFreshOriginalArchiveIndexAsync(
+        Library library,
+        CancellationToken cancellationToken
+    )
+    {
+        await using ApplicationDbContext? freshContext = TryCreateFreshContext();
+        return freshContext is null
+            ? await OriginalArchiveIndex.LoadForLibraryAsync(null!, library, cancellationToken)
+            : await OriginalArchiveIndex.LoadForLibraryAsync(
+                freshContext,
+                library,
+                cancellationToken
+            );
+    }
+
+    private async Task TryEnqueueIntegrityRecoveryAsync(params Library?[] libraries)
+    {
+        try
+        {
+            await using ApplicationDbContext? recoveryContext = TryCreateFreshContext();
+            if (recoveryContext is null)
+            {
+                logger.LogWarning(
+                    "Cannot enqueue library integrity recovery after the merge: a fresh database context is unavailable."
+                );
+                return;
+            }
+
+            foreach (
+                Library library in libraries
+                    .OfType<Library>()
+                    .GroupBy(library => library.Id)
+                    .Select(group => group.First())
+            )
+            {
+                await LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(
+                    recoveryContext,
+                    taskQueue,
+                    library,
+                    logger,
+                    CancellationToken.None
+                );
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Could not enqueue library integrity recovery after the merge; the committed rows and file operations remain for the integrity checker."
+            );
+        }
+    }
+
+    private bool TryRemapMoveChaptersFromCommitted(
+        MergeCommitData commit,
+        Manga targetPrimaryPlan,
+        IReadOnlyList<MergeOperation> mergeOperations
+    )
+    {
+        var committedById = commit.Chapters.ToDictionary(chapter => chapter.Id);
+        bool allMapped = true;
+        foreach (MergeOperation operation in mergeOperations)
+        {
+            foreach (ChapterMoveOperation move in operation.ChapterMoves)
+            {
+                if (!committedById.TryGetValue(move.Chapter.Id, out Chapter? committed))
+                {
+                    allMapped = false;
+                    continue;
+                }
+
+                move.Chapter = new Chapter
+                {
+                    Id = committed.Id,
+                    Manga = targetPrimaryPlan,
+                    MangaId = targetPrimaryPlan.Id,
+                    FileName = committed.FileName,
+                    RelativePath = committed.RelativePath,
+                    IsUpscaled = committed.IsUpscaled,
+                    UpscalerProfileId = committed.UpscalerProfileId,
+                    CreatedAt = committed.CreatedAt,
+                    ModifiedAt = committed.ModifiedAt,
+                };
+            }
+        }
+
+        return allMapped;
     }
 
     /// <inheritdoc/>
@@ -109,85 +207,90 @@ public class MangaMerger(
         // the later merge commit batch.
         while (true)
         {
-            evaluation = await OriginalArchiveProtectionPreflight.EvaluateManyAsync(
-                dbContext,
-                async token =>
-                {
-                    var libraries = new List<Library>();
-                    var seenLibraryIds = new HashSet<int>();
-                    var resolvedSources = new List<Manga>();
-                    var resolvedMissingSources = new List<int>();
-                    plannedPrimary = null;
-
-                    ApplicationDbContext? planningContext = TryCreateFreshContext();
-                    if (planningContext is null)
+            await using ApplicationDbContext? preflightContext = TryCreateFreshContext();
+            evaluation = preflightContext is null
+                ? OriginalArchivePreflightEvaluation<MergePreflightPlan>.Failure(
+                    OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason
+                )
+                : await OriginalArchiveProtectionPreflight.EvaluateManyAsync(
+                    preflightContext,
+                    async token =>
                     {
-                        logger.LogError(
-                            "Refusing to merge into manga {MangaId} ({PrimaryTitle}): a fresh database context is unavailable for planning validation. No files or database rows were changed.",
-                            primary.Id,
-                            primary.PrimaryTitle
-                        );
-                        activeSourceMangas = resolvedSources;
-                        missingSourceMangas = resolvedMissingSources;
-                        return Array.Empty<Library>();
-                    }
+                        var libraries = new List<Library>();
+                        var seenLibraryIds = new HashSet<int>();
+                        var resolvedSources = new List<Manga>();
+                        var resolvedMissingSources = new List<int>();
+                        plannedPrimary = null;
 
-                    await using (planningContext)
-                    {
-                        Manga? freshPrimary = await LoadFreshMangaForPlanningAsync(
-                            planningContext,
-                            primary.Id,
-                            token
-                        );
-                        if (freshPrimary is null || freshPrimary.Library is null)
+                        ApplicationDbContext? planningContext = TryCreateFreshContext();
+                        if (planningContext is null)
                         {
+                            logger.LogError(
+                                "Refusing to merge into manga {MangaId} ({PrimaryTitle}): a fresh database context is unavailable for planning validation. No files or database rows were changed.",
+                                primary.Id,
+                                primary.PrimaryTitle
+                            );
                             activeSourceMangas = resolvedSources;
                             missingSourceMangas = resolvedMissingSources;
                             return Array.Empty<Library>();
                         }
 
-                        plannedPrimary = freshPrimary;
-                        libraries.Add(freshPrimary.Library);
-                        seenLibraryIds.Add(freshPrimary.Library.Id);
-
-                        foreach (Manga source in sourceCandidates)
+                        await using (planningContext)
                         {
-                            Manga? freshSource = await LoadFreshMangaForPlanningAsync(
+                            Manga? freshPrimary = await LoadFreshMangaForPlanningAsync(
                                 planningContext,
-                                source.Id,
+                                primary.Id,
                                 token
                             );
-                            if (freshSource is null)
+                            if (freshPrimary is null || freshPrimary.Library is null)
                             {
-                                resolvedMissingSources.Add(source.Id);
-                                continue;
+                                activeSourceMangas = resolvedSources;
+                                missingSourceMangas = resolvedMissingSources;
+                                return Array.Empty<Library>();
                             }
 
-                            resolvedSources.Add(freshSource);
-                            if (
-                                freshSource.Library is not null
-                                && seenLibraryIds.Add(freshSource.Library.Id)
-                            )
+                            plannedPrimary = freshPrimary;
+                            libraries.Add(freshPrimary.Library);
+                            seenLibraryIds.Add(freshPrimary.Library.Id);
+
+                            foreach (Manga source in sourceCandidates)
                             {
-                                libraries.Add(freshSource.Library);
+                                Manga? freshSource = await LoadFreshMangaForPlanningAsync(
+                                    planningContext,
+                                    source.Id,
+                                    token
+                                );
+                                if (freshSource is null)
+                                {
+                                    resolvedMissingSources.Add(source.Id);
+                                    continue;
+                                }
+
+                                resolvedSources.Add(freshSource);
+                                if (
+                                    freshSource.Library is not null
+                                    && seenLibraryIds.Add(freshSource.Library.Id)
+                                )
+                                {
+                                    libraries.Add(freshSource.Library);
+                                }
                             }
                         }
-                    }
 
-                    activeSourceMangas = resolvedSources;
-                    missingSourceMangas = resolvedMissingSources;
-                    return libraries;
-                },
-                logger,
-                (indexes, token) =>
-                    EvaluateMergePreflightAsync(
-                        plannedPrimary ?? primary,
-                        activeSourceMangas,
-                        indexes,
-                        token
-                    ),
-                cancellationToken
-            );
+                        activeSourceMangas = resolvedSources;
+                        missingSourceMangas = resolvedMissingSources;
+                        return libraries;
+                    },
+                    logger,
+                    (indexes, token) =>
+                        EvaluateMergePreflightAsync(
+                            plannedPrimary ?? primary,
+                            activeSourceMangas,
+                            indexes,
+                            token
+                        ),
+                    cancellationToken
+                );
 
             if (evaluation.Succeeded && evaluation.Value is not null)
             {
@@ -556,6 +659,7 @@ public class MangaMerger(
                 .ToArray()
         );
         LibraryMutationBatch? mergeBatch = null;
+        bool canApplyUpscaledFromCommittedContext = true;
         try
         {
             mergeBatch = await LibraryArchiveMutationGate.AcquireBatchAsync(
@@ -581,8 +685,10 @@ public class MangaMerger(
 
             // Map the committed rows onto the caller's tracked graph so callers and the UI see
             // the merge result, the source mangas are gone and every affected entry is left
-            // Unchanged (no dirty state from this merge). Mapping is best effort: the database has
-            // already committed, so a mapping failure must not abort the committed file work.
+            // Unchanged (no dirty state from this merge). A mapping failure has already left the
+            // database committed, so do not continue with the stale detached planning chapters:
+            // rebase every chapter move on the committed rows/primary library, and schedule
+            // integrity recovery because the caller graph could not be reconciled.
             try
             {
                 MapCommittedMergeToCallerGraph(commit, primary, sourceCandidates, mergeOperations);
@@ -591,9 +697,19 @@ public class MangaMerger(
             {
                 logger.LogError(
                     ex,
-                    "Failed to map the committed merge onto the caller's tracked graph for manga {MangaId} ({PrimaryTitle}). The merge is committed; continuing with the committed file operations.",
+                    "Failed to map the committed merge onto the caller's tracked graph for manga {MangaId} ({PrimaryTitle}). The merge is committed; rebasing the remaining file operations on the committed target rows and scheduling integrity recovery.",
                     primary.Id,
                     primary.PrimaryTitle
+                );
+                canApplyUpscaledFromCommittedContext = TryRemapMoveChaptersFromCommitted(
+                    commit,
+                    primaryPlan,
+                    mergeOperations
+                );
+                await TryEnqueueIntegrityRecoveryAsync(
+                    new[] { (Library?)primaryLibrary }
+                        .Concat(mergeOperations.Select(operation => operation.SourceManga.Library))
+                        .ToArray()
                 );
             }
         }
@@ -927,6 +1043,17 @@ public class MangaMerger(
                         && primaryLibrary.UpscaledLibraryPath != null
                     )
                     {
+                        if (!canApplyUpscaledFromCommittedContext)
+                        {
+                            logger.LogError(
+                                "Skipping upscaled title application for chapter {fileName} in manga {MangaId} because the committed chapter mapping did not resolve a safe target context; scheduling integrity recovery.",
+                                chapterMove.Chapter.FileName,
+                                operation.SourceManga.Id
+                            );
+                            await TryEnqueueIntegrityRecoveryAsync(primaryLibrary, sourceLibrary);
+                            continue;
+                        }
+
                         try
                         {
                             await ApplyUpscaledTitleInWorkspaceAsync(
@@ -950,10 +1077,11 @@ public class MangaMerger(
                         {
                             logger.LogError(
                                 ex,
-                                "Failed to update metadata of upscaled chapter {fileName} in {MangaId}.",
+                                "Failed to update metadata of upscaled chapter {fileName} in {MangaId}; scheduling integrity recovery.",
                                 chapterMove.Chapter.FileName,
                                 operation.SourceManga.Id
                             );
+                            await TryEnqueueIntegrityRecoveryAsync(primaryLibrary, sourceLibrary);
                         }
                     }
                 }
@@ -1113,11 +1241,10 @@ public class MangaMerger(
     {
         return async ct =>
         {
-            OriginalArchiveIndex live = await OriginalArchiveIndex.LoadForLibraryAsync(
-                dbContext,
-                library,
-                ct
-            );
+            await using ApplicationDbContext? snapshotContext = TryCreateFreshContext();
+            OriginalArchiveIndex live = snapshotContext is null
+                ? await OriginalArchiveIndex.LoadForLibraryAsync(null!, library, ct)
+                : await OriginalArchiveIndex.LoadForLibraryAsync(snapshotContext, library, ct);
             if (!live.IsComplete || live.IsStale)
             {
                 return live;
@@ -1809,7 +1936,7 @@ public class MangaMerger(
             freshOriginalsLoader: indexWorkspace.CreateFreshLoaderAdapter(
                 slotKey,
                 LibraryRootSet.Create(roots),
-                ct => OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct)
+                ct => LoadFreshOriginalArchiveIndexAsync(library, ct)
             ),
             logger,
             cancellationToken
@@ -2216,7 +2343,8 @@ public class MangaMerger(
     private sealed record MergeCommitData(
         Manga Primary,
         IReadOnlyList<Chapter> Chapters,
-        IReadOnlyList<MangaAlternativeTitle> Titles
+        IReadOnlyList<MangaAlternativeTitle> Titles,
+        bool CreatedAtFromReadBack
     );
 
     /// <summary>
@@ -2457,7 +2585,12 @@ public class MangaMerger(
                     .MangaAlternativeTitles.AsNoTracking()
                     .Where(t => t.MangaId == primaryPlan.Id)
                     .ToListAsync(CancellationToken.None);
-                return new MergeCommitData(committedPrimary, committedChapters, committedTitles);
+                return new MergeCommitData(
+                    committedPrimary,
+                    committedChapters,
+                    committedTitles,
+                    CreatedAtFromReadBack: true
+                );
             }
             catch (Exception ex)
             {
@@ -2555,12 +2688,18 @@ public class MangaMerger(
                         Title = titleText,
                         Manga = primaryPlan,
                         MangaId = primaryPlan.Id,
+                        CreatedAt = default,
                     }
                 );
             }
         }
 
-        return new MergeCommitData(primaryPlan, committedChapters, committedTitles);
+        return new MergeCommitData(
+            primaryPlan,
+            committedChapters,
+            committedTitles,
+            CreatedAtFromReadBack: false
+        );
     }
 
     private static async Task<string?> ValidateMergeCommitRowsAsync(
@@ -2755,6 +2894,7 @@ public class MangaMerger(
         IReadOnlyList<MergeOperation> mergeOperations
     )
     {
+        BeforeMapCommittedMergeToCallerGraphForTests?.Invoke();
         var callerChapters = new Dictionary<int, Chapter>();
         foreach (EntityEntry<Chapter> entry in dbContext.ChangeTracker.Entries<Chapter>().ToList())
         {
@@ -2871,8 +3011,26 @@ public class MangaMerger(
             }
         }
 
+        var committedChapterIds = committedChapters.Select(chapter => chapter.Id).ToHashSet();
+        List<Chapter> pendingAddedPrimaryChapters = callerPrimary
+            .Chapters.Where(chapter =>
+                !committedChapterIds.Contains(chapter.Id)
+                && dbContext.Entry(chapter).State == EntityState.Added
+            )
+            .ToList();
+
         callerPrimary.Chapters.Clear();
         callerPrimary.Chapters.AddRange(committedChapters);
+        foreach (Chapter pendingAdded in pendingAddedPrimaryChapters)
+        {
+            if (callerPrimary.Chapters.Contains(pendingAdded))
+            {
+                continue;
+            }
+
+            pendingAdded.Manga = callerPrimary;
+            callerPrimary.Chapters.Add(pendingAdded);
+        }
 
         // Collect every tracked or caller-collection title that belongs to the primary manga,
         // including pending Added rows whose MangaId may still be zero until fixup runs.
@@ -2993,7 +3151,7 @@ public class MangaMerger(
                     Manga = callerPrimary,
                     MangaId = callerPrimary.Id,
                 };
-                if (committedTitle.CreatedAt != default)
+                if (commit.CreatedAtFromReadBack)
                 {
                     title.CreatedAt = committedTitle.CreatedAt;
                 }
@@ -3012,7 +3170,7 @@ public class MangaMerger(
                     // next SaveChanges neither reactivates its insert nor duplicates the key.
                     title.MangaId =
                         committedTitle.MangaId != 0 ? committedTitle.MangaId : callerPrimary.Id;
-                    if (committedTitle.CreatedAt != default)
+                    if (commit.CreatedAtFromReadBack)
                     {
                         title.CreatedAt = committedTitle.CreatedAt;
                     }
