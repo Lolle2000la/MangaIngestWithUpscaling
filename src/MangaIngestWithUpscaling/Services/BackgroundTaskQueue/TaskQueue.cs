@@ -687,15 +687,18 @@ public class TaskQueue : ITaskQueue, IHostedService
             )
             .ToList();
 
-        // Load tasks into sorted sets and signal their presence. A Failed task is only transitioned
-        // (and enqueued/signaled) if the conditional update still matches its row, so a row that was
+        // Mirror each task into the in-memory queues as soon as it is eligible. A Failed task is
+        // only transitioned if the conditional update still matches its row, so a row that was
         // deleted or changed to a terminal state concurrently is neither resurrected nor enqueued.
-        var changedTasks = new List<PersistedTask>();
-        var tasksToEnqueue = new List<PersistedTask>();
+        // Enqueueing/signaling immediately after each successful transition (instead of batching
+        // after the loop) ensures a mid-loop cancellation or database error cannot orphan a row
+        // that is already Pending in the database. The status is persisted before the task is
+        // enqueued/signaled so a processor cannot observe the old 'Failed' state.
         foreach (var task in eligibleTasks)
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            bool transitioned = false;
             if (task.Status == PersistedTaskStatus.Failed)
             {
                 int affected = await TryTransitionStatusAsync(
@@ -716,48 +719,51 @@ public class TaskQueue : ITaskQueue, IHostedService
                 }
 
                 task.Status = PersistedTaskStatus.Pending;
-                changedTasks.Add(task);
+                transitioned = true;
             }
 
-            tasksToEnqueue.Add(task);
+            EnqueueInMemory(task);
+
+            if (transitioned)
+            {
+                // Notify listeners (TaskRegistry/UI) that this Failed task is now Pending.
+                var enqueuedHandler = TaskEnqueuedOrChanged;
+                if (enqueuedHandler != null)
+                {
+                    await enqueuedHandler.Invoke(task);
+                }
+            }
         }
+    }
 
-        // Notify listeners (TaskRegistry/UI) that Failed tasks are now Pending. The status changes
-        // have already been persisted above, so a processor cannot see the old 'Failed' status.
-        var enqueuedHandler = TaskEnqueuedOrChanged;
-        if (enqueuedHandler != null)
+    /// <summary>
+    ///     Adds a replayed task to its in-memory sorted set and signals the matching channel when
+    ///     the set accepted it. Does not touch the database.
+    /// </summary>
+    private void EnqueueInMemory(PersistedTask task)
+    {
+        if (IsUpscaleTask(task.Data))
         {
-            foreach (var task in changedTasks)
+            bool added;
+            lock (_upscaleTasksLock)
             {
-                await enqueuedHandler.Invoke(task);
+                added = _upscaleTasks.Add(task);
+            }
+            if (added)
+            {
+                _upscaleChannel.Writer.TryWrite(Signal);
             }
         }
-
-        foreach (var task in tasksToEnqueue)
+        else
         {
-            if (IsUpscaleTask(task.Data))
+            bool added;
+            lock (_standardTasksLock)
             {
-                bool added;
-                lock (_upscaleTasksLock)
-                {
-                    added = _upscaleTasks.Add(task);
-                }
-                if (added)
-                {
-                    _upscaleChannel.Writer.TryWrite(Signal);
-                }
+                added = _standardTasks.Add(task);
             }
-            else
+            if (added)
             {
-                bool added;
-                lock (_standardTasksLock)
-                {
-                    added = _standardTasks.Add(task);
-                }
-                if (added)
-                {
-                    _standardChannel.Writer.TryWrite(Signal);
-                }
+                _standardChannel.Writer.TryWrite(Signal);
             }
         }
     }

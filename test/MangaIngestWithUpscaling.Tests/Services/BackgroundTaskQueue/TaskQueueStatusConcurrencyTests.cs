@@ -371,6 +371,65 @@ public class TaskQueueStatusConcurrencyTests : IAsyncDisposable
         Assert.Equal(survivingId, raised.Id);
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ReplayPendingOrFailed_WhenUpdateFailsMidLoop_KeepsFirstTransitionEnqueuedAndSignaled()
+    {
+        await AssertMidLoopFailureKeepsFirstTransitionAsync(
+            new InvalidOperationException("simulated update failure")
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ReplayPendingOrFailed_WhenCanceledMidLoop_KeepsFirstTransitionEnqueuedAndSignaled()
+    {
+        await AssertMidLoopFailureKeepsFirstTransitionAsync(
+            new OperationCanceledException("simulated cancellation")
+        );
+    }
+
+    private async Task AssertMidLoopFailureKeepsFirstTransitionAsync(Exception failure)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        int firstId = await SeedTaskAsync(PersistedTaskStatus.Failed, ct, order: 1);
+        int secondId = await SeedTaskAsync(PersistedTaskStatus.Failed, ct, order: 2);
+        var notified = new List<PersistedTask>();
+        _taskQueue.TaskEnqueuedOrChanged += task =>
+        {
+            notified.Add(task);
+            return Task.CompletedTask;
+        };
+
+        _deleteBeforeUpdate.UpdatesToPassBeforeFailure = 1;
+        _deleteBeforeUpdate.FailureException = failure;
+        Exception? thrown;
+        try
+        {
+            thrown = await Record.ExceptionAsync(() => _taskQueue.ReplayPendingOrFailed(ct));
+        }
+        finally
+        {
+            _deleteBeforeUpdate.ResetFailure();
+        }
+
+        Assert.Same(failure, thrown);
+
+        // The first CAS already succeeded and was mirrored/signaled/notified before the failure.
+        Assert.Equal(PersistedTaskStatus.Pending, await GetStatusAsync(firstId, ct));
+        PersistedTask snapshot = Assert.Single(_taskQueue.GetStandardSnapshot());
+        Assert.Equal(firstId, snapshot.Id);
+        Assert.True(_taskQueue.StandardReader.TryRead(out _));
+        Assert.False(_taskQueue.StandardReader.TryRead(out _));
+        PersistedTask raised = Assert.Single(notified);
+        Assert.Equal(firstId, raised.Id);
+        Assert.Equal(PersistedTaskStatus.Pending, raised.Status);
+
+        // The second update failed before transitioning; it stays Failed and is not enqueued.
+        Assert.Equal(PersistedTaskStatus.Failed, await GetStatusAsync(secondId, ct));
+        Assert.DoesNotContain(_taskQueue.GetStandardSnapshot(), t => t.Id == secondId);
+    }
+
     private async Task<int> SeedTaskAsync(
         PersistedTaskStatus status,
         CancellationToken cancellationToken,
@@ -433,7 +492,24 @@ public class TaskQueueStatusConcurrencyTests : IAsyncDisposable
     /// </summary>
     private sealed class DeleteRowBeforeUpdateInterceptor : DbCommandInterceptor
     {
+        private int _updateCount;
+
         public int? TaskIdToDelete { get; set; }
+
+        /// <summary>
+        ///     When non-negative, this many <c>UPDATE PersistedTasks</c> statements pass and the next
+        ///     one throws <see cref="FailureException" />.
+        /// </summary>
+        public int UpdatesToPassBeforeFailure { get; set; } = -1;
+
+        public Exception? FailureException { get; set; }
+
+        public void ResetFailure()
+        {
+            UpdatesToPassBeforeFailure = -1;
+            FailureException = null;
+            _updateCount = 0;
+        }
 
         public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
             DbCommand command,
@@ -442,12 +518,23 @@ public class TaskQueueStatusConcurrencyTests : IAsyncDisposable
             CancellationToken cancellationToken = default
         )
         {
+            bool isUpdate =
+                command.CommandText.Contains("UPDATE", StringComparison.OrdinalIgnoreCase)
+                && command.CommandText.Contains("PersistedTasks", StringComparison.Ordinal);
+
+            if (isUpdate && UpdatesToPassBeforeFailure >= 0)
+            {
+                if (_updateCount >= UpdatesToPassBeforeFailure)
+                {
+                    throw FailureException
+                        ?? new InvalidOperationException("Simulated update failure.");
+                }
+
+                _updateCount++;
+            }
+
             int? id = TaskIdToDelete;
-            if (
-                id.HasValue
-                && command.CommandText.Contains("UPDATE", StringComparison.OrdinalIgnoreCase)
-                && command.CommandText.Contains("PersistedTasks", StringComparison.Ordinal)
-            )
+            if (isUpdate && id.HasValue)
             {
                 TaskIdToDelete = null;
                 if (command.Connection is { } connection)
