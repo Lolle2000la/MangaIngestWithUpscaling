@@ -1497,6 +1497,66 @@ public class OriginalArchiveProtectionPreflightTests : IAsyncDisposable
         Assert.Equal(2, evaluation.Indexes.Count);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    [Trait("Category", "Integration")]
+    public async Task EvaluateManyAsync_WhenSecondResolveReturnsNullOrEmpty_RetriesAndFailsClosedWithCanonicalStaleReason(
+        bool returnNull
+    )
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library1, _, _, _, _) = await SeedAsync(ct);
+        (Library library2, _, _, _, _) = await SeedAdditionalLibraryAsync(
+            "many-second-resolve-missing",
+            ct
+        );
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Library[] libraries = [library1, library2];
+        int resolveCalls = 0;
+        int evaluateCalls = 0;
+        OriginalArchivePreflightEvaluation<int> evaluation =
+            await OriginalArchiveProtectionPreflight.EvaluateManyAsync(
+                db,
+                _ =>
+                {
+                    int call = Interlocked.Increment(ref resolveCalls);
+                    if (call % 2 == 0)
+                    {
+                        IReadOnlyCollection<Library> missing = returnNull
+                            ? null!
+                            : Array.Empty<Library>();
+                        return Task.FromResult(missing);
+                    }
+
+                    return Task.FromResult<IReadOnlyCollection<Library>>(libraries);
+                },
+                NullLogger.Instance,
+                (_, _) =>
+                {
+                    Interlocked.Increment(ref evaluateCalls);
+                    return Task.FromResult(1);
+                },
+                ct
+            );
+
+        Assert.False(evaluation.Succeeded);
+        Assert.Equal(LibraryMutationStamp.StaleLibraryMutationReason, evaluation.RefusalReason);
+        Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts * 2, resolveCalls);
+        Assert.Equal(0, evaluateCalls);
+        Assert.Empty(evaluation.Indexes);
+        Assert.Null(evaluation.Index);
+        Assert.Equal(2, evaluation.FailedLibraries.Count);
+        Assert.Equal(
+            LibraryMutationStamp.StaleLibraryMutationReason,
+            evaluation.FailedLibraries[library1.Id]
+        );
+        Assert.Equal(
+            LibraryMutationStamp.StaleLibraryMutationReason,
+            evaluation.FailedLibraries[library2.Id]
+        );
+    }
+
     private async Task<(
         Library Library,
         int ChapterId,

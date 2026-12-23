@@ -273,13 +273,8 @@
         try
         {
             var parameters = new DialogParameters { ["Library"] = Library };
-            var options = new DialogOptions
+            var options = NonDismissibleDialogOptions.Create() with
             {
-                // The dialog saves while open: a dismissal mid-save would let the mutation commit
-                // while the parent skips its reload/success path and clears its busy guard.
-                CloseButton = false,
-                BackdropClick = false,
-                CloseOnEscapeKey = false,
                 MaxWidth = MaxWidth.Medium,
                 FullWidth = true
             };
@@ -330,13 +325,8 @@
         try
         {
             var parameters = new DialogParameters { ["FilteredImage"] = filteredImage };
-            var options = new DialogOptions
+            var options = NonDismissibleDialogOptions.Create() with
             {
-                // The dialog saves while open: a dismissal mid-save would let the mutation commit
-                // while the parent skips its reload/success path and clears its busy guard.
-                CloseButton = false,
-                BackdropClick = false,
-                CloseOnEscapeKey = false,
                 MaxWidth = MaxWidth.Small,
                 FullWidth = true
             };

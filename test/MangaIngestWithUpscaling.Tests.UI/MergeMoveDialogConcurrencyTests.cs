@@ -420,6 +420,7 @@ public class MergeMoveDialogConcurrencyTests : BunitContext
         Assert.NotNull(mudDialog.Options);
         Assert.False(mudDialog.Options.BackdropClick ?? true);
         Assert.False(mudDialog.Options.CloseOnEscapeKey ?? true);
+        Assert.False(mudDialog.Options.CloseOnNavigation ?? true);
         Assert.False(mudDialog.Options.CloseButton ?? true);
 
         await provider.InvokeAsync(() =>
@@ -460,6 +461,7 @@ public class MergeMoveDialogConcurrencyTests : BunitContext
         Assert.NotNull(mudDialog.Options);
         Assert.False(mudDialog.Options.BackdropClick ?? true);
         Assert.False(mudDialog.Options.CloseOnEscapeKey ?? true);
+        Assert.False(mudDialog.Options.CloseOnNavigation ?? true);
         Assert.False(mudDialog.Options.CloseButton ?? true);
     }
 

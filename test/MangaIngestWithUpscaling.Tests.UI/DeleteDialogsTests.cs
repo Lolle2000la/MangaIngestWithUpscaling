@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using MangaIngestWithUpscaling.Components;
 using MangaIngestWithUpscaling.Components.MangaManagement;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
@@ -991,6 +992,7 @@ public class DeleteDialogsTests : BunitContext
         Assert.NotNull(mudDialog.Options);
         Assert.False(mudDialog.Options.BackdropClick ?? true);
         Assert.False(mudDialog.Options.CloseOnEscapeKey ?? true);
+        Assert.False(mudDialog.Options.CloseOnNavigation ?? true);
         Assert.False(mudDialog.Options.CloseButton ?? true);
 
         await provider.InvokeAsync(() =>
@@ -1005,6 +1007,26 @@ public class DeleteDialogsTests : BunitContext
         );
         Assert.NotNull(result);
         Assert.True(result.Canceled);
+    }
+
+    [Fact]
+    public void NonDismissibleDialogOptions_DefaultAndCreateDisableEveryDismissal()
+    {
+        foreach (
+            DialogOptions options in new[]
+            {
+                NonDismissibleDialogOptions.Default,
+                NonDismissibleDialogOptions.Create(),
+            }
+        )
+        {
+            Assert.False(options.BackdropClick ?? true);
+            Assert.False(options.CloseOnEscapeKey ?? true);
+            Assert.False(options.CloseOnNavigation ?? true);
+            Assert.False(options.CloseButton ?? true);
+        }
+
+        Assert.Equal(NonDismissibleDialogOptions.Default, NonDismissibleDialogOptions.Create());
     }
 
     protected override async ValueTask DisposeAsyncCore()

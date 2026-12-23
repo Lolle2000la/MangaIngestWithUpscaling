@@ -334,11 +334,14 @@ operation):
   phases on every attempt: before the index load and again after the index load/pre-validation
   (before evaluation), so a mutation committed between the first refresh and the index stamp
   capture cannot leave tracked rows stale while the loaded index/stamp already observes it.
-  Evaluate callbacks use the second-phase refreshed rows. A second resolve returning null fails
-  closed as unavailable; a changed library id or configured-root set invalidates the index(es)
-  and retries bounded, failing closed with the canonical stale reason on exhaustion (the
-  multi-library form additionally requires the same distinct library id set and the same
-  configured-root set per id). Post-validation also reloads every tracked library and verifies
+  Evaluate callbacks use the second-phase refreshed rows. In the single-library form, a second
+  resolve returning null fails closed as unavailable; a changed library id or configured-root set
+  invalidates the index and retries bounded, failing closed with the canonical stale reason on
+  exhaustion. In the multi-library form, a null or empty second resolve is treated like a changed
+  library id set or a changed configured-root set per id: every index is invalidated and the full
+  attempt is retried bounded, failing closed with the canonical stale reason and per-library
+  failure entries for the previous library ids on exhaustion. Post-validation also reloads every
+  tracked library and verifies
   its configured roots still equal the root set used to load and validate the index; a root-set
   edit (which need not publish a mutation version) invalidates the index and retries bounded,
   failing closed with the canonical stale reason on exhaustion. `MangaLibraryMover` also re-runs

@@ -1324,6 +1324,17 @@ public class ChapterArchiveValidatorTests : IDisposable
         );
     }
 
+    [Fact]
+    public void PageReadBufferSize_CoversFullSniffedFtypBox()
+    {
+        Assert.True(
+            ChapterArchiveValidator.PageReadBufferSize >= ImageConstants.MaxFtypBoxBytes,
+            $"PageReadBufferSize ({ChapterArchiveValidator.PageReadBufferSize}) must be at least "
+                + $"ImageConstants.MaxFtypBoxBytes ({ImageConstants.MaxFtypBoxBytes}) so the sniffed "
+                + "leading buffer covers a full AVIF ftyp compatible-brand scan."
+        );
+    }
+
     private string CreateArchive(params (string Name, byte[] Content)[] entries) =>
         CreateArchive(CompressionLevel.Optimal, entries);
 

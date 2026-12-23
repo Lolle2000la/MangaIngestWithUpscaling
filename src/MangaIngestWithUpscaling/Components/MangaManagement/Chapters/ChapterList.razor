@@ -1926,15 +1926,10 @@
                 { "ChapterId", chapter.Id }
             };
 
-            // Saving writes findings and queues an apply task, so the dialog must not be dismissible
-            // by backdrop click, Escape, or the header close button while a save is running.
-            var options = new DialogOptions
+            var options = NonDismissibleDialogOptions.Create() with
             {
                 MaxWidth = MaxWidth.ExtraLarge,
-                FullWidth = true,
-                CloseButton = false,
-                BackdropClick = false,
-                CloseOnEscapeKey = false
+                FullWidth = true
             };
 
             var dialog = await DialogService.ShowAsync<ManualSplitDialog>(Loc["Dialog_ManualSplit_Title"], parameters, options);
