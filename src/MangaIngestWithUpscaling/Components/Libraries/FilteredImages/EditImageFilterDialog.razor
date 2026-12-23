@@ -6,7 +6,7 @@
 @inject IStringLocalizer<EditImageFilterDialog> Loc
 @inject IStringLocalizer<SharedResource> SharedLoc
 
-<MudDialog>
+<MudDialog Options="@_dialogOptions">
     <TitleContent>@Loc["Title"]</TitleContent>
     <DialogContent>
         <MudStack Spacing="3">
@@ -62,6 +62,15 @@
 </MudDialog>
 
 @code {
+    // These dialogs perform a save while open, so backdrop/escape/header dismissal must stay off
+    // even for callers that do not pass restrictive options.
+    private static readonly DialogOptions _dialogOptions = new()
+    {
+        BackdropClick = false,
+        CloseOnEscapeKey = false,
+        CloseButton = false,
+    };
+
     [CascadingParameter] private IMudDialogInstance DialogReference { get; set; } = null!;
     [Parameter] public FilteredImage FilteredImage { get; set; } = null!;
 

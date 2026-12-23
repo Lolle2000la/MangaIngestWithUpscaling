@@ -35,6 +35,7 @@ public class FilteredImagesConcurrencyTests : BunitContext
     private readonly IImageFilterService _imageFilterService =
         Substitute.For<IImageFilterService>();
     private readonly ITaskQueue _taskQueue = Substitute.For<ITaskQueue>();
+    private DialogOptions? _capturedDialogOptions;
 
     public FilteredImagesConcurrencyTests()
     {
@@ -167,7 +168,11 @@ public class FilteredImagesConcurrencyTests : BunitContext
                 Arg.Any<DialogParameters>(),
                 Arg.Any<DialogOptions>()
             )
-            .Returns(Task.FromResult(dialogReference));
+            .Returns(ci =>
+            {
+                _capturedDialogOptions = ci.ArgAt<DialogOptions>(2);
+                return Task.FromResult(dialogReference);
+            });
         return dialogReference;
     }
 
@@ -202,14 +207,18 @@ public class FilteredImagesConcurrencyTests : BunitContext
             .Returns(ci =>
             {
                 Library library = ci.ArgAt<Library>(2);
+                // Mirror the real service: the 4th argument is the mime type and the 5th the
+                // description, so passing them in the wrong order changes the returned entity.
+                string? mimeType = ci.ArgAt<string?>(3);
+                string? description = ci.ArgAt<string?>(4);
                 return new FilteredImage
                 {
                     Library = library,
                     LibraryId = library.Id,
                     OriginalFileName = ci.ArgAt<string>(1),
-                    Description = ci.ArgAt<string>(4),
+                    Description = description ?? string.Empty,
                     ContentHash = "hash1",
-                    MimeType = "image/png",
+                    MimeType = string.IsNullOrEmpty(mimeType) ? "image/png" : mimeType,
                     ThumbnailBase64 = "thumb",
                     DateAdded = DateTime.UtcNow,
                 };
@@ -477,6 +486,18 @@ public class FilteredImagesConcurrencyTests : BunitContext
         Assert.False(result!.Canceled);
         Assert.Equal(true, result.Data);
 
+        // The 4th argument is the mime type and the 5th the description: the dialog must leave the
+        // mime type to be inferred from the file name and pass the description separately.
+        _ = _imageFilterService
+            .Received(1)
+            .CreateFilteredImageFromBytesAsync(
+                Arg.Any<byte[]>(),
+                "bad2.png",
+                Arg.Any<Library>(),
+                Arg.Is<string?>(m => string.IsNullOrEmpty(m)),
+                Arg.Is<string?>(d => d == "Why filtered")
+            );
+
         await using ApplicationDbContext db = await _database.CreateContextAsync(Ct);
         Assert.Equal(1, await db.Libraries.CountAsync(Ct));
         FilteredImage saved = await db.FilteredImages.SingleAsync(
@@ -724,6 +745,52 @@ public class FilteredImagesConcurrencyTests : BunitContext
         );
     }
 
+    [Fact]
+    public async Task AddImageFilterDialog_DefaultsDisableBackdropEscapeAndCloseButton()
+    {
+        SeededLibrary seed = await SeedLibraryWithFilteredImageAsync();
+        UseFactory();
+        SetupImageFilterService();
+        var library = new Library { Id = seed.LibraryId, Name = "Filter Library" };
+
+        var (provider, _) = await ShowDialogAsync<AddImageFilterDialog>(
+            new DialogParameters { ["Library"] = library }
+        );
+
+        MudDialog mudDialog = provider.FindComponent<MudDialog>().Instance;
+        Assert.NotNull(mudDialog.Options);
+        Assert.False(mudDialog.Options!.BackdropClick);
+        Assert.False(mudDialog.Options.CloseOnEscapeKey);
+        Assert.False(mudDialog.Options.CloseButton);
+        Assert.DoesNotContain(provider.FindComponents<MudIconButton>(), button =>
+            button.Instance.Icon == Icons.Material.Filled.Close
+        );
+    }
+
+    [Fact]
+    public async Task EditImageFilterDialog_DefaultsDisableBackdropEscapeAndCloseButton()
+    {
+        SeededLibrary seed = await SeedLibraryWithFilteredImageAsync();
+        UseFactory();
+        await using ApplicationDbContext shared = await _database.CreateContextAsync(Ct);
+        FilteredImage tracked = await shared
+            .FilteredImages.AsNoTracking()
+            .SingleAsync(f => f.Id == seed.ImageId, Ct);
+
+        var (provider, _) = await ShowDialogAsync<EditImageFilterDialog>(
+            new DialogParameters { ["FilteredImage"] = tracked }
+        );
+
+        MudDialog mudDialog = provider.FindComponent<MudDialog>().Instance;
+        Assert.NotNull(mudDialog.Options);
+        Assert.False(mudDialog.Options!.BackdropClick);
+        Assert.False(mudDialog.Options.CloseOnEscapeKey);
+        Assert.False(mudDialog.Options.CloseButton);
+        Assert.DoesNotContain(provider.FindComponents<MudIconButton>(), button =>
+            button.Instance.Icon == Icons.Material.Filled.Close
+        );
+    }
+
     // ----- FilteredImages page -----
 
     [Fact]
@@ -901,6 +968,151 @@ public class FilteredImagesConcurrencyTests : BunitContext
             TimeSpan.FromSeconds(10)
         );
         Assert.True(factory.CreatedCount > contextsAfterLoad);
+    }
+
+    [Fact]
+    public async Task FilteredImages_AddDialog_OptionsPreventDismissalAndBusyResetsAfterCompletion()
+    {
+        SeededLibrary seed = await SeedLibraryWithFilteredImageAsync();
+        TestDbContextFactory factory = UseFactory();
+        SetupDialogResult<AddImageFilterDialog>(DialogResult.Cancel());
+
+        IRenderedComponent<FilteredImages> component = Render<FilteredImages>(parameters =>
+            parameters.Add(p => p.LibraryId, seed.LibraryId)
+        );
+        component.WaitForAssertion(() => Assert.Contains("bad.png", component.Markup));
+
+        await component.InvokeAsync(() =>
+            ButtonByText(component, "Button_AddFilter")
+                .Instance.OnClick.InvokeAsync(new MouseEventArgs())
+        );
+
+        DialogOptions? options = _capturedDialogOptions;
+        Assert.NotNull(options);
+        Assert.False(options!.BackdropClick);
+        Assert.False(options.CloseOnEscapeKey);
+        Assert.False(options.CloseButton);
+
+        // The cancel completion must release the busy guard so another dialog can be opened.
+        component.WaitForAssertion(() =>
+            Assert.False(ButtonByText(component, "Button_AddFilter").Instance.Disabled)
+        );
+        await component.InvokeAsync(() =>
+            ButtonByText(component, "Button_AddFilter")
+                .Instance.OnClick.InvokeAsync(new MouseEventArgs())
+        );
+        _ = _dialogService
+            .Received(2)
+            .ShowAsync<AddImageFilterDialog>(
+                Arg.Any<string>(),
+                Arg.Any<DialogParameters>(),
+                Arg.Any<DialogOptions>()
+            );
+        Assert.Equal(1, factory.CreatedCount); // initial load only; cancels never reload
+    }
+
+    [Fact]
+    public async Task FilteredImages_EditDialog_OptionsPreventDismissalAndBusyResetsAfterSuccess()
+    {
+        SeededLibrary seed = await SeedLibraryWithFilteredImageAsync();
+        TestDbContextFactory factory = UseFactory();
+        SetupDialogResult<EditImageFilterDialog>(DialogResult.Ok(true));
+
+        IRenderedComponent<FilteredImages> component = Render<FilteredImages>(parameters =>
+            parameters.Add(p => p.LibraryId, seed.LibraryId)
+        );
+        component.WaitForAssertion(() => Assert.Contains("bad.png", component.Markup));
+        int contextsAfterLoad = factory.CreatedCount;
+
+        await component.InvokeAsync(() =>
+            RowButton(component, Icons.Material.Filled.Edit)
+                .Instance.OnClick.InvokeAsync(new MouseEventArgs())
+        );
+
+        DialogOptions? options = _capturedDialogOptions;
+        Assert.NotNull(options);
+        Assert.False(options!.BackdropClick);
+        Assert.False(options.CloseOnEscapeKey);
+        Assert.False(options.CloseButton);
+
+        component.WaitForAssertion(
+            () =>
+            {
+                _snackbar.Received(1).Add("Snackbar_FilterUpdated", Severity.Success);
+                Assert.False(RowButton(component, Icons.Material.Filled.Edit).Instance.Disabled);
+            },
+            TimeSpan.FromSeconds(10)
+        );
+        Assert.True(factory.CreatedCount > contextsAfterLoad);
+    }
+
+    [Fact]
+    public async Task FilteredImages_AddDialogInFlight_IgnoresSecondClickAndResetsBusy()
+    {
+        SeededLibrary seed = await SeedLibraryWithFilteredImageAsync();
+        TestDbContextFactory factory = UseFactory();
+        var started = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var release = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        IDialogReference dialogReference = Substitute.For<IDialogReference>();
+        dialogReference.Result.Returns(Task.FromResult<DialogResult?>(DialogResult.Cancel()));
+        async Task<IDialogReference> WaitForDialogAsync()
+        {
+            started.TrySetResult(true);
+            await release.Task.WaitAsync(Ct);
+            return dialogReference;
+        }
+
+        _dialogService
+            .ShowAsync<AddImageFilterDialog>(
+                Arg.Any<string>(),
+                Arg.Any<DialogParameters>(),
+                Arg.Any<DialogOptions>()
+            )
+            .Returns(_ => WaitForDialogAsync());
+
+        IRenderedComponent<FilteredImages> component = Render<FilteredImages>(parameters =>
+            parameters.Add(p => p.LibraryId, seed.LibraryId)
+        );
+        component.WaitForAssertion(() => Assert.Contains("bad.png", component.Markup));
+
+        await component.InvokeAsync(() =>
+        {
+            _ = ButtonByText(component, "Button_AddFilter")
+                .Instance.OnClick.InvokeAsync(new MouseEventArgs());
+        });
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10), Ct);
+
+        // While the dialog is open, a second click must not open another dialog or save.
+        await component.InvokeAsync(() =>
+        {
+            _ = ButtonByText(component, "Button_AddFilter")
+                .Instance.OnClick.InvokeAsync(new MouseEventArgs());
+        });
+        _ = _dialogService
+            .Received(1)
+            .ShowAsync<AddImageFilterDialog>(
+                Arg.Any<string>(),
+                Arg.Any<DialogParameters>(),
+                Arg.Any<DialogOptions>()
+            );
+        Assert.Equal(1, factory.CreatedCount);
+
+        release.TrySetResult(true);
+        component.WaitForAssertion(
+            () =>
+            {
+                Assert.False(ButtonByText(component, "Button_AddFilter").Instance.Disabled);
+                Assert.DoesNotContain(_snackbar.ReceivedCalls(), call =>
+                    call.GetMethodInfo().Name == nameof(ISnackbar.Add)
+                );
+            },
+            TimeSpan.FromSeconds(10)
+        );
+        Assert.Equal(1, factory.CreatedCount);
     }
 
     [Theory]
