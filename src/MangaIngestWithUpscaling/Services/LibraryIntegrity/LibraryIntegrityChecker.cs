@@ -6811,7 +6811,6 @@ public partial class LibraryIntegrityChecker(
             tracked.State = EntityState.Detached;
         }
 
-        // Capture the guard state into locals so the predicate is translatable by every provider.
         // The shared helper keeps this six-field predicate identical to the worker mark guard;
         // this path still differs intentionally: it detaches stale tracked copies above, updates
         // RelativePath/IsUpscaled/UpscalerProfileId, and reports conflicts as an

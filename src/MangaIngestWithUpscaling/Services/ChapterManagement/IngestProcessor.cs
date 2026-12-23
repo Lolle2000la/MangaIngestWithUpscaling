@@ -2709,6 +2709,10 @@ public partial class IngestProcessor(
         }
 
         string stagedPath = validatedStagedPath;
+        // True only once the upscaled archive has been verified as published at its destination.
+        // From that point on a failure must never be reported as "no chapter state was changed":
+        // the archive is already in the library and needs integrity recovery to reconcile the row.
+        bool upscaledArchivePublished = false;
         try
         {
             // Stage the ingest source as a sibling of the destination (so the publish is a
@@ -2895,6 +2899,7 @@ public partial class IngestProcessor(
                 && targetReadable
             )
             {
+                upscaledArchivePublished = true;
                 // The verified destination now holds the upscaled archive. Only a duplicate source
                 // that the staging move itself left behind, and that is still exactly that file,
                 // may be removed; a re-delivered source is preserved untouched.
@@ -2983,18 +2988,18 @@ public partial class IngestProcessor(
                     return nonUpscaledChapter;
                 }
 
+                string markOutcomeDescription =
+                    markOutcome == ChapterMarkUpscaledOutcome.Deleted ? "deleted" : "changed";
                 logger.LogWarning(
-                    "Refusing to mark ingest upscaled chapter {FileName} (chapter {ChapterId}) upscaled after publishing {TargetPath}: the chapter row was {Outcome} concurrently. The published upscaled archive and the original archive were preserved and library integrity recovery was scheduled.",
+                    "Refusing to mark ingest upscaled chapter {FileName} (chapter {ChapterId}) upscaled after publishing {TargetPath}: the chapter row was {Outcome} concurrently. The published upscaled archive and the original archive were preserved.",
                     renamedUpscaled.FileName,
                     nonUpscaledChapter.Id,
                     upscaleTargetPath,
-                    markOutcome == ChapterMarkUpscaledOutcome.Deleted ? "deleted" : "changed"
+                    markOutcomeDescription
                 );
-                await LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(
-                    dbContext,
-                    taskQueue,
+                await TryScheduleLibraryIntegrityRecoveryAsync(
                     library,
-                    logger,
+                    $"Scheduling library integrity recovery after a concurrently {markOutcomeDescription} chapter row for published ingest upscaled chapter {renamedUpscaled.FileName}",
                     cancellationToken
                 );
                 return null;
@@ -3035,6 +3040,22 @@ public partial class IngestProcessor(
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
+            if (upscaledArchivePublished)
+            {
+                logger.LogError(
+                    "Cancellation interrupted marking ingest upscaled chapter {FileName} (chapter {ChapterId}) upscaled after its upscaled archive was published to {TargetPath}. The published upscaled archive and the original archive are preserved; the chapter row remains unmarked.",
+                    renamedUpscaled.FileName,
+                    nonUpscaledChapter.Id,
+                    upscaleTargetPath
+                );
+                await TryScheduleLibraryIntegrityRecoveryAsync(
+                    library,
+                    $"Scheduling library integrity recovery for published but unmarked ingest upscaled chapter {renamedUpscaled.FileName} after cancellation",
+                    CancellationToken.None
+                );
+                throw;
+            }
+
             if (!string.IsNullOrWhiteSpace(stagedPath))
             {
                 await TryRestoreIngestStagedSourceAsync(
@@ -3051,6 +3072,25 @@ public partial class IngestProcessor(
         }
         catch (Exception ex)
         {
+            if (upscaledArchivePublished)
+            {
+                logger.LogError(
+                    ex,
+                    "Failed to mark ingest upscaled chapter {FileName} (chapter {ChapterId}) upscaled after its upscaled archive was published to {TargetPath}. The published upscaled archive and the original archive are preserved; the chapter row remains unmarked.",
+                    renamedUpscaled.FileName,
+                    nonUpscaledChapter.Id,
+                    upscaleTargetPath
+                );
+                await TryScheduleLibraryIntegrityRecoveryAsync(
+                    library,
+                    $"Scheduling library integrity recovery for published but unmarked ingest upscaled chapter {renamedUpscaled.FileName} after a database failure",
+                    CancellationToken.None
+                );
+                // A published but unmarked archive is a failed sweep step, not a successful refusal:
+                // surface it instead of swallowing it as if no chapter state had changed.
+                throw;
+            }
+
             logger.LogError(
                 ex,
                 "Error publishing ingest upscaled chapter {FoundFileName} to target path {TargetPath}. The ingest source and target are preserved and no chapter state was changed.",
@@ -3071,6 +3111,63 @@ public partial class IngestProcessor(
 
             return null;
         }
+    }
+
+    /// <summary>
+    ///     Schedules a persisted library integrity recovery check after an upscaled archive was
+    ///     published but its chapter row could not be marked, and logs the outcome truthfully:
+    ///     <see cref="LibraryIntegrityRecoveryScheduler.TryEnqueueAsync" /> returns <c>false</c>
+    ///     both when a check is already pending and when enqueueing failed, so the caller must not
+    ///     claim a recovery check was scheduled without checking that result. Scheduling never
+    ///     throws for a non-cancellation failure so the original failure can still propagate.
+    /// </summary>
+    private async Task<bool> TryScheduleLibraryIntegrityRecoveryAsync(
+        Library library,
+        string context,
+        CancellationToken cancellationToken
+    )
+    {
+        bool enqueued;
+        try
+        {
+            enqueued = await LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(
+                dbContext,
+                taskQueue,
+                library,
+                logger,
+                cancellationToken
+            );
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(
+                ex,
+                "{Context}. The library integrity recovery check could not be arranged; the published upscaled archive remains unmarked.",
+                context
+            );
+            return false;
+        }
+
+        if (enqueued)
+        {
+            logger.LogWarning(
+                "{Context}. A library integrity recovery check was scheduled to reconcile the published upscaled archive with its chapter row.",
+                context
+            );
+        }
+        else
+        {
+            logger.LogWarning(
+                "{Context}. No new library integrity recovery check was enqueued (a check may already be pending or enqueueing failed); the published upscaled archive remains unmarked until library integrity recovery runs.",
+                context
+            );
+        }
+
+        return enqueued;
     }
 
     /// <summary>

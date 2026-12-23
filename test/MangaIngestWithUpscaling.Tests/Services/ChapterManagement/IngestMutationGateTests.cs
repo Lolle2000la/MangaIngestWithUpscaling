@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.IO.Compression;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -28,6 +29,7 @@ using MangaIngestWithUpscaling.Shared.Services.QuietHours;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
@@ -509,6 +511,472 @@ public class IngestMutationGateTests : IAsyncDisposable
         );
         Assert.Contains(setup.Logger.Entries, entry =>
             entry.Message.Contains("deleted concurrently", StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UpscaledIngestMatch_WhenProfileCreatedFromMetadata_FlushesProfileUnderGateBeforeGuardedUpdateWritesRealForeignKey()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (
+            Library library,
+            Manga manga,
+            string regularRoot,
+            _,
+            string upscaledRoot,
+            string upscaledSourcePath,
+            string targetPath
+        ) = await SeedUpscaledOnlyLibraryAsync("upscaled-match-new-profile");
+        string originalPath = Path.Combine(regularRoot, "Series", "Chapter 1.cbz");
+        byte[] originalBytes = await File.ReadAllBytesAsync(originalPath, ct);
+        byte[] publishedBytes = await File.ReadAllBytesAsync(upscaledSourcePath, ct);
+        var profileDto = new UpscalerProfileJsonDto
+        {
+            Name = "New Ingest Profile",
+            UpscalerMethod = UpscalerMethod.MangaJaNai,
+            ScalingFactor = 2,
+            CompressionFormat = CompressionFormat.Avif,
+            Quality = 80,
+        };
+        string?[] roots = [regularRoot, upscaledRoot];
+        var observer = new ProfileAndChapterWriteObserverInterceptor(roots);
+        await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
+            _database,
+            observer
+        );
+        Library trackedLibrary = await db
+            .Libraries.Include(l => l.IngestPaths)
+            .FirstAsync(l => l.Id == library.Id, ct);
+        Manga trackedManga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .FirstAsync(m => m.Id == manga.Id, ct);
+        int chapterId = trackedManga.Chapters.Single().Id;
+        var chapterProcessing = Substitute.For<IChapterProcessingService>();
+        chapterProcessing
+            .DetectUpscaledFileAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(Task.FromResult((true, (UpscalerProfileJsonDto?)profileDto)));
+        chapterProcessing
+            .GetOrCreateMangaSeriesAsync(
+                Arg.Any<Library>(),
+                Arg.Any<string>(),
+                Arg.Any<string?>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(Task.FromResult(trackedManga));
+        IngestSetup setup = BuildIngestProcessor(
+            db,
+            trackedLibrary,
+            trackedManga,
+            ingestRoot: trackedLibrary.IngestPaths.Single().Path,
+            upscaledRoot: trackedLibrary.IngestPaths.Single().Path,
+            isUpscaled: true,
+            new HookedFileSystem(),
+            chapterProcessingService: chapterProcessing
+        );
+        observer.Enabled = true;
+
+        await setup
+            .Processor.ProcessAsync(trackedLibrary, ct)
+            .WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        // The newly created profile was inserted while the mark gate was held, and strictly before
+        // the guarded chapter update wrote the foreign key.
+        Assert.Equal(1, observer.ProfileInsertCount);
+        Assert.True(observer.ProfileInsertGateHeld);
+        Assert.True(observer.ChapterUpdateGateHeld);
+        Assert.True(observer.ProfileInsertedBeforeChapterUpdate);
+        Assert.Equal(1, observer.ChapterUpdateCount);
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        UpscalerProfile persistedProfile = await verify
+            .UpscalerProfiles.AsNoTracking()
+            .SingleAsync(p => p.Name == profileDto.Name, ct);
+        Assert.True(persistedProfile.Id > 0);
+        Assert.Equal(ScaleFactor.TwoX, persistedProfile.ScalingFactor);
+        Chapter stored = await verify
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.Id == chapterId, ct);
+        Assert.True(stored.IsUpscaled);
+        Assert.Equal(persistedProfile.Id, stored.UpscalerProfileId);
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal(publishedBytes, await File.ReadAllBytesAsync(targetPath, ct));
+        Assert.Equal(originalBytes, await File.ReadAllBytesAsync(originalPath, ct));
+        Assert.Contains(setup.Logger.Entries, entry =>
+            entry.Message.Contains("and marked chapter", StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UpscaledIngestMatch_WhenChapterAddedEarlierInSameSweep_InsertCarriesUpscaleMarkAndPublishedFile()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const string name = "upscaled-match-same-sweep-added";
+        string regularRoot = Path.Combine(_tempRoot, name, "regular");
+        string upscaledRoot = Path.Combine(_tempRoot, name, "upscaled");
+        string ingestRoot = Path.Combine(_tempRoot, name, "ingest");
+        Directory.CreateDirectory(regularRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        Directory.CreateDirectory(ingestRoot);
+        var profile = new UpscalerProfile
+        {
+            Name = "Existing Ingest Profile",
+            UpscalerMethod = UpscalerMethod.MangaJaNai,
+            ScalingFactor = ScaleFactor.TwoX,
+            CompressionFormat = CompressionFormat.Avif,
+            Quality = 80,
+        };
+        var library = new Library
+        {
+            Name = name,
+            IngestPaths = [new LibraryIngestPath { Path = ingestRoot, SortOrder = 0 }],
+            NotUpscaledLibraryPath = regularRoot,
+            UpscaledLibraryPath = upscaledRoot,
+            UpscaleOnIngest = false,
+            StripDetectionMode = StripDetectionMode.None,
+        };
+        var manga = new Manga { PrimaryTitle = "Series", Library = library };
+        _dbContext.Libraries.Add(library);
+        _dbContext.MangaSeries.Add(manga);
+        _dbContext.UpscalerProfiles.Add(profile);
+        await _dbContext.SaveChangesAsync(ct);
+
+        string regularRelative = Path.Combine("Series", "Chapter 1.cbz");
+        string upscaledRelative = Path.Combine("Series", "upscaled", "Chapter 1.cbz");
+        string nonUpscaledSourcePath = Path.Combine(ingestRoot, regularRelative);
+        string upscaledSourcePath = Path.Combine(ingestRoot, upscaledRelative);
+        string nonUpscaledTargetPath = Path.Combine(regularRoot, regularRelative);
+        string upscaledTargetPath = Path.Combine(upscaledRoot, regularRelative);
+        await CreateArchiveAsync(nonUpscaledSourcePath, 1, ct);
+        await CreateArchiveAsync(upscaledSourcePath, 2, ct);
+        byte[] upscaledBytes = await File.ReadAllBytesAsync(upscaledSourcePath, ct);
+        FoundChapter nonUpscaled = new(
+            "Chapter 1.cbz",
+            regularRelative,
+            ChapterStorageType.Cbz,
+            new ExtractedMetadata("Series", "Chapter 1", "1")
+        );
+        FoundChapter upscaled = new(
+            "Chapter 1.cbz",
+            upscaledRelative,
+            ChapterStorageType.Cbz,
+            new ExtractedMetadata("Series", "Chapter 1", "1")
+        );
+        var profileDto = new UpscalerProfileJsonDto
+        {
+            Name = profile.Name,
+            UpscalerMethod = profile.UpscalerMethod,
+            ScalingFactor = (int)profile.ScalingFactor,
+            CompressionFormat = profile.CompressionFormat,
+            Quality = profile.Quality,
+        };
+        var chapterProcessing = Substitute.For<IChapterProcessingService>();
+        chapterProcessing
+            .DetectUpscaledFileAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(ci =>
+            {
+                string relativePath = (string)ci[1]!;
+                bool isUpscaled = relativePath == upscaledRelative;
+                return Task.FromResult(
+                    (isUpscaled, isUpscaled ? (UpscalerProfileJsonDto?)profileDto : null)
+                );
+            });
+        chapterProcessing
+            .GetOrCreateMangaSeriesAsync(
+                Arg.Any<Library>(),
+                Arg.Any<string>(),
+                Arg.Any<string?>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(Task.FromResult(manga));
+        IngestSetup setup = BuildIngestProcessor(
+            _dbContext,
+            library,
+            manga,
+            ingestRoot: ingestRoot,
+            upscaledRoot: ingestRoot,
+            isUpscaled: true,
+            new HookedFileSystem(),
+            foundChapters: [nonUpscaled, upscaled],
+            chapterProcessingService: chapterProcessing
+        );
+        EntityState? observedState = null;
+        bool? observedIsUpscaled = null;
+        int? observedProfileId = null;
+        setup.Logger.OnLog = (_, message) =>
+        {
+            if (
+                message.Contains("through the archive mutation boundary.", StringComparison.Ordinal)
+                && !message.Contains("and marked chapter", StringComparison.Ordinal)
+            )
+            {
+                var entry = _dbContext
+                    .ChangeTracker.Entries<Chapter>()
+                    .Single(e => e.Entity.FileName == "Chapter 1.cbz");
+                observedState = entry.State;
+                observedIsUpscaled = entry.Entity.IsUpscaled;
+                observedProfileId = entry.Entity.UpscalerProfileId;
+            }
+        };
+
+        await setup.Processor.ProcessAsync(library, ct).WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        // The Added branch ran on the in-memory row added by the non-upscaled placement earlier in
+        // this same sweep: its insert, not a guarded update, carries the upscale mark and FK.
+        Assert.Equal(EntityState.Added, observedState);
+        Assert.True(observedIsUpscaled);
+        Assert.Equal(profile.Id, observedProfileId);
+        Assert.True(File.Exists(nonUpscaledTargetPath));
+        Assert.Contains("001.jpg", ReadArchiveEntryNames(nonUpscaledTargetPath));
+        Assert.True(File.Exists(upscaledTargetPath));
+        Assert.Equal(upscaledBytes, await File.ReadAllBytesAsync(upscaledTargetPath, ct));
+        Assert.False(File.Exists(nonUpscaledSourcePath));
+        Assert.False(File.Exists(upscaledSourcePath));
+        Assert.Contains(setup.Logger.Entries, entry =>
+            entry.Message.Contains(
+                "through the archive mutation boundary.",
+                StringComparison.Ordinal
+            )
+        );
+        Assert.DoesNotContain(setup.Logger.Entries, entry =>
+            entry.Message.Contains("and marked chapter", StringComparison.Ordinal)
+        );
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter stored = await verify
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.MangaId == manga.Id, ct);
+        Assert.Equal("Chapter 1.cbz", stored.FileName);
+        Assert.Equal(regularRelative, stored.RelativePath);
+        Assert.True(stored.IsUpscaled);
+        Assert.Equal(profile.Id, stored.UpscalerProfileId);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UpscaledIngestMatch_WhenProfileFlushFailsAfterPublish_PreservesPublishedArchiveSchedulesRecoveryAndSurfacesFailure()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (
+            Library library,
+            Manga manga,
+            string regularRoot,
+            _,
+            _,
+            string upscaledSourcePath,
+            string targetPath
+        ) = await SeedUpscaledOnlyLibraryAsync("upscaled-match-profile-flush-fails");
+        string originalPath = Path.Combine(regularRoot, "Series", "Chapter 1.cbz");
+        byte[] originalBytes = await File.ReadAllBytesAsync(originalPath, ct);
+        byte[] publishedBytes = await File.ReadAllBytesAsync(upscaledSourcePath, ct);
+        var profileDto = new UpscalerProfileJsonDto
+        {
+            Name = "Failing Flush Profile",
+            UpscalerMethod = UpscalerMethod.MangaJaNai,
+            ScalingFactor = 2,
+            CompressionFormat = CompressionFormat.Avif,
+            Quality = 80,
+        };
+        var failure = new OneShotCommandFailureInterceptor(
+            command =>
+                command
+                    .CommandText.TrimStart()
+                    .StartsWith("INSERT", StringComparison.OrdinalIgnoreCase)
+                && command.CommandText.Contains(
+                    "UpscalerProfiles",
+                    StringComparison.OrdinalIgnoreCase
+                ),
+            () => new InvalidOperationException("injected upscaler profile insert failure")
+        );
+        await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
+            _database,
+            failure
+        );
+        Library trackedLibrary = await db
+            .Libraries.Include(l => l.IngestPaths)
+            .FirstAsync(l => l.Id == library.Id, ct);
+        Manga trackedManga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .FirstAsync(m => m.Id == manga.Id, ct);
+        int chapterId = trackedManga.Chapters.Single().Id;
+        var chapterProcessing = Substitute.For<IChapterProcessingService>();
+        chapterProcessing
+            .DetectUpscaledFileAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(Task.FromResult((true, (UpscalerProfileJsonDto?)profileDto)));
+        chapterProcessing
+            .GetOrCreateMangaSeriesAsync(
+                Arg.Any<Library>(),
+                Arg.Any<string>(),
+                Arg.Any<string?>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(Task.FromResult(trackedManga));
+        IngestSetup setup = BuildIngestProcessor(
+            db,
+            trackedLibrary,
+            trackedManga,
+            ingestRoot: trackedLibrary.IngestPaths.Single().Path,
+            upscaledRoot: trackedLibrary.IngestPaths.Single().Path,
+            isUpscaled: true,
+            new HookedFileSystem(),
+            chapterProcessingService: chapterProcessing
+        );
+        failure.Enabled = true;
+
+        DbUpdateException thrown = await Assert.ThrowsAsync<DbUpdateException>(() =>
+            setup.Processor.ProcessAsync(trackedLibrary, ct).WaitAsync(TimeSpan.FromSeconds(30), ct)
+        );
+
+        Assert.Contains(
+            "injected upscaler profile insert failure",
+            thrown.InnerException?.Message ?? string.Empty
+        );
+        Assert.Equal(1, failure.TriggerCount);
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal(publishedBytes, await File.ReadAllBytesAsync(targetPath, ct));
+        Assert.True(File.Exists(originalPath));
+        Assert.Equal(originalBytes, await File.ReadAllBytesAsync(originalPath, ct));
+        Assert.Contains(setup.Logger.Entries, entry =>
+            entry.Level == LogLevel.Error
+            && entry.Message.Contains(
+                "Failed to mark ingest upscaled chapter",
+                StringComparison.Ordinal
+            )
+            && entry.Message.Contains("chapter row remains unmarked", StringComparison.Ordinal)
+        );
+        Assert.Contains(setup.Logger.Entries, entry =>
+            entry.Message.Contains(
+                "library integrity recovery check was scheduled",
+                StringComparison.Ordinal
+            )
+        );
+        Assert.DoesNotContain(setup.Logger.Entries, entry =>
+            entry.Message.Contains("no chapter state was changed", StringComparison.Ordinal)
+        );
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter stored = await verify
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.Id == chapterId, ct);
+        Assert.False(stored.IsUpscaled);
+        Assert.Null(stored.UpscalerProfileId);
+        List<PersistedTask> tasks = await verify.PersistedTasks.AsNoTracking().ToListAsync(ct);
+        Assert.Contains(tasks, task =>
+            task.Data is LibraryIntegrityCheckTask integrity && integrity.LibraryId == library.Id
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UpscaledIngestMatch_WhenMarkCancelledAfterPublish_PreservesPublishedArchiveSchedulesRecoveryAndPropagatesCancellation()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (
+            Library library,
+            Manga manga,
+            string regularRoot,
+            _,
+            _,
+            string upscaledSourcePath,
+            string targetPath
+        ) = await SeedUpscaledOnlyLibraryAsync("upscaled-match-mark-cancelled");
+        string originalPath = Path.Combine(regularRoot, "Series", "Chapter 1.cbz");
+        byte[] originalBytes = await File.ReadAllBytesAsync(originalPath, ct);
+        byte[] publishedBytes = await File.ReadAllBytesAsync(upscaledSourcePath, ct);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var cancellation = new OneShotCommandFailureInterceptor(
+            command =>
+                command
+                    .CommandText.TrimStart()
+                    .StartsWith("UPDATE", StringComparison.OrdinalIgnoreCase)
+                && command.CommandText.Contains("Chapters", StringComparison.OrdinalIgnoreCase)
+                && command.CommandText.Contains("IsUpscaled", StringComparison.OrdinalIgnoreCase),
+            () =>
+            {
+                cts.Cancel();
+                return new OperationCanceledException(cts.Token);
+            }
+        );
+        await using ApplicationDbContext db = MutationGateTestSupport.CreateContextWithInterceptor(
+            _database,
+            cancellation
+        );
+        Library trackedLibrary = await db
+            .Libraries.Include(l => l.IngestPaths)
+            .FirstAsync(l => l.Id == library.Id, ct);
+        Manga trackedManga = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .FirstAsync(m => m.Id == manga.Id, ct);
+        int chapterId = trackedManga.Chapters.Single().Id;
+        IngestSetup setup = BuildIngestProcessor(
+            db,
+            trackedLibrary,
+            trackedManga,
+            ingestRoot: trackedLibrary.IngestPaths.Single().Path,
+            upscaledRoot: trackedLibrary.IngestPaths.Single().Path,
+            isUpscaled: true,
+            new HookedFileSystem()
+        );
+        cancellation.Enabled = true;
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            setup
+                .Processor.ProcessAsync(trackedLibrary, cts.Token)
+                .WaitAsync(TimeSpan.FromSeconds(30), ct)
+        );
+
+        Assert.Equal(1, cancellation.TriggerCount);
+        Assert.True(File.Exists(targetPath));
+        Assert.Equal(publishedBytes, await File.ReadAllBytesAsync(targetPath, ct));
+        Assert.True(File.Exists(originalPath));
+        Assert.Equal(originalBytes, await File.ReadAllBytesAsync(originalPath, ct));
+        Assert.Contains(setup.Logger.Entries, entry =>
+            entry.Level == LogLevel.Error
+            && entry.Message.Contains(
+                "Cancellation interrupted marking ingest upscaled chapter",
+                StringComparison.Ordinal
+            )
+            && entry.Message.Contains("chapter row remains unmarked", StringComparison.Ordinal)
+        );
+        Assert.Contains(setup.Logger.Entries, entry =>
+            entry.Message.Contains(
+                "library integrity recovery check was scheduled",
+                StringComparison.Ordinal
+            )
+        );
+        Assert.DoesNotContain(setup.Logger.Entries, entry =>
+            entry.Message.Contains("no chapter state was changed", StringComparison.Ordinal)
+        );
+        Assert.DoesNotContain(setup.Logger.Entries, entry =>
+            entry.Message.Contains("deleted concurrently", StringComparison.Ordinal)
+            || entry.Message.Contains("changed concurrently", StringComparison.Ordinal)
+        );
+
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Chapter stored = await verify
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.Id == chapterId, ct);
+        Assert.False(stored.IsUpscaled);
+        Assert.Null(stored.UpscalerProfileId);
+        List<PersistedTask> tasks = await verify.PersistedTasks.AsNoTracking().ToListAsync(ct);
+        Assert.Contains(tasks, task =>
+            task.Data is LibraryIntegrityCheckTask integrity && integrity.LibraryId == library.Id
         );
     }
 
@@ -3729,7 +4197,8 @@ public class IngestMutationGateTests : IAsyncDisposable
         IImageFilterService? imageFilterService = null,
         ICbzConverter? cbzConverter = null,
         IReadOnlyList<FoundChapter>? foundChapters = null,
-        IChapterInIngestRecognitionService? chapterRecognitionService = null
+        IChapterInIngestRecognitionService? chapterRecognitionService = null,
+        IChapterProcessingService? chapterProcessingService = null
     )
     {
         var chapterRecognition = chapterRecognitionService
@@ -3760,7 +4229,8 @@ public class IngestMutationGateTests : IAsyncDisposable
             )
             .Returns(Task.CompletedTask);
         var imageFilter = imageFilterService ?? Substitute.For<IImageFilterService>();
-        var chapterProcessingService = Substitute.For<IChapterProcessingService>();
+        var chapterProcessing = chapterProcessingService
+            ?? Substitute.For<IChapterProcessingService>();
         var splitCoordinator = Substitute.For<ISplitProcessingCoordinator>();
 
         var services = new ServiceCollection();
@@ -3802,7 +4272,7 @@ public class IngestMutationGateTests : IAsyncDisposable
             upscaleProcessor,
             distributedProcessor,
             imageFilter,
-            chapterProcessingService,
+            chapterProcessing,
             splitCoordinator,
             Substitute.For<IStringLocalizer<IngestProcessor>>()
         );
@@ -3842,21 +4312,24 @@ public class IngestMutationGateTests : IAsyncDisposable
                 .Returns(ci => (FoundChapter)ci[0]!);
             cbz.FixImageExtensionsInCbz(Arg.Any<string>()).Returns(false);
         }
-        chapterProcessingService
-            .DetectUpscaledFileAsync(
-                Arg.Any<string>(),
-                Arg.Any<string>(),
-                Arg.Any<CancellationToken>()
-            )
-            .Returns(Task.FromResult((isUpscaled, (UpscalerProfileJsonDto?)null)));
-        chapterProcessingService
-            .GetOrCreateMangaSeriesAsync(
-                Arg.Any<Library>(),
-                Arg.Any<string>(),
-                Arg.Any<string?>(),
-                Arg.Any<CancellationToken>()
-            )
-            .Returns(Task.FromResult(manga));
+        if (chapterProcessingService is null)
+        {
+            chapterProcessing
+                .DetectUpscaledFileAsync(
+                    Arg.Any<string>(),
+                    Arg.Any<string>(),
+                    Arg.Any<CancellationToken>()
+                )
+                .Returns(Task.FromResult((isUpscaled, (UpscalerProfileJsonDto?)null)));
+            chapterProcessing
+                .GetOrCreateMangaSeriesAsync(
+                    Arg.Any<Library>(),
+                    Arg.Any<string>(),
+                    Arg.Any<string?>(),
+                    Arg.Any<CancellationToken>()
+                )
+                .Returns(Task.FromResult(manga));
+        }
 
         return new IngestSetup(ingest, logger);
     }
@@ -3946,6 +4419,8 @@ public class IngestMutationGateTests : IAsyncDisposable
             }
         }
 
+        public Action<LogLevel, string>? OnLog { get; set; }
+
         public IDisposable? BeginScope<TState>(TState state)
             where TState : notnull => null;
 
@@ -3959,10 +4434,13 @@ public class IngestMutationGateTests : IAsyncDisposable
             Func<TState, Exception?, string> formatter
         )
         {
+            string message = formatter(state, exception);
             lock (_sync)
             {
-                _entries.Add((logLevel, formatter(state, exception)));
+                _entries.Add((logLevel, message));
             }
+
+            OnLog?.Invoke(logLevel, message);
         }
     }
 
@@ -4064,6 +4542,168 @@ public class IngestMutationGateTests : IAsyncDisposable
             string? originalFile,
             string? upscaledFile
         ) => _inner.AnalyzePageDifferencesAsync(originalFile, upscaledFile);
+    }
+
+    private sealed class ProfileAndChapterWriteObserverInterceptor(string?[] roots)
+        : DbCommandInterceptor
+    {
+        private int _sequence;
+        private int _profileInsertOrder;
+        private int _chapterUpdateOrder;
+
+        public bool Enabled { get; set; }
+
+        public int ProfileInsertCount { get; private set; }
+
+        public int ChapterUpdateCount { get; private set; }
+
+        public bool ProfileInsertGateHeld { get; private set; }
+
+        public bool ChapterUpdateGateHeld { get; private set; }
+
+        public bool ProfileInsertedBeforeChapterUpdate =>
+            ProfileInsertCount > 0
+            && ChapterUpdateCount > 0
+            && _profileInsertOrder < _chapterUpdateOrder;
+
+        public override InterceptionResult<DbDataReader> ReaderExecuting(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result
+        )
+        {
+            Observe(command);
+            return result;
+        }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            Observe(command);
+            return ValueTask.FromResult(result);
+        }
+
+        public override InterceptionResult<int> NonQueryExecuting(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result
+        )
+        {
+            Observe(command);
+            return result;
+        }
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            Observe(command);
+            return ValueTask.FromResult(result);
+        }
+
+        private void Observe(DbCommand command)
+        {
+            if (!Enabled)
+            {
+                return;
+            }
+
+            string text = command.CommandText;
+            string trimmed = text.TrimStart();
+            bool gateHeld = roots.All(root =>
+                root is null || LibraryArchiveMutationGate.IsTracked(root)
+            );
+            if (
+                trimmed.StartsWith("INSERT", StringComparison.OrdinalIgnoreCase)
+                && text.Contains("UpscalerProfiles", StringComparison.OrdinalIgnoreCase)
+            )
+            {
+                ProfileInsertCount++;
+                ProfileInsertGateHeld = gateHeld;
+                _profileInsertOrder = ++_sequence;
+            }
+            else if (
+                trimmed.StartsWith("UPDATE", StringComparison.OrdinalIgnoreCase)
+                && text.Contains("\"Chapters\"", StringComparison.OrdinalIgnoreCase)
+                && text.Contains("IsUpscaled", StringComparison.OrdinalIgnoreCase)
+            )
+            {
+                ChapterUpdateCount++;
+                ChapterUpdateGateHeld = gateHeld;
+                _chapterUpdateOrder = ++_sequence;
+            }
+        }
+    }
+
+    private sealed class OneShotCommandFailureInterceptor(
+        Func<DbCommand, bool> predicate,
+        Func<Exception> errorFactory
+    ) : DbCommandInterceptor
+    {
+        public bool Enabled { get; set; }
+
+        public int TriggerCount { get; private set; }
+
+        public override InterceptionResult<DbDataReader> ReaderExecuting(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result
+        )
+        {
+            FailIfMatched(command);
+            return result;
+        }
+
+        public override ValueTask<InterceptionResult<DbDataReader>> ReaderExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<DbDataReader> result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            FailIfMatched(command);
+            return ValueTask.FromResult(result);
+        }
+
+        public override InterceptionResult<int> NonQueryExecuting(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result
+        )
+        {
+            FailIfMatched(command);
+            return result;
+        }
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            FailIfMatched(command);
+            return ValueTask.FromResult(result);
+        }
+
+        private void FailIfMatched(DbCommand command)
+        {
+            if (!Enabled || TriggerCount != 0 || !predicate(command))
+            {
+                return;
+            }
+
+            TriggerCount++;
+            Enabled = false;
+            throw errorFactory();
+        }
     }
 
     /// <summary>
