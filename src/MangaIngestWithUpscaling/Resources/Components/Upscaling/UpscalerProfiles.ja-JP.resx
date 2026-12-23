@@ -100,4 +100,10 @@
   <data name="Button_Cancel" xml:space="preserve">
     <value>キャンセル</value>
   </data>
+  <data name="Snackbar_Deleted" xml:space="preserve">
+    <value>アップスケーラー プロファイルを削除しました。</value>
+  </data>
+  <data name="Error_DeleteFailed" xml:space="preserve">
+    <value>アップスケーラー プロファイルの削除に失敗しました。もう一度お試しください。</value>
+  </data>
 </root>

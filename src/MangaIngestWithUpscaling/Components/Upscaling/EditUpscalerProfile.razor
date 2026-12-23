@@ -2,8 +2,10 @@
 @using MangaIngestWithUpscaling.Shared.Data.LibraryManagement
 @using Microsoft.Extensions.Localization
 
-@inject ApplicationDbContext DbContext
+@inject IDbContextFactory<ApplicationDbContext> DbFactory
 @inject NavigationManager NavigationManager
+@inject ISnackbar Snackbar
+@inject ILogger<EditUpscalerProfile> Logger
 @inject IStringLocalizer<EditUpscalerProfile> Loc
 
 <PageTitle>@string.Format(Loc["PageTitle"], Profile.Name)</PageTitle>
@@ -31,7 +33,7 @@
     <MudCardActions>
         <MudSpacer />
         <MudButton StartIcon="@Icons.Material.Filled.Save" Variant="Variant.Filled" Color="Color.Primary"
-            Disabled="!IsValid" OnClick="OnSaveProfile">@Loc["Button_Save"]
+            Disabled="@(!IsValid || _isSaving)" OnClick="OnSaveProfile">@Loc["Button_Save"]
         </MudButton>
     </MudCardActions>
 </MudCard>
@@ -51,26 +53,33 @@
 
     public bool IsValid { get; set; } = false;
 
+    private bool _isSaving;
+
     protected override async Task OnInitializedAsync()
     {
-        if (ProfileId.HasValue)
+        if (!ProfileId.HasValue)
         {
-            existingProfile = await DbContext.UpscalerProfiles.FindAsync(ProfileId.Value);
-            if (existingProfile != null)
+            NavigationManager.NavigateTo("/upscaling/profiles");
+            return;
+        }
+
+        // Load a detached copy through a short-lived context: the edit form mutates its own copy and
+        // the save path re-reads the row inside a transaction, so the circuit-scoped context never
+        // holds a tracked profile that an unrelated save could flush.
+        await using ApplicationDbContext db = await DbFactory.CreateDbContextAsync();
+        existingProfile = await db
+            .UpscalerProfiles.AsNoTracking()
+            .FirstOrDefaultAsync(p => p.Id == ProfileId.Value);
+        if (existingProfile != null)
+        {
+            Profile = new UpscalerProfile
             {
-                Profile = new UpscalerProfile
-                {
-                    Name = existingProfile.Name,
-                    ScalingFactor = existingProfile.ScalingFactor,
-                    CompressionFormat = existingProfile.CompressionFormat,
-                    Quality = existingProfile.Quality,
-                    UpscalerMethod = existingProfile.UpscalerMethod
-                };
-            }
-            else
-            {
-                NavigationManager.NavigateTo("/upscaling/profiles");
-            }
+                Name = existingProfile.Name,
+                ScalingFactor = existingProfile.ScalingFactor,
+                CompressionFormat = existingProfile.CompressionFormat,
+                Quality = existingProfile.Quality,
+                UpscalerMethod = existingProfile.UpscalerMethod
+            };
         }
         else
         {
@@ -80,30 +89,75 @@
 
     private async Task OnSaveProfile()
     {
-        if (existingProfile is null)
+        // Guard re-entry before the first await: a double submit must not insert two replacements.
+        if (_isSaving || !IsValid || existingProfile is null)
         {
             return;
         }
 
-        // Preserve the original creation date for the new profile
-        Profile.CreatedAt = existingProfile.CreatedAt;
-        Profile.ModifiedAt = DateTime.UtcNow;
+        _isSaving = true;
+        int oldProfileId = existingProfile.Id;
+        try
+        {
+            await using ApplicationDbContext db = await DbFactory.CreateDbContextAsync();
+            await using var transaction = await db.Database.BeginTransactionAsync();
+            // The replacement keeps the original CreatedAt, which the automatic timestamp hook would
+            // otherwise overwrite with "now" for an Added entity; set ModifiedAt explicitly instead.
+            db.SkipTimestampUpdates = true;
 
-        DbContext.UpscalerProfiles.Add(Profile);
-        existingProfile.Deleted = true;
-        await DbContext.SaveChangesAsync();
-        // change all references to existingProfile to Profile, except for concrete chapters
-        // (right now this is only the upscaler profile id in the library))
-        await DbContext.Libraries
-        .Where(l => l.UpscalerProfileId == existingProfile.Id)
-        .ExecuteUpdateAsync(s => s.SetProperty(l => l.UpscalerProfileId, Profile.Id));
+            UpscalerProfile? current = await db.UpscalerProfiles.FirstOrDefaultAsync(p =>
+                p.Id == oldProfileId
+            );
+            if (current is null)
+            {
+                Logger.LogWarning(
+                    "Upscaler profile {ProfileId} no longer exists when saving",
+                    oldProfileId
+                );
+                Snackbar.Add(Loc["Error_ProfileNotFound"], Severity.Error);
+                NavigationManager.NavigateTo("/upscaling/profiles");
+                return;
+            }
 
-        await DbContext.MangaSeries
-        .Where(m => m.UpscalerProfilePreferenceId == existingProfile.Id)
-        .ExecuteUpdateAsync(s => s.SetProperty(m => m.UpscalerProfilePreferenceId, Profile.Id));
+            // The edit is modelled as replacing the profile: the old row is soft-deleted and every
+            // reference is repointed at the new row, all inside one transaction so a failure cannot
+            // leave references pointing at a deleted profile.
+            DateTime now = DateTime.UtcNow;
+            var replacement = new UpscalerProfile
+            {
+                Name = Profile.Name,
+                ScalingFactor = Profile.ScalingFactor,
+                CompressionFormat = Profile.CompressionFormat,
+                Quality = Profile.Quality,
+                UpscalerMethod = Profile.UpscalerMethod,
+                CreatedAt = current.CreatedAt,
+                ModifiedAt = now,
+            };
 
-        await DbContext.SaveChangesAsync();
-        NavigationManager.NavigateTo("/upscaling/profiles");
+            db.UpscalerProfiles.Add(replacement);
+            current.Deleted = true;
+            current.ModifiedAt = now;
+            await db.SaveChangesAsync();
+
+            await db
+                .Libraries.Where(l => l.UpscalerProfileId == oldProfileId)
+                .ExecuteUpdateAsync(s => s.SetProperty(l => l.UpscalerProfileId, replacement.Id));
+
+            await db
+                .MangaSeries.Where(m => m.UpscalerProfilePreferenceId == oldProfileId)
+                .ExecuteUpdateAsync(s =>
+                    s.SetProperty(m => m.UpscalerProfilePreferenceId, replacement.Id)
+                );
+
+            await db.SaveChangesAsync();
+            await transaction.CommitAsync();
+            NavigationManager.NavigateTo("/upscaling/profiles");
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to save upscaler profile {ProfileId}", oldProfileId);
+            Snackbar.Add(Loc["Error_SaveFailed"], Severity.Error);
+            _isSaving = false;
+        }
     }
-
 }

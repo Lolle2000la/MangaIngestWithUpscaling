@@ -70,6 +70,9 @@ public class SimpleComponentTests : BunitContext
         Services.AddSingleton(_mockImageFilterService);
         Services.AddSingleton(_mockDialogService);
         Services.AddSingleton(_mockSnackbar);
+        // The filtered-image dialogs now save through a short-lived context factory; these tests
+        // only render them, so a substitute is enough.
+        Services.AddSingleton(Substitute.For<IDbContextFactory<ApplicationDbContext>>());
 
         // Add missing services
         Services.AddSingleton(

@@ -1,6 +1,8 @@
 @using MangaIngestWithUpscaling.Data.LibraryManagement
 @using Microsoft.Extensions.Localization
-@inject ApplicationDbContext DbContext
+@inject IDbContextFactory<ApplicationDbContext> DbFactory
+@inject ISnackbar Snackbar
+@inject ILogger<EditImageFilterDialog> Logger
 @inject IStringLocalizer<EditImageFilterDialog> Loc
 @inject IStringLocalizer<SharedResource> SharedLoc
 
@@ -23,7 +25,7 @@
                 </MudCard>
             }
 
-            <MudTextField @bind-Value="FilteredImage.Description" Label="@Loc["Label_Description"]"
+            <MudTextField @bind-Value="editedDescription" Label="@Loc["Label_Description"]"
                 Placeholder="@Loc["Placeholder_Description"]" Lines="3" />
 
             <MudStack Row="true" Spacing="4" AlignItems="AlignItems.Center">
@@ -52,8 +54,8 @@
         </MudStack>
     </DialogContent>
     <DialogActions>
-        <MudButton OnClick="Cancel">@SharedLoc["Cancel"]</MudButton>
-        <MudButton Color="Color.Primary" Variant="Variant.Filled" OnClick="Submit">
+        <MudButton OnClick="Cancel" Disabled="@_isSaving">@SharedLoc["Cancel"]</MudButton>
+        <MudButton Color="Color.Primary" Variant="Variant.Filled" OnClick="Submit" Disabled="@_isSaving">
             @SharedLoc["Save"]
         </MudButton>
     </DialogActions>
@@ -63,30 +65,67 @@
     [CascadingParameter] private IMudDialogInstance DialogReference { get; set; } = null!;
     [Parameter] public FilteredImage FilteredImage { get; set; } = null!;
 
+    // Edit a local draft, never the passed entity: the parameter may be tracked by another context
+    // or shared with the parent, and a cancelled or failed edit must leave it untouched.
+    private string editedDescription = "";
+    private bool _isSaving;
+
+    protected override void OnInitialized()
+    {
+        editedDescription = FilteredImage.Description ?? "";
+    }
+
     private async Task Submit()
     {
+        if (_isSaving)
+        {
+            return;
+        }
+
+        _isSaving = true;
         try
         {
-            // Ensure the description update is persisted even if the entity is detached
-            var entry = DbContext.Entry(FilteredImage);
-            if (entry.State == EntityState.Detached)
+            await using ApplicationDbContext db = await DbFactory.CreateDbContextAsync();
+            FilteredImage? row = await db.FilteredImages.FirstOrDefaultAsync(f =>
+                f.Id == FilteredImage.Id);
+            if (row is null)
             {
-                DbContext.Attach(FilteredImage);
-                entry = DbContext.Entry(FilteredImage);
+                Logger.LogWarning(
+                    "Filtered image {FilteredImageId} no longer exists when saving",
+                    FilteredImage.Id
+                );
+                Snackbar.Add(Loc["Error_NotFound"], Severity.Error);
+                // Close with Ok(false) so the parent refreshes the stale row without reporting success.
+                DialogReference?.Close(DialogResult.Ok(false));
+                return;
             }
 
-            // Mark only the Description property as modified
-            entry.Property(nameof(FilteredImage.Description)).IsModified = true;
-            await DbContext.SaveChangesAsync();
+            row.Description = editedDescription;
+            await db.SaveChangesAsync();
 
-            DialogReference.Close(DialogResult.Ok(true));
+            DialogReference?.Close(DialogResult.Ok(true));
         }
-        catch
+        catch (Exception ex)
         {
-            DialogReference.Close(DialogResult.Cancel());
+            Logger.LogError(ex, "Failed to save filtered image {FilteredImageId}", FilteredImage.Id);
+            Snackbar.Add(Loc["Error_SaveFailed"], Severity.Error);
+            // Keep the dialog open so the user can retry; the passed entity was never mutated.
+        }
+        finally
+        {
+            _isSaving = false;
         }
     }
-    private void Cancel() => DialogReference?.Close(DialogResult.Cancel());
+
+    private void Cancel()
+    {
+        if (_isSaving)
+        {
+            return;
+        }
+
+        DialogReference?.Close(DialogResult.Cancel());
+    }
 
     private static string FormatFileSize(long bytes)
     {

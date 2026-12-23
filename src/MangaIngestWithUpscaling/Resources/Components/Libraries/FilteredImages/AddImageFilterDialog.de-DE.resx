@@ -100,4 +100,7 @@
   <data name="Button_AddFilter" xml:space="preserve">
     <value>Filter hinzufügen</value>
   </data>
+  <data name="Error_SaveFailed" xml:space="preserve">
+    <value>Der Bildfilter konnte nicht hinzugefügt werden. Bitte erneut versuchen.</value>
+  </data>
 </root>

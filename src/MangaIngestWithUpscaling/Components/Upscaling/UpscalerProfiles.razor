@@ -2,8 +2,10 @@
 @using MangaIngestWithUpscaling.Helpers
 @using MangaIngestWithUpscaling.Shared.Data.LibraryManagement
 
-@inject ApplicationDbContext DbContext
+@inject IDbContextFactory<ApplicationDbContext> DbFactory
 @inject IDialogService DialogService
+@inject ISnackbar Snackbar
+@inject ILogger<UpscalerProfiles> Logger
 @inject IStringLocalizer<UpscalerProfiles> Loc
 @inject IStringLocalizer<SharedResource> SharedLoc
 
@@ -39,7 +41,8 @@
                     title="@Loc["Tooltip_Edit"]" />
             </a>
             <MudIconButton Icon="@Icons.Material.Filled.Delete" Variant="Variant.Text" Color="Color.Error"
-                Size="Size.Small" title="@Loc["Tooltip_Delete"]" OnClick="e => OnDeleteProfile(context)" />
+                Size="Size.Small" title="@Loc["Tooltip_Delete"]" Disabled="@_busy"
+                OnClick="e => OnDeleteProfile(context)" />
         </MudTd>
     </RowTemplate>
 </MudTable>
@@ -47,30 +50,78 @@
 @code {
     private IReadOnlyCollection<UpscalerProfile> Profiles { get; set; } = new List<UpscalerProfile>();
 
+    private bool _busy;
+
     protected override async Task OnInitializedAsync()
     {
-        Profiles = await DbContext.UpscalerProfiles.ToListAsync();
+        await ReloadProfilesAsync();
+    }
+
+    private async Task ReloadProfilesAsync()
+    {
+        await using ApplicationDbContext db = await DbFactory.CreateDbContextAsync();
+        Profiles = await db.UpscalerProfiles.AsNoTracking().ToListAsync();
     }
 
     private async Task OnDeleteProfile(UpscalerProfile profile)
     {
-        var result = await DialogService.ShowMessageBoxAsync(
-        Loc["DeleteDialog_Title"],
-        Loc["DeleteDialog_Content"],
-        Loc["Button_OK"], cancelText: Loc["Button_Cancel"],
-        options: new DialogOptions
+        // One delete flow at a time: the dialog and the save below both await, so without the guard
+        // a second click could open another confirmation and issue a second delete.
+        if (_busy)
         {
-            CloseButton = true,
-            BackdropClick = true,
-            CloseOnEscapeKey = true
-        });
-
-        if (result.HasValue && result.Value)
-        {
-            profile.Deleted = true;
-            await DbContext.SaveChangesAsync();
+            return;
         }
 
-        Profiles = await DbContext.UpscalerProfiles.ToListAsync();
+        _busy = true;
+        try
+        {
+            var result = await DialogService.ShowMessageBoxAsync(
+                Loc["DeleteDialog_Title"],
+                Loc["DeleteDialog_Content"],
+                Loc["Button_OK"],
+                cancelText: Loc["Button_Cancel"],
+                options: new DialogOptions
+                {
+                    CloseButton = true,
+                    BackdropClick = true,
+                    CloseOnEscapeKey = true
+                }
+            );
+
+            if (result.HasValue && result.Value)
+            {
+                await using ApplicationDbContext db = await DbFactory.CreateDbContextAsync();
+                UpscalerProfile? row = await db.UpscalerProfiles.FirstOrDefaultAsync(p =>
+                    p.Id == profile.Id
+                );
+                // Missing or already-deleted rows are treated as success: another writer got there
+                // first and the desired end state (profile gone) already holds.
+                if (row is not null)
+                {
+                    row.Deleted = true;
+                    await db.SaveChangesAsync();
+                }
+
+                await ReloadProfilesAsync();
+                Snackbar.Add(Loc["Snackbar_Deleted"], Severity.Success);
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to delete upscaler profile {ProfileId}", profile.Id);
+            Snackbar.Add(Loc["Error_DeleteFailed"], Severity.Error);
+            try
+            {
+                await ReloadProfilesAsync();
+            }
+            catch (Exception reloadEx)
+            {
+                Logger.LogError(reloadEx, "Failed to reload upscaler profiles after error");
+            }
+        }
+        finally
+        {
+            _busy = false;
+        }
     }
 }

@@ -67,4 +67,7 @@
   <data name="Button_Create" xml:space="preserve">
     <value>作成</value>
   </data>
+  <data name="Error_CreateFailed" xml:space="preserve">
+    <value>アップスケーラー プロファイルの作成に失敗しました。もう一度お試しください。</value>
+  </data>
 </root>

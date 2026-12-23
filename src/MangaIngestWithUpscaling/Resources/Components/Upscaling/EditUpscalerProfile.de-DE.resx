@@ -73,4 +73,10 @@
   <data name="Button_Save" xml:space="preserve">
     <value>Speichern</value>
   </data>
+  <data name="Error_SaveFailed" xml:space="preserve">
+    <value>Das Upscaler-Profil konnte nicht gespeichert werden. Bitte erneut versuchen.</value>
+  </data>
+  <data name="Error_ProfileNotFound" xml:space="preserve">
+    <value>Das Upscaler-Profil existiert nicht mehr.</value>
+  </data>
 </root>
