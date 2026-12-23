@@ -79,4 +79,10 @@
   <data name="Text_LastMatched" xml:space="preserve">
     <value>最終一致: {0}</value>
   </data>
+  <data name="Error_SaveFailed" xml:space="preserve">
+    <value>画像フィルターの保存に失敗しました。もう一度お試しください。</value>
+  </data>
+  <data name="Error_NotFound" xml:space="preserve">
+    <value>この画像フィルターは存在しません。</value>
+  </data>
 </root>

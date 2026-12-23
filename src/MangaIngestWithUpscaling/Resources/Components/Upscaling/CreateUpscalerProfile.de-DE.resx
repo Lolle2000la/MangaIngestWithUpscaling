@@ -67,4 +67,7 @@
   <data name="Button_Create" xml:space="preserve">
     <value>Erstellen</value>
   </data>
+  <data name="Error_CreateFailed" xml:space="preserve">
+    <value>Das Upscaler-Profil konnte nicht erstellt werden. Bitte erneut versuchen.</value>
+  </data>
 </root>

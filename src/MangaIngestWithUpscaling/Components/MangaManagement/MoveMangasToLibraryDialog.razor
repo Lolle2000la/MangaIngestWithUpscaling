@@ -5,8 +5,10 @@
 @inject ApplicationDbContext DbContext
 @inject IMangaLibraryMover MangaMover
 @inject IStringLocalizer<MoveMangasToLibraryDialog> Loc
+@inject ISnackbar Snackbar
+@inject ILogger<MoveMangasToLibraryDialog> Logger
 
-<MudDialog>
+<MudDialog Options="NonDismissibleOptions">
     <DialogContent>
         <MudStack>
             <MudText>
@@ -16,7 +18,8 @@
             <MudText Color="Color.Error">
                 @((MarkupString)Loc["Warning_MoveFiles"].Value)
             </MudText>
-            <MudSelect Label="@Loc["SelectLibrary"]" T="Library" @bind-Value="selected">
+            <MudSelect Label="@Loc["SelectLibrary"]" T="Library" @bind-Value="selected"
+                Disabled="@(_isLoading || _isSubmitting)">
                 @foreach (var library in libraries)
                 {
                     <MudSelectItem T="Library" Value="@library">@library.Name</MudSelectItem>
@@ -25,39 +28,91 @@
         </MudStack>
     </DialogContent>
     <DialogActions>
-        <MudButton OnClick="Cancel">@Loc["Button_Cancel"]</MudButton>
+        <MudButton OnClick="Cancel" Disabled="@_isSubmitting">@Loc["Button_Cancel"]</MudButton>
         <MudButton StartIcon="@Icons.Material.Filled.MergeType" Color="Color.Primary" Variant="Variant.Filled"
-            Disabled="selected == null" OnClick="Submit">@Loc["Button_Move"]</MudButton>
+            Disabled="@(selected == null || _isLoading || _isSubmitting)" OnClick="Submit">@Loc["Button_Move"]</MudButton>
     </DialogActions>
 </MudDialog>
 
 @code {
     [CascadingParameter] private IMudDialogInstance MudDialog { get; set; } = default!;
+    // Default options so direct callers cannot dismiss the dialog while a mutation is in flight.
+    private static DialogOptions NonDismissibleOptions =>
+        new()
+        {
+            BackdropClick = false,
+            CloseOnEscapeKey = false,
+            CloseButton = false,
+        };
+
+
 
     [Parameter] public required List<Manga> Mangas { get; set; }
 
     private Library? selected;
     private List<Library> libraries = new();
+    private bool _isLoading;
+    private bool _isSubmitting;
 
     protected override async Task OnInitializedAsync()
     {
-        // Materialize once: enumerating the DbSet in the render tree runs a synchronous query.
-        libraries = await DbContext.Libraries.AsNoTracking().ToListAsync();
+        _isLoading = true;
+        try
+        {
+            // Materialize once: enumerating the DbSet in the render tree runs a synchronous query.
+            // A query failure must not leave the dialog stuck: report it and show no libraries.
+            libraries = await DbContext.Libraries.AsNoTracking().ToListAsync();
+        }
+        catch (Exception e)
+        {
+            libraries = new List<Library>();
+            Logger.LogError(e, "Failed to load libraries for the move dialog.");
+            Snackbar.Add(string.Format(Loc["Error_Loading"], e.Message), Severity.Error);
+        }
+        finally
+        {
+            _isLoading = false;
+        }
     }
 
     async Task Submit()
     {
-        if (selected == null)
+        if (selected == null || _isLoading || _isSubmitting)
         {
             return;
         }
 
-        foreach (var manga in Mangas)
+        _isSubmitting = true;
+        try
         {
-            await MangaMover.MoveMangaAsync(manga, selected);
+            // Render the disabled buttons before awaiting the move so a double-click cannot start
+            // a second move of the same mangas.
+            await InvokeAsync(StateHasChanged);
+            foreach (var manga in Mangas)
+            {
+                await MangaMover.MoveMangaAsync(manga, selected);
+            }
+            MudDialog.Close(DialogResult.Ok(true));
         }
-        MudDialog.Close(DialogResult.Ok(true));
+        catch (Exception e)
+        {
+            Logger.LogError(e, "Failed to move mangas to library {LibraryId}", selected.Id);
+            Snackbar.Add(string.Format(Loc["Error_Moving"], e.Message), Severity.Error);
+            MudDialog.Close(DialogResult.Ok(false));
+        }
+        finally
+        {
+            _isSubmitting = false;
+        }
     }
 
-    private void Cancel() => MudDialog.Cancel();
+    private void Cancel()
+    {
+        if (_isSubmitting)
+        {
+            return;
+        }
+
+        MudDialog.Cancel();
+    }
 }

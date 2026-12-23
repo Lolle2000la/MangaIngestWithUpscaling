@@ -76,4 +76,10 @@
   <data name="Button_Move" xml:space="preserve">
     <value>移動</value>
   </data>
+  <data name="Error_Loading" xml:space="preserve">
+    <value>エラー: ライブラリを読み込めませんでした: {0}</value>
+  </data>
+  <data name="Error_Moving" xml:space="preserve">
+    <value>エラー: 移動に失敗しました: {0}</value>
+  </data>
 </root>

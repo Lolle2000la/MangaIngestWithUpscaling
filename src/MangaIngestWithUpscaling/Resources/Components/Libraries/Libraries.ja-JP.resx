@@ -148,4 +148,7 @@
   <data name="DeleteDialog_Content" xml:space="preserve">
     <value>本当にこのライブラリを削除しますか？この操作は元に戻せません。</value>
   </data>
+  <data name="Error_DeleteLibrary" xml:space="preserve">
+    <value>ライブラリの削除に失敗しました: {0}</value>
+  </data>
 </root>

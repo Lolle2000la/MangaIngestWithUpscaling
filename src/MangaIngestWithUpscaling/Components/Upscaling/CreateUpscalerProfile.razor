@@ -2,8 +2,10 @@
 @using MangaIngestWithUpscaling.Shared.Data.LibraryManagement
 @using Microsoft.Extensions.Localization
 
-@inject ApplicationDbContext DbContext
+@inject IDbContextFactory<ApplicationDbContext> DbFactory
 @inject NavigationManager NavigationManager
+@inject ISnackbar Snackbar
+@inject ILogger<CreateUpscalerProfile> Logger
 @inject IStringLocalizer<CreateUpscalerProfile> Loc
 
 <PageTitle>@Loc["PageTitle"]</PageTitle>
@@ -18,7 +20,7 @@
     <MudCardActions>
         <MudSpacer />
         <MudButton StartIcon="@Icons.Material.Filled.Save" Variant="Variant.Filled" Color="Color.Primary"
-            Disabled="!IsValid" OnClick="OnCreateLibrary">@Loc["Button_Create"]</MudButton>
+            Disabled="@(!IsValid || _isSaving)" OnClick="OnCreateProfile">@Loc["Button_Create"]</MudButton>
     </MudCardActions>
 </MudCard>
 
@@ -33,10 +35,41 @@
 
     public bool IsValid { get; set; } = false;
 
-    private async Task OnCreateLibrary()
+    private bool _isSaving;
+
+    private async Task OnCreateProfile()
     {
-        DbContext.UpscalerProfiles.Add(Profile);
-        await DbContext.SaveChangesAsync();
-        NavigationManager.NavigateTo("/upscaling/profiles");
+        // Guard re-entry before the first await: a double-click must not insert the profile twice.
+        if (_isSaving || !IsValid)
+        {
+            return;
+        }
+
+        _isSaving = true;
+        try
+        {
+            await using ApplicationDbContext db = await DbFactory.CreateDbContextAsync();
+            // Copy into a fresh entity so a retry after a failed save cannot reuse a key the
+            // provider already assigned.
+            var profile = new UpscalerProfile
+            {
+                Name = Profile.Name,
+                ScalingFactor = Profile.ScalingFactor,
+                CompressionFormat = Profile.CompressionFormat,
+                Quality = Profile.Quality,
+                UpscalerMethod = Profile.UpscalerMethod,
+                CreatedAt = DateTime.UtcNow,
+                ModifiedAt = DateTime.UtcNow,
+            };
+            db.UpscalerProfiles.Add(profile);
+            await db.SaveChangesAsync();
+            NavigationManager.NavigateTo("/upscaling/profiles");
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to create upscaler profile '{Name}'", Profile.Name);
+            Snackbar.Add(Loc["Error_CreateFailed"], Severity.Error);
+            _isSaving = false;
+        }
     }
 }

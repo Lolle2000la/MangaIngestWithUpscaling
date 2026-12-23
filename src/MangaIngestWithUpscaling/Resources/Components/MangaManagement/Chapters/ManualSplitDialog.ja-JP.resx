@@ -99,4 +99,7 @@
   <data name="Instruction_KeyboardControls" xml:space="preserve">
     <value>矢印キーで微調整（Shift+矢印で10px）</value>
   </data>
+  <data name="Info_SplitApplicationAlreadyQueued" xml:space="preserve">
+    <value>この章の分割適用はすでにキューに登録されています。</value>
+  </data>
 </root>

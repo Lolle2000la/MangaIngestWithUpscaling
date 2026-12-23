@@ -148,4 +148,7 @@
   <data name="DeleteDialog_Content" xml:space="preserve">
     <value>Are you sure you want to delete this library? This action cannot be undone.</value>
   </data>
+  <data name="Error_DeleteLibrary" xml:space="preserve">
+    <value>Failed to delete library: {0}</value>
+  </data>
 </root>

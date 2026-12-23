@@ -76,4 +76,10 @@
   <data name="Button_Move" xml:space="preserve">
     <value>Move</value>
   </data>
+  <data name="Error_Loading" xml:space="preserve">
+    <value>Error: libraries could not be loaded: {0}</value>
+  </data>
+  <data name="Error_Moving" xml:space="preserve">
+    <value>Error: the move failed: {0}</value>
+  </data>
 </root>

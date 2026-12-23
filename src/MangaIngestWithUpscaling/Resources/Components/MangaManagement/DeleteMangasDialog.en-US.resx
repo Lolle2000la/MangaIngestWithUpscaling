@@ -76,4 +76,7 @@
   <data name="Button_Delete" xml:space="preserve">
     <value>Delete</value>
   </data>
+  <data name="Error_Unexpected" xml:space="preserve">
+    <value>Error: the deletion failed: {0}</value>
+  </data>
 </root>

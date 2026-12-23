@@ -99,4 +99,7 @@
   <data name="Instruction_KeyboardControls" xml:space="preserve">
     <value>Use Arrow Keys for Fine Adjustment (Shift+Arrow for 10px)</value>
   </data>
+  <data name="Info_SplitApplicationAlreadyQueued" xml:space="preserve">
+    <value>Split application is already queued for this chapter.</value>
+  </data>
 </root>

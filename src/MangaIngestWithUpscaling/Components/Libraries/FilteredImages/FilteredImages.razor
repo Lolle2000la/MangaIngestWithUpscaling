@@ -8,12 +8,13 @@
 @using Humanizer
 @using System.Globalization
 
-@inject ApplicationDbContext DbContext
+@inject IDbContextFactory<ApplicationDbContext> DbFactory
 @inject IDialogService DialogService
 @inject ITaskQueue TaskQueue
 @inject IImageFilterService ImageFilterService
 @inject ISnackbar Snackbar
 @inject NavigationManager NavigationManager
+@inject ILogger<FilteredImages> Logger
 @inject IStringLocalizer<FilteredImages> Loc
 @inject IStringLocalizer<SharedResource> SharedLoc
 
@@ -39,12 +40,12 @@
                 <MudPaper Elevation="2" Class="pa-4">
                     <MudStack Row="true" Spacing="2" AlignItems="AlignItems.Center">
                         <MudButton StartIcon="@Icons.Material.Filled.Add" Variant="Variant.Filled" Color="Color.Primary"
-                            OnClick="ShowAddFilterDialog">
+                            Disabled="@_isBusy" OnClick="ShowAddFilterDialog">
                             @Loc["Button_AddFilter"]
                         </MudButton>
                         <MudButton StartIcon="@Icons.Material.Filled.PlayArrow" Variant="Variant.Outlined"
                             Color="Color.Secondary" OnClick="ApplyFiltersRetroactively"
-                            Disabled="@(!Library.FilteredImages.Any())">
+                            Disabled="@(!Library.FilteredImages.Any() || _isBusy)">
                             @Loc["Button_ApplyRetroactively"]
                         </MudButton>
                         <MudSpacer />
@@ -62,8 +63,8 @@
                             @if (Library.FilteredImages.Any())
                             {
                                 <span>@string.Format(Loc["Text_FilteredImagesCount"],
-                                                                Loc["Word_FilteredImage"].Value.ToLocalizedQuantity(Library.FilteredImages.Count,
-                                                                CultureInfo.CurrentUICulture))</span>
+                                                                 Loc["Word_FilteredImage"].Value.ToLocalizedQuantity(Library.FilteredImages.Count,
+                                                                 CultureInfo.CurrentUICulture))</span>
                                                 }
                             else
                             {
@@ -153,10 +154,10 @@
                             }
                         </MudTd>
                         <MudTd DataLabel="@SharedLoc["Actions"]">
-                            <MudIconButton Icon="@Icons.Material.Filled.Edit" Size="Size.Small"
+                            <MudIconButton Icon="@Icons.Material.Filled.Edit" Size="Size.Small" Disabled="@_isBusy"
                                 OnClick="() => EditFilter(context)" />
                             <MudIconButton Icon="@Icons.Material.Filled.Delete" Size="Size.Small" Color="Color.Error"
-                                OnClick="() => DeleteFilter(context)" />
+                                Disabled="@_isBusy" OnClick="() => DeleteFilter(context)" />
                         </MudTd>
                     </RowTemplate>
                     <NoRecordsContent>
@@ -182,16 +183,50 @@
     private Library? Library;
     private MudTable<FilteredImage> table = null!;
     private string searchString = "";
+    private bool _isBusy;
 
     protected override async Task OnInitializedAsync()
     {
-        Library = await DbContext.Libraries
-        .Include(l => l.FilteredImages)
-        .FirstOrDefaultAsync(l => l.Id == LibraryId);
+        await ReloadLibraryAsync();
 
         if (Library == null)
         {
             NavigationManager.NavigateTo("/libraries");
+        }
+    }
+
+    private async Task ReloadLibraryAsync()
+    {
+        // Detached load through a short-lived context: the table renders from this snapshot and
+        // every mutation below re-reads it, so no tracked graph is ever shared with another save.
+        await using ApplicationDbContext db = await DbFactory.CreateDbContextAsync();
+        Library = await db
+            .Libraries.AsNoTracking()
+            .Include(l => l.FilteredImages)
+            .FirstOrDefaultAsync(l => l.Id == LibraryId);
+    }
+
+    private async Task ReloadAfterMutationAsync()
+    {
+        await ReloadLibraryAsync();
+        if (Library != null)
+        {
+            await table.ReloadServerData();
+        }
+    }
+
+    private async Task ReloadAfterMutationBestEffortAsync()
+    {
+        // The mutation already committed, so a refresh failure must not be reported as a failed
+        // add/edit/delete (the user would retry and create a duplicate).
+        try
+        {
+            await ReloadAfterMutationAsync();
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to reload filtered images for library {LibraryId}", LibraryId);
+            Snackbar.Add(Loc["Error_RefreshFailed"], Severity.Error);
         }
     }
 
@@ -229,21 +264,46 @@
 
     private async Task ShowAddFilterDialog()
     {
-        var parameters = new DialogParameters { ["Library"] = Library! };
-        var options = new DialogOptions
+        if (_isBusy || Library == null)
         {
-            CloseButton = true,
-            MaxWidth = MaxWidth.Medium,
-            FullWidth = true
-        };
+            return;
+        }
 
-        var dialog = await DialogService.ShowAsync<AddImageFilterDialog>(Loc["Button_AddFilter"], parameters, options);
-        var result = await dialog.Result;
-
-        if (result is not null && !result.Canceled)
+        _isBusy = true;
+        try
         {
-            await table.ReloadServerData();
-            Snackbar.Add(Loc["Snackbar_FilterAdded"], Severity.Success);
+            var parameters = new DialogParameters { ["Library"] = Library };
+            var options = new DialogOptions
+            {
+                // The dialog saves while open: a dismissal mid-save would let the mutation commit
+                // while the parent skips its reload/success path and clears its busy guard.
+                CloseButton = false,
+                BackdropClick = false,
+                CloseOnEscapeKey = false,
+                MaxWidth = MaxWidth.Medium,
+                FullWidth = true
+            };
+
+            var dialog = await DialogService.ShowAsync<AddImageFilterDialog>(Loc["Button_AddFilter"], parameters, options);
+            var result = await dialog.Result;
+
+            // Only a dialog that reports a successful add refreshes the table and announces success;
+            // a cancel or an error-closed dialog (Ok(false)) must not look like a save.
+            if (result is not null && !result.Canceled && result.Data is true)
+            {
+                Snackbar.Add(Loc["Snackbar_FilterAdded"], Severity.Success);
+                await ReloadAfterMutationBestEffortAsync();
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to add image filter to library {LibraryId}", LibraryId);
+            Snackbar.Add(Loc["Error_AddFailed"], Severity.Error);
+            await TryReloadAfterErrorAsync();
+        }
+        finally
+        {
+            _isBusy = false;
         }
     }
 
@@ -261,60 +321,155 @@
 
     private async Task EditFilter(FilteredImage filteredImage)
     {
-        var parameters = new DialogParameters { ["FilteredImage"] = filteredImage };
-        var options = new DialogOptions
+        if (_isBusy)
         {
-            CloseButton = true,
-            MaxWidth = MaxWidth.Small,
-            FullWidth = true
-        };
+            return;
+        }
 
-        var dialog = await DialogService.ShowAsync<EditImageFilterDialog>(Loc["DialogTitle_EditFilter"], parameters, options);
-        var result = await dialog.Result;
-
-        if (result is not null && !result.Canceled)
+        _isBusy = true;
+        try
         {
-            await DbContext.SaveChangesAsync();
-            await table.ReloadServerData();
-            Snackbar.Add(Loc["Snackbar_FilterUpdated"], Severity.Success);
+            var parameters = new DialogParameters { ["FilteredImage"] = filteredImage };
+            var options = new DialogOptions
+            {
+                // The dialog saves while open: a dismissal mid-save would let the mutation commit
+                // while the parent skips its reload/success path and clears its busy guard.
+                CloseButton = false,
+                BackdropClick = false,
+                CloseOnEscapeKey = false,
+                MaxWidth = MaxWidth.Small,
+                FullWidth = true
+            };
+
+            var dialog = await DialogService.ShowAsync<EditImageFilterDialog>(Loc["DialogTitle_EditFilter"], parameters, options);
+            var result = await dialog.Result;
+
+            if (result is not null && !result.Canceled)
+            {
+                if (result.Data is true)
+                {
+                    Snackbar.Add(Loc["Snackbar_FilterUpdated"], Severity.Success);
+                    await ReloadAfterMutationBestEffortAsync();
+                }
+                else
+                {
+                    // The dialog closed without saving (for example the row is gone): refresh the
+                    // table so the stale row disappears, but do not report success.
+                    await ReloadAfterMutationBestEffortAsync();
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to update image filter {FilteredImageId}", filteredImage.Id);
+            Snackbar.Add(Loc["Error_UpdateFailed"], Severity.Error);
+            await TryReloadAfterErrorAsync();
+        }
+        finally
+        {
+            _isBusy = false;
         }
     }
 
     private async Task DeleteFilter(FilteredImage filteredImage)
     {
-        var confirm = await DialogService.ShowMessageBoxAsync(
-        SharedLoc["ConfirmDelete"],
-        string.Format(Loc["DialogContent_DeleteConfirm"], filteredImage.OriginalFileName),
-        yesText: SharedLoc["Delete"], cancelText: SharedLoc["Cancel"]);
-
-        if (confirm == true)
+        if (_isBusy)
         {
-            Library!.FilteredImages.Remove(filteredImage);
-            DbContext.FilteredImages.Remove(filteredImage);
-            await DbContext.SaveChangesAsync();
-            await table.ReloadServerData();
-            Snackbar.Add(Loc["Snackbar_FilterDeleted"], Severity.Success);
+            return;
+        }
+
+        _isBusy = true;
+        try
+        {
+            var confirm = await DialogService.ShowMessageBoxAsync(
+            SharedLoc["ConfirmDelete"],
+            string.Format(Loc["DialogContent_DeleteConfirm"], filteredImage.OriginalFileName),
+            yesText: SharedLoc["Delete"], cancelText: SharedLoc["Cancel"]);
+
+            if (confirm == true)
+            {
+                await using ApplicationDbContext db = await DbFactory.CreateDbContextAsync();
+                FilteredImage? row = await db.FilteredImages.FirstOrDefaultAsync(f =>
+                    f.Id == filteredImage.Id);
+                // Missing rows are treated as success: another writer already removed it and the
+                // desired end state holds.
+                if (row is not null)
+                {
+                    db.FilteredImages.Remove(row);
+                    try
+                    {
+                        await db.SaveChangesAsync();
+                    }
+                    catch (DbUpdateConcurrencyException)
+                    {
+                        // Removed by another writer between the read and the delete.
+                    }
+                }
+
+                Snackbar.Add(Loc["Snackbar_FilterDeleted"], Severity.Success);
+                await ReloadAfterMutationBestEffortAsync();
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to delete image filter {FilteredImageId}", filteredImage.Id);
+            Snackbar.Add(Loc["Error_DeleteFailed"], Severity.Error);
+            await TryReloadAfterErrorAsync();
+        }
+        finally
+        {
+            _isBusy = false;
         }
     }
 
     private async Task ApplyFiltersRetroactively()
     {
-        var confirm = await DialogService.ShowMessageBoxAsync(
-        Loc["DialogTitle_ApplyRetroactively"],
-        string.Format(Loc["DialogContent_ApplyRetroactively"], Library!.Name),
-        yesText: Loc["Button_ApplyFilters"], cancelText: SharedLoc["Cancel"]);
-
-        if (confirm == true)
+        if (_isBusy || Library == null)
         {
-            var task = new ApplyImageFiltersTask
-            {
-                LibraryId = LibraryId,
-                LibraryName = Library!.Name,
-                OnlyUnprocessed = false
-            };
+            return;
+        }
 
-            await TaskQueue.EnqueueAsync(task);
-            Snackbar.Add(Loc["Snackbar_TaskQueued"], Severity.Info);
+        _isBusy = true;
+        try
+        {
+            var confirm = await DialogService.ShowMessageBoxAsync(
+            Loc["DialogTitle_ApplyRetroactively"],
+            string.Format(Loc["DialogContent_ApplyRetroactively"], Library.Name),
+            yesText: Loc["Button_ApplyFilters"], cancelText: SharedLoc["Cancel"]);
+
+            if (confirm == true)
+            {
+                var task = new ApplyImageFiltersTask
+                {
+                    LibraryId = LibraryId,
+                    LibraryName = Library.Name,
+                    OnlyUnprocessed = false
+                };
+
+                await TaskQueue.EnqueueAsync(task);
+                Snackbar.Add(Loc["Snackbar_TaskQueued"], Severity.Info);
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to queue image filter task for library {LibraryId}", LibraryId);
+            Snackbar.Add(Loc["Error_ApplyFailed"], Severity.Error);
+        }
+        finally
+        {
+            _isBusy = false;
+        }
+    }
+
+    private async Task TryReloadAfterErrorAsync()
+    {
+        try
+        {
+            await ReloadAfterMutationAsync();
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to reload filtered images for library {LibraryId}", LibraryId);
         }
     }
 

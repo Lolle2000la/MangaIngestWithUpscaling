@@ -298,7 +298,7 @@ builder.Services.AddDbContext<ApplicationDbContext>(
         ),
     optionsLifetime: ServiceLifetime.Singleton
 );
-builder.Services.AddDbContext<LoggingDbContext>(options =>
+Action<DbContextOptionsBuilder> configureLoggingDatabase = options =>
     DatabaseSetup.UseDatabaseProvider(
         options,
         databaseConfiguration.Provider,
@@ -306,7 +306,11 @@ builder.Services.AddDbContext<LoggingDbContext>(options =>
             ? databaseConfiguration.LoggingConnectionReadOnlyString!
             : databaseConfiguration.PostgresConnectionString,
         databaseConfiguration.ApplicationMigrationsAssembly
-    )
+    );
+builder.Services.AddDbContextFactory<LoggingDbContext>(configureLoggingDatabase);
+builder.Services.AddDbContext<LoggingDbContext>(
+    configureLoggingDatabase,
+    optionsLifetime: ServiceLifetime.Singleton
 );
 builder.Services.AddDatabaseDeveloperPageExceptionFilter();
 

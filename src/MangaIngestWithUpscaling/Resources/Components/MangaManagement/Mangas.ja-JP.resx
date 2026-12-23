@@ -157,4 +157,7 @@
   <data name="Rename_Merged" xml:space="preserve">
     <value>このタイトルのマンガは既に存在します。結合をキューに入れました</value>
   </data>
+  <data name="Error_Upscaling" xml:space="preserve">
+    <value>マンガ {0} のアップスケールエラー</value>
+  </data>
 </root>
