@@ -65,6 +65,25 @@ public interface IChapterProcessingService
     );
 
     /// <summary>
+    ///     Asynchronous counterpart of <see cref="MoveUpscaledFileToLibrary(string, Library, string, CancellationToken)" />.
+    ///     Waits for the library mutation gate asynchronously and loads the fresh original archive index
+    ///     from a short-lived context created by <see cref="Microsoft.EntityFrameworkCore.IDbContextFactory{TContext}" />,
+    ///     so it can be awaited from a single-threaded synchronization context without blocking or using
+    ///     the caller's scoped context. When <paramref name="heldLibraryMutationBatch" /> is supplied the
+    ///     caller owns the library gate and publication: the batch is validated to cover the library
+    ///     roots, the chapter gate is acquired asynchronously (permit-aware), and the batch is marked
+    ///     before the first write without acquiring or releasing the gate or publishing.
+    /// </summary>
+    Task MoveUpscaledFileToLibraryAsync(
+        string sourcePath,
+        Library library,
+        string targetRelativePath,
+        CancellationToken cancellationToken = default,
+        LibraryMutationBatch? heldLibraryMutationBatch = null,
+        OriginalArchiveIndex? protectedOriginals = null
+    );
+
+    /// <summary>
     /// Moves an upscaled file to the correct upscaled library location while a caller already holds
     /// a library mutation batch covering the library's roots (for example the integrity checker's
     /// mutation epoch) and has a fresh versioned original archive index loaded under that gate.

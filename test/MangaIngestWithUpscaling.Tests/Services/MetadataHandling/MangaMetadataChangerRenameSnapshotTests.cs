@@ -128,9 +128,10 @@ public class MangaMetadataChangerRenameSnapshotTests : IAsyncDisposable
         Assert.Equal(RenameResult.Ok, result);
         // One chapter select is the versioned original archive index loaded under the gate; the
         // second is the fresh manga/chapter row reload under that same held gate so a concurrent
-        // merge/revert committed while waiting cannot be pre-flighted through stale rows. Any
-        // per-chapter query would grow this with chapterCount.
-        Assert.Equal(2, queryCounter.Count);
+        // merge/revert committed while waiting cannot be pre-flighted through stale rows; the
+        // third is the dedicated fresh write-context transaction row load. Any per-chapter query
+        // would grow this with chapterCount.
+        Assert.Equal(3, queryCounter.Count);
         Assert.Equal(chapterCount, observations.Count);
         Assert.All(observations, entry =>
         {
@@ -1208,7 +1209,10 @@ public class MangaMetadataChangerRenameSnapshotTests : IAsyncDisposable
             .ApplyMangaTitleToUpscaledAsync(trackedChapter, newTitle, oldUpscaled, preflight)
             .WaitAsync(TimeSpan.FromSeconds(30), ct);
 
-        Assert.Equal(1, counter.Count);
+        // The supplied snapshot is still the operation's only original-archive index load; the two
+        // additional chapter selects are the under-held-gate row/root validation and the dedicated
+        // fresh write-context row update.
+        Assert.Equal(3, counter.Count);
         string expectedUpscaled = Path.Combine(
             upRoot,
             ChapterArchivePath.Relative(newTitle, chapter.FileName)
@@ -1292,8 +1296,10 @@ public class MangaMetadataChangerRenameSnapshotTests : IAsyncDisposable
             .WaitAsync(TimeSpan.FromSeconds(30), ct);
 
         // One full index load for the current library and one for the cross-library source; the
-        // move session reuses the combined snapshot instead of reloading both a second time.
-        Assert.Equal(2, counter.Count);
+        // move session reuses the combined snapshot instead of reloading both a second time. The
+        // remaining chapter selects are the fresh preflight resolution, under-gate row/root
+        // validation and dedicated fresh write-context row update.
+        Assert.Equal(5, counter.Count);
         Assert.True(File.Exists(expectedTarget));
         Assert.False(File.Exists(oldUpscaledSource));
         Assert.Equal(
@@ -1357,9 +1363,10 @@ public class MangaMetadataChangerRenameSnapshotTests : IAsyncDisposable
             .WaitAsync(TimeSpan.FromSeconds(60), ct);
 
         Assert.Equal(RenameResult.Ok, result);
-        // One versioned original-archive index load plus the fresh chapter-row reload under the
-        // held rename gate, independent of the chapter count and of the upscaled reconciliations.
-        Assert.Equal(2, counter.Count);
+        // One versioned original-archive index load, the fresh chapter-row reload under the held
+        // rename gate, and the dedicated fresh write-context transaction row load, independent of
+        // the chapter count and of the upscaled reconciliations.
+        Assert.Equal(3, counter.Count);
         foreach (Chapter chapter in seededChapters)
         {
             string oldRelative = Path.Combine(oldTitle, chapter.FileName);

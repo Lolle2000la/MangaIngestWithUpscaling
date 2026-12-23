@@ -124,6 +124,156 @@ public class RenameUpscaledChaptersSeriesTaskPreflightTests : IAsyncDisposable
         Assert.False(LibraryArchiveMutationGate.IsTracked(_notUpscaledRoot));
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenCurrentLibraryRootsChangeAfterPreflight_RefusesBeforeApply()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (int chapterId, string upscaledPath) = await SeedUpscaledChapterAsync(ct);
+        var interceptor = new MutationGateTestSupport.LibraryVersionBumpInterceptor(() => { })
+        {
+            Enabled = false,
+        };
+        var metadataChanger = Substitute.For<IMangaMetadataChanger>();
+        await using ServiceProvider provider = BuildProvider(interceptor, metadataChanger);
+        string changedUpscaledRoot = Path.Combine(_tempRoot, "changed-upscaled");
+        Directory.CreateDirectory(changedUpscaledRoot);
+        var task = new RenameUpscaledChaptersSeriesTask(chapterId, upscaledPath, "New Title")
+        {
+            AfterPreflightValidatedForTests = () =>
+            {
+                using ApplicationDbContext external = new ApplicationDbContext(
+                    _database.CreateOptions()
+                );
+                Library stored = external.Libraries.Single();
+                stored.UpscaledLibraryPath = changedUpscaledRoot;
+                external.SaveChanges();
+            },
+        };
+
+        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            () =>
+                task.ProcessAsync(provider, ct)
+        );
+
+        Assert.Contains("library roots changed", exception.Message);
+        Assert.True(File.Exists(upscaledPath));
+        await metadataChanger
+            .DidNotReceive()
+            .ApplyMangaTitleToUpscaledAsync(
+                Arg.Any<Chapter>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<OriginalArchiveIndex>()
+            );
+        Assert.False(LibraryArchiveMutationGate.IsTracked(_notUpscaledRoot));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(_upscaledRoot));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenSourceLibraryRootsChangeAfterPreflight_RefusesBeforeApply()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (int chapterId, string sourceUpscaledPath) = await SeedCrossLibraryUpscaledChapterAsync(ct);
+        var interceptor = new MutationGateTestSupport.LibraryVersionBumpInterceptor(() => { })
+        {
+            Enabled = false,
+        };
+        var metadataChanger = Substitute.For<IMangaMetadataChanger>();
+        await using ServiceProvider provider = BuildProvider(interceptor, metadataChanger);
+        string changedSourceRoot = Path.Combine(_tempRoot, "changed-source-upscaled");
+        Directory.CreateDirectory(changedSourceRoot);
+        var task = new RenameUpscaledChaptersSeriesTask(
+            chapterId,
+            sourceUpscaledPath,
+            "Series Title"
+        )
+        {
+            AfterPreflightValidatedForTests = () =>
+            {
+                using ApplicationDbContext external = new ApplicationDbContext(
+                    _database.CreateOptions()
+                );
+                Library stored = external.Libraries.Single(l => l.Name == "Source Library");
+                stored.UpscaledLibraryPath = changedSourceRoot;
+                external.SaveChanges();
+            },
+        };
+
+        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            () =>
+                task.ProcessAsync(provider, ct)
+        );
+
+        Assert.Contains("source library roots changed", exception.Message);
+        Assert.True(File.Exists(sourceUpscaledPath));
+        await metadataChanger
+            .DidNotReceive()
+            .ApplyMangaTitleToUpscaledAsync(
+                Arg.Any<Chapter>(),
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<OriginalArchiveIndex>()
+            );
+    }
+
+    private async Task<(
+        int ChapterId,
+        string SourceUpscaledPath
+    )> SeedCrossLibraryUpscaledChapterAsync(CancellationToken cancellationToken)
+    {
+        string sourceNotUpscaledRoot = Path.Combine(_tempRoot, "source-not-upscaled");
+        string sourceUpscaledRoot = Path.Combine(_tempRoot, "source-upscaled");
+        string targetNotUpscaledRoot = Path.Combine(_tempRoot, "target-not-upscaled");
+        string targetUpscaledRoot = Path.Combine(_tempRoot, "target-upscaled");
+        foreach (
+            string root in new[]
+            {
+                sourceNotUpscaledRoot,
+                sourceUpscaledRoot,
+                targetNotUpscaledRoot,
+                targetUpscaledRoot,
+            }
+        )
+        {
+            Directory.CreateDirectory(root);
+        }
+
+        await using ApplicationDbContext seed = await _database.CreateContextAsync(
+            cancellationToken
+        );
+        var sourceLibrary = new Library
+        {
+            Name = "Source Library",
+            NotUpscaledLibraryPath = sourceNotUpscaledRoot,
+            UpscaledLibraryPath = sourceUpscaledRoot,
+        };
+        var targetLibrary = new Library
+        {
+            Name = "Target Library",
+            NotUpscaledLibraryPath = targetNotUpscaledRoot,
+            UpscaledLibraryPath = targetUpscaledRoot,
+        };
+        var manga = new Manga { PrimaryTitle = "Series Title", Library = targetLibrary };
+        const string relativePath = "Series Title/Chapter 1.cbz";
+        var chapter = new Chapter
+        {
+            Manga = manga,
+            FileName = "Chapter 1.cbz",
+            RelativePath = relativePath,
+            IsUpscaled = true,
+        };
+        manga.Chapters.Add(chapter);
+        seed.Libraries.AddRange(sourceLibrary, targetLibrary);
+        seed.MangaSeries.Add(manga);
+        await seed.SaveChangesAsync(cancellationToken);
+        string sourceUpscaledPath = Path.Combine(sourceUpscaledRoot, relativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(sourceUpscaledPath)!);
+        await File.WriteAllTextAsync(sourceUpscaledPath, "upscaled archive", cancellationToken);
+        return (chapter.Id, sourceUpscaledPath);
+    }
+
     private async Task<(int ChapterId, string UpscaledPath)> SeedUpscaledChapterAsync(
         CancellationToken cancellationToken
     )

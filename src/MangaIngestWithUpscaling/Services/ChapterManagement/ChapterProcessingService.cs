@@ -247,24 +247,7 @@ public partial class ChapterProcessingService(
         {
             if (heldLibraryMutationBatch is not null)
             {
-                if (!heldLibraryMutationBatch.CoversAll(roots))
-                {
-                    throw new InvalidOperationException(
-                        "the held library mutation batch does not cover the library roots for the upscaled archive move"
-                    );
-                }
-
-                string? snapshotFailure = LibraryMutationValidation.ValidateVersionedSnapshot(
-                    protectedOriginals,
-                    roots,
-                    heldLibraryMutationBatch
-                );
-                if (snapshotFailure is not null)
-                {
-                    throw new InvalidOperationException(
-                        $"refusing to move upscaled file '{sourcePath}': {snapshotFailure}"
-                    );
-                }
+                ValidateHeldBatch(sourcePath, roots, protectedOriginals, heldLibraryMutationBatch);
 
                 // Canonical lock order: the caller already holds the library batch, so acquire the
                 // chapter gate and permit here. The gate acquisition is permit-aware: a caller that
@@ -285,6 +268,7 @@ public partial class ChapterProcessingService(
             }
             else
             {
+                RequireContextFactoryForFreshIndexLoad();
                 LibraryMutationSession session = LibraryMutationSession.Acquire(
                     roots,
                     snapshot: protectedOriginals,
@@ -332,33 +316,190 @@ public partial class ChapterProcessingService(
         }
     }
 
+    /// <summary>
+    ///     Asynchronous counterpart of the held-batch and non-held move overloads: waits for the
+    ///     library mutation gate and loads the fresh original archive index without blocking the caller
+    ///     or the continuous thread pool, and never uses the scoped <see cref="ApplicationDbContext" />
+    ///     for the index load.
+    /// </summary>
+    public async Task MoveUpscaledFileToLibraryAsync(
+        string sourcePath,
+        Library library,
+        string targetRelativePath,
+        CancellationToken cancellationToken = default,
+        LibraryMutationBatch? heldLibraryMutationBatch = null,
+        OriginalArchiveIndex? protectedOriginals = null
+    )
+    {
+        if (string.IsNullOrEmpty(library.UpscaledLibraryPath))
+        {
+            throw new InvalidOperationException(
+                localizer["Error_UpscaledLibraryPathNotConfigured"]
+            );
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+        string upscaledRoot = library.UpscaledLibraryPath;
+        string?[] roots = LibraryMutationValidation.ConfiguredRoots(library);
+        if (
+            !ChapterArchivePath.TryResolveForMutation(
+                upscaledRoot,
+                targetRelativePath,
+                out string targetPath,
+                out string targetPathError
+            )
+        )
+        {
+            throw new InvalidOperationException(targetPathError);
+        }
+
+        string targetDirectory = Path.GetDirectoryName(targetPath)!;
+        try
+        {
+            if (heldLibraryMutationBatch is not null)
+            {
+                ValidateHeldBatch(sourcePath, roots, protectedOriginals, heldLibraryMutationBatch);
+
+                // Canonical lock order: caller-held library batch -> chapter paths -> permit. The
+                // chapter gate acquisition is permit-aware and asynchronous, so an outer gate/permit
+                // covering both paths becomes a no-op instead of deadlocking.
+                using IDisposable chapterGate = await ChapterArchiveWriteGate
+                    .AcquireAsync([sourcePath, targetPath], cancellationToken)
+                    .ConfigureAwait(false);
+                using IDisposable permit = ArchiveMutationPermit.CreateScope([
+                    sourcePath,
+                    targetPath,
+                ]);
+                ValidateMovePaths(sourcePath, targetPath, protectedOriginals!);
+                heldLibraryMutationBatch.MarkMutationStarting();
+                CreateDirectoryAndMove(sourcePath, targetPath, targetDirectory);
+            }
+            else
+            {
+                RequireContextFactoryForFreshIndexLoad();
+                LibraryMutationSession session = await LibraryMutationSession
+                    .AcquireAsync(
+                        roots,
+                        snapshot: protectedOriginals,
+                        freshOriginalsLoader: token => LoadOriginalIndexAsync(library, token),
+                        logger,
+                        cancellationToken,
+                        reuseValidatedSnapshot: true
+                    )
+                    .ConfigureAwait(false);
+                using (session)
+                {
+                    // Canonical lock order: library roots (session) -> chapter paths -> permit.
+                    using IDisposable chapterGate = await ChapterArchiveWriteGate
+                        .AcquireAsync([sourcePath, targetPath], cancellationToken)
+                        .ConfigureAwait(false);
+                    using IDisposable permit = ArchiveMutationPermit.CreateScope([
+                        sourcePath,
+                        targetPath,
+                    ]);
+                    ValidateMovePaths(sourcePath, targetPath, session.Index);
+                    session.MarkMutationStarting();
+                    CreateDirectoryAndMove(sourcePath, targetPath, targetDirectory);
+                }
+            }
+
+            logger.LogInformation(
+                "Moved upscaled file from '{SourcePath}' to '{TargetPath}' in library '{LibraryName}'",
+                sourcePath,
+                targetPath,
+                library.Name
+            );
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(
+                ex,
+                "Failed to move upscaled file from '{SourcePath}' to upscaled library path in library '{LibraryName}'",
+                sourcePath,
+                library.Name
+            );
+            throw; // Re-throw to indicate the operation failed
+        }
+    }
+
+    private void ValidateHeldBatch(
+        string sourcePath,
+        string?[] roots,
+        OriginalArchiveIndex? protectedOriginals,
+        LibraryMutationBatch heldLibraryMutationBatch
+    )
+    {
+        if (!heldLibraryMutationBatch.CoversAll(roots))
+        {
+            throw new InvalidOperationException(
+                "the held library mutation batch does not cover the library roots for the upscaled archive move"
+            );
+        }
+
+        string? snapshotFailure = LibraryMutationValidation.ValidateVersionedSnapshot(
+            protectedOriginals,
+            roots,
+            heldLibraryMutationBatch
+        );
+        if (snapshotFailure is not null)
+        {
+            throw new InvalidOperationException(
+                $"refusing to move upscaled file '{sourcePath}': {snapshotFailure}"
+            );
+        }
+    }
+
+    private const string FreshContextLoaderUnavailableMessage =
+        "moving an upscaled file without a held library mutation batch requires an IDbContextFactory<ApplicationDbContext> for a fresh original archive index load";
+
+    private void RequireContextFactoryForFreshIndexLoad()
+    {
+        if (dbContextFactory is null)
+        {
+            throw new InvalidOperationException(FreshContextLoaderUnavailableMessage);
+        }
+    }
+
+    private async Task<OriginalArchiveIndex> LoadOriginalIndexAsync(
+        Library library,
+        CancellationToken cancellationToken
+    )
+    {
+        RequireContextFactoryForFreshIndexLoad();
+        await using ApplicationDbContext indexContext = await dbContextFactory!
+            .CreateDbContextAsync(cancellationToken)
+            .ConfigureAwait(false);
+        return await OriginalArchiveIndex
+            .LoadForLibraryAsync(indexContext, library, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
     private OriginalArchiveIndex LoadOriginalIndex(
         Library library,
         CancellationToken cancellationToken
     )
     {
+        RequireContextFactoryForFreshIndexLoad();
         // This API is synchronous and can be reached from a synchronisation context; run the async
         // index load off it so an EF continuation cannot be posted back to a blocked dispatcher.
-        // When the factory is available (production DI always supplies it) the load uses a
-        // short-lived context owned exclusively by this call instead of the shared scoped context.
-        // The optional parameter keeps existing direct constructor call sites source compatible;
-        // those fall back to the supplied context.
-        return Task.Run(async () =>
-            {
-                if (dbContextFactory is null)
+        // Kept only for the synchronous public overload's source compatibility and always uses a
+        // short-lived factory context owned exclusively by this call, never the scoped context.
+        return Task.Run(
+                async () =>
                 {
-                    return await OriginalArchiveIndex
-                        .LoadForLibraryAsync(dbContext, library, cancellationToken)
+                    await using ApplicationDbContext indexContext = await dbContextFactory!
+                        .CreateDbContextAsync(cancellationToken)
                         .ConfigureAwait(false);
-                }
-
-                await using ApplicationDbContext indexContext = await dbContextFactory
-                    .CreateDbContextAsync(cancellationToken)
-                    .ConfigureAwait(false);
-                return await OriginalArchiveIndex
-                    .LoadForLibraryAsync(indexContext, library, cancellationToken)
-                    .ConfigureAwait(false);
-            })
+                    return await OriginalArchiveIndex
+                        .LoadForLibraryAsync(indexContext, library, cancellationToken)
+                        .ConfigureAwait(false);
+                },
+                cancellationToken
+            )
             .ConfigureAwait(false)
             .GetAwaiter()
             .GetResult();

@@ -1,4 +1,5 @@
-﻿using System.Xml;
+﻿using System.Data;
+using System.Xml;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
@@ -29,9 +30,22 @@ public class MangaMetadataChanger(
     IFileSystem fileSystem,
     IChapterChangedNotifier chapterChangedNotifier,
     IStringLocalizer<MangaMetadataChanger> loc,
-    IChapterMergePostCommitRecoveryService? postCommitRecoveryService = null
+    IChapterMergePostCommitRecoveryService? postCommitRecoveryService = null,
+    IDbContextFactory<ApplicationDbContext>? dbContextFactory = null
 ) : IMangaMetadataChanger
 {
+    /// <summary>
+    ///     Creates a short-lived context for one read or write, never falling back to the injected
+    ///     circuit-scoped <see cref="ApplicationDbContext" />. Refuses fail-closed when no factory is
+    ///     available and the scoped context's options cannot build a fresh context.
+    /// </summary>
+    private ApplicationDbContext CreateFreshDbContext() =>
+        dbContextFactory?.CreateDbContext()
+        ?? ChapterMergePendingRecovery.TryCreateFreshDbContext(dbContext)
+        ?? throw new InvalidOperationException(
+            "A fresh ApplicationDbContext could not be created for this metadata mutation; refusing fail-closed instead of using the shared context."
+        );
+
     /// <summary>
     ///     Test-only observer invoked with the new protected-original snapshot after each successful
     ///     per-chapter delta update, so tests can assert the working snapshot is updated in constant
@@ -77,87 +91,6 @@ public class MangaMetadataChanger(
                 $"Refusing to apply manga title '{newTitle}' to upscaled chapter {chapter.Id}: {rootDecision.Reason}. No files or metadata were changed.";
             logger.LogError(message);
             throw new InvalidOperationException(message);
-        }
-
-        string currentUpscaledRoot = upscaledLibraryPath;
-        // Reuse a caller-validated snapshot when supplied; otherwise load a fresh one. Whatever
-        // snapshot ends up here is re-validated under the gate held for the move, so a stale or
-        // incomplete reuse target fails closed to a fresh load rather than mutating against it.
-        bool suppliedProtectedOriginals = protectedOriginals is not null;
-        protectedOriginals ??= await OriginalArchiveIndex.LoadForLibraryAsync(
-            dbContext,
-            chapter.Manga.Library,
-            CancellationToken.None
-        );
-
-        // A library move or merge can enqueue this relocation with the upscaled archive still at
-        // its old library's upscaled path. Locate that configured library's root and protect both
-        // libraries' originals; an incomplete combined index refuses without moving anything.
-        string sourceLibraryRoot = currentUpscaledRoot;
-        UscaledSourceLibrary? resolvedSourceLibrary = null;
-        if (!ArchiveFileSafety.IsStrictlyUnderDirectory(origChapterPath, currentUpscaledRoot))
-        {
-            UscaledSourceLibrary? sourceLibrary = await TryResolveUpscaledSourceLibraryAsync(
-                dbContext,
-                chapter.Manga.Library,
-                origChapterPath,
-                CancellationToken.None
-            );
-            if (sourceLibrary is not null)
-            {
-                resolvedSourceLibrary = sourceLibrary;
-                // When the snapshot in use already covers the source library's configured roots it
-                // already carries the source originals (e.g. a combined index the caller validated in
-                // pre-flight); reuse it verbatim instead of reloading and recombining. The move
-                // helper re-validates under its held gate, so a stale reuse still falls back to a
-                // fresh load.
-                LibraryRootSet sourceRoots = LibraryRootSet.Create(
-                    LibraryMutationValidation.ConfiguredRoots(sourceLibrary.Library)
-                );
-                bool reusedCoversSource =
-                    suppliedProtectedOriginals
-                    && protectedOriginals.IsComplete
-                    && protectedOriginals.MutationStamp.Covers(sourceRoots);
-                if (reusedCoversSource)
-                {
-                    sourceLibraryRoot = sourceLibrary.Root;
-                }
-                else
-                {
-                    OriginalArchiveIndex sourceLibraryOriginals =
-                        await OriginalArchiveIndex.LoadForLibraryAsync(
-                            dbContext,
-                            sourceLibrary.Library,
-                            CancellationToken.None
-                        );
-                    string?[] combinedRoots = LibraryMutationValidation
-                        .ConfiguredRoots(chapter.Manga.Library)
-                        .Concat(LibraryMutationValidation.ConfiguredRoots(sourceLibrary.Library))
-                        .Distinct(StringComparer.OrdinalIgnoreCase)
-                        .ToArray();
-                    OriginalArchiveIndex combinedOriginals = OriginalArchiveIndex.Combine(
-                        protectedOriginals,
-                        sourceLibraryOriginals,
-                        combinedRoots
-                    );
-                    if (
-                        !protectedOriginals.IsComplete
-                        || !sourceLibraryOriginals.IsComplete
-                        || !combinedOriginals.IsComplete
-                    )
-                    {
-                        string reason =
-                            $"Refusing to relocate upscaled chapter {chapter.Id} from source library {sourceLibrary.Library.Id} ({sourceLibrary.Root}) to title '{newTitle}' because the original archive index for the relocation is incomplete (current: {protectedOriginals.FailureReason ?? "complete"}, source: {sourceLibraryOriginals.FailureReason ?? "complete"}, combined: {combinedOriginals.FailureReason ?? "complete"}). No files were changed.";
-                        logger.LogError(reason);
-                        throw new InvalidOperationException(reason);
-                    }
-
-                    protectedOriginals = combinedOriginals;
-                    sourceLibraryRoot = sourceLibrary.Root;
-                }
-            }
-            // When no configured library owns the source path, keep the current root so the move
-            // helper refuses containment and preserves every file.
         }
 
         string canonicalRelativePath = ChapterArchivePath.Relative(newTitle, chapter.FileName);
@@ -209,40 +142,141 @@ public class MangaMetadataChanger(
             throw new InvalidOperationException(loc["Error_ChapterFileNotFound"]);
         }
 
-        IReadOnlyCollection<string> ownedSeriesTitles =
-            await MangaOwnership.LoadOwnedSeriesTitlesAsync(
-                dbContext,
-                chapter.Manga,
-                logger,
-                CancellationToken.None,
-                newTitle
-            );
+        string currentUpscaledRoot = upscaledLibraryPath;
+        Library callerLibrary = chapter.Manga.Library;
+        int expectedMangaId = chapter.MangaId != 0 ? chapter.MangaId : chapter.Manga.Id;
+        string expectedRelativePath = chapter.RelativePath;
+        string expectedFileName = chapter.FileName;
+        bool expectedIsUpscaled = chapter.IsUpscaled;
+        int? expectedUpscalerProfileId = chapter.UpscalerProfileId;
 
-        Library currentLibrary = chapter.Manga.Library;
-        FreshOriginalArchiveIndexLoader freshOriginalLoader = async token =>
+        // Reuse a caller-validated snapshot when supplied; otherwise load one only through the
+        // shared-read-lease preflight over fresh contexts. Whatever snapshot ends up here is
+        // re-validated under the gate held for the move, so a stale or incomplete reuse target fails
+        // closed to a fresh load rather than mutating against it.
+        bool suppliedProtectedOriginals = protectedOriginals is not null;
+        Library currentLibrary = callerLibrary;
+        string sourceLibraryRoot = currentUpscaledRoot;
+        UscaledSourceLibrary? resolvedSourceLibrary = null;
+
+        // A library move or merge can enqueue this relocation with the upscaled archive still at
+        // its old library's upscaled path. Locate that configured library's root and protect both
+        // libraries' originals; an incomplete combined index refuses without moving anything.
+        bool sourcePathOutsideCurrentRoot = !ArchiveFileSafety.IsStrictlyUnderDirectory(
+            origChapterPath,
+            currentUpscaledRoot
+        );
+        if (!suppliedProtectedOriginals)
         {
-            OriginalArchiveIndex currentOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
-                dbContext,
-                currentLibrary,
-                token
+            ApplyOriginalsPreflight preflight = await PreflightApplyOriginalsAsync(
+                chapter,
+                origChapterPath,
+                CancellationToken.None
             );
-            if (resolvedSourceLibrary is null)
+            if (preflight.Index is null || preflight.CurrentLibrary is null)
             {
-                return currentOriginals;
+                string reason = preflight.RefusalReason
+                    ?? "no complete fresh versioned original archive index is available under the library mutation gate for applying the manga title";
+                string message =
+                    $"Refusing to apply manga title '{newTitle}' to upscaled chapter {chapter.Id}: {reason}. No files or metadata were changed.";
+                logger.LogError(message);
+                throw new InvalidOperationException(message);
             }
 
-            OriginalArchiveIndex sourceOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
-                dbContext,
-                resolvedSourceLibrary.Library,
-                token
-            );
-            string?[] combinedRoots = LibraryMutationValidation
-                .ConfiguredRoots(currentLibrary)
-                .Concat(LibraryMutationValidation.ConfiguredRoots(resolvedSourceLibrary.Library))
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-            return OriginalArchiveIndex.Combine(currentOriginals, sourceOriginals, combinedRoots);
-        };
+            protectedOriginals = preflight.Index;
+            currentLibrary = preflight.CurrentLibrary;
+            resolvedSourceLibrary = preflight.SourceLibrary;
+            if (resolvedSourceLibrary is not null)
+            {
+                sourceLibraryRoot = resolvedSourceLibrary.Root;
+            }
+        }
+        else if (sourcePathOutsideCurrentRoot)
+        {
+            UscaledSourceLibrary? sourceLibrary;
+            await using (ApplicationDbContext sourceQueryContext = CreateFreshDbContext())
+            {
+                sourceLibrary = await TryResolveUpscaledSourceLibraryAsync(
+                    sourceQueryContext,
+                    callerLibrary,
+                    origChapterPath,
+                    CancellationToken.None
+                );
+            }
+
+            if (sourceLibrary is not null)
+            {
+                resolvedSourceLibrary = sourceLibrary;
+                // When the snapshot in use already covers the source library's configured roots it
+                // already carries the source originals (e.g. a combined index the caller validated in
+                // pre-flight); reuse it verbatim instead of reloading and recombining. The move
+                // helper re-validates under its held gate, so a stale reuse still falls back to a
+                // fresh load.
+                LibraryRootSet sourceRoots = LibraryRootSet.Create(
+                    LibraryMutationValidation.ConfiguredRoots(sourceLibrary.Library)
+                );
+                bool reusedCoversSource =
+                    suppliedProtectedOriginals
+                    && protectedOriginals!.IsComplete
+                    && protectedOriginals.MutationStamp.Covers(sourceRoots);
+                if (reusedCoversSource)
+                {
+                    sourceLibraryRoot = sourceLibrary.Root;
+                }
+                else
+                {
+                    OriginalArchiveIndex sourceLibraryOriginals;
+                    await using (ApplicationDbContext sourceLoadContext = CreateFreshDbContext())
+                    {
+                        sourceLibraryOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
+                            sourceLoadContext,
+                            sourceLibrary.Library,
+                            CancellationToken.None
+                        );
+                    }
+
+                    string?[] combinedRoots = LibraryMutationValidation
+                        .ConfiguredRoots(callerLibrary)
+                        .Concat(LibraryMutationValidation.ConfiguredRoots(sourceLibrary.Library))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToArray();
+                    OriginalArchiveIndex combinedOriginals = OriginalArchiveIndex.Combine(
+                        protectedOriginals!,
+                        sourceLibraryOriginals,
+                        combinedRoots
+                    );
+                    if (
+                        !protectedOriginals!.IsComplete
+                        || !sourceLibraryOriginals.IsComplete
+                        || !combinedOriginals.IsComplete
+                    )
+                    {
+                        string reason =
+                            $"Refusing to relocate upscaled chapter {chapter.Id} from source library {sourceLibrary.Library.Id} ({sourceLibrary.Root}) to title '{newTitle}' because the original archive index for the relocation is incomplete (current: {protectedOriginals.FailureReason ?? "complete"}, source: {sourceLibraryOriginals.FailureReason ?? "complete"}, combined: {combinedOriginals.FailureReason ?? "complete"}). No files were changed.";
+                        logger.LogError(reason);
+                        throw new InvalidOperationException(reason);
+                    }
+
+                    protectedOriginals = combinedOriginals;
+                    sourceLibraryRoot = sourceLibrary.Root;
+                }
+            }
+            // When no configured library owns the source path, keep the current root so the move
+            // helper refuses containment and preserves every file.
+        }
+
+        IReadOnlyCollection<string> ownedSeriesTitles = await LoadOwnedSeriesTitlesFreshAsync(
+            chapter.Manga,
+            chapter.MangaId,
+            logger,
+            CancellationToken.None,
+            newTitle
+        );
+
+        string[] expectedCurrentRoots = BuildLibraryRoots(callerLibrary);
+        UscaledSourceLibrary? expectedSourceLibrary = resolvedSourceLibrary;
+        FreshOriginalArchiveIndexLoader freshOriginalLoader = token =>
+            LoadFreshCombinedOriginalsAsync(currentLibrary, resolvedSourceLibrary, token);
 
         UpscaledFileReconciliationResult moveResult =
             await UpscaledChapterFileHelper.MoveUpscaledFileWithReconciliationAsync(
@@ -258,7 +292,19 @@ public class MangaMetadataChanger(
                 protectedOriginals,
                 sourceLibraryRootOverride: sourceLibraryRoot,
                 heldLibraryBatch: heldLibraryBatch,
-                freshOriginalsLoader: freshOriginalLoader
+                freshOriginalsLoader: freshOriginalLoader,
+                validateUnderHeldGateAsync: token =>
+                    ValidateApplyUnderHeldGateAsync(
+                        chapter,
+                        expectedMangaId,
+                        expectedRelativePath,
+                        expectedFileName,
+                        callerLibrary.Id,
+                        expectedCurrentRoots,
+                        expectedSourceLibrary,
+                        origChapterPath,
+                        token
+                    )
             );
         // Only a satisfied result whose final path is the verified expected target may move the row.
         // A refusal/recovery outcome preserves both files and leaves the row on its verified source.
@@ -282,7 +328,13 @@ public class MangaMetadataChanger(
                 );
             }
 
-            throw new InvalidOperationException(loc["Error_ChapterFileNotFound"]);
+            string notFoundMessage = loc["Error_ChapterFileNotFound"];
+            if (!string.IsNullOrWhiteSpace(moveResult.Reason))
+            {
+                notFoundMessage = $"{notFoundMessage}: {moveResult.Reason}";
+            }
+
+            throw new InvalidOperationException(notFoundMessage);
         }
 
         bool needsIntegrityRecovery = !handled && (moveResult.RecoveryNeeded || targetExistsAfter);
@@ -292,45 +344,77 @@ public class MangaMetadataChanger(
             && !string.Equals(chapter.RelativePath, targetRelativePath, StringComparison.Ordinal);
         if (pathChanged)
         {
-            chapter.RelativePath = targetRelativePath;
-            var entry = dbContext.Entry(chapter);
-            if (entry.State == EntityState.Detached)
-            {
-                dbContext.Chapters.Attach(chapter);
-                entry = dbContext.Entry(chapter);
-                entry.Property(c => c.RelativePath).IsModified = true;
-            }
-
-            string?[] graphRoots = resolvedSourceLibrary is null
-                ? BuildLibraryRoots(chapter.Manga.Library)
-                : BuildLibraryRoots(chapter.Manga.Library)
+            string previousRelativePath = chapter.RelativePath;
+            string[] graphRoots = resolvedSourceLibrary is null
+                ? BuildLibraryRoots(callerLibrary)
+                : BuildLibraryRoots(callerLibrary)
                     .Concat(BuildLibraryRoots(resolvedSourceLibrary.Library))
                     .Distinct(StringComparer.OrdinalIgnoreCase)
                     .ToArray();
-            Func<CancellationToken, Task> saveGraph = ct => dbContext.SaveChangesAsync(ct);
-            if (heldLibraryBatch is null)
+            try
             {
-                await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
-                    dbContext,
-                    graphRoots,
-                    saveGraph,
-                    CancellationToken.None
+                DateTime committedModifiedAt;
+                if (heldLibraryBatch is null)
+                {
+                    await using LibraryMutationBatch ownedBatch =
+                        await LibraryArchiveMutationGate.AcquireBatchAsync(
+                            graphRoots,
+                            CancellationToken.None
+                        );
+                    committedModifiedAt = await PersistAppliedChapterRelativePathAsync(
+                        chapter,
+                        expectedMangaId,
+                        previousRelativePath,
+                        expectedFileName,
+                        expectedIsUpscaled,
+                        expectedUpscalerProfileId,
+                        targetRelativePath,
+                        graphRoots,
+                        ownedBatch,
+                        publishMutationVersion: true,
+                        CancellationToken.None
+                    );
+                }
+                else
+                {
+                    // The caller owns the gate and publication: a fresh batch here would deadlock
+                    // against the held one. The save commits under that gate; marking the batch after
+                    // the save (like the non-held overload's explicit publish) makes the caller's
+                    // single publication cover the row update while a failed save publishes nothing.
+                    committedModifiedAt = await PersistAppliedChapterRelativePathAsync(
+                        chapter,
+                        expectedMangaId,
+                        previousRelativePath,
+                        expectedFileName,
+                        expectedIsUpscaled,
+                        expectedUpscalerProfileId,
+                        targetRelativePath,
+                        graphRoots,
+                        heldLibraryBatch,
+                        publishMutationVersion: false,
+                        CancellationToken.None
+                    );
+                    heldLibraryBatch.MarkMutationStarting();
+                }
+
+                chapter.RelativePath = targetRelativePath;
+                chapter.ModifiedAt = committedModifiedAt;
+                MarkTrackedPropertiesClean(
+                    chapter,
+                    nameof(Chapter.RelativePath),
+                    nameof(Chapter.ModifiedAt)
                 );
             }
-            else
+            catch (Exception ex)
             {
-                // The caller owns the gate and publication: a fresh batch here would deadlock
-                // against the held one. The save commits under that gate; marking the batch after
-                // the save (like the non-held overload's explicit publish) makes the caller's
-                // single publication cover the row update while a failed save publishes nothing.
-                await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
-                    dbContext,
-                    graphRoots,
-                    heldLibraryBatch,
-                    saveGraph,
-                    CancellationToken.None
+                chapter.RelativePath = previousRelativePath;
+                logger.LogError(
+                    ex,
+                    "Failed to persist the upscaled chapter {ChapterId} relative path after reconciling its archive; scheduling integrity recovery.",
+                    chapter.Id
                 );
-                heldLibraryBatch.MarkMutationStarting();
+                await TryEnqueueIntegrityRecoveryAsync(chapter.Manga.Library);
+                throw;
             }
         }
 
@@ -363,13 +447,17 @@ public class MangaMetadataChanger(
         IProgress<MangaRenameProgress>? progress = null
     )
     {
-        var possibleCurrent = await dbContext.MangaSeries.FirstOrDefaultAsync(
-            m =>
-                m.Id != manga.Id
-                && // prevent accidental self-merge
-                (m.PrimaryTitle == newTitle || m.OtherTitles.Any(t => t.Title == newTitle)),
-            cancellationToken: cancellationToken
-        );
+        Manga? possibleCurrent;
+        await using (ApplicationDbContext duplicateQueryContext = CreateFreshDbContext())
+        {
+            possibleCurrent = await duplicateQueryContext.MangaSeries.FirstOrDefaultAsync(
+                m =>
+                    m.Id != manga.Id
+                    && // prevent accidental self-merge
+                    (m.PrimaryTitle == newTitle || m.OtherTitles.Any(t => t.Title == newTitle)),
+                cancellationToken: cancellationToken
+            );
+        }
 
         if (possibleCurrent != null)
         {
@@ -388,20 +476,10 @@ public class MangaMetadataChanger(
             return RenameResult.Cancelled;
         }
 
-        // Refresh the manga's library navigation from fresh rows before resolving roots: a stale
-        // tracked Library after a concurrent library move would resolve files from the old root.
+        // Refresh the manga's library and chapter navigation from fresh rows before resolving
+        // roots: a stale tracked Library after a concurrent library move would resolve files from
+        // the old root, and the fresh read never queries the circuit-scoped context.
         await RefreshMangaAndLibraryAsync(manga, cancellationToken);
-
-        // Load library and chapters if not already loaded
-        if (!dbContext.Entry(manga).Reference(m => m.Library).IsLoaded)
-        {
-            await dbContext.Entry(manga).Reference(m => m.Library).LoadAsync(cancellationToken);
-        }
-
-        if (!dbContext.Entry(manga).Collection(m => m.Chapters).IsLoaded)
-        {
-            await dbContext.Entry(manga).Collection(m => m.Chapters).LoadAsync(cancellationToken);
-        }
 
         if (manga.Library == null)
         {
@@ -470,7 +548,7 @@ public class MangaMetadataChanger(
                 renameLibraryRoots,
                 snapshot: null,
                 freshOriginalsLoader: token =>
-                    LoadOriginalArchiveIndexOffCircuitAsync(dbContext, manga.Library, token),
+                    LoadFreshOriginalArchiveIndexAsync(manga.Library, token),
                 logger,
                 cancellationToken
             );
@@ -843,78 +921,131 @@ public class MangaMetadataChanger(
             new MangaRenameProgress(renameOperations.Count, 0, RenamePhase.Moving, null)
         );
 
-        // Snapshot the tracked graph this transaction mutates before it starts: EF does not unwind
-        // the change tracker when a transaction rolls back, so a failed save/commit would otherwise
-        // leave the half-applied title change (and the interceptor-bumped timestamps) dirty in the
-        // caller's context. Unrelated unsaved edits are captured too and preserved by the restore.
+        // Snapshot the tracked graph this transaction may touch before it starts: a failed
+        // save/commit restores the caller's graph in place so no half-applied title change or
+        // interceptor-bumped timestamp lingers dirty on the shared tracker. Unrelated unsaved
+        // edits are captured too and preserved by the restore.
         TitleTransactionGraphSnapshot graphSnapshot = CaptureTitleTransactionGraphSnapshot(
             manga,
             renameOperations
         );
 
-        await using IDbContextTransaction transaction =
-            await dbContext.Database.BeginTransactionAsync(cancellationToken);
-        try
+        string expectedOldTitle = manga.PrimaryTitle;
+        int expectedTitleMangaId = manga.LibraryId != 0 ? manga.LibraryId : manga.Library.Id;
+        string[] expectedTitleLibraryRoots = BuildLibraryRoots(manga.Library);
+        Manga? committedManga = null;
+        bool committedDatabaseGraphChanged = false;
+        await using (ApplicationDbContext writeContext = CreateFreshDbContext())
         {
-            // Update manga title
-            manga.ChangePrimaryTitle(newTitle, addOldToAlternative);
-
-            // Update chapter relative paths in the database
-            foreach (var operation in renameOperations)
-            {
-                operation.Chapter.RelativePath = operation.NewRelativePath;
-            }
-
-            bool databaseGraphChanged = LibraryGraphMutationVersioning.HasGraphChanges(dbContext);
-
-            // Save all database changes
-            await dbContext.SaveChangesAsync(cancellationToken);
-            await transaction.CommitAsync(cancellationToken);
-            // The committed title/relative-path rows are the first library graph mutation of this
-            // rename epoch; mark before any filesystem mutation so the version advances even on a
-            // partial outcome while the library gate is still held. A no-op save publishes nothing
-            // here (only a later actual directory deletion below may mark the session).
-            if (databaseGraphChanged)
-            {
-                renameSession.MarkMutationStarting();
-            }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
+            await using IDbContextTransaction transaction =
+                await writeContext.Database.BeginTransactionAsync(
+                    IsolationLevel.Serializable,
+                    cancellationToken
+                );
+            bool transactionCommitted = false;
             try
             {
-                await transaction.RollbackAsync(CancellationToken.None);
-            }
-            catch (Exception rollbackEx)
-            {
-                logger.LogWarning(
-                    rollbackEx,
-                    "Failed to roll back database transaction after cancellation during manga rename."
+                committedManga = await writeContext
+                    .MangaSeries.Include(m => m.Library)
+                    .Include(m => m.OtherTitles)
+                    .Include(m => m.Chapters)
+                    .FirstOrDefaultAsync(m => m.Id == manga.Id, cancellationToken);
+                ValidateTitleTransactionInputs(
+                    committedManga,
+                    freshChapters,
+                    renameOperations,
+                    expectedOldTitle,
+                    expectedTitleMangaId,
+                    expectedTitleLibraryRoots
                 );
-            }
 
-            TryRestoreTitleTransactionGraph(manga, graphSnapshot, "cancellation");
+                // Update manga title on the dedicated write context.
+                committedManga!.ChangePrimaryTitle(newTitle, addOldToAlternative);
 
-            throw;
-        }
-        catch (Exception ex)
-        {
-            try
-            {
-                await transaction.RollbackAsync(CancellationToken.None);
-            }
-            catch (Exception rollbackEx)
-            {
-                // A rollback failure must not mask the original failure that triggered this catch.
-                logger.LogWarning(
-                    rollbackEx,
-                    "Failed to roll back database transaction after a failure during manga rename; the original failure is preserved."
+                // Update chapter relative paths in the database.
+                var freshChaptersById = committedManga.Chapters.ToDictionary(c => c.Id);
+                foreach (var operation in renameOperations)
+                {
+                    freshChaptersById[operation.Chapter.Id].RelativePath =
+                        operation.NewRelativePath;
+                }
+
+                committedDatabaseGraphChanged = LibraryGraphMutationVersioning.HasGraphChanges(
+                    writeContext
                 );
+
+                // Save all database changes.
+                await writeContext.SaveChangesAsync(cancellationToken);
+                await transaction.CommitAsync(cancellationToken);
+                transactionCommitted = true;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                try
+                {
+                    await transaction.RollbackAsync(CancellationToken.None);
+                }
+                catch (Exception rollbackEx)
+                {
+                    logger.LogWarning(
+                        rollbackEx,
+                        "Failed to roll back database transaction after cancellation during manga rename."
+                    );
+                }
+
+                TryRestoreTitleTransactionGraph(manga, graphSnapshot, "cancellation");
+
+                throw;
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    await transaction.RollbackAsync(CancellationToken.None);
+                }
+                catch (Exception rollbackEx)
+                {
+                    // A rollback failure must not mask the original failure that triggered this catch.
+                    logger.LogWarning(
+                        rollbackEx,
+                        "Failed to roll back database transaction after a failure during manga rename; the original failure is preserved."
+                    );
+                }
+
+                TryRestoreTitleTransactionGraph(manga, graphSnapshot, "a database failure");
+                logger.LogError(
+                    ex,
+                    "Database transaction failed during manga rename. Rolling back."
+                );
+                return RenameResult.Cancelled;
             }
 
-            TryRestoreTitleTransactionGraph(manga, graphSnapshot, "a database failure");
-            logger.LogError(ex, "Database transaction failed during manga rename. Rolling back.");
-            return RenameResult.Cancelled;
+            if (transactionCommitted)
+            {
+                // The committed title/relative-path rows are the first library graph mutation of
+                // this rename epoch; mark before any filesystem mutation so the version advances
+                // even on a partial outcome while the library gate is still held. A no-op save
+                // publishes nothing here (only a later actual directory deletion below may mark
+                // the session).
+                if (committedDatabaseGraphChanged)
+                {
+                    renameSession.MarkMutationStarting();
+                }
+
+                if (
+                    !ApplyCommittedTitleGraphToTrackedGraph(
+                        manga,
+                        committedManga!,
+                        renameOperations,
+                        freshChapters
+                    )
+                )
+                {
+                    // The title transaction is already committed: keep the file moves/recovery
+                    // going and let integrity recovery reconcile the caller's tracked graph.
+                    requiresIntegrityRecovery = true;
+                }
+            }
         }
 
         // Step 3: If database transaction succeeded, perform file operations. Everything after the
@@ -925,14 +1056,13 @@ public class MangaMetadataChanger(
         bool cancellationRequested = false;
         try
         {
-            IReadOnlyCollection<string> ownedSeriesTitles =
-                await MangaOwnership.LoadOwnedSeriesTitlesAsync(
-                    dbContext,
-                    manga,
-                    logger,
-                    cancellationToken,
-                    newTitle
-                );
+            IReadOnlyCollection<string> ownedSeriesTitles = await LoadOwnedSeriesTitlesFreshAsync(
+                manga,
+                manga.Id,
+                logger,
+                cancellationToken,
+                newTitle
+            );
             foreach (var operation in renameOperations)
             {
                 if (cancellationToken.IsCancellationRequested)
@@ -1548,12 +1678,96 @@ public class MangaMetadataChanger(
         CancellationToken cancellationToken = default
     )
     {
-        await dbContext.Entry(chapter).Reference(c => c.Manga).LoadAsync(cancellationToken);
-        await dbContext.Entry(chapter.Manga).Reference(m => m.Library).LoadAsync(cancellationToken);
-
-        if (chapter.Manga is not null)
+        await using (ApplicationDbContext freshGraphContext = CreateFreshDbContext())
         {
-            await RefreshMangaAndLibraryAsync(chapter.Manga, cancellationToken);
+            Chapter? freshChapter = await freshGraphContext
+                .Chapters.AsNoTracking()
+                .Include(c => c.Manga)
+                    .ThenInclude(m => m.Library)
+                .FirstOrDefaultAsync(c => c.Id == chapter.Id, cancellationToken);
+            if (freshChapter is null)
+            {
+                logger.LogWarning(
+                    "Refusing to update chapter {ChapterId} metadata: the chapter row no longer exists.",
+                    chapter.Id
+                );
+                return;
+            }
+
+            Manga? callerManga = chapter.Manga;
+            chapter.FileName = freshChapter.FileName;
+            chapter.RelativePath = freshChapter.RelativePath;
+            chapter.IsUpscaled = freshChapter.IsUpscaled;
+            chapter.UpscalerProfileId = freshChapter.UpscalerProfileId;
+            chapter.MangaId = freshChapter.MangaId;
+            if (freshChapter.Manga is null)
+            {
+                chapter.Manga = null!;
+            }
+            else if (callerManga is not null && callerManga.Id == freshChapter.MangaId)
+            {
+                await ApplyFreshMangaAndLibraryAsync(
+                    callerManga,
+                    freshChapter.Manga,
+                    freshGraphContext,
+                    cancellationToken
+                );
+                chapter.Manga = callerManga;
+            }
+            else
+            {
+                // The chapter moved to a different manga: never apply the fresh manga's values to
+                // the old tracked entity the caller still references.
+                Manga? trackedTarget = dbContext.MangaSeries.Local.FirstOrDefault(m =>
+                    m.Id == freshChapter.MangaId
+                );
+                Manga targetManga;
+                if (trackedTarget is not null)
+                {
+                    // Reuse the caller's tracked target, refreshing its scalars and resolving its
+                    // Library navigation from the fresh graph: the tracked instance may have been
+                    // loaded without its Library, which would otherwise silently look library-less.
+                    await ApplyFreshMangaAndLibraryAsync(
+                        trackedTarget,
+                        freshChapter.Manga,
+                        freshGraphContext,
+                        cancellationToken
+                    );
+                    targetManga = trackedTarget;
+                }
+                else
+                {
+                    targetManga = freshChapter.Manga;
+                    // Avoid dragging the no-tracking chapter instance (or its sibling chapters)
+                    // into the caller's tracker when the target manga graph is attached, and reuse
+                    // an already tracked library instance so attaching the target cannot collide
+                    // with it by key.
+                    targetManga.Chapters.Clear();
+                    if (targetManga.Library is not null)
+                    {
+                        Library? trackedLibrary = dbContext.Libraries.Local.FirstOrDefault(
+                            library => library.Id == targetManga.Library.Id
+                        );
+                        if (trackedLibrary is not null)
+                        {
+                            targetManga.Library = trackedLibrary;
+                        }
+                    }
+
+                    dbContext.MangaSeries.Attach(targetManga);
+                }
+
+                chapter.Manga = targetManga;
+            }
+
+            MarkTrackedPropertiesClean(
+                chapter,
+                nameof(Chapter.FileName),
+                nameof(Chapter.RelativePath),
+                nameof(Chapter.IsUpscaled),
+                nameof(Chapter.UpscalerProfileId),
+                nameof(Chapter.MangaId)
+            );
         }
 
         Library? library = chapter.Manga?.Library;
@@ -1597,8 +1811,7 @@ public class MangaMetadataChanger(
             LibraryMutationSession? acquiredSession = await LibraryMutationSession.TryAcquireAsync(
                 libraryRoots,
                 snapshot: null,
-                freshOriginalsLoader: token =>
-                    LoadOriginalArchiveIndexOffCircuitAsync(dbContext, library, token),
+                freshOriginalsLoader: token => LoadFreshOriginalArchiveIndexAsync(library, token),
                 logger,
                 cancellationToken
             );
@@ -1616,9 +1829,8 @@ public class MangaMetadataChanger(
 
             // Re-read the chapter row under the held gate: a merge/revert that committed while this
             // metadata update waited must not be followed through a stale path/row.
-            await using ApplicationDbContext? freshMetadataContext =
-                ChapterMergePendingRecovery.TryCreateFreshDbContext(dbContext);
-            ApplicationDbContext metadataQueryContext = freshMetadataContext ?? dbContext;
+            await using ApplicationDbContext freshMetadataContext = CreateFreshDbContext();
+            ApplicationDbContext metadataQueryContext = freshMetadataContext;
             Chapter? freshMetadataChapter = await metadataQueryContext
                 .Chapters.AsNoTracking()
                 .FirstOrDefaultAsync(c => c.Id == chapter.Id, CancellationToken.None);
@@ -1648,6 +1860,7 @@ public class MangaMetadataChanger(
                 await ApplyFreshMangaAndLibraryAsync(
                     chapter.Manga,
                     freshMetadataManga,
+                    metadataQueryContext,
                     CancellationToken.None
                 );
                 library = chapter.Manga.Library;
@@ -1766,7 +1979,7 @@ public class MangaMetadataChanger(
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            if (metadataWritten)
+            if (metadataWritten && library is not null)
             {
                 // The original (and possibly the upscaled) metadata write already happened; leave
                 // a recovery signal so a cancelled partial metadata update is reconciled.
@@ -1829,52 +2042,111 @@ public class MangaMetadataChanger(
         Manga? manga = null;
         Library? library = null;
         ChapterRenameResult? graphFailure = null;
-        bool previousAutoDetectChanges = dbContext.ChangeTracker.AutoDetectChangesEnabled;
-        dbContext.ChangeTracker.AutoDetectChangesEnabled = false;
-        try
+        // Validate tracked state synchronously without letting auto-detect fixup attach a detached
+        // navigation, then perform the awaited navigation loads with the tracker's default
+        // auto-detect behaviour (never disabled across awaits).
+        RenameTrackedGraphState graphState = ReadRenameTrackedGraphState(chapter);
+        if (!IsTrackedExistingState(graphState.ChapterState))
         {
-            var chapterEntry = dbContext.Entry(chapter);
-            if (!IsTrackedExistingState(chapterEntry.State))
+            EntityState chapterState = graphState.ChapterState;
+            string reason =
+                chapterState == EntityState.Detached
+                    ? "the chapter is not tracked by the database context, so the renamed row could not be confirmed as persisted"
+                    : $"the chapter is tracked in state {chapterState}, which is not an existing persisted row";
+            logger.LogError(
+                "Refusing to rename chapter {ChapterId} file to '{NewFileName}': {Reason}. No files or metadata were changed.",
+                chapter.Id,
+                newFileName,
+                reason
+            );
+            graphFailure = new ChapterRenameResult(
+                chapterState == EntityState.Detached
+                    ? ChapterRenameStatus.DetachedEntity
+                    : ChapterRenameStatus.Refused,
+                reason
+            );
+        }
+        else
+        {
+            try
             {
-                EntityState chapterState = chapterEntry.State;
-                string reason =
-                    chapterState == EntityState.Detached
-                        ? "the chapter is not tracked by the database context, so the renamed row could not be confirmed as persisted"
-                        : $"the chapter is tracked in state {chapterState}, which is not an existing persisted row";
-                logger.LogError(
-                    "Refusing to rename chapter {ChapterId} file to '{NewFileName}': {Reason}. No files or metadata were changed.",
-                    chapter.Id,
-                    newFileName,
-                    reason
-                );
-                graphFailure = new ChapterRenameResult(
-                    chapterState == EntityState.Detached
-                        ? ChapterRenameStatus.DetachedEntity
-                        : ChapterRenameStatus.Refused,
-                    reason
-                );
-            }
-            else
-            {
-                try
+                if (graphState.Manga is null)
                 {
-                    if (chapter.Manga is null)
+                    await dbContext
+                        .Entry(chapter)
+                        .Reference(c => c.Manga)
+                        .LoadAsync(cancellationToken);
+                    graphState = ReadRenameTrackedGraphState(chapter);
+                }
+
+                manga = graphState.Manga;
+                if (manga is null)
+                {
+                    graphFailure = new ChapterRenameResult(ChapterRenameStatus.MissingLibrary);
+                }
+                else if (
+                    graphState.MangaState is not { } mangaState
+                    || !IsTrackedExistingState(mangaState)
+                )
+                {
+                    EntityState currentMangaState = graphState.MangaState ?? EntityState.Detached;
+                    string reason =
+                        currentMangaState == EntityState.Detached
+                            ? "the chapter's manga navigation is not tracked by the database context, so the chapter's library cannot be reliably resolved"
+                            : $"the chapter's manga is tracked in state {currentMangaState}, which is not an existing persisted row";
+                    logger.LogError(
+                        "Refusing to rename chapter {ChapterId} file to '{NewFileName}': {Reason}. No files or metadata were changed.",
+                        chapter.Id,
+                        newFileName,
+                        reason
+                    );
+                    graphFailure = new ChapterRenameResult(
+                        currentMangaState == EntityState.Detached
+                            ? ChapterRenameStatus.DetachedEntity
+                            : ChapterRenameStatus.Refused,
+                        reason
+                    );
+                }
+                else if (chapter.MangaId != 0 && manga.Id != 0 && chapter.MangaId != manga.Id)
+                {
+                    string reason =
+                        $"the chapter's manga navigation (id {manga.Id}) does not match its persisted manga id {chapter.MangaId}";
+                    logger.LogError(
+                        "Refusing to rename chapter {ChapterId} file to '{NewFileName}': {Reason}. No files or metadata were changed.",
+                        chapter.Id,
+                        newFileName,
+                        reason
+                    );
+                    graphFailure = new ChapterRenameResult(ChapterRenameStatus.Refused, reason);
+                }
+                else
+                {
+                    if (manga.Library is null)
                     {
-                        await chapterEntry.Reference(c => c.Manga).LoadAsync(cancellationToken);
+                        await dbContext
+                            .Entry(manga)
+                            .Reference(m => m.Library)
+                            .LoadAsync(cancellationToken);
+                        graphState = ReadRenameTrackedGraphState(chapter);
+                        manga = graphState.Manga ?? manga;
                     }
 
-                    manga = chapter.Manga;
-                    if (manga is null)
+                    library = graphState.Library;
+                    if (library is null)
                     {
                         graphFailure = new ChapterRenameResult(ChapterRenameStatus.MissingLibrary);
                     }
-                    else if (!IsTrackedExistingState(dbContext.Entry(manga).State))
+                    else if (
+                        graphState.LibraryState is not { } libraryState
+                        || !IsTrackedExistingState(libraryState)
+                    )
                     {
-                        EntityState mangaState = dbContext.Entry(manga).State;
+                        EntityState currentLibraryState = graphState.LibraryState
+                            ?? EntityState.Detached;
                         string reason =
-                            mangaState == EntityState.Detached
-                                ? "the chapter's manga navigation is not tracked by the database context, so the chapter's library cannot be reliably resolved"
-                                : $"the chapter's manga is tracked in state {mangaState}, which is not an existing persisted row";
+                            currentLibraryState == EntityState.Detached
+                                ? "the chapter's library navigation is not tracked by the database context"
+                                : $"the chapter's library is tracked in state {currentLibraryState}, which is not an existing persisted row";
                         logger.LogError(
                             "Refusing to rename chapter {ChapterId} file to '{NewFileName}': {Reason}. No files or metadata were changed.",
                             chapter.Id,
@@ -1882,16 +2154,20 @@ public class MangaMetadataChanger(
                             reason
                         );
                         graphFailure = new ChapterRenameResult(
-                            mangaState == EntityState.Detached
+                            currentLibraryState == EntityState.Detached
                                 ? ChapterRenameStatus.DetachedEntity
                                 : ChapterRenameStatus.Refused,
                             reason
                         );
                     }
-                    else if (chapter.MangaId != 0 && manga.Id != 0 && chapter.MangaId != manga.Id)
+                    else if (
+                        manga.LibraryId != 0
+                        && library.Id != 0
+                        && manga.LibraryId != library.Id
+                    )
                     {
                         string reason =
-                            $"the chapter's manga navigation (id {manga.Id}) does not match its persisted manga id {chapter.MangaId}";
+                            $"the chapter's library navigation (id {library.Id}) does not match its persisted library id {manga.LibraryId}";
                         logger.LogError(
                             "Refusing to rename chapter {ChapterId} file to '{NewFileName}': {Reason}. No files or metadata were changed.",
                             chapter.Id,
@@ -1900,86 +2176,25 @@ public class MangaMetadataChanger(
                         );
                         graphFailure = new ChapterRenameResult(ChapterRenameStatus.Refused, reason);
                     }
-                    else
-                    {
-                        if (manga.Library is null)
-                        {
-                            await dbContext
-                                .Entry(manga)
-                                .Reference(m => m.Library)
-                                .LoadAsync(cancellationToken);
-                        }
-
-                        library = manga.Library;
-                        if (library is null)
-                        {
-                            graphFailure = new ChapterRenameResult(
-                                ChapterRenameStatus.MissingLibrary
-                            );
-                        }
-                        else if (!IsTrackedExistingState(dbContext.Entry(library).State))
-                        {
-                            EntityState libraryState = dbContext.Entry(library).State;
-                            string reason =
-                                libraryState == EntityState.Detached
-                                    ? "the chapter's library navigation is not tracked by the database context"
-                                    : $"the chapter's library is tracked in state {libraryState}, which is not an existing persisted row";
-                            logger.LogError(
-                                "Refusing to rename chapter {ChapterId} file to '{NewFileName}': {Reason}. No files or metadata were changed.",
-                                chapter.Id,
-                                newFileName,
-                                reason
-                            );
-                            graphFailure = new ChapterRenameResult(
-                                libraryState == EntityState.Detached
-                                    ? ChapterRenameStatus.DetachedEntity
-                                    : ChapterRenameStatus.Refused,
-                                reason
-                            );
-                        }
-                        else if (
-                            manga.LibraryId != 0
-                            && library.Id != 0
-                            && manga.LibraryId != library.Id
-                        )
-                        {
-                            string reason =
-                                $"the chapter's library navigation (id {library.Id}) does not match its persisted library id {manga.LibraryId}";
-                            logger.LogError(
-                                "Refusing to rename chapter {ChapterId} file to '{NewFileName}': {Reason}. No files or metadata were changed.",
-                                chapter.Id,
-                                newFileName,
-                                reason
-                            );
-                            graphFailure = new ChapterRenameResult(
-                                ChapterRenameStatus.Refused,
-                                reason
-                            );
-                        }
-                    }
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    string reason =
-                        $"the chapter's manga/library graph could not be loaded: {ex.Message}";
-                    logger.LogError(
-                        ex,
-                        "Refusing to rename chapter {ChapterId} file to '{NewFileName}': {Reason}. No files or metadata were changed.",
-                        chapter.Id,
-                        newFileName,
-                        reason
-                    );
-                    graphFailure = new ChapterRenameResult(ChapterRenameStatus.Refused, reason);
                 }
             }
-        }
-        finally
-        {
-            dbContext.ChangeTracker.AutoDetectChangesEnabled = previousAutoDetectChanges;
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                string reason =
+                    $"the chapter's manga/library graph could not be loaded: {ex.Message}";
+                logger.LogError(
+                    ex,
+                    "Refusing to rename chapter {ChapterId} file to '{NewFileName}': {Reason}. No files or metadata were changed.",
+                    chapter.Id,
+                    newFileName,
+                    reason
+                );
+                graphFailure = new ChapterRenameResult(ChapterRenameStatus.Refused, reason);
+            }
         }
 
         if (graphFailure is not null)
@@ -2029,14 +2244,17 @@ public class MangaMetadataChanger(
             )
         )
         {
-            ChapterMergePendingRecoverySummary renameRecovery =
-                await ChapterMergePendingRecovery.RecoverLibraryAsync(
-                    dbContext,
+            ChapterMergePendingRecoverySummary renameRecovery;
+            await using (ApplicationDbContext recoveryContext = CreateFreshDbContext())
+            {
+                renameRecovery = await ChapterMergePendingRecovery.RecoverLibraryAsync(
+                    recoveryContext,
                     library,
                     logger,
                     cancellationToken,
                     postCommitRecoveryService is null ? null : postCommitRecoveryService.HandleAsync
                 );
+            }
             if (renameRecovery.NeedsAttention)
             {
                 string refusal =
@@ -2137,8 +2355,7 @@ public class MangaMetadataChanger(
         LibraryMutationSession? acquiredSession = await LibraryMutationSession.TryAcquireAsync(
             libraryRoots,
             snapshot: null,
-            freshOriginalsLoader: token =>
-                LoadOriginalArchiveIndexOffCircuitAsync(dbContext, library, token),
+            freshOriginalsLoader: token => LoadFreshOriginalArchiveIndexAsync(library, token),
             logger,
             cancellationToken
         );
@@ -2168,9 +2385,7 @@ public class MangaMetadataChanger(
             // Reload the chapter/manga rows under the held gate. If a merge/revert committed while
             // this rename waited, the stale tracked row must not move a consumed file or resurrect
             // an old path; the fresh stored row and title are authoritative.
-            await using ApplicationDbContext? freshReadContext =
-                ChapterMergePendingRecovery.TryCreateFreshDbContext(dbContext);
-            ApplicationDbContext freshQueryContext = freshReadContext ?? dbContext;
+            await using ApplicationDbContext freshQueryContext = CreateFreshDbContext();
             Chapter? freshChapter = await freshQueryContext
                 .Chapters.AsNoTracking()
                 .FirstOrDefaultAsync(c => c.Id == chapter.Id, cancellationToken);
@@ -2200,95 +2415,119 @@ public class MangaMetadataChanger(
                 return new ChapterRenameResult(ChapterRenameStatus.UpscaledPathNotConfigured);
             }
 
-            manga.PrimaryTitle = freshManga.PrimaryTitle;
-            chapter.FileName = freshChapter.FileName;
-            chapter.RelativePath = freshChapter.RelativePath;
-            chapter.IsUpscaled = freshChapter.IsUpscaled;
-            chapter.UpscalerProfileId = freshChapter.UpscalerProfileId;
-            mangaTitle = string.IsNullOrWhiteSpace(manga.PrimaryTitle)
-                ? "Unknown_Series"
-                : manga.PrimaryTitle;
-            targetRelativePath = ChapterArchivePath.Relative(mangaTitle, newFileName);
-            if (
-                !ChapterArchivePath.TryResolveForMutation(
-                    chapter,
-                    library.NotUpscaledLibraryPath,
-                    out sourcePath,
-                    out sourceError
-                )
-            )
+            RenameCallerGraphSnapshot callerSnapshot = CaptureRenameCallerGraphSnapshot(
+                manga,
+                chapter
+            );
+            bool callerGraphMutated = true;
+            bool renameSucceeded = false;
+            try
             {
-                return new ChapterRenameResult(ChapterRenameStatus.Refused, sourceError);
-            }
-
-            if (
-                !ChapterArchivePath.TryResolveForMutation(
-                    library.NotUpscaledLibraryPath,
-                    targetRelativePath,
-                    out targetPath,
-                    out targetError
-                )
-            )
-            {
-                return new ChapterRenameResult(ChapterRenameStatus.Refused, targetError);
-            }
-
-            upscaledSourcePath = null;
-            upscaledTargetPath = null;
-            if (chapter.IsUpscaled)
-            {
-                string upscaledRoot = library.UpscaledLibraryPath!;
+                manga.PrimaryTitle = freshManga.PrimaryTitle;
+                chapter.FileName = freshChapter.FileName;
+                chapter.RelativePath = freshChapter.RelativePath;
+                chapter.IsUpscaled = freshChapter.IsUpscaled;
+                chapter.UpscalerProfileId = freshChapter.UpscalerProfileId;
+                mangaTitle = string.IsNullOrWhiteSpace(manga.PrimaryTitle)
+                    ? "Unknown_Series"
+                    : manga.PrimaryTitle;
+                targetRelativePath = ChapterArchivePath.Relative(mangaTitle, newFileName);
                 if (
                     !ChapterArchivePath.TryResolveForMutation(
                         chapter,
-                        upscaledRoot,
-                        out upscaledSourcePath,
-                        out string freshUpscaledSourceError
+                        library.NotUpscaledLibraryPath,
+                        out sourcePath,
+                        out sourceError
                     )
                 )
                 {
-                    return new ChapterRenameResult(
-                        ChapterRenameStatus.Refused,
-                        freshUpscaledSourceError,
-                        OriginalPath: sourcePath,
-                        TargetPath: targetPath
-                    );
+                    return new ChapterRenameResult(ChapterRenameStatus.Refused, sourceError);
                 }
 
                 if (
                     !ChapterArchivePath.TryResolveForMutation(
-                        upscaledRoot,
+                        library.NotUpscaledLibraryPath,
                         targetRelativePath,
-                        out upscaledTargetPath,
-                        out string freshUpscaledTargetError
+                        out targetPath,
+                        out targetError
                     )
                 )
                 {
-                    return new ChapterRenameResult(
-                        ChapterRenameStatus.Refused,
-                        freshUpscaledTargetError,
-                        OriginalPath: sourcePath,
-                        TargetPath: targetPath,
-                        UpscaledOriginalPath: upscaledSourcePath
-                    );
+                    return new ChapterRenameResult(ChapterRenameStatus.Refused, targetError);
+                }
+
+                upscaledSourcePath = null;
+                upscaledTargetPath = null;
+                if (chapter.IsUpscaled)
+                {
+                    string upscaledRoot = library.UpscaledLibraryPath!;
+                    if (
+                        !ChapterArchivePath.TryResolveForMutation(
+                            chapter,
+                            upscaledRoot,
+                            out upscaledSourcePath,
+                            out string freshUpscaledSourceError
+                        )
+                    )
+                    {
+                        return new ChapterRenameResult(
+                            ChapterRenameStatus.Refused,
+                            freshUpscaledSourceError,
+                            OriginalPath: sourcePath,
+                            TargetPath: targetPath
+                        );
+                    }
+
+                    if (
+                        !ChapterArchivePath.TryResolveForMutation(
+                            upscaledRoot,
+                            targetRelativePath,
+                            out upscaledTargetPath,
+                            out string freshUpscaledTargetError
+                        )
+                    )
+                    {
+                        return new ChapterRenameResult(
+                            ChapterRenameStatus.Refused,
+                            freshUpscaledTargetError,
+                            OriginalPath: sourcePath,
+                            TargetPath: targetPath,
+                            UpscaledOriginalPath: upscaledSourcePath
+                        );
+                    }
+                }
+
+                result = await RenameChapterFileUnderSessionAsync(
+                    session,
+                    chapter,
+                    manga,
+                    library,
+                    mangaTitle,
+                    newFileName,
+                    targetRelativePath,
+                    sourcePath,
+                    targetPath,
+                    upscaledSourcePath,
+                    upscaledTargetPath,
+                    libraryRoots,
+                    cancellationToken
+                );
+                renameSucceeded = result.Succeeded;
+            }
+            finally
+            {
+                if (callerGraphMutated)
+                {
+                    if (renameSucceeded)
+                    {
+                        MarkRenameCallerGraphClean(manga, chapter);
+                    }
+                    else
+                    {
+                        RestoreRenameCallerGraph(callerSnapshot);
+                    }
                 }
             }
-
-            result = await RenameChapterFileUnderSessionAsync(
-                session,
-                chapter,
-                manga,
-                library,
-                mangaTitle,
-                newFileName,
-                targetRelativePath,
-                sourcePath,
-                targetPath,
-                upscaledSourcePath,
-                upscaledTargetPath,
-                libraryRoots,
-                cancellationToken
-            );
         }
 
         if (result.Succeeded)
@@ -2334,6 +2573,9 @@ public class MangaMetadataChanger(
     {
         string oldRelativePath = chapter.RelativePath;
         string oldFileName = chapter.FileName;
+        int expectedRowMangaId = chapter.MangaId != 0 ? chapter.MangaId : manga.Id;
+        bool expectedRowIsUpscaled = chapter.IsUpscaled;
+        int? expectedRowUpscalerProfileId = chapter.UpscalerProfileId;
         // The working protected-original snapshot starts at the index loaded under the gate and is
         // updated only by per-chapter deltas for verified moves; it is never rebuilt from a mutable
         // entry list. A failed/ambiguous mutation invalidates it and rollback fails closed instead
@@ -2772,9 +3014,9 @@ public class MangaMetadataChanger(
             if (chapter.IsUpscaled)
             {
                 IReadOnlyCollection<string> ownedSeriesTitles =
-                    await MangaOwnership.LoadOwnedSeriesTitlesAsync(
-                        dbContext,
+                    await LoadOwnedSeriesTitlesFreshAsync(
                         manga,
+                        expectedRowMangaId,
                         logger,
                         cancellationToken,
                         mangaTitle
@@ -2905,33 +3147,62 @@ public class MangaMetadataChanger(
                 );
             }
 
-            chapter.RelativePath = targetRelativePath;
-            chapter.FileName = newFileName;
-            renameChapterEntry.Property(c => c.RelativePath).IsModified = true;
-            renameChapterEntry.Property(c => c.FileName).IsModified = true;
-
-            int affectedRows = await dbContext.SaveChangesAsync(cancellationToken);
-            bool rowUpdateConfirmed =
-                affectedRows > 0
-                && renameChapterEntry.State == EntityState.Unchanged
-                && string.Equals(
-                    renameChapterEntry.Property(c => c.RelativePath).OriginalValue,
-                    targetRelativePath,
-                    StringComparison.Ordinal
-                )
-                && string.Equals(
-                    renameChapterEntry.Property(c => c.FileName).OriginalValue,
-                    newFileName,
-                    StringComparison.Ordinal
-                );
-            if (!rowUpdateConfirmed)
+            await using (ApplicationDbContext writeContext = CreateFreshDbContext())
             {
-                throw new InvalidOperationException(
-                    $"the renamed chapter row {chapter.Id} update could not be confirmed (affected rows: {affectedRows}, entry state: {renameChapterEntry.State})"
+                Chapter? persisted = await writeContext.Chapters.FirstOrDefaultAsync(
+                    c => c.Id == chapter.Id,
+                    cancellationToken
                 );
-            }
+                if (
+                    persisted is null
+                    || persisted.MangaId != expectedRowMangaId
+                    || !string.Equals(
+                        persisted.RelativePath,
+                        oldRelativePath,
+                        StringComparison.Ordinal
+                    )
+                    || !string.Equals(persisted.FileName, oldFileName, StringComparison.Ordinal)
+                    || persisted.IsUpscaled != expectedRowIsUpscaled
+                    || persisted.UpscalerProfileId != expectedRowUpscalerProfileId
+                )
+                {
+                    throw new InvalidOperationException(
+                        $"the persisted chapter row {chapter.Id} changed before the rename could be saved"
+                    );
+                }
 
-            session.MarkMutationStarting();
+                persisted.RelativePath = targetRelativePath;
+                persisted.FileName = newFileName;
+                var persistedEntry = writeContext.Entry(persisted);
+                persistedEntry.Property(c => c.RelativePath).IsModified = true;
+                persistedEntry.Property(c => c.FileName).IsModified = true;
+
+                int affectedRows = await writeContext.SaveChangesAsync(cancellationToken);
+                bool rowUpdateConfirmed =
+                    affectedRows > 0
+                    && persistedEntry.State == EntityState.Unchanged
+                    && string.Equals(
+                        persistedEntry.Property(c => c.RelativePath).OriginalValue,
+                        targetRelativePath,
+                        StringComparison.Ordinal
+                    )
+                    && string.Equals(
+                        persistedEntry.Property(c => c.FileName).OriginalValue,
+                        newFileName,
+                        StringComparison.Ordinal
+                    );
+                if (!rowUpdateConfirmed)
+                {
+                    throw new InvalidOperationException(
+                        $"the renamed chapter row {chapter.Id} update could not be confirmed (affected rows: {affectedRows}, entry state: {persistedEntry.State})"
+                    );
+                }
+
+                chapter.RelativePath = targetRelativePath;
+                chapter.FileName = newFileName;
+                chapter.ModifiedAt = persisted.ModifiedAt;
+                session.MarkMutationStarting();
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -3512,20 +3783,71 @@ public class MangaMetadataChanger(
             return true;
         }
 
-        chapter.RelativePath = relativePath;
+        string currentPersistedRelativePath = chapter.RelativePath;
+        DateTime currentPersistedModifiedAt = chapter.ModifiedAt;
         for (int attempt = 1; attempt <= 2; attempt++)
         {
             try
             {
-                var entry = dbContext.Entry(chapter);
-                if (entry.State == EntityState.Detached)
+                await using ApplicationDbContext writeContext = CreateFreshDbContext();
+                Chapter? persisted = await writeContext.Chapters.FirstOrDefaultAsync(
+                    c => c.Id == chapter.Id,
+                    CancellationToken.None
+                );
+                if (persisted is null)
                 {
-                    dbContext.Chapters.Attach(chapter);
-                    entry = dbContext.Entry(chapter);
-                    entry.Property(c => c.RelativePath).IsModified = true;
+                    throw new InvalidOperationException(
+                        $"the chapter row {chapter.Id} no longer exists"
+                    );
                 }
 
-                await dbContext.SaveChangesAsync();
+                if (string.Equals(persisted.RelativePath, relativePath, StringComparison.Ordinal))
+                {
+                    SyncRestoredChapterRelativePath(
+                        chapter,
+                        persisted.RelativePath,
+                        persisted.ModifiedAt
+                    );
+                    return true;
+                }
+
+                if (
+                    !string.Equals(
+                        persisted.RelativePath,
+                        currentPersistedRelativePath,
+                        StringComparison.Ordinal
+                    )
+                )
+                {
+                    throw new InvalidOperationException(
+                        $"the persisted chapter row {chapter.Id} changed before its relative path could be restored"
+                    );
+                }
+
+                persisted.RelativePath = relativePath;
+                var persistedEntry = writeContext.Entry(persisted);
+                persistedEntry.Property(c => c.RelativePath).IsModified = true;
+                int affectedRows = await writeContext.SaveChangesAsync(CancellationToken.None);
+                bool restored =
+                    affectedRows > 0
+                    && persistedEntry.State == EntityState.Unchanged
+                    && string.Equals(
+                        persistedEntry.Property(c => c.RelativePath).OriginalValue,
+                        relativePath,
+                        StringComparison.Ordinal
+                    );
+                if (!restored)
+                {
+                    throw new InvalidOperationException(
+                        $"the chapter row {chapter.Id} relative path restore could not be confirmed (affected rows: {affectedRows})"
+                    );
+                }
+
+                SyncRestoredChapterRelativePath(
+                    chapter,
+                    persisted.RelativePath,
+                    persisted.ModifiedAt
+                );
                 return true;
             }
             catch (Exception ex)
@@ -3553,14 +3875,59 @@ public class MangaMetadataChanger(
             }
         }
 
+        // Leave the database authoritative: reload the stored row (best effort) and keep the
+        // caller's tracked entity clean and consistent with it.
+        string authoritativeRelativePath = currentPersistedRelativePath;
+        DateTime authoritativeModifiedAt = currentPersistedModifiedAt;
+        try
+        {
+            await using ApplicationDbContext readContext = CreateFreshDbContext();
+            Chapter? stored = await readContext
+                .Chapters.AsNoTracking()
+                .FirstOrDefaultAsync(c => c.Id == chapter.Id, CancellationToken.None);
+            if (stored is not null)
+            {
+                authoritativeRelativePath = stored.RelativePath;
+                authoritativeModifiedAt = stored.ModifiedAt;
+            }
+        }
+        catch (Exception readEx)
+        {
+            logger.LogWarning(
+                readEx,
+                "Could not reload chapter {ChapterId} after failing to restore its relative path; restoring the last known values on the tracked entity.",
+                chapter.Id
+            );
+        }
+
+        SyncRestoredChapterRelativePath(
+            chapter,
+            authoritativeRelativePath,
+            authoritativeModifiedAt
+        );
         return false;
+    }
+
+    private void SyncRestoredChapterRelativePath(
+        Chapter chapter,
+        string relativePath,
+        DateTime modifiedAt
+    )
+    {
+        chapter.RelativePath = relativePath;
+        chapter.ModifiedAt = modifiedAt;
+        MarkTrackedPropertiesClean(
+            chapter,
+            nameof(Chapter.RelativePath),
+            nameof(Chapter.ModifiedAt)
+        );
     }
 
     /// <summary>
     ///     Loads the original-archive index with only its pure CPU-heavy entry build running
     ///     off-circuit (for example off the Blazor circuit) so a large library build does not freeze
-    ///     the UI. All EF queries run on the caller's context/thread and the scoped
-    ///     <see cref="ApplicationDbContext" /> is never touched inside the off-circuit build.
+    ///     the UI. All EF queries run on the caller's own short-lived fresh context/thread and the
+    ///     scoped <see cref="ApplicationDbContext" /> is never touched inside the off-circuit build.
     /// </summary>
     private static Task<OriginalArchiveIndex> LoadOriginalArchiveIndexOffCircuitAsync(
         ApplicationDbContext dbContext,
@@ -3672,8 +4039,9 @@ public class MangaMetadataChanger(
         OriginalArchiveIndex? fresh;
         try
         {
+            await using ApplicationDbContext rollbackLoadContext = CreateFreshDbContext();
             fresh = await OriginalArchiveIndex.LoadForLibraryAsync(
-                dbContext,
+                rollbackLoadContext,
                 library,
                 cancellationToken
             );
@@ -3756,8 +4124,9 @@ public class MangaMetadataChanger(
         // tasks or enqueue must never break the rename/reconcile caller that already preserved files.
         try
         {
+            await using ApplicationDbContext recoveryQueryContext = CreateFreshDbContext();
             await LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(
-                dbContext,
+                recoveryQueryContext,
                 taskQueue,
                 library,
                 logger
@@ -3871,10 +4240,21 @@ public class MangaMetadataChanger(
     ///     interceptor has already bumped the tracked entities' ModifiedAt by the time the save
     ///     fails.
     /// </summary>
+    private sealed record TrackedPropertySnapshot(
+        string Name,
+        object? CurrentValue,
+        object? OriginalValue,
+        bool IsModified
+    );
+
+    private sealed record TrackedEntitySnapshot(
+        object Entity,
+        EntityState State,
+        IReadOnlyList<TrackedPropertySnapshot> Properties
+    );
+
     private sealed record TitleTransactionGraphSnapshot(
-        string PrimaryTitle,
-        DateTime ModifiedAt,
-        EntityState MangaState,
+        TrackedEntitySnapshot Manga,
         IReadOnlyList<TrackedAlternativeTitleSnapshot> AlternativeTitles,
         IReadOnlyList<TrackedChapterSnapshot> Chapters
     );
@@ -3884,21 +4264,36 @@ public class MangaMetadataChanger(
         EntityState State
     );
 
-    private sealed record TrackedChapterSnapshot(
-        Chapter Chapter,
-        string RelativePath,
-        DateTime ModifiedAt,
-        EntityState State
-    );
+    private sealed record TrackedChapterSnapshot(Chapter Chapter, TrackedEntitySnapshot Snapshot);
+
+    private TrackedEntitySnapshot CaptureTrackedEntitySnapshot(object entity)
+    {
+        var entry = dbContext.Entry(entity);
+        var properties = new List<TrackedPropertySnapshot>();
+        if (entry.State != EntityState.Detached)
+        {
+            foreach (var property in entry.Properties)
+            {
+                properties.Add(
+                    new TrackedPropertySnapshot(
+                        property.Metadata.Name,
+                        property.CurrentValue,
+                        property.OriginalValue,
+                        property.IsModified
+                    )
+                );
+            }
+        }
+
+        return new TrackedEntitySnapshot(entity, entry.State, properties);
+    }
 
     private TitleTransactionGraphSnapshot CaptureTitleTransactionGraphSnapshot(
         Manga manga,
         IReadOnlyList<ChapterRenameOperation> renameOperations
     ) =>
         new(
-            manga.PrimaryTitle,
-            manga.ModifiedAt,
-            TryGetTrackedEntityState(dbContext, manga),
+            CaptureTrackedEntitySnapshot(manga),
             manga
                 .OtherTitles.Select(t => new TrackedAlternativeTitleSnapshot(
                     t,
@@ -3908,9 +4303,7 @@ public class MangaMetadataChanger(
             renameOperations
                 .Select(op => new TrackedChapterSnapshot(
                     op.Chapter,
-                    op.Chapter.RelativePath,
-                    op.Chapter.ModifiedAt,
-                    TryGetTrackedEntityState(dbContext, op.Chapter)
+                    CaptureTrackedEntitySnapshot(op.Chapter)
                 ))
                 .ToList()
         );
@@ -3960,15 +4353,52 @@ public class MangaMetadataChanger(
             TrySetTrackedEntityState(dbContext, captured.Title, captured.State);
         }
 
-        manga.PrimaryTitle = snapshot.PrimaryTitle;
-        manga.ModifiedAt = snapshot.ModifiedAt;
-        TrySetTrackedEntityState(dbContext, manga, snapshot.MangaState);
+        RestoreTrackedEntitySnapshot(manga, snapshot.Manga);
 
         foreach (TrackedChapterSnapshot captured in snapshot.Chapters)
         {
-            captured.Chapter.RelativePath = captured.RelativePath;
-            captured.Chapter.ModifiedAt = captured.ModifiedAt;
-            TrySetTrackedEntityState(dbContext, captured.Chapter, captured.State);
+            RestoreTrackedEntitySnapshot(captured.Chapter, captured.Snapshot);
+        }
+    }
+
+    private void RestoreTrackedEntitySnapshot(object entity, TrackedEntitySnapshot snapshot)
+    {
+        var entry = dbContext.Entry(entity);
+        if (snapshot.State == EntityState.Detached)
+        {
+            if (entry.State != EntityState.Detached)
+            {
+                TrySetTrackedEntityState(dbContext, entity, EntityState.Detached);
+            }
+
+            return;
+        }
+
+        foreach (TrackedPropertySnapshot property in snapshot.Properties)
+        {
+            var propertyEntry = entry.Property(property.Name);
+            if (!propertyEntry.Metadata.IsKey())
+            {
+                propertyEntry.CurrentValue = property.CurrentValue;
+            }
+        }
+
+        if (entry.State != snapshot.State)
+        {
+            entry.State = snapshot.State;
+        }
+
+        foreach (TrackedPropertySnapshot property in snapshot.Properties)
+        {
+            var propertyEntry = entry.Property(property.Name);
+            if (propertyEntry.Metadata.IsKey())
+            {
+                continue;
+            }
+
+            propertyEntry.OriginalValue = property.OriginalValue;
+            propertyEntry.CurrentValue = property.CurrentValue;
+            propertyEntry.IsModified = property.IsModified;
         }
     }
 
@@ -4039,14 +4469,17 @@ public class MangaMetadataChanger(
             return true;
         }
 
-        ChapterMergePendingRecoverySummary summary =
-            await ChapterMergePendingRecovery.RecoverLibraryAsync(
-                dbContext,
+        ChapterMergePendingRecoverySummary summary;
+        await using (ApplicationDbContext recoveryContext = CreateFreshDbContext())
+        {
+            summary = await ChapterMergePendingRecovery.RecoverLibraryAsync(
+                recoveryContext,
                 library,
                 logger,
                 cancellationToken,
                 postCommitRecoveryService is null ? null : postCommitRecoveryService.HandleAsync
             );
+        }
         if (summary.NeedsAttention)
         {
             logger.LogError(
@@ -4065,9 +4498,7 @@ public class MangaMetadataChanger(
         CancellationToken cancellationToken
     )
     {
-        await using ApplicationDbContext? freshContext =
-            ChapterMergePendingRecovery.TryCreateFreshDbContext(dbContext);
-        ApplicationDbContext queryContext = freshContext ?? dbContext;
+        await using ApplicationDbContext queryContext = CreateFreshDbContext();
         Manga? freshManga = await queryContext
             .MangaSeries.AsNoTracking()
             .Include(m => m.Library)
@@ -4078,7 +4509,7 @@ public class MangaMetadataChanger(
             return null;
         }
 
-        await ApplyFreshMangaAndLibraryAsync(manga, freshManga, cancellationToken);
+        await ApplyFreshMangaAndLibraryAsync(manga, freshManga, queryContext, cancellationToken);
 
         var trackedChapters = new Dictionary<int, Chapter>();
         foreach (var entry in dbContext.ChangeTracker.Entries<Chapter>())
@@ -4094,13 +4525,18 @@ public class MangaMetadataChanger(
         {
             if (!trackedChapters.TryGetValue(fresh.Id, out Chapter? tracked))
             {
-                tracked = await dbContext.Chapters.FirstOrDefaultAsync(
-                    c => c.Id == fresh.Id,
-                    cancellationToken
-                );
-                if (tracked is null)
+                Chapter? local = dbContext
+                    .ChangeTracker.Entries<Chapter>()
+                    .FirstOrDefault(entry => entry.Entity.Id == fresh.Id)
+                    ?.Entity;
+                if (local is not null)
                 {
-                    continue;
+                    tracked = local;
+                }
+                else
+                {
+                    dbContext.Chapters.Attach(fresh);
+                    tracked = fresh;
                 }
             }
 
@@ -4118,27 +4554,88 @@ public class MangaMetadataChanger(
 
     private async Task RefreshMangaAndLibraryAsync(Manga manga, CancellationToken cancellationToken)
     {
-        await using ApplicationDbContext? freshContext =
-            ChapterMergePendingRecovery.TryCreateFreshDbContext(dbContext);
-        ApplicationDbContext queryContext = freshContext ?? dbContext;
-        Manga? freshManga = await queryContext
-            .MangaSeries.AsNoTracking()
-            .Include(m => m.Library)
-            .FirstOrDefaultAsync(m => m.Id == manga.Id, cancellationToken);
+        bool chaptersLoaded = dbContext.Entry(manga).Collection(m => m.Chapters).IsLoaded;
+        await using ApplicationDbContext queryContext = CreateFreshDbContext();
+        IQueryable<Manga> query = queryContext.MangaSeries.AsNoTracking().Include(m => m.Library);
+        if (!chaptersLoaded)
+        {
+            query = query.Include(m => m.Chapters);
+        }
+
+        Manga? freshManga = await query.FirstOrDefaultAsync(
+            m => m.Id == manga.Id,
+            cancellationToken
+        );
         if (freshManga is not null)
         {
-            await ApplyFreshMangaAndLibraryAsync(manga, freshManga, cancellationToken);
+            await ApplyFreshMangaAndLibraryAsync(
+                manga,
+                freshManga,
+                queryContext,
+                cancellationToken
+            );
+            if (!chaptersLoaded)
+            {
+                var trackedChaptersById = new Dictionary<int, Chapter>();
+                foreach (var entry in dbContext.ChangeTracker.Entries<Chapter>())
+                {
+                    if (entry.State is EntityState.Unchanged or EntityState.Modified)
+                    {
+                        trackedChaptersById[entry.Entity.Id] = entry.Entity;
+                    }
+                }
+
+                foreach (Chapter freshChapter in freshManga.Chapters)
+                {
+                    Chapter tracked;
+                    if (!trackedChaptersById.TryGetValue(freshChapter.Id, out Chapter? existing))
+                    {
+                        Chapter? local = dbContext
+                            .ChangeTracker.Entries<Chapter>()
+                            .FirstOrDefault(entry => entry.Entity.Id == freshChapter.Id)
+                            ?.Entity;
+                        if (local is not null)
+                        {
+                            tracked = local;
+                        }
+                        else
+                        {
+                            freshChapter.Manga = manga;
+                            dbContext.Chapters.Attach(freshChapter);
+                            tracked = freshChapter;
+                        }
+                    }
+                    else
+                    {
+                        tracked = existing;
+                    }
+
+                    tracked.Manga ??= manga;
+                    if (!manga.Chapters.Contains(tracked))
+                    {
+                        manga.Chapters.Add(tracked);
+                    }
+                }
+
+                dbContext.Entry(manga).Collection(m => m.Chapters).IsLoaded = true;
+            }
+
+            if (freshManga.Library is not null)
+            {
+                dbContext.Entry(manga).Reference(m => m.Library).IsLoaded = true;
+            }
         }
     }
 
     private async Task ApplyFreshMangaAndLibraryAsync(
         Manga manga,
         Manga freshManga,
+        ApplicationDbContext freshQueryContext,
         CancellationToken cancellationToken
     )
     {
-        manga.PrimaryTitle = freshManga.PrimaryTitle;
-        manga.LibraryId = freshManga.LibraryId;
+        SyncTrackedScalarFromFresh(manga, nameof(Manga.PrimaryTitle), freshManga.PrimaryTitle);
+        SyncTrackedScalarFromFresh(manga, nameof(Manga.LibraryId), freshManga.LibraryId);
         if (freshManga.Library is null)
         {
             return;
@@ -4150,20 +4647,1020 @@ public class MangaMetadataChanger(
         trackedLibrary ??= manga.Library?.Id == freshManga.Library.Id ? manga.Library : null;
         if (trackedLibrary is null)
         {
-            trackedLibrary = await dbContext.Libraries.FirstOrDefaultAsync(
-                library => library.Id == freshManga.Library.Id,
-                cancellationToken
-            );
+            trackedLibrary = await freshQueryContext
+                .Libraries.AsNoTracking()
+                .FirstOrDefaultAsync(
+                    library => library.Id == freshManga.Library.Id,
+                    cancellationToken
+                );
+            if (trackedLibrary is not null)
+            {
+                dbContext.Libraries.Attach(trackedLibrary);
+            }
         }
 
         if (trackedLibrary is not null)
         {
-            dbContext.Entry(trackedLibrary).CurrentValues.SetValues(freshManga.Library);
+            foreach (var property in dbContext.Entry(trackedLibrary).Properties.ToList())
+            {
+                string propertyName = property.Metadata.Name;
+                System.Reflection.PropertyInfo? clrProperty = freshManga
+                    .Library.GetType()
+                    .GetProperty(propertyName);
+                if (clrProperty is null || !clrProperty.CanRead || !clrProperty.CanWrite)
+                {
+                    continue;
+                }
+
+                SyncTrackedScalarFromFresh(
+                    trackedLibrary,
+                    propertyName,
+                    clrProperty.GetValue(freshManga.Library)
+                );
+            }
+
             manga.Library = trackedLibrary;
         }
         else
         {
             manga.Library = freshManga.Library;
+        }
+    }
+
+    /// <summary>
+    ///     Copies one freshly read scalar value onto a tracked entity and marks only that property
+    ///     clean, preserving unrelated pending edits on the caller's entity.
+    /// </summary>
+    private void SyncTrackedScalarFromFresh(object entity, string propertyName, object? value)
+    {
+        var entry = dbContext.Entry(entity);
+        if (entry.State is EntityState.Added or EntityState.Deleted)
+        {
+            return;
+        }
+
+        System.Reflection.PropertyInfo? clrProperty = entity.GetType().GetProperty(propertyName);
+        if (clrProperty is null || !clrProperty.CanWrite)
+        {
+            return;
+        }
+
+        if (entry.State == EntityState.Detached)
+        {
+            clrProperty.SetValue(entity, value);
+            return;
+        }
+
+        var propertyEntry = entry.Property(propertyName);
+        if (propertyEntry.Metadata.IsKey() || propertyEntry.IsModified)
+        {
+            return;
+        }
+
+        clrProperty.SetValue(entity, value);
+        propertyEntry.OriginalValue = value;
+        propertyEntry.CurrentValue = value;
+        propertyEntry.IsModified = false;
+    }
+
+    private sealed record ApplyPreflightValue(OriginalArchiveIndex? Index, string? RefusalReason);
+
+    private sealed record ApplyOriginalsPreflight(
+        OriginalArchiveIndex? Index,
+        Library? CurrentLibrary,
+        UscaledSourceLibrary? SourceLibrary,
+        string? RefusalReason
+    );
+
+    private async Task<ApplyOriginalsPreflight> PreflightApplyOriginalsAsync(
+        Chapter chapter,
+        string origChapterPath,
+        CancellationToken cancellationToken
+    )
+    {
+        Library? resolvedCurrent = null;
+        UscaledSourceLibrary? resolvedSource = null;
+        OriginalArchivePreflightEvaluation<ApplyPreflightValue> evaluation;
+        await using (ApplicationDbContext preflightContext = CreateFreshDbContext())
+        {
+            evaluation = await OriginalArchiveProtectionPreflight.EvaluateManyAsync(
+                preflightContext,
+                async ct =>
+                {
+                    await using ApplicationDbContext resolveContext = CreateFreshDbContext();
+                    Chapter? freshChapter = await resolveContext
+                        .Chapters.AsNoTracking()
+                        .Include(c => c.Manga)
+                            .ThenInclude(m => m!.Library)
+                        .FirstOrDefaultAsync(c => c.Id == chapter.Id, ct);
+                    Library? freshLibrary = freshChapter?.Manga?.Library;
+                    if (freshLibrary is null)
+                    {
+                        return Array.Empty<Library>();
+                    }
+
+                    UscaledSourceLibrary? source = null;
+                    if (
+                        !string.IsNullOrWhiteSpace(freshLibrary.UpscaledLibraryPath)
+                        && !ArchiveFileSafety.IsStrictlyUnderDirectory(
+                            origChapterPath,
+                            freshLibrary.UpscaledLibraryPath
+                        )
+                    )
+                    {
+                        source = await TryResolveUpscaledSourceLibraryAsync(
+                            resolveContext,
+                            freshLibrary,
+                            origChapterPath,
+                            ct
+                        );
+                    }
+
+                    resolvedCurrent = freshLibrary;
+                    resolvedSource = source;
+                    return source is null
+                        ? new[] { freshLibrary }
+                        : new[] { freshLibrary, source.Library };
+                },
+                logger,
+                (indexes, _) =>
+                {
+                    Library? current = resolvedCurrent;
+                    UscaledSourceLibrary? source = resolvedSource;
+                    if (current is null)
+                    {
+                        return Task.FromResult(
+                            new ApplyPreflightValue(
+                                null,
+                                "the current library could not be resolved"
+                            )
+                        );
+                    }
+
+                    if (!indexes.TryGetValue(current.Id, out OriginalArchiveIndex? currentIndex))
+                    {
+                        return Task.FromResult(
+                            new ApplyPreflightValue(
+                                null,
+                                "the current library original archive index could not be loaded"
+                            )
+                        );
+                    }
+
+                    if (source is null)
+                    {
+                        if (!currentIndex.IsComplete)
+                        {
+                            return Task.FromResult(
+                                new ApplyPreflightValue(
+                                    null,
+                                    $"the original archive index for the current library is incomplete ({currentIndex.FailureReason ?? "unknown"})"
+                                )
+                            );
+                        }
+
+                        return Task.FromResult(new ApplyPreflightValue(currentIndex, null));
+                    }
+
+                    if (
+                        !indexes.TryGetValue(
+                            source.Library.Id,
+                            out OriginalArchiveIndex? sourceIndex
+                        )
+                    )
+                    {
+                        return Task.FromResult(
+                            new ApplyPreflightValue(
+                                null,
+                                $"the source library {source.Library.Id} original archive index could not be loaded"
+                            )
+                        );
+                    }
+
+                    string?[] combinedRoots = LibraryMutationValidation
+                        .ConfiguredRoots(current)
+                        .Concat(LibraryMutationValidation.ConfiguredRoots(source.Library))
+                        .Distinct(StringComparer.OrdinalIgnoreCase)
+                        .ToArray();
+                    OriginalArchiveIndex combined = OriginalArchiveIndex.Combine(
+                        currentIndex,
+                        sourceIndex,
+                        combinedRoots
+                    );
+                    if (!currentIndex.IsComplete || !sourceIndex.IsComplete || !combined.IsComplete)
+                    {
+                        return Task.FromResult(
+                            new ApplyPreflightValue(
+                                null,
+                                $"the original archive index for the relocation is incomplete (current: {currentIndex.FailureReason ?? "complete"}, source: {sourceIndex.FailureReason ?? "complete"}, combined: {combined.FailureReason ?? "complete"})"
+                            )
+                        );
+                    }
+
+                    return Task.FromResult(new ApplyPreflightValue(combined, null));
+                },
+                cancellationToken
+            );
+        }
+
+        ApplyPreflightValue value = evaluation.Succeeded
+            ? evaluation.Value
+            : new ApplyPreflightValue(null, evaluation.RefusalReason);
+        return new ApplyOriginalsPreflight(
+            value.Index,
+            resolvedCurrent,
+            resolvedSource,
+            value.RefusalReason
+        );
+    }
+
+    private async Task<string?> ValidateApplyUnderHeldGateAsync(
+        Chapter chapter,
+        int expectedMangaId,
+        string expectedRelativePath,
+        string expectedFileName,
+        int expectedLibraryId,
+        string[] expectedCurrentRoots,
+        UscaledSourceLibrary? expectedSourceLibrary,
+        string origChapterPath,
+        CancellationToken cancellationToken
+    )
+    {
+        await using ApplicationDbContext freshContext = CreateFreshDbContext();
+        Chapter? freshChapter = await freshContext
+            .Chapters.AsNoTracking()
+            .FirstOrDefaultAsync(c => c.Id == chapter.Id, cancellationToken);
+        if (freshChapter is null)
+        {
+            return "the chapter row no longer exists after the library mutation gate was acquired";
+        }
+
+        if (
+            freshChapter.MangaId != expectedMangaId
+            || !string.Equals(
+                freshChapter.RelativePath,
+                expectedRelativePath,
+                StringComparison.Ordinal
+            )
+            || !string.Equals(freshChapter.FileName, expectedFileName, StringComparison.Ordinal)
+        )
+        {
+            return "the chapter row changed after the library mutation gate was acquired";
+        }
+
+        Manga? freshManga = await freshContext
+            .MangaSeries.AsNoTracking()
+            .Include(m => m.Library)
+            .FirstOrDefaultAsync(m => m.Id == freshChapter.MangaId, cancellationToken);
+        Library? freshLibrary = freshManga?.Library;
+        if (freshManga is null || freshLibrary is null || freshManga.LibraryId != expectedLibraryId)
+        {
+            return "the chapter's manga or library changed after the library mutation gate was acquired";
+        }
+
+        if (!RootSequencesEqual(BuildLibraryRoots(freshLibrary), expectedCurrentRoots))
+        {
+            return "the current library roots changed after the library mutation gate was acquired";
+        }
+
+        UscaledSourceLibrary? freshSource = null;
+        if (
+            !string.IsNullOrWhiteSpace(freshLibrary.UpscaledLibraryPath)
+            && !ArchiveFileSafety.IsStrictlyUnderDirectory(
+                origChapterPath,
+                freshLibrary.UpscaledLibraryPath
+            )
+        )
+        {
+            freshSource = await TryResolveUpscaledSourceLibraryAsync(
+                freshContext,
+                freshLibrary,
+                origChapterPath,
+                cancellationToken
+            );
+        }
+
+        if (expectedSourceLibrary is null)
+        {
+            if (freshSource is not null)
+            {
+                return "the source library changed after the library mutation gate was acquired";
+            }
+        }
+        else
+        {
+            if (
+                freshSource is null
+                || freshSource.Library.Id != expectedSourceLibrary.Library.Id
+                || !ArchiveFileSafety.PathsAreExactlyEqual(
+                    freshSource.Root,
+                    expectedSourceLibrary.Root
+                )
+                || !RootSequencesEqual(
+                    BuildLibraryRoots(freshSource.Library),
+                    BuildLibraryRoots(expectedSourceLibrary.Library)
+                )
+            )
+            {
+                return "the source library roots changed after the library mutation gate was acquired";
+            }
+        }
+
+        return null;
+    }
+
+    private async Task<DateTime> PersistAppliedChapterRelativePathAsync(
+        Chapter chapter,
+        int expectedMangaId,
+        string expectedRelativePath,
+        string expectedFileName,
+        bool expectedIsUpscaled,
+        int? expectedUpscalerProfileId,
+        string targetRelativePath,
+        string[] graphRoots,
+        LibraryMutationBatch heldBatch,
+        bool publishMutationVersion,
+        CancellationToken cancellationToken
+    )
+    {
+        await using ApplicationDbContext writeContext = CreateFreshDbContext();
+        Chapter? persisted = await writeContext.Chapters.FirstOrDefaultAsync(
+            c => c.Id == chapter.Id,
+            cancellationToken
+        );
+        if (
+            persisted is null
+            || persisted.MangaId != expectedMangaId
+            || !string.Equals(
+                persisted.RelativePath,
+                expectedRelativePath,
+                StringComparison.Ordinal
+            )
+            || !string.Equals(persisted.FileName, expectedFileName, StringComparison.Ordinal)
+            || persisted.IsUpscaled != expectedIsUpscaled
+            || persisted.UpscalerProfileId != expectedUpscalerProfileId
+        )
+        {
+            throw new InvalidOperationException(
+                $"Refusing to update chapter {chapter.Id} relative path because the persisted row changed before the save."
+            );
+        }
+
+        persisted.RelativePath = targetRelativePath;
+        writeContext.Entry(persisted).Property(c => c.RelativePath).IsModified = true;
+        await LibraryGraphMutationVersioning.SaveGraphChangesAsync(
+            writeContext,
+            graphRoots,
+            heldBatch,
+            ct => writeContext.SaveChangesAsync(ct),
+            cancellationToken
+        );
+        if (publishMutationVersion)
+        {
+            heldBatch.PublishMutationVersion();
+        }
+
+        return persisted.ModifiedAt;
+    }
+
+    private static void ValidateTitleTransactionInputs(
+        Manga? freshManga,
+        IReadOnlyList<Chapter> expectedChapters,
+        IReadOnlyList<ChapterRenameOperation> renameOperations,
+        string expectedOldTitle,
+        int expectedLibraryId,
+        string[] expectedLibraryRoots
+    )
+    {
+        if (freshManga is null)
+        {
+            throw new InvalidOperationException(
+                "Refusing the manga title transaction because the manga row no longer exists."
+            );
+        }
+
+        if (!string.Equals(freshManga.PrimaryTitle, expectedOldTitle, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException(
+                $"Refusing the manga title transaction because the stored primary title changed from '{expectedOldTitle}' to '{freshManga.PrimaryTitle}'."
+            );
+        }
+
+        if (
+            freshManga.LibraryId != expectedLibraryId
+            || freshManga.Library is null
+            || !RootSequencesEqual(BuildLibraryRoots(freshManga.Library), expectedLibraryRoots)
+        )
+        {
+            throw new InvalidOperationException(
+                "Refusing the manga title transaction because the manga's library or library roots changed."
+            );
+        }
+
+        var expectedById = expectedChapters.ToDictionary(c => c.Id);
+        if (freshManga.Chapters.Count != expectedById.Count)
+        {
+            throw new InvalidOperationException(
+                "Refusing the manga title transaction because the manga's chapter rows changed."
+            );
+        }
+
+        foreach (Chapter freshChapter in freshManga.Chapters)
+        {
+            if (!expectedById.TryGetValue(freshChapter.Id, out Chapter? expected))
+            {
+                throw new InvalidOperationException(
+                    $"Refusing the manga title transaction because chapter {freshChapter.Id} was not part of the planned rename."
+                );
+            }
+
+            if (
+                freshChapter.MangaId != freshManga.Id
+                || freshChapter.MangaId != expected.MangaId
+                || !string.Equals(
+                    freshChapter.RelativePath,
+                    expected.RelativePath,
+                    StringComparison.Ordinal
+                )
+                || !string.Equals(
+                    freshChapter.FileName,
+                    expected.FileName,
+                    StringComparison.Ordinal
+                )
+                || freshChapter.IsUpscaled != expected.IsUpscaled
+                || freshChapter.UpscalerProfileId != expected.UpscalerProfileId
+            )
+            {
+                throw new InvalidOperationException(
+                    $"Refusing the manga title transaction because chapter {freshChapter.Id} changed."
+                );
+            }
+        }
+
+        foreach (ChapterRenameOperation operation in renameOperations)
+        {
+            if (!expectedById.ContainsKey(operation.Chapter.Id))
+            {
+                throw new InvalidOperationException(
+                    $"Refusing the manga title transaction because planned chapter {operation.Chapter.Id} is missing."
+                );
+            }
+        }
+    }
+
+    private bool ApplyCommittedTitleGraphToTrackedGraph(
+        Manga manga,
+        Manga freshManga,
+        IReadOnlyList<ChapterRenameOperation> renameOperations,
+        IReadOnlyList<Chapter> expectedChapters
+    )
+    {
+        try
+        {
+            ReconcileCommittedAlternativeTitles(manga, freshManga);
+
+            manga.PrimaryTitle = freshManga.PrimaryTitle;
+            manga.ModifiedAt = freshManga.ModifiedAt;
+            MarkTrackedPropertiesClean(manga, nameof(Manga.PrimaryTitle), nameof(Manga.ModifiedAt));
+
+            var committedChaptersById = freshManga.Chapters.ToDictionary(c => c.Id);
+            var operationChapterIds = new HashSet<int>();
+            foreach (ChapterRenameOperation operation in renameOperations)
+            {
+                operationChapterIds.Add(operation.Chapter.Id);
+                Chapter committedChapter = committedChaptersById[operation.Chapter.Id];
+                SyncCommittedChapterScalars(operation.Chapter, committedChapter);
+            }
+
+            foreach (Chapter chapter in expectedChapters)
+            {
+                if (!operationChapterIds.Contains(chapter.Id))
+                {
+                    Chapter committedChapter = committedChaptersById[chapter.Id];
+                    SyncCommittedChapterScalars(chapter, committedChapter);
+                }
+            }
+
+            return true;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(
+                ex,
+                "Failed to map the committed manga title graph for manga {MangaId} onto the tracked graph; continuing with file reconciliation and integrity recovery.",
+                manga.Id
+            );
+            return false;
+        }
+    }
+
+    private void SyncCommittedChapterScalars(Chapter chapter, Chapter committedChapter)
+    {
+        chapter.RelativePath = committedChapter.RelativePath;
+        chapter.ModifiedAt = committedChapter.ModifiedAt;
+        chapter.FileName = committedChapter.FileName;
+        chapter.IsUpscaled = committedChapter.IsUpscaled;
+        chapter.UpscalerProfileId = committedChapter.UpscalerProfileId;
+        chapter.MangaId = committedChapter.MangaId;
+        MarkTrackedPropertiesClean(
+            chapter,
+            nameof(Chapter.RelativePath),
+            nameof(Chapter.ModifiedAt),
+            nameof(Chapter.FileName),
+            nameof(Chapter.IsUpscaled),
+            nameof(Chapter.UpscalerProfileId),
+            nameof(Chapter.MangaId)
+        );
+    }
+
+    private void ReconcileCommittedAlternativeTitles(Manga manga, Manga freshManga)
+    {
+        int mangaId = freshManga.Id;
+        var committedTitles = new Dictionary<string, MangaAlternativeTitle>(StringComparer.Ordinal);
+        foreach (MangaAlternativeTitle committedTitle in freshManga.OtherTitles)
+        {
+            committedTitles[committedTitle.Title] = committedTitle;
+        }
+
+        List<MangaAlternativeTitle> callerTitles = manga.OtherTitles.ToList();
+        var trackedEntries = dbContext
+            .ChangeTracker.Entries<MangaAlternativeTitle>()
+            .Where(entry =>
+                entry.Entity.MangaId == mangaId
+                || ReferenceEquals(entry.Entity.Manga, manga)
+                || callerTitles.Contains(entry.Entity)
+            )
+            .ToList();
+
+        var mapped = new List<MangaAlternativeTitle>();
+        foreach (MangaAlternativeTitle committedTitle in committedTitles.Values)
+        {
+            MangaAlternativeTitle? instance = callerTitles.FirstOrDefault(candidate =>
+                string.Equals(candidate.Title, committedTitle.Title, StringComparison.Ordinal)
+                && !IsTrackedDeleted(candidate)
+                && (
+                    candidate.MangaId == mangaId
+                    || candidate.MangaId == 0
+                    || ReferenceEquals(candidate.Manga, manga)
+                )
+            );
+            instance ??= trackedEntries
+                .Where(entry =>
+                    entry.State
+                        is EntityState.Unchanged
+                            or EntityState.Modified
+                            or EntityState.Added
+                    && string.Equals(
+                        entry.Entity.Title,
+                        committedTitle.Title,
+                        StringComparison.Ordinal
+                    )
+                    && (
+                        entry.Entity.MangaId == mangaId
+                        || entry.Entity.MangaId == 0
+                        || ReferenceEquals(entry.Entity.Manga, manga)
+                    )
+                )
+                .Select(entry => entry.Entity)
+                .FirstOrDefault();
+
+            // A tracked Deleted (or duplicate same-key) row for the same title would collide with
+            // the committed row's (MangaId, Title) key when it is attached/handled.
+            foreach (
+                var conflicting in trackedEntries.Where(entry =>
+                    !ReferenceEquals(entry.Entity, instance)
+                    && (
+                        (
+                            string.Equals(
+                                entry.Entity.Title,
+                                committedTitle.Title,
+                                StringComparison.Ordinal
+                            )
+                            && (
+                                entry.Entity.MangaId == mangaId
+                                || entry.Entity.MangaId == 0
+                                || ReferenceEquals(entry.Entity.Manga, manga)
+                            )
+                        )
+                        || (
+                            entry.State == EntityState.Deleted
+                            && string.Equals(
+                                entry.Entity.Title,
+                                committedTitle.Title,
+                                StringComparison.Ordinal
+                            )
+                        )
+                    )
+                )
+            )
+            {
+                TrySetTrackedEntityState(dbContext, conflicting.Entity, EntityState.Detached);
+            }
+
+            if (instance is null)
+            {
+                instance = new MangaAlternativeTitle
+                {
+                    Title = committedTitle.Title,
+                    MangaId = mangaId,
+                    Manga = manga,
+                    CreatedAt = committedTitle.CreatedAt,
+                };
+                dbContext.MangaAlternativeTitles.Attach(instance);
+            }
+            else
+            {
+                instance.Title = committedTitle.Title;
+                instance.MangaId = mangaId;
+                instance.Manga = manga;
+                instance.CreatedAt = committedTitle.CreatedAt;
+                var entry = dbContext.Entry(instance);
+                if (entry.State == EntityState.Detached)
+                {
+                    dbContext.MangaAlternativeTitles.Attach(instance);
+                }
+                else if (entry.State == EntityState.Added)
+                {
+                    entry.State = EntityState.Unchanged;
+                }
+            }
+
+            var instanceEntry = dbContext.Entry(instance);
+            if (instanceEntry.State != EntityState.Unchanged)
+            {
+                instanceEntry.State = EntityState.Unchanged;
+            }
+
+            MarkTrackedPropertiesClean(
+                instance,
+                nameof(MangaAlternativeTitle.Title),
+                nameof(MangaAlternativeTitle.MangaId),
+                nameof(MangaAlternativeTitle.CreatedAt)
+            );
+            mapped.Add(instance);
+        }
+
+        var finalTitles = new List<MangaAlternativeTitle>();
+        foreach (MangaAlternativeTitle existing in callerTitles)
+        {
+            if (mapped.Contains(existing))
+            {
+                if (!finalTitles.Contains(existing))
+                {
+                    finalTitles.Add(existing);
+                }
+
+                continue;
+            }
+
+            if (committedTitles.ContainsKey(existing.Title))
+            {
+                // A conflicting tracked row for a committed title that could not represent it.
+                TrySetTrackedEntityState(dbContext, existing, EntityState.Detached);
+                continue;
+            }
+
+            EntityState state = TryGetTrackedEntityState(dbContext, existing);
+            if (state is EntityState.Unchanged or EntityState.Modified or EntityState.Deleted)
+            {
+                // An existing persisted row removed from the committed graph: detach it so it is
+                // not saved as a stale deletion. Pending Added/Detached drafts are preserved.
+                TrySetTrackedEntityState(dbContext, existing, EntityState.Detached);
+                continue;
+            }
+
+            if (!finalTitles.Contains(existing))
+            {
+                finalTitles.Add(existing);
+            }
+        }
+
+        // Tracked existing rows of this manga that are no longer in the committed graph and are not
+        // in the caller navigation list (for example a pending deletion) must not linger.
+        foreach (var entry in trackedEntries)
+        {
+            if (mapped.Contains(entry.Entity))
+            {
+                continue;
+            }
+
+            if (entry.State == EntityState.Detached || entry.State == EntityState.Added)
+            {
+                continue;
+            }
+
+            if (committedTitles.ContainsKey(entry.Entity.Title))
+            {
+                continue;
+            }
+
+            if (entry.Entity.MangaId == mangaId || ReferenceEquals(entry.Entity.Manga, manga))
+            {
+                TrySetTrackedEntityState(dbContext, entry.Entity, EntityState.Detached);
+            }
+        }
+
+        foreach (MangaAlternativeTitle title in mapped)
+        {
+            if (!finalTitles.Contains(title))
+            {
+                finalTitles.Add(title);
+            }
+        }
+
+        manga.OtherTitles.Clear();
+        manga.OtherTitles.AddRange(finalTitles);
+    }
+
+    private bool IsTrackedDeleted(MangaAlternativeTitle title)
+    {
+        try
+        {
+            return dbContext.Entry(title).State == EntityState.Deleted;
+        }
+        catch (InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    private async Task<OriginalArchiveIndex> LoadFreshOriginalArchiveIndexAsync(
+        Library library,
+        CancellationToken cancellationToken
+    )
+    {
+        await using ApplicationDbContext freshContext = CreateFreshDbContext();
+        return await LoadOriginalArchiveIndexOffCircuitAsync(
+            freshContext,
+            library,
+            cancellationToken
+        );
+    }
+
+    private async Task<OriginalArchiveIndex> LoadFreshCombinedOriginalsAsync(
+        Library currentLibrary,
+        UscaledSourceLibrary? sourceLibrary,
+        CancellationToken cancellationToken
+    )
+    {
+        await using ApplicationDbContext freshContext = CreateFreshDbContext();
+        OriginalArchiveIndex currentOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
+            freshContext,
+            currentLibrary,
+            cancellationToken
+        );
+        if (sourceLibrary is null)
+        {
+            return currentOriginals;
+        }
+
+        OriginalArchiveIndex sourceOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
+            freshContext,
+            sourceLibrary.Library,
+            cancellationToken
+        );
+        string?[] combinedRoots = LibraryMutationValidation
+            .ConfiguredRoots(currentLibrary)
+            .Concat(LibraryMutationValidation.ConfiguredRoots(sourceLibrary.Library))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        return OriginalArchiveIndex.Combine(currentOriginals, sourceOriginals, combinedRoots);
+    }
+
+    private async Task<IReadOnlyCollection<string>> LoadOwnedSeriesTitlesFreshAsync(
+        Manga? manga,
+        int mangaId,
+        ILogger logger,
+        CancellationToken cancellationToken,
+        string? expectedTitle = null
+    )
+    {
+        await using ApplicationDbContext freshContext = CreateFreshDbContext();
+        if (manga is null)
+        {
+            return expectedTitle is null ? [] : [expectedTitle];
+        }
+
+        return await MangaOwnership.LoadOwnedSeriesTitlesAsync(
+            freshContext,
+            manga,
+            logger,
+            cancellationToken,
+            expectedTitle
+        );
+    }
+
+    private static bool RootSequencesEqual(IEnumerable<string> left, IEnumerable<string> right) =>
+        LibraryRootSet
+            .Create(left.Cast<string?>())
+            .Equals(LibraryRootSet.Create(right.Cast<string?>()));
+
+    private sealed record RenamePropertySnapshot(
+        string Name,
+        object? CurrentValue,
+        object? OriginalValue,
+        bool IsModified
+    );
+
+    private sealed record RenameEntitySnapshot(
+        object Entity,
+        EntityState State,
+        IReadOnlyList<RenamePropertySnapshot> Properties
+    );
+
+    private sealed record RenameCallerGraphSnapshot(
+        RenameEntitySnapshot Manga,
+        RenameEntitySnapshot Chapter
+    );
+
+    private sealed record RenameTrackedGraphState(
+        EntityState ChapterState,
+        Manga? Manga,
+        EntityState? MangaState,
+        Library? Library,
+        EntityState? LibraryState
+    );
+
+    private RenameTrackedGraphState ReadRenameTrackedGraphState(Chapter chapter)
+    {
+        // Entry(entity) may run DetectChanges, which would attach a detached navigation the caller
+        // assigned to a tracked chapter. Read states synchronously with auto-detect temporarily off
+        // and always restore the caller's setting before any await.
+        bool previousAutoDetect = dbContext.ChangeTracker.AutoDetectChangesEnabled;
+        dbContext.ChangeTracker.AutoDetectChangesEnabled = false;
+        try
+        {
+            var chapterEntry = dbContext.Entry(chapter);
+            Manga? manga = chapter.Manga;
+            EntityState? mangaState = manga is null ? null : dbContext.Entry(manga).State;
+            Library? library = manga?.Library;
+            EntityState? libraryState = library is null ? null : dbContext.Entry(library).State;
+            return new RenameTrackedGraphState(
+                chapterEntry.State,
+                manga,
+                mangaState,
+                library,
+                libraryState
+            );
+        }
+        finally
+        {
+            dbContext.ChangeTracker.AutoDetectChangesEnabled = previousAutoDetect;
+        }
+    }
+
+    private RenameCallerGraphSnapshot CaptureRenameCallerGraphSnapshot(
+        Manga manga,
+        Chapter chapter
+    ) =>
+        new(
+            CaptureRenameEntitySnapshot(
+                manga,
+                nameof(Manga.PrimaryTitle),
+                nameof(Manga.ModifiedAt)
+            ),
+            CaptureRenameEntitySnapshot(
+                chapter,
+                nameof(Chapter.FileName),
+                nameof(Chapter.RelativePath),
+                nameof(Chapter.IsUpscaled),
+                nameof(Chapter.UpscalerProfileId),
+                nameof(Chapter.ModifiedAt)
+            )
+        );
+
+    private RenameEntitySnapshot CaptureRenameEntitySnapshot(
+        object entity,
+        params string[] propertyNames
+    )
+    {
+        var entry = dbContext.Entry(entity);
+        bool tracked = entry.State != EntityState.Detached;
+        var properties = new List<RenamePropertySnapshot>(propertyNames.Length);
+        foreach (string name in propertyNames)
+        {
+            System.Reflection.PropertyInfo property = entity.GetType().GetProperty(name)!;
+            object? current = property.GetValue(entity);
+            object? original = current;
+            bool isModified = false;
+            if (tracked)
+            {
+                var propertyEntry = entry.Property(name);
+                original = propertyEntry.OriginalValue;
+                isModified = propertyEntry.IsModified;
+            }
+
+            properties.Add(new RenamePropertySnapshot(name, current, original, isModified));
+        }
+
+        return new RenameEntitySnapshot(entity, entry.State, properties);
+    }
+
+    private void RestoreRenameCallerGraph(RenameCallerGraphSnapshot snapshot)
+    {
+        RestoreRenameEntitySnapshot(snapshot.Manga);
+        RestoreRenameEntitySnapshot(snapshot.Chapter);
+    }
+
+    private void RestoreRenameEntitySnapshot(RenameEntitySnapshot snapshot)
+    {
+        foreach (RenamePropertySnapshot property in snapshot.Properties)
+        {
+            snapshot
+                .Entity.GetType()
+                .GetProperty(property.Name)!
+                .SetValue(snapshot.Entity, property.CurrentValue);
+        }
+
+        var entry = dbContext.Entry(snapshot.Entity);
+        if (snapshot.State == EntityState.Detached || entry.State == EntityState.Detached)
+        {
+            return;
+        }
+
+        if (snapshot.State == EntityState.Unchanged)
+        {
+            entry.State = EntityState.Unchanged;
+            return;
+        }
+
+        foreach (RenamePropertySnapshot property in snapshot.Properties)
+        {
+            var propertyEntry = entry.Property(property.Name);
+            propertyEntry.CurrentValue = property.CurrentValue;
+            propertyEntry.OriginalValue = property.OriginalValue;
+            propertyEntry.IsModified = property.IsModified;
+        }
+
+        if (entry.State != snapshot.State)
+        {
+            entry.State = snapshot.State;
+        }
+    }
+
+    private void MarkRenameCallerGraphClean(Manga manga, Chapter chapter)
+    {
+        MarkTrackedPropertiesClean(manga, nameof(Manga.PrimaryTitle));
+        MarkTrackedPropertiesClean(
+            chapter,
+            nameof(Chapter.FileName),
+            nameof(Chapter.RelativePath),
+            nameof(Chapter.IsUpscaled),
+            nameof(Chapter.UpscalerProfileId),
+            nameof(Chapter.ModifiedAt)
+        );
+    }
+
+    /// <summary>
+    ///     Marks only the committed properties as clean (OriginalValue = CurrentValue, IsModified =
+    ///     false) while leaving unrelated pending edits on the caller's tracked entity intact.
+    /// </summary>
+    private void MarkTrackedPropertiesClean(object entity, params string[] propertyNames)
+    {
+        if (propertyNames.Length == 0)
+        {
+            return;
+        }
+
+        var entry = dbContext.Entry(entity);
+        if (entry.State is EntityState.Detached or EntityState.Added or EntityState.Deleted)
+        {
+            return;
+        }
+
+        var names = new HashSet<string>(propertyNames, StringComparer.Ordinal);
+        bool otherModified = false;
+        foreach (var property in entry.Properties)
+        {
+            if (names.Contains(property.Metadata.Name))
+            {
+                continue;
+            }
+
+            if (property.IsModified)
+            {
+                otherModified = true;
+                break;
+            }
+        }
+
+        foreach (string name in propertyNames)
+        {
+            var property = entry.Property(name);
+            if (property.Metadata.IsKey())
+            {
+                // Key properties are never marked modified; touching them can break identity.
+                property.IsModified = false;
+                continue;
+            }
+
+            property.OriginalValue = property.CurrentValue;
+            property.IsModified = false;
+        }
+
+        if (entry.State == EntityState.Modified && !otherModified)
+        {
+            entry.State = EntityState.Unchanged;
         }
     }
 }
