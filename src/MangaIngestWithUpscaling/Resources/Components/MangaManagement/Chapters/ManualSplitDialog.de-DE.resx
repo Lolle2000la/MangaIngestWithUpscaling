@@ -99,4 +99,7 @@
   <data name="Instruction_KeyboardControls" xml:space="preserve">
     <value>Pfeiltasten verwenden für kleine Anpassungen (Umschalt+Pfeil für 10px)</value>
   </data>
+  <data name="Info_SplitApplicationAlreadyQueued" xml:space="preserve">
+    <value>Die Anwendung der Aufteilung ist für dieses Kapitel bereits in der Warteschlange.</value>
+  </data>
 </root>

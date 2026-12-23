@@ -1,5 +1,6 @@
 @using MangaIngestWithUpscaling.Data
 @using MangaIngestWithUpscaling.Data.Analysis
+@using MangaIngestWithUpscaling.Data.LibraryManagement
 @using MangaIngestWithUpscaling.Services.Analysis
 @using MangaIngestWithUpscaling.Shared.Data.Analysis
 @using MangaIngestWithUpscaling.Shared.Services.Analysis
@@ -24,6 +25,8 @@
 @inject IFileSystem FileSystem
 @inject IServiceProvider Services
 @inject IJSRuntime JSRuntime
+@inject IDbContextFactory<ApplicationDbContext> DbContextFactory
+@inject ISplitProcessingCoordinator SplitProcessingCoordinator
 
 <MudDialog>
     <TitleContent>@Loc["Dialog_ManualSplit_Title"]</TitleContent>
@@ -85,23 +88,25 @@
                                         ValueChanged="(val) => _equalSplitCount = val" 
                                         type="NumberInputType.Number" 
                                         min="1" max="20" 
+                                        Disabled="_isSaving"
                                         Style="width: 150px;">
                                     </MudTextField>
                                     
                                     <MudButton Color="Color.Primary" Variant="Variant.Outlined" 
                                         OnClick="() => ApplyEqualSplits(image)" 
-                                        Disabled="_equalSplitCount == null || _equalSplitCount < 1">
+                                        Disabled="@(_isSaving || _equalSplitCount == null || _equalSplitCount < 1)">
                                         @Loc["Button_ApplyEqualSplits"]
                                     </MudButton>
                                     
                                     <MudButton Color="Color.Secondary" Variant="Variant.Outlined" 
-                                        OnClick="() => AddManualSplit(image)">
+                                        OnClick="() => AddManualSplit(image)"
+                                        Disabled="_isSaving">
                                         @Loc["Button_AddManualSplit"]
                                     </MudButton>
                                     
                                     <MudButton Color="Color.Error" Variant="Variant.Outlined" 
                                         OnClick="() => ClearSplits(image)" 
-                                        Disabled="!_manualSplits.ContainsKey(image) || !_manualSplits[image].Any()">
+                                        Disabled="@(_isSaving || !_manualSplits.ContainsKey(image) || !_manualSplits[image].Any())">
                                         @Loc["Button_ClearSplits"]
                                     </MudButton>
                                 </MudStack>
@@ -127,8 +132,8 @@
         </MudContainer>
     </DialogContent>
     <DialogActions>
-        <MudButton OnClick="Cancel">@Loc["Button_Cancel"]</MudButton>
-        <MudButton Color="Color.Primary" OnClick="Save" Disabled="!HasAnySplits">@Loc["Button_Save"]</MudButton>
+        <MudButton OnClick="Cancel" Disabled="_isSaving">@Loc["Button_Cancel"]</MudButton>
+        <MudButton Color="Color.Primary" OnClick="Save" Disabled="@(_isSaving || !HasAnySplits)">@Loc["Button_Save"]</MudButton>
     </DialogActions>
 </MudDialog>
 
@@ -169,11 +174,13 @@
     [Parameter] public int ChapterId { get; set; }
 
     private bool _isLoading = true;
+    private bool _isSaving;
     private List<string> _images = new();
     private Dictionary<string, (int Width, int Height)> _imageDimensions = new();
     private Dictionary<string, List<int>> _manualSplits = new();
     private int? _equalSplitCount = 2;
     private int _activeTabIndex = 0;
+    private readonly CancellationTokenSource _lifetimeCts = new();
 
     private bool HasAnySplits => _manualSplits.Values.Any(splits => splits != null && splits.Any());
     private string? _activeDragImage;
@@ -189,23 +196,33 @@
     private async Task LoadChapterImages()
     {
         _isLoading = true;
+        CancellationToken cancellationToken = _lifetimeCts.Token;
         try
         {
-            var dbContext = Services.GetRequiredService<ApplicationDbContext>();
-            var chapter = await dbContext.Chapters
-                .Include(c => c.Manga)
-                    .ThenInclude(m => m.Library)
-                .FirstOrDefaultAsync(c => c.Id == ChapterId);
-
-            if (chapter == null)
+            // Read the chapter metadata in a short-lived context and dispose it before the file IO:
+            // the dialog must not hold the circuit-scoped context across archive extraction.
+            string libraryPath;
+            string relativePath;
+            await using (var db = await DbContextFactory.CreateDbContextAsync(cancellationToken))
             {
-                Snackbar.Add(Loc["Error_ChapterNotFound"], Severity.Error);
-                MudDialog.Cancel();
-                return;
+                var chapter = await db.Chapters
+                    .Include(c => c.Manga)
+                        .ThenInclude(m => m.Library)
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(c => c.Id == ChapterId, cancellationToken);
+
+                if (chapter == null)
+                {
+                    Snackbar.Add(Loc["Error_ChapterNotFound"], Severity.Error);
+                    MudDialog.Cancel();
+                    return;
+                }
+
+                libraryPath = chapter.Manga.Library.NotUpscaledLibraryPath;
+                relativePath = chapter.RelativePath;
             }
 
-            var libraryPath = chapter.Manga.Library.NotUpscaledLibraryPath;
-            var chapterPath = Path.Combine(libraryPath, chapter.RelativePath);
+            var chapterPath = Path.Combine(libraryPath, relativePath);
 
             if (File.Exists(chapterPath))
             {
@@ -246,6 +263,10 @@
                     .ToList();
             }
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // The dialog was closed while the metadata or image list was loading.
+        }
         catch (Exception ex)
         {
             Snackbar.Add(string.Format(Loc["Error_LoadImagesFailure"], ex.Message), Severity.Error);
@@ -272,7 +293,7 @@
 
     private async Task AddManualSplit(string imagePath)
     {
-        if (!_imageDimensions.TryGetValue(imagePath, out var dimensions))
+        if (_isSaving || !_imageDimensions.TryGetValue(imagePath, out var dimensions))
             return;
 
         var currentSplits = _manualSplits.GetValueOrDefault(imagePath, new List<int>());
@@ -349,13 +370,16 @@
 
     private void ClearSplits(string imagePath)
     {
+        if (_isSaving)
+            return;
+
         _manualSplits.Remove(imagePath);
         StateHasChanged();
     }
 
     private void ApplyEqualSplits(string imagePath)
     {
-        if (_equalSplitCount == null || _equalSplitCount < 1)
+        if (_isSaving || _equalSplitCount == null || _equalSplitCount < 1)
             return;
 
         if (!_imageDimensions.TryGetValue(imagePath, out var dimensions))
@@ -374,12 +398,18 @@
         StateHasChanged();
     }
 
-    private void Cancel() => MudDialog.Cancel();
+    private void Cancel()
+    {
+        if (_isSaving)
+            return;
+
+        MudDialog.Cancel();
+    }
 
     [JSInvokable]
     public void UpdateDragPosition(double percentage)
     {
-        if (_activeDragImage == null || !_imageDimensions.TryGetValue(_activeDragImage, out var dimensions))
+        if (_isSaving || _activeDragImage == null || !_imageDimensions.TryGetValue(_activeDragImage, out var dimensions))
             return;
         
         if (!_manualSplits.ContainsKey(_activeDragImage))
@@ -400,6 +430,9 @@
 
     private async Task StartDragWithPosition(string imagePath, int splitPosition, string splitId, MouseEventArgs e)
     {
+        if (_isSaving)
+            return;
+
         _activeDragImage = imagePath;
         _activeDragOriginalPosition = splitPosition;
         
@@ -447,6 +480,8 @@
 
     public void Dispose()
     {
+        _lifetimeCts.Cancel();
+        _lifetimeCts.Dispose();
         _dotNetHelper?.Dispose();
         // Clean up temp directories
         foreach (var tempDir in _tempDirectories)
@@ -468,28 +503,68 @@
 
     private async Task Save()
     {
+        if (_isSaving)
+        {
+            return;
+        }
+
         if (!HasAnySplits)
         {
             Snackbar.Add(Loc["Error_NoSplitsToApply"], Severity.Warning);
             return;
         }
 
+        // Set the guard before any await: a second click landing while the first save is still
+        // running must not apply the splits twice.
+        _isSaving = true;
+        CancellationToken cancellationToken = _lifetimeCts.Token;
         try
         {
-            var dbContext = Services.GetRequiredService<ApplicationDbContext>();
-            var chapter = await dbContext.Chapters
-                .Include(c => c.Manga)
-                    .ThenInclude(m => m.Library)
-                .FirstOrDefaultAsync(c => c.Id == ChapterId);
-
-            if (chapter == null)
+            var manualSplits = _manualSplits
+                .Where(entry => entry.Value is { Count: > 0 })
+                .ToDictionary(entry => entry.Key, entry => entry.Value.ToList());
+            if (manualSplits.Count == 0)
             {
-                Snackbar.Add(Loc["Error_ChapterNotFound"], Severity.Error);
+                Snackbar.Add(Loc["Error_NoSplitsToApply"], Severity.Warning);
                 return;
             }
 
-            var libraryPath = chapter.Manga.Library.NotUpscaledLibraryPath;
-            var chapterPath = Path.Combine(libraryPath, chapter.RelativePath);
+            var imageDimensions = _imageDimensions.ToDictionary(
+                entry => entry.Key,
+                entry => entry.Value
+            );
+
+            string fileName;
+            string seriesTitle;
+            await using (var db = await DbContextFactory.CreateDbContextAsync(cancellationToken))
+            {
+                var chapter = await db.Chapters
+                    .Include(c => c.Manga)
+                        .ThenInclude(m => m.Library)
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(c => c.Id == ChapterId, cancellationToken);
+
+                if (chapter == null)
+                {
+                    Snackbar.Add(Loc["Error_ChapterNotFound"], Severity.Error);
+                    return;
+                }
+
+                if (
+                    await SplitProcessingCoordinator.HasExistingApplyTaskAsync(
+                        ChapterId,
+                        db,
+                        cancellationToken
+                    )
+                )
+                {
+                    Snackbar.Add(Loc["Info_SplitApplicationAlreadyQueued"], Severity.Info);
+                    return;
+                }
+
+                fileName = chapter.FileName;
+                seriesTitle = chapter.Manga.PrimaryTitle;
+            }
 
             // Create temp directory for processing
             var tempDir = Path.Combine(
@@ -505,14 +580,11 @@
 
             // Process each image with splits
             var detectionResults = new List<SplitDetectionResult>();
-            
-            foreach (var imageEntry in _manualSplits)
+
+            foreach (var imageEntry in manualSplits)
             {
                 var imagePath = imageEntry.Key;
                 var splits = imageEntry.Value;
-                
-                if (splits == null || !splits.Any())
-                    continue;
 
                 // Get just the filename to use in the CBZ
                 var imageFileName = Path.GetFileName(imagePath);
@@ -526,8 +598,8 @@
                 var detectionResult = new SplitDetectionResult
                 {
                     ImagePath = imageFileName,
-                    OriginalHeight = _imageDimensions[imagePath].Height,
-                    OriginalWidth = _imageDimensions[imagePath].Width,
+                    OriginalHeight = imageDimensions[imagePath].Height,
+                    OriginalWidth = imageDimensions[imagePath].Width,
                     Splits = splits.Select(pos => new DetectedSplit
                     {
                         YOriginal = pos,
@@ -539,84 +611,107 @@
                 detectionResults.Add(detectionResult);
             }
 
+            var taskQueue = Services.GetRequiredService<ITaskQueue>();
+            var stateManager = Services.GetRequiredService<ISplitProcessingStateManager>();
+            var chapterForTask = new Chapter
+            {
+                Id = ChapterId,
+                FileName = fileName,
+                Manga = new Manga { PrimaryTitle = seriesTitle },
+            };
+
             // Save the detection results to database
             // For manual splits, we should NOT change the automatic detection state
             // Manual splits are user actions, not automatic detection results
             // We merge manual splits with existing findings (both manual and automatic)
-            
-            foreach (var res in detectionResults)
+            await using (var db = await DbContextFactory.CreateDbContextAsync(cancellationToken))
             {
-                // We use the file name without extension as the identity
-                var pageFileName = Path.GetFileNameWithoutExtension(res.ImagePath);
-
-                // Check if we already have a manual split finding for this page
-                var existingManualFinding = await dbContext.StripSplitFindings
-                    .FirstOrDefaultAsync(f =>
-                        f.ChapterId == ChapterId &&
-                        f.PageFileName == pageFileName &&
-                        f.DetectorVersion == ManualSplitService.ManualSplitVersion
-                    );
-
-                if (existingManualFinding != null)
+                foreach (var res in detectionResults)
                 {
-                    // Parse existing split data
-                    SplitDetectionResult? existingResult = null;
-                    try
-                    {
-                        existingResult = JsonSerializer.Deserialize<SplitDetectionResult>(existingManualFinding.SplitJson);
-                    }
-                    catch (Exception ex)
-                    {
-                        Console.Error.WriteLine("Error deserializing existing split data: " + ex.Message);
-                    }
+                    // We use the file name without extension as the identity
+                    var pageFileName = Path.GetFileNameWithoutExtension(res.ImagePath);
 
-                    if (existingResult != null)
-                    {
-                        // Merge splits using the helper method
-                        var mergedResult = SplitDetectionResultHelper.Merge(existingResult, res);
+                    // Check if we already have a manual split finding for this page
+                    var existingManualFinding = await db.StripSplitFindings
+                        .FirstOrDefaultAsync(f =>
+                            f.ChapterId == ChapterId &&
+                            f.PageFileName == pageFileName &&
+                            f.DetectorVersion == ManualSplitService.ManualSplitVersion,
+                            cancellationToken
+                        );
 
-                        // Update with merged data
-                        existingManualFinding.SplitJson = JsonSerializer.Serialize(mergedResult);
-                        existingManualFinding.CreatedAt = DateTime.UtcNow;
-                        dbContext.StripSplitFindings.Update(existingManualFinding);
+                    if (existingManualFinding != null)
+                    {
+                        // Parse existing split data
+                        SplitDetectionResult? existingResult = null;
+                        try
+                        {
+                            existingResult = JsonSerializer.Deserialize<SplitDetectionResult>(existingManualFinding.SplitJson);
+                        }
+                        catch (Exception ex)
+                        {
+                            Console.Error.WriteLine("Error deserializing existing split data: " + ex.Message);
+                        }
+
+                        if (existingResult != null)
+                        {
+                            // Merge splits using the helper method
+                            var mergedResult = SplitDetectionResultHelper.Merge(existingResult, res);
+
+                            // Update with merged data
+                            existingManualFinding.SplitJson = JsonSerializer.Serialize(mergedResult);
+                            existingManualFinding.CreatedAt = DateTime.UtcNow;
+                            db.StripSplitFindings.Update(existingManualFinding);
+                        }
+                        else
+                        {
+                            // If we can't parse existing data, just update with new data
+                            existingManualFinding.SplitJson = JsonSerializer.Serialize(res);
+                            existingManualFinding.CreatedAt = DateTime.UtcNow;
+                            db.StripSplitFindings.Update(existingManualFinding);
+                        }
                     }
                     else
                     {
-                        // If we can't parse existing data, just update with new data
-                        existingManualFinding.SplitJson = JsonSerializer.Serialize(res);
-                        existingManualFinding.CreatedAt = DateTime.UtcNow;
-                        dbContext.StripSplitFindings.Update(existingManualFinding);
+                        // Add new manual finding
+                        var finding = new StripSplitFinding
+                        {
+                            ChapterId = ChapterId,
+                            PageFileName = pageFileName,
+                            SplitJson = JsonSerializer.Serialize(res),
+                            DetectorVersion = ManualSplitService.ManualSplitVersion, // Use manual split version
+                            CreatedAt = DateTime.UtcNow,
+                        };
+                        db.StripSplitFindings.Add(finding);
                     }
                 }
-                else
-                {
-                    // Add new manual finding
-                    var finding = new StripSplitFinding
-                    {
-                        ChapterId = ChapterId,
-                        PageFileName = pageFileName,
-                        SplitJson = JsonSerializer.Serialize(res),
-                        DetectorVersion = ManualSplitService.ManualSplitVersion, // Use manual split version
-                        CreatedAt = DateTime.UtcNow,
-                    };
-                    dbContext.StripSplitFindings.Add(finding);
-                }
+
+                await db.SaveChangesAsync(cancellationToken);
+
+                await taskQueue.EnqueueAsync(
+                    new ApplySplitsTask(chapterForTask, ManualSplitService.ManualSplitVersion));
+                await stateManager.SetProcessingAsync(
+                    ChapterId,
+                    ManualSplitService.ManualSplitVersion,
+                    db,
+                    cancellationToken
+                );
             }
-
-            await dbContext.SaveChangesAsync(CancellationToken.None);
-
-            var taskQueue = Services.GetRequiredService<ITaskQueue>();
-            var stateManager = Services.GetRequiredService<ISplitProcessingStateManager>();
-            
-            await taskQueue.EnqueueAsync(new ApplySplitsTask(chapter, ManualSplitService.ManualSplitVersion));
-            await stateManager.SetProcessingAsync(chapter.Id, ManualSplitService.ManualSplitVersion);
 
             Snackbar.Add(Loc["Success_SplitsApplied"], Severity.Success);
             MudDialog.Close(DialogResult.Ok(true));
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // The dialog was closed while saving; there is nothing left to report.
+        }
         catch (Exception ex)
         {
             Snackbar.Add(string.Format(Loc["Error_ApplySplitsFailure"], ex.Message), Severity.Error);
+        }
+        finally
+        {
+            _isSaving = false;
         }
     }
 

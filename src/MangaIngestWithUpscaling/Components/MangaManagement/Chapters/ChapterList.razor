@@ -44,6 +44,7 @@
 @inject IStringLocalizer<ChapterList> Loc
 @inject IStringLocalizer<SharedResource> SharedLoc
 @inject IServiceProvider ServiceProvider
+@implements IDisposable
 
 <MudTable T="ChapterItem" @bind-SelectedItems="selectedChapters" Items="@chapterItems" Dense="true"
           MultiSelection="true" CanCancelEdit="true" ReadOnly="@IsInteractionDisabled"
@@ -253,6 +254,18 @@
     // started on this context instance". The gate is not re-entrant, so a gated operation must call
     // the *Core method directly instead of another gated entry point. See AsyncGate.
     private readonly AsyncGate _dbGate = new();
+
+    // Lifecycle state for work this component starts without awaiting (the integrity check and the
+    // split/dialog actions). Disposal cancels the integrity generation and every continuation checks
+    // it before touching the shared DbContext; tests await these to keep a generation's database
+    // work from outliving the test (which would hang PostgreSQL UI teardown).
+    private readonly object _lifecycleSync = new();
+    private CancellationTokenSource? _integrityGeneration;
+    private volatile bool _disposed;
+    private int _activeIntegrityGenerations;
+    private TaskCompletionSource? _integrityGenerationsCompleted;
+    private int _activeDetachedOperations;
+    private TaskCompletionSource? _detachedOperationsCompleted;
 
     private HashSet<ChapterItem> selectedChapters = new();
 
@@ -898,7 +911,13 @@
         return false;
     }
 
-    protected override Task OnInitializedAsync() => _dbGate.RunAsync(OnInitializedCore);
+    protected override async Task OnInitializedAsync()
+    {
+        await _dbGate.RunAsync(OnInitializedCore);
+        // Start the integrity check after the initialization gate is released: its completion may
+        // need the gate to reload the chapters, and the gate is not re-entrant.
+        StartIntegrityCheck();
+    }
 
     private async Task OnInitializedCore()
     {
@@ -922,43 +941,235 @@
 
         // Force initial cache update and UI state refresh to ensure merge buttons appear
         await ForceUpdateMergePossibilitiesAsync();
-
-        // Run the integrity check in its own DI scope so it gets a dedicated DbContext: it runs on a
-        // thread-pool thread and must not touch the circuit-scoped context concurrently with the UI.
-        _ = RunIntegrityCheckAsync();
     }
 
-    private async Task RunIntegrityCheckAsync()
+    /// <summary>
+    /// Completes when every integrity check generation started so far has finished, including
+    /// cancelled and disposed ones. Tests use this to keep a generation's database work from
+    /// outliving the renderer/context they dispose.
+    /// </summary>
+    public Task WaitForIntegrityGenerationsAsync(CancellationToken cancellationToken = default)
     {
-        try
+        Task completion;
+        lock (_lifecycleSync)
         {
-            bool libraryChanged;
-            await using (var scope = ServiceProvider.CreateAsyncScope())
+            if (_activeIntegrityGenerations == 0)
             {
-                var checker = scope.ServiceProvider.GetRequiredService<ILibraryIntegrityChecker>();
-                libraryChanged = await checker.CheckIntegrity(Manga);
+                return Task.CompletedTask;
             }
 
-            if (!libraryChanged)
+            _integrityGenerationsCompleted ??= new TaskCompletionSource(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            );
+            completion = _integrityGenerationsCompleted.Task;
+        }
+
+        return cancellationToken.CanBeCanceled
+            ? completion.WaitAsync(cancellationToken)
+            : completion;
+    }
+
+    /// <summary>
+    /// Completes when every detached split/dialog action started so far has finished. The actions
+    /// are fire-and-forget from the render path, so tests await this before disposing the test
+    /// context; production use is limited to the same lifecycle guard.
+    /// </summary>
+    public Task WaitForPendingOperationsAsync(CancellationToken cancellationToken = default)
+    {
+        Task completion;
+        lock (_lifecycleSync)
+        {
+            if (_activeDetachedOperations == 0)
+            {
+                return Task.CompletedTask;
+            }
+
+            _detachedOperationsCompleted ??= new TaskCompletionSource(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            );
+            completion = _detachedOperationsCompleted.Task;
+        }
+
+        return cancellationToken.CanBeCanceled
+            ? completion.WaitAsync(cancellationToken)
+            : completion;
+    }
+
+    private void StartIntegrityCheck()
+    {
+        CancellationTokenSource? previous;
+        CancellationTokenSource generation;
+        lock (_lifecycleSync)
+        {
+            if (_disposed)
             {
                 return;
             }
 
-            // The gate is not re-entrant, but this is a fresh flow: RunAsync must acquire it so the
-            // reload cannot overlap an in-flight gated operation on the shared context.
-            await InvokeAsync(() => _dbGate.RunAsync(async () =>
-            {
-                await RefreshChaptersAsync();
-                await LoadChapters();
-                InvalidateMergePossibilitiesCache();
-                await UpdateMergePossibilitiesAsync();
-                StateHasChanged();
-            }));
+            previous = _integrityGeneration;
+            generation = new CancellationTokenSource();
+            _integrityGeneration = generation;
         }
-        catch (Exception ex)
+
+        // Cancel outside the lock: cancellation runs registered callbacks synchronously, and one
+        // could take the lock or marshal to the renderer.
+        try
         {
-            Logger.LogError(ex, "Error checking library integrity for Manga ID {MangaId}", Manga?.Id);
+            previous?.Cancel();
         }
+        catch (ObjectDisposedException) { }
+
+        _ = RunIntegrityCheckAsync(generation);
+    }
+
+    private async Task RunIntegrityCheckAsync(CancellationTokenSource generation)
+    {
+        lock (_lifecycleSync)
+        {
+            _activeIntegrityGenerations++;
+        }
+
+        try
+        {
+            CancellationToken cancellationToken = generation.Token;
+            try
+            {
+                bool libraryChanged;
+                await using (var scope = ServiceProvider.CreateAsyncScope())
+                {
+                    var checker = scope.ServiceProvider.GetRequiredService<ILibraryIntegrityChecker>();
+                    libraryChanged = await checker.CheckIntegrity(Manga, cancellationToken);
+                }
+
+                if (!libraryChanged || _disposed || cancellationToken.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                // The gate is not re-entrant, but this is a fresh flow: RunAsync must acquire it so
+                // the reload cannot overlap an in-flight gated operation on the shared context.
+                await TryInvokeAsync(() => _dbGate.RunAsync(async () =>
+                {
+                    // A dispose or cancellation that landed while this reload was queued must not
+                    // touch the shared context afterwards.
+                    if (_disposed || cancellationToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
+
+                    await RefreshChaptersAsync();
+                    await LoadChapters();
+                    InvalidateMergePossibilitiesCache();
+                    await UpdateMergePossibilitiesAsync();
+                    StateHasChanged();
+                }));
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                // Superseded or the component was disposed.
+            }
+            catch (ObjectDisposedException) when (_disposed)
+            {
+                // The renderer or its services were disposed while the check was running.
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError(ex, "Error checking library integrity for Manga ID {MangaId}", Manga?.Id);
+            }
+            finally
+            {
+                lock (_lifecycleSync)
+                {
+                    if (ReferenceEquals(_integrityGeneration, generation))
+                    {
+                        _integrityGeneration = null;
+                    }
+
+                    generation.Dispose();
+                }
+            }
+        }
+        finally
+        {
+            TaskCompletionSource? completed;
+            lock (_lifecycleSync)
+            {
+                _activeIntegrityGenerations--;
+                completed = _activeIntegrityGenerations == 0 ? _integrityGenerationsCompleted : null;
+                if (completed is not null)
+                {
+                    _integrityGenerationsCompleted = null;
+                }
+            }
+
+            completed?.TrySetResult();
+        }
+    }
+
+    private async Task TryInvokeAsync(Func<Task> action)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        try
+        {
+            await InvokeAsync(action);
+        }
+        catch (ObjectDisposedException) { }
+        catch (OperationCanceledException) { }
+        catch (InvalidOperationException) when (_disposed) { }
+    }
+
+    private void RunDetached(Func<Task> operation) => _ = RunDetachedAsync(operation);
+
+    private async Task RunDetachedAsync(Func<Task> operation)
+    {
+        lock (_lifecycleSync)
+        {
+            _activeDetachedOperations++;
+        }
+
+        try
+        {
+            await InvokeAsync(operation);
+        }
+        catch (ObjectDisposedException) { }
+        catch (OperationCanceledException) { }
+        catch (InvalidOperationException) when (_disposed) { }
+        finally
+        {
+            TaskCompletionSource? completed;
+            lock (_lifecycleSync)
+            {
+                _activeDetachedOperations--;
+                completed = _activeDetachedOperations == 0 ? _detachedOperationsCompleted : null;
+                if (completed is not null)
+                {
+                    _detachedOperationsCompleted = null;
+                }
+            }
+
+            completed?.TrySetResult();
+        }
+    }
+
+    public void Dispose()
+    {
+        CancellationTokenSource? generation;
+        lock (_lifecycleSync)
+        {
+            _disposed = true;
+            generation = _integrityGeneration;
+            _integrityGeneration = null;
+        }
+
+        try
+        {
+            generation?.Cancel();
+        }
+        catch (ObjectDisposedException) { }
     }
 
     private async Task RefreshChaptersAsync()
@@ -1559,7 +1770,7 @@
     private void DetectSplits(Chapter chapter)
     {
         if (IsInteractionDisabled) return;
-        _ = InvokeAsync(() => _dbGate.RunAsync(() => DetectSplitsCore(chapter)));
+        RunDetached(() => _dbGate.RunAsync(() => DetectSplitsCore(chapter)));
     }
 
     private async Task DetectSplitsCore(Chapter chapter)
@@ -1589,7 +1800,9 @@
     private void ViewSplits(Chapter chapter)
     {
         if (IsInteractionDisabled) return;
-        _ = InvokeAsync(() => _dbGate.RunAsync(() => ViewSplitsCore(chapter)));
+        // Showing the editor dialog does not touch the shared DbContext, so it must not hold the gate
+        // while the dialog stays open.
+        RunDetached(() => ViewSplitsCore(chapter));
     }
 
     private async Task ViewSplitsCore(Chapter chapter)
@@ -1615,7 +1828,9 @@
     private void ApplySplits(Chapter chapter)
     {
         if (IsInteractionDisabled) return;
-        _ = InvokeAsync(() => _dbGate.RunAsync(() => ApplySplitsCore(chapter)));
+        // The confirmation dialog can stay open indefinitely; the gate is only taken for the
+        // database work after the user confirms, so other gated actions are not blocked meanwhile.
+        RunDetached(() => ApplySplitsCore(chapter));
     }
 
     private async Task ApplySplitsCore(Chapter chapter)
@@ -1628,8 +1843,18 @@
                 SharedLoc["Yes"],
                 cancelText: SharedLoc["No"]);
 
-            if (result == true)
+            if (result != true)
             {
+                return;
+            }
+
+            await _dbGate.RunAsync(async () =>
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
                 var splitState = await SplitStateManager.GetStateAsync(chapter.Id, null, CancellationToken.None);
 
                 var latestFindingDetectorVersion = await DbContext
@@ -1676,7 +1901,7 @@
 
                 await LoadChapters();
                 StateHasChanged();
-            }
+            });
         }
         catch (Exception ex)
         {
@@ -1688,7 +1913,8 @@
     private void ManualSplit(Chapter chapter)
     {
         if (IsInteractionDisabled) return;
-        _ = InvokeAsync(() => _dbGate.RunAsync(() => ManualSplitCore(chapter)));
+        // The dialog waits for user input; the gate is only taken for the reload after it closes.
+        RunDetached(() => ManualSplitCore(chapter));
     }
 
     private async Task ManualSplitCore(Chapter chapter)
@@ -1707,8 +1933,16 @@
 
             if (result is { Canceled: false })
             {
-                await LoadChapters();
-                StateHasChanged();
+                await _dbGate.RunAsync(async () =>
+                {
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
+                    await LoadChapters();
+                    StateHasChanged();
+                });
             }
             else if (result == null)
             {

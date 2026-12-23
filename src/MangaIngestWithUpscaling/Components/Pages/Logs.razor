@@ -2,7 +2,7 @@
 @using MangaIngestWithUpscaling.Data.LogModel
 @using MangaIngestWithUpscaling.Services.Logging
 @using Serilog.Events
-@inject LoggingDbContext DbContext
+@inject IDbContextFactory<LoggingDbContext> DbContextFactory
 @inject IDialogService DialogService
 @inject IStringLocalizer<Logs> Loc
 
@@ -69,7 +69,12 @@
 
     private async Task<TableData<Log>> ServerData(TableState state, CancellationToken cancellationToken)
     {
-        IQueryable<Log> query = DbContext.Logs;
+        // Each table load gets its own short-lived context: MudTable can overlap server-data
+        // requests (a filter change or reload while the previous load is still running), and the
+        // two sequential queries in one load must not race on a circuit-shared context.
+        await using LoggingDbContext db =
+            await DbContextFactory.CreateDbContextAsync(cancellationToken);
+        IQueryable<Log> query = db.Logs;
 
         // Serilog's level names ("Verbose"…"Fatal"), not Microsoft.Extensions.Logging's
         // ("Trace"…"Critical"), because those are what the sinks persist.
