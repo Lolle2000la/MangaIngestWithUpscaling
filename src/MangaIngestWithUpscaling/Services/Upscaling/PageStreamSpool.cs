@@ -797,12 +797,11 @@ public sealed class PageStreamSpool : IPageSpoolStore
     public string? Detach(int taskId)
     {
         PageStreamSession? session = TryGetSession(taskId);
-        if (session is null || !TryFinalizeSession(session))
+        if (session is null || !TryFinalizeSession(session, PageSpoolState.Abandoned))
         {
             return null;
         }
 
-        _store.CloseAttempt(session.Attempt, PageSpoolState.Abandoned);
         return session.Directory;
     }
 
@@ -813,12 +812,11 @@ public sealed class PageStreamSpool : IPageSpoolStore
     /// </summary>
     public string? Detach(PageStreamSession session)
     {
-        if (!TryFinalizeSession(session))
+        if (!TryFinalizeSession(session, PageSpoolState.Abandoned))
         {
             return null;
         }
 
-        _store.CloseAttempt(session.Attempt, PageSpoolState.Abandoned);
         return session.Directory;
     }
 
@@ -828,13 +826,13 @@ public sealed class PageStreamSpool : IPageSpoolStore
     /// a concurrent manifest either still observes the session (and, once it takes the gate, sees
     /// <see cref="PageStreamSession.Finalized"/>) or observes none and opens through the store,
     /// where the attempt is already detached and therefore seen as locked or terminal rather than
-    /// handed back as the held handle this finalization is about to close. The attempt lock itself
-    /// is released by the caller off the gate. Returns false when another owner already finalized
-    /// the session; when this call wins, the caller owns closing the detached attempt (the map may
-    /// have disappeared under it, e.g. a concurrent graceful shutdown, but the detached attempt
-    /// must still be closed by someone).
+    /// handed back as the held handle this finalization is about to close. When
+    /// <paramref name="closeState"/> is given, the detached attempt is closed — recording its
+    /// terminal STATE and releasing its lock — under this same gate, so a concurrent finalizer that
+    /// waits on the gate observes the closed attempt and its STATE, not a close still pending off
+    /// the gate. Returns false when another owner already finalized the session.
     /// </summary>
-    private bool TryFinalizeSession(PageStreamSession session)
+    private bool TryFinalizeSession(PageStreamSession session, PageSpoolState? closeState = null)
     {
         lock (session.Gate)
         {
@@ -851,6 +849,16 @@ public sealed class PageStreamSpool : IPageSpoolStore
             // unobservable and the caller still closes the detached attempt.
             _sessions.TryRemove(new KeyValuePair<int, PageStreamSession>(session.TaskId, session));
             AfterSessionRemovedForTests?.Invoke();
+            // Close while still holding the gate (after the post-removal window): a racing caller
+            // that finds the session finalized only gets the gate once the STATE write and lock
+            // release are done, so it never returns to a worker before the terminal state is on
+            // disk. Keep the attempt lock held until after the window so a manifest sees contention
+            // rather than wrapping the handle being closed.
+            if (closeState is { } state)
+            {
+                _store.CloseAttempt(session.Attempt, state);
+            }
+
             return true;
         }
     }
@@ -862,16 +870,8 @@ public sealed class PageStreamSpool : IPageSpoolStore
     /// later process adopts it. Returns false when this instance is no longer the task's current
     /// session, so a concurrent manifest that replaced it leaves its fresh state alone.
     /// </summary>
-    public bool SealSession(PageStreamSession session, PageSpoolState state)
-    {
-        if (!TryFinalizeSession(session))
-        {
-            return false;
-        }
-
-        _store.CloseAttempt(session.Attempt, state);
-        return true;
-    }
+    public bool SealSession(PageStreamSession session, PageSpoolState state) =>
+        TryFinalizeSession(session, state);
 
     /// <summary>Deletes a detached session's directory. Best-effort.</summary>
     public void DeleteDirectory(string directory)
