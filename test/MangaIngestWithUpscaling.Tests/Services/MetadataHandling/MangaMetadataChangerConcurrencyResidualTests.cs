@@ -2008,6 +2008,372 @@ public class MangaMetadataChangerConcurrencyResidualTests : IAsyncDisposable
         }
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyMangaTitleToUpscaled_WhenCallerHasScalarOnlyPendingLibraryIdEditToTrackedLibrary_RefusesWithoutFixupOrMutation()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, Manga manga, Chapter chapter) = await SeedAsync(
+            "Old Title",
+            isUpscaled: true,
+            ct
+        );
+        Library pendingLibrary = CreateLibrary("pending-scalar-tracked");
+        await using (ApplicationDbContext seed = await _database.CreateContextAsync(ct))
+        {
+            seed.Libraries.Add(pendingLibrary);
+            await seed.SaveChangesAsync(ct);
+        }
+
+        string oldRelative = Path.Combine("Old Title", chapter.FileName);
+        string sourceUpscaled = Path.Combine(library.UpscaledLibraryPath!, oldRelative);
+        CreateCbz(sourceUpscaled, "Old Title");
+        string expectedTarget = Path.Combine(
+            library.UpscaledLibraryPath!,
+            ChapterArchivePath.Relative("New Title", chapter.FileName)
+        );
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Chapter trackedChapter = await db
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .FirstAsync(c => c.Id == chapter.Id, ct);
+        Library trackedPendingLibrary = await db.Libraries.FirstAsync(
+            l => l.Id == pendingLibrary.Id,
+            ct
+        );
+        Manga trackedManga = trackedChapter.Manga!;
+        Library trackedOriginalLibrary = trackedManga.Library!;
+        // Scalar-only edit: the navigation still points at the original library until fixup runs.
+        trackedManga.LibraryId = trackedPendingLibrary.Id;
+        Assert.Same(trackedOriginalLibrary, trackedManga.Library);
+
+        var changer = CreateChanger(db, CreateMetadata());
+
+        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            () =>
+                changer
+                    .ApplyMangaTitleToUpscaledAsync(trackedChapter, "New Title", sourceUpscaled)
+                    .WaitAsync(TimeSpan.FromSeconds(30), ct)
+        );
+
+        Assert.Contains(
+            "pending library assignment",
+            exception.Message,
+            StringComparison.OrdinalIgnoreCase
+        );
+        Assert.True(File.Exists(sourceUpscaled));
+        Assert.False(File.Exists(expectedTarget));
+        Assert.Same(trackedOriginalLibrary, trackedManga.Library);
+        Assert.Equal(trackedPendingLibrary.Id, trackedManga.LibraryId);
+        Assert.True(db.ChangeTracker.AutoDetectChangesEnabled);
+        db.ChangeTracker.DetectChanges();
+        Assert.Equal(EntityState.Modified, db.Entry(trackedManga).State);
+        Assert.True(db.Entry(trackedManga).Property(m => m.LibraryId).IsModified);
+        Assert.Equal(
+            trackedPendingLibrary.Id,
+            db.Entry(trackedManga).Property(m => m.LibraryId).CurrentValue
+        );
+        Assert.Equal(
+            trackedOriginalLibrary.Id,
+            db.Entry(trackedManga).Property(m => m.LibraryId).OriginalValue
+        );
+        Assert.Equal(oldRelative, trackedChapter.RelativePath);
+        await using (ApplicationDbContext verify = await _database.CreateContextAsync(ct))
+        {
+            Manga storedManga = await verify
+                .MangaSeries.AsNoTracking()
+                .SingleAsync(m => m.Id == manga.Id, ct);
+            Assert.Equal(library.Id, storedManga.LibraryId);
+            Chapter storedChapter = await verify
+                .Chapters.AsNoTracking()
+                .SingleAsync(c => c.Id == chapter.Id, ct);
+            Assert.Equal(oldRelative, storedChapter.RelativePath);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyMangaTitleToUpscaled_WhenCallerHasScalarOnlyPendingLibraryIdEditToUntrackedLibrary_RefusesWithoutNullingNavigation()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, Manga manga, Chapter chapter) = await SeedAsync(
+            "Old Title",
+            isUpscaled: true,
+            ct
+        );
+        Library pendingLibrary = CreateLibrary("pending-scalar-untracked");
+        await using (ApplicationDbContext seed = await _database.CreateContextAsync(ct))
+        {
+            seed.Libraries.Add(pendingLibrary);
+            await seed.SaveChangesAsync(ct);
+        }
+
+        string oldRelative = Path.Combine("Old Title", chapter.FileName);
+        string sourceUpscaled = Path.Combine(library.UpscaledLibraryPath!, oldRelative);
+        CreateCbz(sourceUpscaled, "Old Title");
+        string expectedTarget = Path.Combine(
+            library.UpscaledLibraryPath!,
+            ChapterArchivePath.Relative("New Title", chapter.FileName)
+        );
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Chapter trackedChapter = await db
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .FirstAsync(c => c.Id == chapter.Id, ct);
+        Manga trackedManga = trackedChapter.Manga!;
+        Library trackedOriginalLibrary = trackedManga.Library!;
+        // The pending target is deliberately not tracked: DetectChanges fixup would null the
+        // navigation and previously let the apply succeed with a null Library.
+        trackedManga.LibraryId = pendingLibrary.Id;
+        Assert.Same(trackedOriginalLibrary, trackedManga.Library);
+
+        var changer = CreateChanger(db, CreateMetadata());
+
+        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            () =>
+                changer
+                    .ApplyMangaTitleToUpscaledAsync(trackedChapter, "New Title", sourceUpscaled)
+                    .WaitAsync(TimeSpan.FromSeconds(30), ct)
+        );
+
+        Assert.Contains(
+            "pending library assignment",
+            exception.Message,
+            StringComparison.OrdinalIgnoreCase
+        );
+        Assert.True(File.Exists(sourceUpscaled));
+        Assert.False(File.Exists(expectedTarget));
+        Assert.Same(trackedOriginalLibrary, trackedManga.Library);
+        Assert.Equal(pendingLibrary.Id, trackedManga.LibraryId);
+        Assert.True(db.ChangeTracker.AutoDetectChangesEnabled);
+        db.ChangeTracker.DetectChanges();
+        Assert.Equal(EntityState.Modified, db.Entry(trackedManga).State);
+        Assert.True(db.Entry(trackedManga).Property(m => m.LibraryId).IsModified);
+        Assert.Equal(
+            pendingLibrary.Id,
+            db.Entry(trackedManga).Property(m => m.LibraryId).CurrentValue
+        );
+        Assert.Equal(
+            trackedOriginalLibrary.Id,
+            db.Entry(trackedManga).Property(m => m.LibraryId).OriginalValue
+        );
+        Assert.Equal(oldRelative, trackedChapter.RelativePath);
+        await using (ApplicationDbContext verify = await _database.CreateContextAsync(ct))
+        {
+            Manga storedManga = await verify
+                .MangaSeries.AsNoTracking()
+                .SingleAsync(m => m.Id == manga.Id, ct);
+            Assert.Equal(library.Id, storedManga.LibraryId);
+            Chapter storedChapter = await verify
+                .Chapters.AsNoTracking()
+                .SingleAsync(c => c.Id == chapter.Id, ct);
+            Assert.Equal(oldRelative, storedChapter.RelativePath);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyMangaTitleToUpscaled_WhenResolvedLibraryHasPendingUpscaledRootEdit_RefusesWithoutOverwritingOrMoving()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library oldLibrary, Manga manga, Chapter chapter) = await SeedAsync(
+            "Old Title",
+            isUpscaled: true,
+            ct
+        );
+        string initialNot = Path.Combine(
+            _tempRoot,
+            $"pending-upscaled-root-init-not-{Guid.NewGuid():N}"
+        );
+        string initialUp = Path.Combine(
+            _tempRoot,
+            $"pending-upscaled-root-init-up-{Guid.NewGuid():N}"
+        );
+        Directory.CreateDirectory(initialNot);
+        Directory.CreateDirectory(initialUp);
+        var newLibrary = new Library
+        {
+            Name = "pending-upscaled-root-library",
+            NotUpscaledLibraryPath = initialNot,
+            UpscaledLibraryPath = initialUp,
+        };
+        await using (ApplicationDbContext seed = await _database.CreateContextAsync(ct))
+        {
+            seed.Libraries.Add(newLibrary);
+            await seed.SaveChangesAsync(ct);
+        }
+
+        string pendingUp = Path.Combine(
+            _tempRoot,
+            $"pending-upscaled-root-edit-{Guid.NewGuid():N}"
+        );
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Chapter trackedChapter = await db
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .FirstAsync(c => c.Id == chapter.Id, ct);
+        Library trackedResolvedLibrary = await db.Libraries.FirstAsync(
+            l => l.Id == newLibrary.Id,
+            ct
+        );
+        trackedResolvedLibrary.UpscaledLibraryPath = pendingUp;
+        db.ChangeTracker.DetectChanges();
+        Assert.Equal(EntityState.Modified, db.Entry(trackedResolvedLibrary).State);
+        Assert.True(
+            db.Entry(trackedResolvedLibrary).Property(l => l.UpscaledLibraryPath).IsModified
+        );
+
+        string freshNot = Path.Combine(_tempRoot, $"pending-upscaled-fresh-not-{Guid.NewGuid():N}");
+        string freshUp = Path.Combine(_tempRoot, $"pending-upscaled-fresh-up-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(freshNot);
+        Directory.CreateDirectory(freshUp);
+        string oldRelative = Path.Combine("Old Title", chapter.FileName);
+        string sourceUpscaled = Path.Combine(freshUp, oldRelative);
+        CreateCbz(sourceUpscaled, "Old Title");
+        string expectedTarget = Path.Combine(
+            freshUp,
+            ChapterArchivePath.Relative("New Title", chapter.FileName)
+        );
+
+        await using (
+            ApplicationDbContext external = new ApplicationDbContext(_database.CreateOptions())
+        )
+        {
+            Library storedLibrary = await external.Libraries.SingleAsync(
+                l => l.Id == newLibrary.Id,
+                ct
+            );
+            storedLibrary.NotUpscaledLibraryPath = freshNot;
+            storedLibrary.UpscaledLibraryPath = freshUp;
+            Manga storedManga = await external.MangaSeries.SingleAsync(m => m.Id == manga.Id, ct);
+            storedManga.LibraryId = newLibrary.Id;
+            await external.SaveChangesAsync(ct);
+        }
+
+        var changer = CreateChanger(db, CreateMetadata());
+
+        InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(
+            () =>
+                changer
+                    .ApplyMangaTitleToUpscaledAsync(trackedChapter, "New Title", sourceUpscaled)
+                    .WaitAsync(TimeSpan.FromSeconds(30), ct)
+        );
+
+        Assert.Contains("pending edit", exception.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.True(File.Exists(sourceUpscaled));
+        Assert.False(File.Exists(expectedTarget));
+        Assert.Equal(pendingUp, trackedResolvedLibrary.UpscaledLibraryPath);
+        Assert.Equal(initialNot, trackedResolvedLibrary.NotUpscaledLibraryPath);
+        Assert.Equal(EntityState.Modified, db.Entry(trackedResolvedLibrary).State);
+        Assert.True(
+            db.Entry(trackedResolvedLibrary).Property(l => l.UpscaledLibraryPath).IsModified
+        );
+        Assert.Equal(oldLibrary.Id, trackedChapter.Manga!.LibraryId);
+        Assert.Equal(oldLibrary.Id, trackedChapter.Manga.Library.Id);
+        Assert.Equal(oldRelative, trackedChapter.RelativePath);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyMangaTitleToUpscaled_WhenTrackedResolvedLibraryHasUnrelatedPendingEdit_SyncsRootsAndPreservesPendingEdit()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library oldLibrary, Manga manga, Chapter chapter) = await SeedAsync(
+            "Old Title",
+            isUpscaled: true,
+            ct
+        );
+        string staleNot = Path.Combine(_tempRoot, $"preserve-stale-not-{Guid.NewGuid():N}");
+        string staleUp = Path.Combine(_tempRoot, $"preserve-stale-up-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(staleNot);
+        Directory.CreateDirectory(staleUp);
+        const string initialName = "tracked-resolved-preserve-library";
+        var newLibrary = new Library
+        {
+            Name = initialName,
+            NotUpscaledLibraryPath = staleNot,
+            UpscaledLibraryPath = staleUp,
+        };
+        await using (ApplicationDbContext seed = await _database.CreateContextAsync(ct))
+        {
+            seed.Libraries.Add(newLibrary);
+            await seed.SaveChangesAsync(ct);
+        }
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Chapter trackedChapter = await db
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .FirstAsync(c => c.Id == chapter.Id, ct);
+        Library trackedResolvedLibrary = await db.Libraries.FirstAsync(
+            l => l.Id == newLibrary.Id,
+            ct
+        );
+        trackedResolvedLibrary.Name = "Pending Library Name";
+        Assert.Equal(oldLibrary.Id, trackedChapter.Manga!.LibraryId);
+        Assert.Equal(staleUp, trackedResolvedLibrary.UpscaledLibraryPath);
+
+        string freshNot = Path.Combine(_tempRoot, $"preserve-fresh-not-{Guid.NewGuid():N}");
+        string freshUp = Path.Combine(_tempRoot, $"preserve-fresh-up-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(freshNot);
+        Directory.CreateDirectory(freshUp);
+        string oldRelative = Path.Combine("Old Title", chapter.FileName);
+        string sourceUpscaled = Path.Combine(freshUp, oldRelative);
+        CreateCbz(sourceUpscaled, "Old Title");
+
+        await using (
+            ApplicationDbContext external = new ApplicationDbContext(_database.CreateOptions())
+        )
+        {
+            Library storedLibrary = await external.Libraries.SingleAsync(
+                l => l.Id == newLibrary.Id,
+                ct
+            );
+            storedLibrary.NotUpscaledLibraryPath = freshNot;
+            storedLibrary.UpscaledLibraryPath = freshUp;
+            Manga storedManga = await external.MangaSeries.SingleAsync(m => m.Id == manga.Id, ct);
+            storedManga.LibraryId = newLibrary.Id;
+            await external.SaveChangesAsync(ct);
+        }
+
+        var changer = CreateChanger(db, CreateMetadata());
+
+        await changer
+            .ApplyMangaTitleToUpscaledAsync(trackedChapter, "New Title", sourceUpscaled)
+            .WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        string expectedRelative = ChapterArchivePath.Relative("New Title", chapter.FileName);
+        string expectedTarget = Path.Combine(freshUp, expectedRelative);
+        Assert.True(File.Exists(expectedTarget));
+        Assert.False(File.Exists(sourceUpscaled));
+        Assert.Equal(freshNot, trackedResolvedLibrary.NotUpscaledLibraryPath);
+        Assert.Equal(freshUp, trackedResolvedLibrary.UpscaledLibraryPath);
+        Assert.Equal("Pending Library Name", trackedResolvedLibrary.Name);
+        Assert.Equal(EntityState.Modified, db.Entry(trackedResolvedLibrary).State);
+        Assert.True(db.Entry(trackedResolvedLibrary).Property(l => l.Name).IsModified);
+        Assert.False(
+            db.Entry(trackedResolvedLibrary).Property(l => l.NotUpscaledLibraryPath).IsModified
+        );
+        Assert.False(
+            db.Entry(trackedResolvedLibrary).Property(l => l.UpscaledLibraryPath).IsModified
+        );
+        Manga trackedManga = trackedChapter.Manga!;
+        Assert.Same(trackedResolvedLibrary, trackedManga.Library);
+        Assert.Equal(newLibrary.Id, trackedManga.LibraryId);
+        Assert.Equal(EntityState.Unchanged, db.Entry(trackedManga).State);
+        Assert.Equal(EntityState.Unchanged, db.Entry(trackedChapter).State);
+        Assert.Equal(expectedRelative, trackedChapter.RelativePath);
+        await using (ApplicationDbContext verify = await _database.CreateContextAsync(ct))
+        {
+            Library storedLibrary = await verify
+                .Libraries.AsNoTracking()
+                .SingleAsync(l => l.Id == newLibrary.Id, ct);
+            Assert.Equal(initialName, storedLibrary.Name);
+        }
+    }
+
     private Library CreateLibrary(string name)
     {
         string notUpscaled = Path.Combine(_tempRoot, $"{name}-not-{Guid.NewGuid():N}");

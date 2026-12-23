@@ -225,6 +225,16 @@ public class MangaMetadataChanger(
         Library? trackedCurrentLibrary = chapter.Manga?.Library;
         if (trackedCurrentLibrary is not null)
         {
+            Manga callerManga = chapter.Manga!;
+            // Guard pending caller library assignments in every branch before any Entry call can
+            // trigger DetectChanges: relationship fixup would rewrite the navigation to the pending
+            // library (or null when that target is untracked) before the move helper reads its roots.
+            EnsureCallerLibraryAssignmentHasNoConflictingPendingEdit(
+                callerManga,
+                trackedCurrentLibrary,
+                currentLibrary
+            );
+
             if (trackedCurrentLibrary.Id == currentLibrary.Id)
             {
                 if (!ReferenceEquals(trackedCurrentLibrary, currentLibrary))
@@ -238,13 +248,6 @@ public class MangaMetadataChanger(
             }
             else
             {
-                Manga callerManga = chapter.Manga!;
-                EnsureCallerLibraryAssignmentHasNoConflictingPendingEdit(
-                    callerManga,
-                    trackedCurrentLibrary,
-                    currentLibrary
-                );
-
                 Library? trackedResolvedLibrary = dbContext.Libraries.Local.FirstOrDefault(
                     library => library.Id == currentLibrary.Id
                 );
@@ -4819,17 +4822,34 @@ public class MangaMetadataChanger(
         Library freshLibrary
     )
     {
-        var mangaEntry = dbContext.Entry(callerManga);
-        if (mangaEntry.State is EntityState.Detached or EntityState.Added or EntityState.Deleted)
+        // Read the pending scalar/navigation state without letting DetectChanges run relationship
+        // fixup: fixup would immediately rewrite the navigation to the pending library (or null when
+        // the pending target is untracked), hiding the conflict and corrupting the caller's graph
+        // even when this guard refuses.
+        bool previousAutoDetect = dbContext.ChangeTracker.AutoDetectChangesEnabled;
+        dbContext.ChangeTracker.AutoDetectChangesEnabled = false;
+        int originalLibraryId;
+        int currentLibraryId;
+        try
         {
-            return;
+            var mangaEntry = dbContext.Entry(callerManga);
+            if (
+                mangaEntry.State is EntityState.Detached or EntityState.Added or EntityState.Deleted
+            )
+            {
+                return;
+            }
+
+            var libraryIdProperty = mangaEntry.Property(nameof(Manga.LibraryId));
+            originalLibraryId = Convert.ToInt32(libraryIdProperty.OriginalValue);
+            currentLibraryId = Convert.ToInt32(libraryIdProperty.CurrentValue);
+        }
+        finally
+        {
+            dbContext.ChangeTracker.AutoDetectChangesEnabled = previousAutoDetect;
         }
 
-        var libraryIdProperty = mangaEntry.Property(nameof(Manga.LibraryId));
-        int originalLibraryId = Convert.ToInt32(libraryIdProperty.OriginalValue);
-        int currentLibraryId = Convert.ToInt32(libraryIdProperty.CurrentValue);
-        bool pendingScalarEdit =
-            libraryIdProperty.IsModified && currentLibraryId != originalLibraryId;
+        bool pendingScalarEdit = currentLibraryId != originalLibraryId;
         bool pendingNavigationEdit =
             trackedCurrentLibrary.Id != originalLibraryId
             && trackedCurrentLibrary.Id != freshLibrary.Id;
