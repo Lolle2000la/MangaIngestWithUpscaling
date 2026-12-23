@@ -65,13 +65,16 @@ public class ImageControllerTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task GetChapterImage_EntryWhoseDeclaredLengthLies_StreamsThenAbortsAtTheCap()
+    public async Task GetChapterImage_EntryWhoseDeclaredLengthLies_IsBoundedByTheCap()
     {
         const string relative = "lie.cbz";
         // The central-directory record claims 4 decompressed bytes while the entry's body is 64. A
         // stored entry's stream is bounded by its compressed size, so the header lies about the
         // decompressed length: the declared-length check passes and the controller streams the entry.
-        // The running byte count in PageSizeLimitedStream is what stops it, so a "materialise
+        // What bounds the response is the runtime behaviour: pre-10.0.16 the ZipArchive entry stream
+        // yields the full stored body and PageSizeLimitedStream's running byte count aborts the copy
+        // at the cap; 10.0.16+ caps the entry stream itself at the declared length, so the copy ends
+        // after the declared bytes. Either way the response is bounded by the cap, so a "materialise
         // everything, then reject" body would have exposed the whole entry and failed this test.
         string liePath = Path.Combine(_tempDir, relative);
         using (ZipArchive zip = ZipFile.Open(liePath, ZipArchiveMode.Create))
@@ -93,13 +96,22 @@ public class ImageControllerTests : IAsyncDisposable
             .GetChapterImage(chapter.Id, "page.jpg");
 
         var file = Assert.IsType<FileStreamResult>(result);
+        Assert.IsType<PageSizeLimitedStream>(file.FileStream);
         using var buffer = new MemoryStream();
-        await Assert.ThrowsAsync<InvalidDataException>(() =>
-            file.FileStream.CopyToAsync(buffer, TestContext.Current.CancellationToken)
-        );
+        try
+        {
+            // Pre-10.0.16 runtimes stream the full stored body and the cap aborts the copy with an
+            // InvalidDataException; 10.0.16+ caps the ZipArchive entry stream at the declared
+            // length, so the copy simply ends after the declared bytes. Both are bounded.
+            await file.FileStream.CopyToAsync(buffer, TestContext.Current.CancellationToken);
+        }
+        catch (InvalidDataException)
+        {
+            // Expected on pre-10.0.16 runtimes.
+        }
         file.FileStream.Dispose();
 
-        // The cap aborted the copy before the entry's full body was exposed.
+        // The cap bounded the copy before the entry's full body was exposed.
         Assert.True(buffer.Length <= 16);
     }
 

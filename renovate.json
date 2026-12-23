@@ -96,6 +96,16 @@
       "minimumReleaseAge": "3 days"
     },
     {
+      "description": "Npgsql.EntityFrameworkCore.PostgreSQL 11+ targets net11.0 / EF Core 11, but the app deliberately stays on .NET 10 LTS; stay on the 10.x line until .NET 11 is adopted",
+      "matchPackageNames": ["Npgsql.EntityFrameworkCore.PostgreSQL"],
+      "allowedVersions": "<11"
+    },
+    {
+      "description": "Serilog.AspNetCore and Serilog.Settings.Configuration 11+ require the Microsoft.Extensions 11.x packages (the .NET 11 line), and the repo keeps its Microsoft.Extensions graph on 10.x; stay on the 10.x line until .NET 11 is adopted",
+      "matchPackageNames": ["Serilog.AspNetCore", "Serilog.Settings.Configuration"],
+      "allowedVersions": "<11"
+    },
+    {
       "description": "bunit 2.14+ requires AngleSharp 1.10.1+ while bunit 2.13.x throws a TypeLoadException (HtmlAnchorElementWrapper.add_BeforeToggle) against AngleSharp 1.10, so the two must move together and separate PRs each fail on their own",
       "matchDatasources": ["nuget"],
       "matchPackageNames": ["bunit*", "AngleSharp*"],
