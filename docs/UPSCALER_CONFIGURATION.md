@@ -107,9 +107,11 @@ Only AVIF pages are affected; every other format uses the libvips writer regardl
 
 | `AvifEncoder` value | Behaviour |
 |---|---|
-| `Auto` (default) | GPU encoder (`av1gpu`) for AVIF pages when the page resolves to the CUDA backend, the native library probes OK on that device, and the page fits the encoder's limits (65536 px per side, 35,651,584 output pixels); otherwise the NetVips/libvips writer. |
+| `Auto` (default) | GPU encoder (`av1gpu`) for AVIF pages when the page resolves to the CUDA backend, the native library probes OK on that device, and the page fits the encoder's limits (65536 px per side, 67,108,864 output pixels — 8192x8192); otherwise the NetVips/libvips writer. |
 | `NetVips` | Always encodes on the CPU (libvips/AV1); never touches the GPU encoder. |
 | `Av1Gpu` | Asks for the GPU encoder; when it cannot be used (not CUDA, probe failure, page too large), logs one warning and falls back to NetVips so pages keep being produced. |
+
+The 67,108,864-pixel cap is a device-memory bound rather than an AV1 level limit: pages above the AV1 level 6.x MaxPicSize of 35,651,584 px (e.g. 5704x8192 = 46.7 MP) are still encoded on the GPU with `seq_level_idx 31` (maximum parameters, no level constraints), matching the CPU NetVips/libaom output; the encoded AVIF carries no AVIF profile claim, and decoders that enforce AV1 level limits may reject such pages.
 
 The GPU path accumulates every tile's inference output in device memory and encodes the page on the GPU inside the inference lease; a setup failure before the first tile retries the whole page on the CPU tiler, an encode failure after a complete page re-encodes the downloaded RGB with NetVips, an out-of-memory joins the existing halve-and-retry descent, and a CUDA fault from the encoder disables the GPU path for the rest of the process (pages fall back to NetVips; the session itself is not condemned — an encoder failure is never read as a model fault). While the GPU path is active, ~1280 MiB of the page's memory budget is reserved for the accumulator. The native library (`libavifgpu`, built from `native/av1gpu/`) is optional: a host without it simply never qualifies for the GPU path.
 

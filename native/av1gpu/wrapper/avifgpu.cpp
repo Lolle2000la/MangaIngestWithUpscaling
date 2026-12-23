@@ -508,8 +508,8 @@ int avifgpu_acc_create(const avifgpu_acc_desc *desc, void **out_acc, char *err, 
         if ((long long)W * H > AVIFGPU_MAX_PAGE_PIXELS) {
             return fail(err, err_len,
                         "page of " + std::to_string(W) + "x" + std::to_string(H) + " exceeds the " +
-                            std::to_string(AVIFGPU_MAX_PAGE_PIXELS) + "-pixel limit (AV1 level 6.3, "
-                            "the most the AVIF Advanced profile allows)",
+                            std::to_string(AVIFGPU_MAX_PAGE_PIXELS) +
+                            "-pixel limit (the device-memory cap, 8192x8192)",
                         AVIFGPU_ERR_UNSUPPORTED);
         }
         if (desc->tensor_width < 1 || desc->tensor_height < 1) {

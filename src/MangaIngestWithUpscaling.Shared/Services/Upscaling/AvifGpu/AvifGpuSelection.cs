@@ -19,16 +19,22 @@ namespace MangaIngestWithUpscaling.Shared.Services.Upscaling.AvifGpu;
 internal static class AvifGpuSelection
 {
     /// <summary>
-    /// The longest side the GPU encoder will write (AV1 level 6.3's maximum frame dimension is far
-    /// above this; the constant is the wrapper's own documented ceiling — re-check it against
-    /// <c>native/av1gpu/wrapper/avifgpu.h</c> when that header changes).
+    /// The longest side the GPU encoder will write: the wrapper's 16-bit sequence-header side limit
+    /// (<c>AVIFGPU_MAX_SIDE</c> in <c>native/av1gpu/wrapper/avifgpu.h</c>), not an AV1 level
+    /// dimension; keep the pair in sync.
     /// </summary>
     internal const int MaxAvifSide = 65536;
 
     /// <summary>
-    /// The most output pixels the GPU encoder will write (AV1 level 6.3: 35,651,584 luma samples).
+    /// The most output pixels the GPU encoder will write: 67,108,864 px (8192x8192). This is a
+    /// device-memory bound, not an AV1 level limit (AV1 level 6.x MaxPicSize is 35,651,584 px, the
+    /// AVIF Advanced profile's single-image cap; level 6.3's maximum dimensions are 16384x8704):
+    /// pages above that cap are encoded with <c>seq_level_idx 31</c> (maximum parameters, no level
+    /// constraints), matching the CPU NetVips/libaom path; the encoded AVIF carries no AVIF
+    /// profile claim. Keep equal to <c>AVIFGPU_MAX_PAGE_PIXELS</c> in
+    /// <c>native/av1gpu/wrapper/avifgpu.h</c> (pinned by a test).
     /// </summary>
-    internal const long MaxAvifOutputPixels = 35_651_584;
+    internal const long MaxAvifOutputPixels = 67_108_864;
 
     /// <summary>
     /// Device memory the GPU AVIF accumulator holds for the whole page (the page's RGB buffer plus the

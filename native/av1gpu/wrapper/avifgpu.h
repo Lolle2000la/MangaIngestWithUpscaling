@@ -61,10 +61,15 @@ extern "C" {
  * the ORT output tensor is never coded, so tensor_width/tensor_height (and
  * their scale-multiplied output) may exceed it. */
 #define AVIFGPU_MAX_SIDE 65536
-/* Largest page in pixels the wrapper encodes: AV1 level 6.3 max (the most the
- * AVIF Advanced profile allows; av1gpu itself would write seq_level_idx 31
- * above it, but the app preflights the same number). */
-#define AVIFGPU_MAX_PAGE_PIXELS 35651584
+/* Largest page in pixels the wrapper encodes: 67,108,864 (8192x8192).  This is
+ * a device-memory bound, not an AV1 level limit: pages above the AV1 level 6.x
+ * MaxPicSize of 35,651,584 px (the AVIF Advanced profile's single-image cap;
+ * level 6.3's maximum dimensions are 16384x8704) are accepted, and av1gpu
+ * encodes them with seq_level_idx 31 (maximum parameters, no level
+ * constraints) — matching the CPU NetVips/libaom path.  The encoded AVIF
+ * carries no AVIF profile claim.  Keep equal to
+ * AvifGpuSelection.MaxAvifOutputPixels (pinned by a managed test). */
+#define AVIFGPU_MAX_PAGE_PIXELS 67108864
 
 typedef enum {
     AVIFGPU_OK = 0,

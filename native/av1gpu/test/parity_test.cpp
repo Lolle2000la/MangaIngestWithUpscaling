@@ -625,9 +625,20 @@ static void test_invalid_args() {
     expect_status(avifgpu_acc_create(&d, &acc, err, sizeof err), AVIFGPU_ERR_UNSUPPORTED,
                   "create(w=65537)");
     d.page_width = 8000;
-    d.page_height = 5000; // 40 MP > the 35,651,584 cap
+    d.page_height = 5000; // 40 MP is under the 67,108,864 (8192x8192) cap
+    expect_status(avifgpu_acc_create(&d, &acc, err, sizeof err), AVIFGPU_OK, "create(40MP)");
+    avifgpu_acc_destroy(acc);
+    acc = nullptr;
+    d.page_width = 8192;
+    d.page_height = 8192; // 8192x8192 = 67,108,864: exactly the pixel cap, accepted
+    expect_status(avifgpu_acc_create(&d, &acc, err, sizeof err), AVIFGPU_OK,
+                  "create(8192x8192 exact pixel cap)");
+    avifgpu_acc_destroy(acc);
+    acc = nullptr;
+    d.page_width = 8193; // 8193x8192 = 67,117,056 > 67,108,864, both sides <= 65536
+    d.page_height = 8192;
     expect_status(avifgpu_acc_create(&d, &acc, err, sizeof err), AVIFGPU_ERR_UNSUPPORTED,
-                  "create(40MP)");
+                  "create(over pixel cap)");
     d.page_width = 64;
     d.page_height = 64;
     d.output_dtype = 2;
