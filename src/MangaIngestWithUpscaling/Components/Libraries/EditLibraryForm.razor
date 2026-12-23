@@ -8,7 +8,6 @@
 @using Microsoft.Extensions.Options
 @using Humanizer
 @using System.Globalization
-@inject ApplicationDbContext DbContext
 @inject IOptions<KavitaConfiguration> KavitaConfig
 @inject IDialogService DialogService
 @inject IStringLocalizer<EditLibraryForm> Loc
@@ -135,7 +134,7 @@
                         @bind-Value="Library.UpscalerProfileId" @bind-Value:after="OnInputChanged" Clearable="true"
                         Variant="Variant.Outlined">
                         <MudSelectItem T="int?" Value="null">@Loc["Option_None"]</MudSelectItem>
-                        @foreach (var upscalerConfig in upscalerProfiles)
+                        @foreach (var upscalerConfig in UpscalerProfiles)
                         {
                             <MudSelectItem T="int?" Value="@upscalerConfig.Id">@upscalerConfig.Name</MudSelectItem>
                         }
@@ -267,7 +266,13 @@
     [Parameter] public bool IsValid { get; set; } = false;
     [Parameter] public EventCallback<bool> IsValidChanged { get; set; }
 
-    private List<UpscalerProfile> upscalerProfiles = new();
+    /// <summary>
+    /// Upscaler profiles loaded by the owning page before this form is rendered. The form itself
+    /// must not query the scoped DbContext: a child query while the page's own load is in flight
+    /// fails with "a second operation was started on this context instance".
+    /// </summary>
+    [Parameter]
+    public IReadOnlyList<UpscalerProfile> UpscalerProfiles { get; set; } = Array.Empty<UpscalerProfile>();
 
     private void IsValidChangedHandler(bool isValid)
     {
@@ -282,12 +287,6 @@
         {
             Library.IngestPaths.Add(new LibraryIngestPath { SortOrder = 0 });
         }
-    }
-
-    protected override async Task OnInitializedAsync()
-    {
-        // Materialize once: enumerating the DbSet in the render tree runs a synchronous query.
-        upscalerProfiles = await DbContext.UpscalerProfiles.AsNoTracking().ToListAsync();
     }
 
     private void OnIngestPathChanged(int index, string newPath)

@@ -19,12 +19,23 @@
         </MudStack>
     </MudCardHeader>
     <MudCardContent>
-        <EditLibraryForm @bind-Library="Library" @bind-IsValid="IsValid" />
+        @if (_loading)
+        {
+            <MudStack AlignItems="AlignItems.Center" Spacing="4">
+                <MudProgressCircular Indeterminate="true" Color="Color.Primary" />
+                <MudText Typo="Typo.body1">@Loc["Loading"]</MudText>
+            </MudStack>
+        }
+        else
+        {
+            <EditLibraryForm @bind-Library="Library" @bind-IsValid="IsValid"
+                UpscalerProfiles="upscalerProfiles" />
+        }
     </MudCardContent>
     <MudCardActions>
         <MudSpacer />
         <MudButton StartIcon="@Icons.Material.Filled.Save" Variant="Variant.Filled" Color="Color.Primary"
-            Disabled="!IsValid" OnClick="OnCreateLibrary">@Loc["CreateButton"]</MudButton>
+            Disabled="@(!IsValid || _loading)" OnClick="OnCreateLibrary">@Loc["CreateButton"]</MudButton>
     </MudCardActions>
 </MudCard>
 
@@ -37,8 +48,21 @@
 
     public bool IsValid { get; set; } = false;
 
+    private bool _loading = true;
+    private List<UpscalerProfile> upscalerProfiles = new();
+
+    protected override async Task OnInitializedAsync()
+    {
+        // The form is rendered only after the profiles are available: rendering it while this query
+        // is in flight would let its children (or a save) use the same scoped DbContext concurrently.
+        upscalerProfiles = await DbContext.UpscalerProfiles.AsNoTracking().ToListAsync();
+        _loading = false;
+    }
+
     private async Task OnCreateLibrary()
     {
+        if (_loading) return;
+
         DbContext.Libraries.Add(Library);
         await DbContext.SaveChangesAsync();
         NavigationManager.NavigateTo("/libraries");

@@ -6,6 +6,7 @@ using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
@@ -250,9 +251,13 @@ public class ChapterProcessingServiceMutationTests : IAsyncDisposable
         {
             Enabled = true,
         };
-        await using ApplicationDbContext intercepted =
-            MutationGateTestSupport.CreateContextWithInterceptor(_database, interceptor);
-        ChapterProcessingService service = CreateService(intercepted, new GenericFileSystem());
+        // The scoped context has no interceptor: the stale bump can only be observed if the index
+        // load runs on a context created by the factory.
+        ChapterProcessingService service = CreateService(
+            _dbContext,
+            new GenericFileSystem(),
+            interceptor
+        );
 
         InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
             Task.Run(
@@ -302,15 +307,19 @@ public class ChapterProcessingServiceMutationTests : IAsyncDisposable
         return sourcePath;
     }
 
-    private static ChapterProcessingService CreateService(
+    private ChapterProcessingService CreateService(
         ApplicationDbContext db,
-        IFileSystem fileSystem
+        IFileSystem fileSystem,
+        IInterceptor? interceptor = null
     ) =>
         new(
             db,
             Substitute.For<IUpscalerJsonHandlingService>(),
             fileSystem,
             Substitute.For<IStringLocalizer<ChapterProcessingService>>(),
-            NullLogger<ChapterProcessingService>.Instance
+            NullLogger<ChapterProcessingService>.Instance,
+            interceptor is null
+                ? new TestDbContextFactory(_database)
+                : new TestDbContextFactory(_database, interceptor)
         );
 }

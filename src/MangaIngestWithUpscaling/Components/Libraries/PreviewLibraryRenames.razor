@@ -11,6 +11,7 @@
 @inject ISnackbar Snackbar
 @inject ILogger<PreviewLibraryRenames> Logger
 @inject IStringLocalizer<PreviewLibraryRenames> Loc
+@implements IDisposable
 
 <MudStack Spacing="2">
     <MudText Typo="Typo.h5">@Loc["Title"]</MudText>
@@ -111,6 +112,8 @@
 @code {
     [Parameter, EditorRequired] public required Library Library { get; set; }
     private CancellationTokenSource? lastPreviewGeneration;
+    private readonly object _generationSync = new();
+    private volatile bool _disposed;
 
     private SourceList<SeriesPreview> _seriesPreviewSource = new();
     private ReadOnlyObservableCollection<SeriesPreview> seriesPreviews = default!;
@@ -178,31 +181,10 @@
         public MarkupString NewFileNameHtml { get; set; } = new(string.Empty);
     }
 
-    protected override async Task OnInitializedAsync()
+    protected override Task OnInitializedAsync()
     {
-        try
-        {
-            if (lastPreviewGeneration is { IsCancellationRequested: false })
-            {
-                await lastPreviewGeneration.CancelAsync();
-            }
-
-            lastPreviewGeneration = new CancellationTokenSource();
-            _ = GeneratePreviews(lastPreviewGeneration.Token)
-            .ContinueWith(async (t, o) =>
-            {
-                await InvokeAsync(StateHasChanged);
-                if (t.IsFaulted)
-                {
-                    Snackbar.Add("Error generating previews: " + t.Exception?.GetBaseException().Message, Severity.Error);
-                    Logger.LogError(t.Exception, "Error generating previews");
-                }
-            }, null, lastPreviewGeneration.Token);
-        }
-        catch (Exception ex)
-        {
-            Logger.LogError(ex, "Error generating previews during initialization");
-        }
+        StartPreviewGeneration();
+        return Task.CompletedTask;
     }
 
     protected override void OnInitialized()
@@ -228,39 +210,158 @@
         base.OnInitialized();
     }
 
-    public async Task RefreshPreviewsAsync(CancellationToken cancellationToken = default)
+    public Task RefreshPreviewsAsync(CancellationToken cancellationToken = default)
     {
-        try
+        StartPreviewGeneration(cancellationToken);
+        return Task.CompletedTask;
+    }
+
+    private void StartPreviewGeneration(CancellationToken callerCancellationToken = default)
+    {
+        CancellationTokenSource? previous;
+        CancellationTokenSource generation;
+        lock (_generationSync)
         {
-            if (lastPreviewGeneration is { IsCancellationRequested: false })
+            if (_disposed)
             {
-                await lastPreviewGeneration.CancelAsync();
+                return;
             }
 
-            lastPreviewGeneration = new CancellationTokenSource();
-            var combinedCancellationToken = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken,
-            lastPreviewGeneration.Token).Token;
-            _ = GeneratePreviews(combinedCancellationToken)
-            .ContinueWith(async (t, o) =>
-            {
-                await InvokeAsync(StateHasChanged);
-                if (t.IsFaulted)
-                {
-                    Snackbar.Add("Error generating previews: " + t.Exception?.GetBaseException().Message, Severity.Error);
-                    Logger.LogError(t.Exception, "Error generating previews");
-                }
-            }, null, combinedCancellationToken);
-            ;
+            previous = lastPreviewGeneration;
+            generation = CancellationTokenSource.CreateLinkedTokenSource(callerCancellationToken);
+            lastPreviewGeneration = generation;
+        }
+
+        // Cancel the superseded generation outside the lock: cancellation runs registered
+        // callbacks synchronously, and one of them could take the lock or marshal to the renderer.
+        // The old generation disposes its own source under the lock, so Cancel may find it already
+        // disposed; that simply means the old generation is finished.
+        try
+        {
+            previous?.Cancel();
+        }
+        catch (ObjectDisposedException) { }
+
+        _ = RunPreviewGenerationAsync(generation);
+    }
+
+    private async Task RunPreviewGenerationAsync(CancellationTokenSource generation)
+    {
+        CancellationToken cancellationToken = generation.Token;
+        try
+        {
+            await GeneratePreviews(cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Superseded by a newer preview request or the component was disposed.
+        }
+        catch (ObjectDisposedException) when (_disposed)
+        {
+            // The renderer or its services were disposed while the preview was running.
         }
         catch (Exception ex)
         {
-            // Handle exceptions gracefully, maybe log them or show a message to the user
             Logger.LogError(ex, "Error generating previews");
+            await TryInvokeAsync(() =>
+            {
+                Snackbar.Add(
+                    "Error generating previews: " + ex.GetBaseException().Message,
+                    Severity.Error
+                );
+            });
         }
+        finally
+        {
+            // Swap/dispose under the same lock as Start/Dispose so an old generation's finally can
+            // neither null a newly assigned generation nor dispose a source a concurrent Cancel is
+            // about to use (Cancel catches ObjectDisposedException instead).
+            lock (_generationSync)
+            {
+                if (ReferenceEquals(lastPreviewGeneration, generation))
+                {
+                    lastPreviewGeneration = null;
+                }
+
+                generation.Dispose();
+            }
+        }
+
+        // Always refresh the UI after the generation ends, even when it was cancelled: the original
+        // continuation received the cancellation token and was itself cancelled, which could
+        // suppress this cleanup.
+        await TryInvokeAsync(StateHasChanged);
+    }
+
+    private async Task TryInvokeAsync(Action action)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        try
+        {
+            await InvokeAsync(action);
+        }
+        catch (ObjectDisposedException) { }
+        catch (OperationCanceledException) { }
+        catch (InvalidOperationException) when (_disposed) { }
+    }
+
+    public void Dispose()
+    {
+        CancellationTokenSource? generation;
+        lock (_generationSync)
+        {
+            _disposed = true;
+            generation = lastPreviewGeneration;
+            lastPreviewGeneration = null;
+        }
+
+        try
+        {
+            generation?.Cancel();
+        }
+        catch (ObjectDisposedException) { }
     }
 
     private async Task GeneratePreviews(CancellationToken cancellationToken = default)
     {
+        // Snapshot the parts of the tracked Library graph this preview needs on the renderer thread.
+        // The preview itself runs on the thread pool while the UI may keep editing the live graph
+        // (adding rename/filter rules, ingest paths), and enumerating those collections or reading
+        // tracked entities from another thread races with that.
+        List<(int Id, string PrimaryTitle)> seriesSnapshots = Library
+            .MangaSeries.Select(m => (m.Id, m.PrimaryTitle))
+            .ToList();
+        List<LibraryRenameRule> renameRuleSnapshots = Library
+            .RenameRules.Select(r => new LibraryRenameRule
+            {
+                Pattern = r.Pattern,
+                PatternType = r.PatternType,
+                TargetField = r.TargetField,
+                Replacement = r.Replacement,
+            })
+            .ToList();
+        // The snapshot rules deliberately carry no back-reference to the live Library graph: the
+        // recognition/filter code does not read LibraryFilterRule.Library, and keeping it would let
+        // thread-pool filtering reach tracked entities while the UI edits them.
+        List<LibraryFilterRule> filterRuleSnapshots = Library
+            .FilterRules.Select(r => new LibraryFilterRule
+            {
+                Pattern = r.Pattern,
+                PatternType = r.PatternType,
+                TargetField = r.TargetField,
+                Action = r.Action,
+                Library = null!,
+            })
+            .ToList();
+        List<string> ingestPathSnapshots = Library
+            .IngestPaths.OrderBy(p => p.SortOrder)
+            .Select(p => p.Path)
+            .ToList();
+
         await Task.Run(async () =>
         {
             await using var scope = ServiceProvider.CreateAsyncScope();
@@ -270,169 +371,195 @@
             var metadataHandlingService = scope.ServiceProvider.GetRequiredService<IMetadataHandlingService>();
 
             // Clear previous previews
-            await InvokeAsync(() =>
-    {
-            _seriesPreviewSource.Clear();
-            _existingChapterFilePreviewsSource.Clear();
-            _existingChapterTitlePreviewsSource.Clear();
-            _ingestSeriesTitlePreviewsSource.Clear();
-            _ingestChapterTitlePreviewsSource.Clear();
-            _ingestFileNamePreviewsSource.Clear();
-        });
-
-            if (Library.MangaSeries != null && Library.RenameRules != null)
+            await TryInvokeAsync(() =>
             {
-                foreach (var m in Library.MangaSeries)
+                if (cancellationToken.IsCancellationRequested)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    var dummy = new FoundChapter("", "", ChapterStorageType.Cbz,
-            new ExtractedMetadata(m.PrimaryTitle, null, null));
-                    var renamed = renamingService.ApplyRenameRules(dummy, Library.RenameRules);
-                    if (renamed.Metadata.Series != m.PrimaryTitle)
-                    {
-                        var preview = new SeriesPreview
-                        {
-                            Orig = m.PrimaryTitle,
-                            OrigHtml = ComputeDiffHtml(renamed.Metadata.Series, m.PrimaryTitle, DiffHighlightType.Removal),
-                            NewNameHtml = ComputeDiffHtml(m.PrimaryTitle, renamed.Metadata.Series, DiffHighlightType.Addition)
-                        };
-                        _ = InvokeAsync(() =>
-                {
-            _seriesPreviewSource.Add(preview);
-            StateHasChanged();
-        });
-                    }
+                    return;
                 }
 
-                foreach (var series in Library.MangaSeries)
+                _seriesPreviewSource.Clear();
+                _existingChapterFilePreviewsSource.Clear();
+                _existingChapterTitlePreviewsSource.Clear();
+                _ingestSeriesTitlePreviewsSource.Clear();
+                _ingestChapterTitlePreviewsSource.Clear();
+                _ingestFileNamePreviewsSource.Clear();
+            });
+
+            foreach (var series in seriesSnapshots)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var dummy = new FoundChapter("", "", ChapterStorageType.Cbz,
+                    new ExtractedMetadata(series.PrimaryTitle, null, null));
+                var renamed = renamingService.ApplyRenameRules(dummy, renameRuleSnapshots);
+                if (renamed.Metadata.Series != series.PrimaryTitle)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    await foreach (var chapter in dbContext.Chapters.Include(c => c.Manga).ThenInclude(m => m.Library)
-            .Where(c => c.MangaId == series.Id)
-            .AsAsyncEnumerable().WithCancellation(cancellationToken))
+                    var preview = new SeriesPreview
                     {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        var meta = await metadataHandlingService.GetSeriesAndTitleFromComicInfoAsync(chapter.NotUpscaledFullPath);
-                        var original = new FoundChapter(chapter.FileName, chapter.RelativePath, ChapterStorageType.Cbz, meta);
-                        var renamed = renamingService.ApplyRenameRules(original, Library.RenameRules);
-                        if (renamed.FileName != chapter.FileName)
+                        Orig = series.PrimaryTitle,
+                        OrigHtml = ComputeDiffHtml(renamed.Metadata.Series, series.PrimaryTitle, DiffHighlightType.Removal),
+                        NewNameHtml = ComputeDiffHtml(series.PrimaryTitle, renamed.Metadata.Series, DiffHighlightType.Addition)
+                    };
+                    _ = TryInvokeAsync(() =>
+                    {
+                        if (cancellationToken.IsCancellationRequested)
                         {
-                            var preview = new ChapterFilePathPreview
-                            {
-                                SeriesTitle = series.PrimaryTitle,
-                                OriginalFilePathHtml = ComputeDiffHtml(renamed.FileName, chapter.FileName, DiffHighlightType.Removal),
-                                NewFilePathHtml = ComputeDiffHtml(chapter.FileName, renamed.FileName, DiffHighlightType.Addition)
-                            };
-                            _ = InvokeAsync(() =>
-                    {
-            _existingChapterFilePreviewsSource.Add(preview);
-            StateHasChanged();
-        });
+                            return;
                         }
 
-                        var origTitle = original.Metadata.ChapterTitle ?? original.FileName;
-                        var newTitle = renamed.Metadata.ChapterTitle ?? renamed.FileName;
-                        if (newTitle != origTitle)
-                        {
-                            var preview = new ChapterTitlePreview
-                            {
-                                SeriesTitle = series.PrimaryTitle,
-                                OriginalChapterTitleHtml = ComputeDiffHtml(newTitle, origTitle, DiffHighlightType.Removal),
-                                NewChapterTitleHtml = ComputeDiffHtml(origTitle, newTitle, DiffHighlightType.Addition)
-                            };
-                            _ = InvokeAsync(() =>
+                        _seriesPreviewSource.Add(preview);
+                        StateHasChanged();
+                    });
+                }
+            }
+
+            foreach (var series in seriesSnapshots)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                await foreach (var chapter in dbContext.Chapters.Include(c => c.Manga).ThenInclude(m => m.Library)
+                    .Where(c => c.MangaId == series.Id)
+                    .AsAsyncEnumerable().WithCancellation(cancellationToken))
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    var meta = await metadataHandlingService.GetSeriesAndTitleFromComicInfoAsync(chapter.NotUpscaledFullPath);
+                    var original = new FoundChapter(chapter.FileName, chapter.RelativePath, ChapterStorageType.Cbz, meta);
+                    var renamed = renamingService.ApplyRenameRules(original, renameRuleSnapshots);
+                    if (renamed.FileName != chapter.FileName)
                     {
-            _existingChapterTitlePreviewsSource.Add(preview);
-            StateHasChanged();
-        });
-                        }
+                        var preview = new ChapterFilePathPreview
+                        {
+                            SeriesTitle = series.PrimaryTitle,
+                            OriginalFilePathHtml = ComputeDiffHtml(renamed.FileName, chapter.FileName, DiffHighlightType.Removal),
+                            NewFilePathHtml = ComputeDiffHtml(chapter.FileName, renamed.FileName, DiffHighlightType.Addition)
+                        };
+                        _ = TryInvokeAsync(() =>
+                        {
+                            if (cancellationToken.IsCancellationRequested)
+                            {
+                                return;
+                            }
+
+                            _existingChapterFilePreviewsSource.Add(preview);
+                            StateHasChanged();
+                        });
+                    }
+
+                    var origTitle = original.Metadata.ChapterTitle ?? original.FileName;
+                    var newTitle = renamed.Metadata.ChapterTitle ?? renamed.FileName;
+                    if (newTitle != origTitle)
+                    {
+                        var preview = new ChapterTitlePreview
+                        {
+                            SeriesTitle = series.PrimaryTitle,
+                            OriginalChapterTitleHtml = ComputeDiffHtml(newTitle, origTitle, DiffHighlightType.Removal),
+                            NewChapterTitleHtml = ComputeDiffHtml(origTitle, newTitle, DiffHighlightType.Addition)
+                        };
+                        _ = TryInvokeAsync(() =>
+                        {
+                            if (cancellationToken.IsCancellationRequested)
+                            {
+                                return;
+                            }
+
+                            _existingChapterTitlePreviewsSource.Add(preview);
+                            StateHasChanged();
+                        });
                     }
                 }
             }
 
             // Stream ingest previews
-            if (Library.FilterRules != null && Library.RenameRules != null)
+            foreach (var ingestPath in ingestPathSnapshots)
             {
-                foreach (var ingestPath in Library.IngestPaths.OrderBy(p => p.SortOrder))
+                if (string.IsNullOrWhiteSpace(ingestPath) || !Directory.Exists(ingestPath))
                 {
-                    if (
-                        string.IsNullOrWhiteSpace(ingestPath.Path)
-                        || !Directory.Exists(ingestPath.Path)
-                    )
-                    {
-                        continue;
-                    }
+                    continue;
+                }
 
-                    try
+                try
+                {
+                    var found = chapterRecognition.FindAllChaptersAt(ingestPath, filterRuleSnapshots, cancellationToken);
+                    await foreach (var origChap in found)
                     {
-                        var found = chapterRecognition.FindAllChaptersAt(ingestPath.Path, Library.FilterRules, cancellationToken);
-                        await foreach (var origChap in found)
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var renamed = renamingService.ApplyRenameRules(origChap, renameRuleSnapshots);
+                        // Include the root so identical relative paths from different ingest paths stay distinguishable.
+                        string sourcePath = Path.Combine(ingestPath, origChap.RelativePath);
+
+                        if (origChap.Metadata.Series != renamed.Metadata.Series)
                         {
-                            cancellationToken.ThrowIfCancellationRequested();
-                            var renamed = renamingService.ApplyRenameRules(origChap, Library.RenameRules);
-                            // Include the root so identical relative paths from different ingest paths stay distinguishable.
-                            string sourcePath = Path.Combine(ingestPath.Path, origChap.RelativePath);
-
-                            if (origChap.Metadata.Series != renamed.Metadata.Series)
+                            var preview = new IngestSeriesTitlePreview
                             {
-                                var preview = new IngestSeriesTitlePreview
-                                {
-                                    OriginalIngestPath = sourcePath,
-                                    OriginalSeriesTitleHtml = ComputeDiffHtml(renamed.Metadata.Series, origChap.Metadata.Series, DiffHighlightType.Removal),
-                                    NewSeriesTitleHtml = ComputeDiffHtml(origChap.Metadata.Series, renamed.Metadata.Series, DiffHighlightType.Addition)
-                                };
-                                _ = InvokeAsync(() =>
-                                {
-                                    _ingestSeriesTitlePreviewsSource.Add(preview);
-                                    StateHasChanged();
-                                });
-                            }
-
-                            var origCT = origChap.Metadata.ChapterTitle ?? origChap.FileName;
-                            var newCT = renamed.Metadata.ChapterTitle ?? renamed.FileName;
-                            if (origCT != newCT)
+                                OriginalIngestPath = sourcePath,
+                                OriginalSeriesTitleHtml = ComputeDiffHtml(renamed.Metadata.Series, origChap.Metadata.Series, DiffHighlightType.Removal),
+                                NewSeriesTitleHtml = ComputeDiffHtml(origChap.Metadata.Series, renamed.Metadata.Series, DiffHighlightType.Addition)
+                            };
+                            _ = TryInvokeAsync(() =>
                             {
-                                var preview = new IngestChapterTitlePreview
+                                if (cancellationToken.IsCancellationRequested)
                                 {
-                                    OriginalIngestPath = sourcePath,
-                                    OriginalChapterTitleHtml = ComputeDiffHtml(newCT, origCT, DiffHighlightType.Removal),
-                                    NewChapterTitleHtml = ComputeDiffHtml(origCT, newCT, DiffHighlightType.Addition)
-                                };
-                                _ = InvokeAsync(() =>
-                                {
-                                    _ingestChapterTitlePreviewsSource.Add(preview);
-                                    StateHasChanged();
-                                });
-                            }
+                                    return;
+                                }
 
-                            if (origChap.FileName != renamed.FileName)
+                                _ingestSeriesTitlePreviewsSource.Add(preview);
+                                StateHasChanged();
+                            });
+                        }
+
+                        var origCT = origChap.Metadata.ChapterTitle ?? origChap.FileName;
+                        var newCT = renamed.Metadata.ChapterTitle ?? renamed.FileName;
+                        if (origCT != newCT)
+                        {
+                            var preview = new IngestChapterTitlePreview
                             {
-                                var preview = new IngestFileNamePreview
+                                OriginalIngestPath = sourcePath,
+                                OriginalChapterTitleHtml = ComputeDiffHtml(newCT, origCT, DiffHighlightType.Removal),
+                                NewChapterTitleHtml = ComputeDiffHtml(origCT, newCT, DiffHighlightType.Addition)
+                            };
+                            _ = TryInvokeAsync(() =>
+                            {
+                                if (cancellationToken.IsCancellationRequested)
                                 {
-                                    OriginalIngestPath = sourcePath,
-                                    OriginalFileNameHtml = ComputeDiffHtml(renamed.FileName, origChap.FileName, DiffHighlightType.Removal),
-                                    NewFileNameHtml = ComputeDiffHtml(origChap.FileName, renamed.FileName, DiffHighlightType.Addition)
-                                };
-                                _ = InvokeAsync(() =>
+                                    return;
+                                }
+
+                                _ingestChapterTitlePreviewsSource.Add(preview);
+                                StateHasChanged();
+                            });
+                        }
+
+                        if (origChap.FileName != renamed.FileName)
+                        {
+                            var preview = new IngestFileNamePreview
+                            {
+                                OriginalIngestPath = sourcePath,
+                                OriginalFileNameHtml = ComputeDiffHtml(renamed.FileName, origChap.FileName, DiffHighlightType.Removal),
+                                NewFileNameHtml = ComputeDiffHtml(origChap.FileName, renamed.FileName, DiffHighlightType.Addition)
+                            };
+                            _ = TryInvokeAsync(() =>
+                            {
+                                if (cancellationToken.IsCancellationRequested)
                                 {
-                                    _ingestFileNamePreviewsSource.Add(preview);
-                                    StateHasChanged();
-                                });
-                            }
+                                    return;
+                                }
+
+                                _ingestFileNamePreviewsSource.Add(preview);
+                                StateHasChanged();
+                            });
                         }
                     }
-                    catch (OperationCanceledException)
-                    {
-                        throw;
-                    }
-                    catch (Exception ex)
-                    {
-                        Logger.LogError(
-                            ex,
-                            "Failed to preview rename rules for ingest path {ingestPath}.",
-                            ingestPath.Path
-                        );
-                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    Logger.LogError(
+                        ex,
+                        "Failed to preview rename rules for ingest path {ingestPath}.",
+                        ingestPath
+                    );
                 }
             }
         }, cancellationToken);

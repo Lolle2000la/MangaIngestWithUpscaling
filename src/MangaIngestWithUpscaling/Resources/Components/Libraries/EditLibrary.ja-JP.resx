@@ -67,4 +67,13 @@
   <data name="SaveButton" xml:space="preserve">
     <value>変更を保存</value>
   </data>
+  <data name="Loading" xml:space="preserve">
+    <value>読み込み中...</value>
+  </data>
+  <data name="NotFound" xml:space="preserve">
+    <value>ライブラリが見つかりません。</value>
+  </data>
+  <data name="BackToLibraries" xml:space="preserve">
+    <value>ライブラリ一覧へ戻る</value>
+  </data>
 </root>
