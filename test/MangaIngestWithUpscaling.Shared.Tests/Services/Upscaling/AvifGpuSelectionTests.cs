@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Text.RegularExpressions;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
@@ -210,7 +212,7 @@ public class AvifGpuSelectionTests
     [Fact]
     public void APageWithMoreOutputPixelsThanTheLimitDisqualifies()
     {
-        // 6000x6000 at 2x is 12000x12000 = 144,000,000 px > 35,651,584 (AV1 level 6.3).
+        // 6000x6000 at 2x is 12000x12000 = 144,000,000 px > 67,108,864.
         bool eligible = IsEligible(
             CompressionFormat.Avif,
             GpuBackend.CUDA,
@@ -226,21 +228,22 @@ public class AvifGpuSelectionTests
 
         Assert.False(eligible);
         Assert.Contains("pixel limit", reason, StringComparison.Ordinal);
+        Assert.Contains("67108864", reason, StringComparison.Ordinal);
     }
 
     [Fact]
     public void APageExactlyAtThePixelLimitQualifiesAndOnePixelOverDoesNot()
     {
-        // 4096 x 8704 at 1x is exactly 35,651,584 output pixels — the AV1 level 6.3 limit — and
-        // both sides are under the 65536 px side limit, so the page qualifies. One pixel wider
-        // crosses the limit and must fall back.
+        // 8192 x 8192 at 1x is exactly 67,108,864 output pixels — the device-memory cap — and both
+        // sides are under the 65536 px side limit, so the page qualifies. One pixel wider crosses
+        // the limit and must fall back.
         bool atLimit = IsEligible(
             CompressionFormat.Avif,
             GpuBackend.CUDA,
             AvifEncoder.Auto,
             gpuDisabled: false,
-            width: 4096,
-            height: 8704,
+            width: 8192,
+            height: 8192,
             scale: 1,
             probeOk: true,
             out _,
@@ -253,8 +256,8 @@ public class AvifGpuSelectionTests
             GpuBackend.CUDA,
             AvifEncoder.Auto,
             gpuDisabled: false,
-            width: 4097,
-            height: 8704,
+            width: 8193,
+            height: 8192,
             scale: 1,
             probeOk: true,
             out _,
@@ -262,6 +265,78 @@ public class AvifGpuSelectionTests
         );
         Assert.False(oneOver);
         Assert.Contains("pixel limit", reason, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(4096, 8704, 1)] // exactly the old 35,651,584 px AV1 level 6.x cap
+    [InlineData(5704, 8192, 1)] // 46.7 MP
+    [InlineData(6400, 9600, 1)] // 61.4 MP
+    public void PagesAboveTheOldCapAndUpToTheNewCapQualify(int width, int height, int scale)
+    {
+        bool eligible = IsEligible(
+            CompressionFormat.Avif,
+            GpuBackend.CUDA,
+            AvifEncoder.Auto,
+            gpuDisabled: false,
+            width: width,
+            height: height,
+            scale: scale,
+            probeOk: true,
+            out _,
+            out string? reason
+        );
+
+        Assert.True(eligible, reason);
+    }
+
+    [Fact]
+    public void NativeWrapperLimitsMatchTheManagedLimits()
+    {
+        string headerPath = Path.Combine(
+            FindRepositoryRoot(),
+            "native",
+            "av1gpu",
+            "wrapper",
+            "avifgpu.h"
+        );
+        Assert.True(File.Exists(headerPath), $"native ABI header not found at {headerPath}");
+        string header = File.ReadAllText(headerPath);
+
+        Assert.Equal(AvifGpuSelection.MaxAvifSide, ParseDefine(header, "AVIFGPU_MAX_SIDE"));
+        Assert.Equal(
+            AvifGpuSelection.MaxAvifOutputPixels,
+            ParseDefine(header, "AVIFGPU_MAX_PAGE_PIXELS")
+        );
+    }
+
+    private static long ParseDefine(string header, string name)
+    {
+        Match match = Regex.Match(
+            header,
+            $@"^\s*#define\s+{name}\s+(\d+)\b",
+            RegexOptions.Multiline
+        );
+        Assert.True(match.Success, $"#define {name} not found in native/av1gpu/wrapper/avifgpu.h");
+        return long.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture);
+    }
+
+    private static string FindRepositoryRoot()
+    {
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        while (directory is not null)
+        {
+            if (File.Exists(Path.Combine(directory.FullName, "MangaIngestWithUpscaling.sln")))
+            {
+                return directory.FullName;
+            }
+
+            directory = directory.Parent;
+        }
+
+        throw new InvalidOperationException(
+            "Could not locate the repository root (MangaIngestWithUpscaling.sln) from "
+                + AppContext.BaseDirectory
+        );
     }
 
     [Fact]

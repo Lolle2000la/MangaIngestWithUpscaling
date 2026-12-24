@@ -311,11 +311,12 @@ public class OnnxUpscaleEngineMultiSessionCacheTests : IDisposable
     [Trait("Category", "Unit")]
     public async Task ProbePaths_AtCapacityOne_KeepFetchingTheDefaultNamespaceSession()
     {
-        // At capacity one the probes keep the sequence they were written with: the dtype probe,
-        // the usability probe and the page's own fetch all go through the one-argument
-        // GetOrCreateSession inside an inference scope, on the same default-namespace session.
-        // The temporary-session probe paths exist only above capacity one, where a resident
-        // duplicate would actually cost memory — they must not leak into this path.
+        // At capacity one the probes keep their default-namespace session: the usability probe
+        // and the page's own fetch use the one-argument GetOrCreateSession, while the dtype probe
+        // leases that session through AcquireSession so a recreated session is visible to the
+        // headroom residency marker. The temporary-session probe paths exist only above capacity
+        // one, where a resident duplicate would actually cost memory — they must not leak into
+        // this path.
         string modelPath = TinyOnnxModel.WriteNearestUpscaler(_tempDir, Scale);
         var factory = new MultiSessionFactory(modelPath, capacity: 1);
         var engine = new SeamEngine(
@@ -327,11 +328,13 @@ public class OnnxUpscaleEngineMultiSessionCacheTests : IDisposable
 
         await RunPageAsync(engine, "1.webp", Width, Height);
 
-        // One fetch each for the dtype probe, the usability probe and the page's session.
-        Assert.Equal(3, factory.DefaultNamespaceFetches);
+        // One fetch each for the usability probe and the page's session; the dtype probe leased
+        // the already-created default-namespace session.
+        Assert.Equal(2, factory.DefaultNamespaceFetches);
+        (string Variant, bool Created, InferenceSession _) = Assert.Single(factory.Acquisitions);
+        Assert.False(Created);
         Assert.Empty(factory.UncachedSessions);
         Assert.Equal(0, factory.VariantSessionCount);
-        Assert.Empty(factory.Acquisitions);
     }
 
     [Fact]

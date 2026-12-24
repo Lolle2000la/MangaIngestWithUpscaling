@@ -80,6 +80,36 @@ internal static class NvmlMemoryProvider
     }
 
     /// <summary>
+    /// The free device memory <paramref name="deviceId"/> reports, when it is a usable figure.
+    /// <see cref="TryDecodeMemory" /> validates total only: a raw <c>NVML_VALUE_NOT_AVAILABLE</c>
+    /// sentinel or a saturated free value decodes to <see cref="long.MaxValue" />, and a free above
+    /// total is inconsistent — all of those must be rejected rather than read as a huge free figure
+    /// (which would skip eviction the caller needs). A valid free of 0 is accepted, so a full card
+    /// can still evict.
+    /// </summary>
+    internal static bool TryGetFreeBytes(int deviceId, out long freeBytes)
+    {
+        freeBytes = 0;
+        if (!TryGetDeviceMemory(deviceId, out NvmlDeviceMemory memory))
+        {
+            return false;
+        }
+
+        if (
+            memory.Free < 0
+            || memory.Free == long.MaxValue
+            || memory.Total <= 0
+            || memory.Free > memory.Total
+        )
+        {
+            return false;
+        }
+
+        freeBytes = memory.Free;
+        return true;
+    }
+
+    /// <summary>
     /// This process's own device memory in bytes, summed over every context row the driver lists
     /// for <paramref name="processId"/> — zero when the driver has no row for it (a process with
     /// no allocation is absent from the table, exactly as in the nvidia-smi output this replaces),

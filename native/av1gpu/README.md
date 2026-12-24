@@ -27,7 +27,7 @@ native/av1gpu/
     0002-memory-pool.patch
     0003-entropy-walk-stack-per-device.patch
   test/
-    parity_test.cpp        the parity harness (162 checks) — see "Parity harness" below
+    parity_test.cpp        the parity harness (164 checks) — see "Parity harness" below
   LICENSE                  av1gpu's BSD-2-Clause license (copied verbatim from upstream)
   THIRD_PARTY_NOTICES.md   upstream notices (copied verbatim)
 ```
@@ -118,6 +118,13 @@ calls return `ERR_INVALID` until destroy. In `finish_encode` the argument-valida
 usable — correct the arguments and call again — while its execution and encode errors mark it
 failed the same way.
 
+Allocation failures split by owner: wrapper-owned CUDA allocations fail with
+`ERR_OUT_OF_MEMORY` (`-3`), while allocation failures inside the upstream encoder
+(`GpEncoder::init` / `encode` / `gp_entropy_gpu`) currently return `ERR_ENCODE` (`-5`) — direct
+upstream CUDA allocation errors format `CUDA: out of memory at ...`, but lazy table-upload failures
+can lose the CUDA error token. Managed callers handle non-CUDA encode failures by downloading the
+accumulated RGB for the NetVips fallback rather than treating them as a memory descent.
+
 `page_width`/`page_height` in `avifgpu_acc_desc` are the **final output pixels** (input side ×
 `scale`). `tensor_width`/`tensor_height` are the uniform padded *input* tensor dims; every
 `add_tile` must pass `tensor_out_w/h == tensor_side * scale`.
@@ -125,7 +132,10 @@ failed the same way.
 `avifgpu_acc_create` splits its refusals by kind: **dimension/limit refusals** return
 `ERR_UNSUPPORTED` (safe to fall back on before any work was done) — a page side over
 `AVIFGPU_MAX_SIDE` (65536, the encoder's 16-bit sequence-header sides), a page over
-`AVIFGPU_MAX_PAGE_PIXELS`, or a tensor output (`tensor side * scale`) that does not fit an
+`AVIFGPU_MAX_PAGE_PIXELS` (67,108,864 px = 8192x8192 — a device-memory bound, not an AV1
+level limit: pages above the AV1 level 6.x MaxPicSize of 35,651,584 px are encoded with
+`seq_level_idx 31`, no level constraints, matching the CPU NetVips/libaom path; the
+encoded AVIF carries no AVIF profile claim), or a tensor output (`tensor side * scale`) that does not fit an
 int (`add_tile`'s `tensor_out_w/h`) or the output buffer's `size_t` allocation.  **Bad
 arguments** return `ERR_INVALID` — null pointers, `scale < 1`, a side `< 1`, unknown
 `output_dtype`.  `AVIFGPU_MAX_SIDE` caps the *encoded page* sides only: the ORT output
@@ -180,15 +190,17 @@ Three small patches are applied to the pinned av1gpu tree (v0.14.0, commit
 `test/parity_test.cpp` is the correctness gate. It embeds CPU references — `RefBlender`
 (a verbatim port of `TileBlender.AddTile`), `RefDecode` (the float16/float32 → byte LUT
 semantics), the `OnnxTiler.AutoSplit` geometry planner, and imageio.cpp's 8-bit RGB→YUV
-path — and drives the wrapper through **162 checks** comparing device output to the
+path — and drives the wrapper through **164 checks** comparing device output to the
 reference byte-for-byte:
 
 - accumulation parity across grids `1x1, 2x1, 1x2, 2x2, 3x2`, uneven pads, scales 1/2/3,
   fp16 and fp32;
 - the error contract (invalid create/add/finish args, the create dimension/limit split —
-  `ERR_UNSUPPORTED` for over-cap dimensions, `ERR_INVALID` for bad arguments, tensor sides
-  above `AVIFGPU_MAX_SIDE` accepted, non-finite in cropped padding and in the kept region,
-  incomplete page, inconsistent row, double finish, add-after-finish, download-too-small);
+  `ERR_UNSUPPORTED` for over-cap dimensions, `ERR_INVALID` for bad arguments, a 40 MP page
+  accepted, a page at the exact pixel cap accepted and an over-cap page beside it rejected,
+  tensor sides above `AVIFGPU_MAX_SIDE` accepted, non-finite in cropped padding and in the
+  kept region, incomplete page, inconsistent row, double finish, add-after-finish,
+  download-too-small);
 - the YUV kernels bit-exactly on an odd-dimensioned pattern with clamp-boundary patches
   (coefficients, round-to-nearest-even, the 4:2:0 two-stage average of *rounded* samples,
   edge replication, Cb/Cr roles — a swap or a wrong coefficient fails here, where an
@@ -219,5 +231,5 @@ g++ -O2 -std=c++17 -ffp-contract=off \
     -L "$CUDA_HOME/lib64" -lcudart -lpthread -ldl \
     -o parity_test
 
-./parity_test        # prints "162 checks, 0 failures" + "PARITY OK" on success
+./parity_test        # prints "164 checks, 0 failures" + "PARITY OK" on success
 ```

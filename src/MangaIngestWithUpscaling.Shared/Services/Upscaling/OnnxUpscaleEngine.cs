@@ -10,6 +10,7 @@ using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
+using MangaIngestWithUpscaling.Shared.Services.GPU;
 using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 using MangaIngestWithUpscaling.Shared.Services.Inference;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling.AvifGpu;
@@ -51,6 +52,14 @@ public class OnnxUpscaleEngine(
     /// for the GPU encoder learns it is not being used; repeating it per page would be noise.
     /// </summary>
     private bool _avifGpuFallbackWarned;
+
+    /// <summary>
+    /// Whether the one-shot warning for a GPU AVIF page that cannot run because live free device
+    /// memory is too low (even after evicting idle sessions) has already been logged. Separate from
+    /// <see cref="_avifGpuFallbackWarned"/> so an earlier config-level warning for an explicit
+    /// <see cref="AvifEncoder.Av1Gpu"/> does not swallow the memory-driven fallback notice.
+    /// </summary>
+    private bool _avifGpuVramFallbackWarned;
 
     /// <summary>
     /// Side length of the tile used to find out whether a model can run on this device.
@@ -166,6 +175,18 @@ public class OnnxUpscaleEngine(
     private readonly Lock _sessionShapeGate = new();
     private string? _sessionShapeModel;
     private (int Width, int Height) _sessionShape;
+
+    /// <summary>
+    /// Whether the single-session path (effective session capacity ≤ 1) is known to be holding the
+    /// default-namespace session whose arena corresponds to <see cref="_sessionShapeModel"/> /
+    /// <see cref="_sessionShape"/>, guarded by <see cref="_sessionShapeGate"/>. The registered shape
+    /// alone is not enough evidence: it survives a flush, invalidation, provider demotion, a
+    /// chapter/GTT release or a default-namespace LRU eviction by the detector/calibrator, any of
+    /// which leaves the next fetch rebuilding a session with no arena yet. Set only after a page's
+    /// attempt loop actually ran on the session, and cleared on every path that can release,
+    /// invalidate or recreate that session. Only read by the capacity ≤ 1 headroom check.
+    /// </summary>
+    private bool _singleSessionShapeResident;
 
     private readonly Lock _stickyPlanGate = new();
 
@@ -2302,6 +2323,7 @@ public class OnnxUpscaleEngine(
                 lock (_sessionShapeGate)
                 {
                     _residentPeakBytes.Clear();
+                    _singleSessionShapeResident = false;
                 }
 
                 // The verdicts above were recorded on the provider that has just been abandoned; a
@@ -2418,21 +2440,16 @@ public class OnnxUpscaleEngine(
         }
 
         long ownSessionBytes = OwnSessionFootprintBytes(processVramBefore);
-        long budget =
+        long baseBudget =
             config.Value.ResolvedMemoryBudgetBytes > 0
                 ? config.Value.ResolvedMemoryBudgetBytes
                 : ReadAutoVramBudget(deviceId, ownSessionBytes);
         logger.LogDebug(
             "Automatic VRAM budget {BudgetMb} MB for {InputPath}; {OwnMb} MB of it discounted as this engine's own cached session.",
-            budget / (1024 * 1024),
+            baseBudget / (1024 * 1024),
             Path.GetFileName(inputPath),
             ownSessionBytes / (1024 * 1024)
         );
-
-        // The accumulator holds the page's RGB buffer and the per-tile scratch on the device for the
-        // whole page; reserve that out of the inference budget so the planner does not size tiles
-        // against memory the encoder already owns.
-        budget = ApplyGpuAvifReservation(budget, gpuAvifEligible);
 
         return await Task.Run(
             () =>
@@ -2461,21 +2478,49 @@ public class OnnxUpscaleEngine(
                 }
                 else
                 {
-                    // Scoped like the inference path below: with MaxCachedSessions == 1 a
+                    // Leased like the inference path below: with MaxCachedSessions == 1 a
                     // concurrent job could evict and dispose this session between the fetch
                     // and the metadata read, and reading InputMetadata off a disposed session
-                    // is a native call.
-                    using (sessionFactory.EnterInferenceScope())
+                    // is a native call. A Created lease also means the default-namespace session
+                    // was just rebuilt (it was evicted by the detector/calibrator or invalidated
+                    // and re-created here) and has not allocated this shape's arena yet, so the
+                    // single-session residency marker must be cleared and the next headroom check
+                    // must count the session peak again. Both the Created flag and the metadata
+                    // read are taken inside the lease, and the clear runs after the using block:
+                    // a concurrent flush holds the shape gate and waits for the inference scope
+                    // this lease holds, so taking the gate while the scope is still held would
+                    // invert the lock order and deadlock.
+                    bool probeCreated;
+                    using (SessionLease probeLease = sessionFactory.AcquireSession(modelPath))
                     {
-                        InferenceSession probeSession = sessionFactory.GetOrCreateSession(
-                            modelPath
-                        );
+                        probeCreated = probeLease.Created;
                         isFp16 =
-                            probeSession.InputMetadata.TryGetValue("input", out var inputMeta)
+                            probeLease.Session.InputMetadata.TryGetValue("input", out var inputMeta)
                             && inputMeta.ElementType == typeof(Float16);
+                    }
+
+                    if (probeCreated)
+                    {
+                        ForgetSingleSessionResidency();
                     }
                 }
 
+                // The accumulator holds the page's RGB buffer and the per-tile scratch on the device
+                // for the whole page; reserve that out of the inference budget so the planner does
+                // not size tiles against memory the encoder already owns. The planner starts with
+                // the tiled estimate and, if it picks a single whole-page tile, replans once under
+                // the larger whole-page estimate. The final budget below reflects the grid that
+                // actually runs.
+                long outputPixels = AvifGpuSelection.OutputPixelCount(width, height, scale);
+                long planningBudget = gpuAvifEligible
+                    ? ApplyGpuAvifReservation(
+                        baseBudget,
+                        gpuActive: true,
+                        outputPixels,
+                        wholePage: false
+                    )
+                    : baseBudget;
+                bool forcedTileSize = config.Value.TileSize != 0;
                 OnnxTiler.TileSplit split =
                     config.Value.TileSize > 0
                         ? OnnxTiler.TileSplit.For(width, height, config.Value.TileSize)
@@ -2485,11 +2530,97 @@ public class OnnxUpscaleEngine(
                         width,
                         height,
                         scale,
-                        budget,
+                        planningBudget,
                         modelSizeBytes,
                         isFp16,
                         profile
                     );
+
+                if (gpuAvifEligible && !forcedTileSize && split.Columns <= 1 && split.Rows <= 1)
+                {
+                    long wholeBudget = ApplyGpuAvifReservation(
+                        baseBudget,
+                        gpuActive: true,
+                        outputPixels,
+                        wholePage: true
+                    );
+                    if (wholeBudget != planningBudget)
+                    {
+                        planningBudget = wholeBudget;
+                        // Bypass sticky-plan reuse for this second pass: the first pass may have
+                        // stored/returned the 1x1 plan, and reusing it would defeat the whole-page
+                        // replan. Accept this result as final — no further oscillation.
+                        split = ReuseOrPlanTileSplit(
+                            modelPath,
+                            width,
+                            height,
+                            scale,
+                            planningBudget,
+                            modelSizeBytes,
+                            isFp16,
+                            profile,
+                            ignoreStickyPlan: true
+                        );
+                    }
+                }
+
+                bool finalWholePage = split.Columns <= 1 && split.Rows <= 1;
+                long budget = gpuAvifEligible
+                    ? ApplyGpuAvifReservation(
+                        baseBudget,
+                        gpuActive: true,
+                        outputPixels,
+                        wholePage: finalWholePage
+                    )
+                    : baseBudget;
+
+                if (gpuAvifEligible)
+                {
+                    GpuAvifHeadroomResult headroom = EnsureGpuAvifHeadroom(
+                        deviceId,
+                        modelPath,
+                        isFp16,
+                        scale,
+                        split,
+                        outputPixels,
+                        modelSizeBytes,
+                        profile
+                    );
+                    if (headroom.Decision == GpuAvifHeadroomDecision.Insufficient)
+                    {
+                        // The encode cannot fit even after freeing every idle session: abort the
+                        // GPU path here rather than attempt an encode that would run out of memory
+                        // and descend to a failed floor. Plan the page on the CPU tiler instead; a
+                        // configured TileSize keeps its forced grid rather than being replanned.
+                        string reason = headroom.FreeBytesKnown
+                            ? $"free device memory after evicting idle sessions ({headroom.FreeBytes / (1024 * 1024)} MB) is below the {headroom.NeedBytes / (1024 * 1024)} MB the GPU encode needs for this page"
+                            : $"free device memory could not be re-read after evicting idle sessions to confirm the {headroom.NeedBytes / (1024 * 1024)} MB the GPU encode needs for this page";
+                        WarnGpuAvifVramFallbackOnce(reason);
+                        gpuAvifEligible = false;
+                        budget = baseBudget;
+                        if (!forcedTileSize)
+                        {
+                            split = ReuseOrPlanTileSplit(
+                                modelPath,
+                                width,
+                                height,
+                                scale,
+                                baseBudget,
+                                modelSizeBytes,
+                                isFp16,
+                                profile,
+                                ignoreStickyPlan: true
+                            );
+                        }
+                        logger.LogDebug(
+                            "GPU AVIF headroom insufficient for {Model}; continuing the page on the CPU tiler with budget {BudgetMb} MB and {Columns}x{Rows} tiles.",
+                            Path.GetFileName(modelPath),
+                            budget / (1024 * 1024),
+                            split.Columns,
+                            split.Rows
+                        );
+                    }
+                }
 
                 // The execution provider caches its buffers per tensor shape, so a page at a shape
                 // this session has not run yet would add a second set instead of reusing the first.
@@ -2545,8 +2676,13 @@ public class OnnxUpscaleEngine(
                 // The variant the attempt that ran acquired under, null on the single-session path
                 // (see AcquireSessionForShape).
                 string? acquiredVariant = null;
+                // One reactive eviction attempt per grid: a retry that fails again at the same split
+                // must fall through to the halving/floor descent instead of evicting in a loop. Reset
+                // when the descent moves to a new split.
+                bool partialEvictionTriedForAttempt = false;
                 while (true)
                 {
+                    bool attemptedGpuAvifPath = false;
                     try
                     {
                         // Registration, flush and fetch are one critical section against other pages
@@ -2578,6 +2714,7 @@ public class OnnxUpscaleEngine(
 
                             if (gpuAvifEligible)
                             {
+                                attemptedGpuAvifPath = true;
                                 try
                                 {
                                     (upscaledBytes, preEncoded, gpuStats) = UpscaleViaTilerGpu(
@@ -2610,6 +2747,9 @@ public class OnnxUpscaleEngine(
                                         "GPU AVIF path unavailable for {InputPath}; upscaling the page on the CPU tiler instead.",
                                         Path.GetFileName(inputPath)
                                     );
+                                    // The CPU fallback is not a GPU AVIF attempt: an out-of-memory
+                                    // from it must not trigger GPU eviction or a same-grid retry.
+                                    attemptedGpuAvifPath = false;
                                     preEncoded = false;
                                     upscaledBytes = UpscaleViaTiler(
                                         inputBytes,
@@ -2638,94 +2778,211 @@ public class OnnxUpscaleEngine(
                         }
                         break;
                     }
-                    catch (Exception ex)
-                        when (OnnxTiler.IsMemoryException(ex)
-                            && OnnxTiler.CanHalveWithinFloor(
+                    catch (Exception ex) when (OnnxTiler.IsMemoryException(ex))
+                    {
+                        // Reactive backstop: a GPU AVIF encode that failed for memory may have run
+                        // out of device memory only because other idle upscale sessions are still
+                        // resident. Try freeing them once and retrying the same grid on the GPU
+                        // before descending; the detector's default namespace is never touched.
+                        // Only allocation failures are candidates for the reactive eviction retry:
+                        // IsMemoryException also covers lost/reset devices and illegal-address
+                        // faults, which freeing idle sessions cannot fix and which must descend as
+                        // before without touching the cache.
+                        if (attemptedGpuAvifPath && OnnxTiler.IsAllocationMemoryFailure(ex))
+                        {
+                            if (!partialEvictionTriedForAttempt)
+                            {
+                                partialEvictionTriedForAttempt = true;
+                                GpuAvifVramOutcome outcome = TryFreeVramForGpuAvifRetry(
+                                    deviceId,
+                                    modelPath,
+                                    attempt,
+                                    isFp16,
+                                    scale,
+                                    outputPixels
+                                );
+                                if (outcome.Decision == GpuAvifVramDecision.Retry)
+                                {
+                                    logger.LogWarning(
+                                        ex,
+                                        "GPU AVIF encode for {InputPath} hit memory pressure in {Columns}x{Rows} tiles; idle session eviction freed device memory — retrying the same grid once.",
+                                        Path.GetFileName(inputPath),
+                                        attempt.Columns,
+                                        attempt.Rows
+                                    );
+                                    // The retry runs after the eviction, so the footprint baseline must
+                                    // be re-read rather than measured from the pre-eviction reading.
+                                    (observedVramBefore, _) = ReadDeviceMemoryUsage(deviceId);
+                                    observedProcessBefore = ReadProcessMemoryBytes(deviceId);
+                                    continue;
+                                }
+
+                                if (outcome.Decision == GpuAvifVramDecision.FallbackToCpu)
+                                {
+                                    // Eviction ran, but live free VRAM is still below the encode's
+                                    // need: another GPU attempt would only run out of memory again.
+                                    // Fall back to the CPU tiler with the same grid rather than start
+                                    // halving toward a failed floor.
+                                    WarnGpuAvifVramFallbackOnce(
+                                        $"free device memory after evicting idle sessions ({outcome.FreeBytes / (1024 * 1024)} MB) remains below the {outcome.RequiredBytes / (1024 * 1024)} MB the GPU encode needs for this page"
+                                    );
+                                    gpuAvifEligible = false;
+                                    attemptedGpuAvifPath = false;
+                                    budget = baseBudget;
+                                    (observedVramBefore, _) = ReadDeviceMemoryUsage(deviceId);
+                                    observedProcessBefore = ReadProcessMemoryBytes(deviceId);
+                                    logger.LogDebug(
+                                        "GPU AVIF encode for {InputPath} still lacks device memory after eviction; continuing the page on the CPU tiler with the same {Columns}x{Rows} tiles.",
+                                        Path.GetFileName(inputPath),
+                                        attempt.Columns,
+                                        attempt.Rows
+                                    );
+                                    continue;
+                                }
+                            }
+                            else
+                            {
+                                // The one reactive GPU retry already failed at this split. Halving
+                                // cannot create much missing memory (the page-sized accumulator and
+                                // encoder tables dominate), so when live NVML free is still below the
+                                // encode need, fall back to the CPU tiler instead of walking the
+                                // halving descent to the floor. Unreadable NVML keeps the descent.
+                                bool attemptWholePage = attempt.Columns <= 1 && attempt.Rows <= 1;
+                                long required = SaturatingAdd(
+                                    AvifGpuSelection.EstimateGpuAvifEncodeBytes(
+                                        outputPixels,
+                                        attemptWholePage
+                                    ),
+                                    AvifGpuSelection.EvictionHeadroomBytes
+                                );
+                                if (
+                                    TryReadNvmlFreeBytes(deviceId, out long freeNow)
+                                    && freeNow < required
+                                )
+                                {
+                                    WarnGpuAvifVramFallbackOnce(
+                                        $"free device memory remains ({freeNow / (1024 * 1024)} MB) below the {required / (1024 * 1024)} MB the GPU encode needs for this page"
+                                    );
+                                    gpuAvifEligible = false;
+                                    attemptedGpuAvifPath = false;
+                                    budget = baseBudget;
+                                    (observedVramBefore, _) = ReadDeviceMemoryUsage(deviceId);
+                                    observedProcessBefore = ReadProcessMemoryBytes(deviceId);
+                                    logger.LogDebug(
+                                        "GPU AVIF retry for {InputPath} failed with free device memory still below the encode need; continuing the page on the CPU tiler with the same {Columns}x{Rows} tiles.",
+                                        Path.GetFileName(inputPath),
+                                        attempt.Columns,
+                                        attempt.Rows
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+
+                        if (
+                            OnnxTiler.CanHalveWithinFloor(
                                 width,
                                 height,
                                 attempt,
                                 OnnxTiler.EmergencyTileFloor
                             )
                         )
-                    {
-                        logger.LogWarning(
-                            ex,
-                            "Memory pressure encountered upscaling in {Columns}x{Rows} tiles of {TileWidth}x{TileHeight}. Halving tile size and recreating session.",
-                            attempt.Columns,
-                            attempt.Rows,
-                            attempt.TileWidth,
-                            attempt.TileHeight
-                        );
-                        // Remember the shape that actually failed at this budget so the next page
-                        // does not plan it again (see _failedTileShapes). Only allocation failures
-                        // are shape evidence; a device-lost/reset fault says nothing about the shape.
-                        if (OnnxTiler.IsAllocationMemoryFailure(ex))
                         {
-                            RecordTileShapeMemoryFailure(modelPath, scale, isFp16, attempt, budget);
-                        }
-                        // Synchronous flush, not InvalidateSession: the deferred drain waits for
-                        // every read scope, and the halved retry takes a new one immediately, so the
-                        // OOM-causing session would stay resident for the whole retry and double peak
-                        // VRAM in the very path meant to reduce it. This catch runs after the scope
-                        // above has been disposed (the using wraps the try body), so the caller holds
-                        // no scope and the write lock cannot deadlock.
-                        // This is also the only halving loop: the tiler used to halve internally on
-                        // the same session, which hid the failure from here and kept the arena
-                        // resident, so the two descended through the same sizes twice.
-                        try
-                        {
-                            attempt = OnnxTiler.HalveSplit(width, height, attempt);
-                            // The flush and the registration are one critical section against other
-                            // pages, exactly as in AcquireSessionForShape: releasing outside the gate
-                            // would let another page register its own shape and fetch between them,
-                            // and this registration would then overwrite that page's shape while its
-                            // session stayed cached — the accumulation the gate exists to prevent.
-                            // The next AcquireSessionForShape sees the halved shape already
-                            // registered, so it does not flush a third time.
-                            ReleaseAndRegisterSessionShape(modelPath, attempt);
+                            logger.LogWarning(
+                                ex,
+                                "Memory pressure encountered upscaling in {Columns}x{Rows} tiles of {TileWidth}x{TileHeight}. Halving tile size and recreating session.",
+                                attempt.Columns,
+                                attempt.Rows,
+                                attempt.TileWidth,
+                                attempt.TileHeight
+                            );
+                            // Remember the shape that actually failed at this budget so the next page
+                            // does not plan it again (see _failedTileShapes). Only allocation failures
+                            // are shape evidence; a device-lost/reset fault says nothing about the shape.
+                            if (OnnxTiler.IsAllocationMemoryFailure(ex))
+                            {
+                                RecordTileShapeMemoryFailure(
+                                    modelPath,
+                                    scale,
+                                    isFp16,
+                                    attempt,
+                                    budget
+                                );
+                            }
+                            // Synchronous flush, not InvalidateSession: the deferred drain waits for
+                            // every read scope, and the halved retry takes a new one immediately, so the
+                            // OOM-causing session would stay resident for the whole retry and double peak
+                            // VRAM in the very path meant to reduce it. This catch runs after the scope
+                            // above has been disposed (the using wraps the try body), so the caller holds
+                            // no scope and the write lock cannot deadlock.
+                            // This is also the only halving loop: the tiler used to halve internally on
+                            // the same session, which hid the failure from here and kept the arena
+                            // resident, so the two descended through the same sizes twice.
+                            try
+                            {
+                                attempt = OnnxTiler.HalveSplit(width, height, attempt);
+                                // The halved grid is a new attempt and gets its own one-shot
+                                // reactive eviction retry.
+                                partialEvictionTriedForAttempt = false;
+                                // The flush and the registration are one critical section against other
+                                // pages, exactly as in AcquireSessionForShape: releasing outside the gate
+                                // would let another page register its own shape and fetch between them,
+                                // and this registration would then overwrite that page's shape while its
+                                // session stayed cached — the accumulation the gate exists to prevent.
+                                // The next AcquireSessionForShape sees the halved shape already
+                                // registered, so it does not flush a third time.
+                                ReleaseAndRegisterSessionShape(modelPath, attempt);
 
-                            GC.Collect();
-                            GC.WaitForPendingFinalizers();
+                                GC.Collect();
+                                GC.WaitForPendingFinalizers();
+                            }
+                            catch (ObjectDisposedException)
+                            {
+                                // Shutdown raced the retry: the factory is already freeing what it owns, so
+                                // there is nothing left to do here. The memory failure is what the caller's
+                                // classification should describe, not the teardown artefact — surfaced
+                                // as-is it would be neither transient nor restartable.
+                                System
+                                    .Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex)
+                                    .Throw();
+                            }
                         }
-                        catch (ObjectDisposedException)
+                        else
                         {
-                            // Shutdown raced the retry: the factory is already freeing what it owns, so
-                            // there is nothing left to do here. The memory failure is what the caller's
-                            // classification should describe, not the teardown artefact — surfaced
-                            // as-is it would be neither transient nor restartable.
-                            System
-                                .Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex)
-                                .Throw();
+                            // The descent has bottomed out: halving again would leave a tile below
+                            // EmergencyTileFloor, where the model has no receptive-field context left and
+                            // the page would be upscaled in postage stamps — saving nothing but the failure
+                            // itself. Surfaced as the memory failure it is (the worker classifies that as
+                            // retryable) with a line that says which floor stopped it, so the log explains
+                            // the outcome rather than only reporting memory pressure.
+                            logger.LogWarning(
+                                ex,
+                                "Memory pressure upscaling {InputPath} with {Model} persists at {Columns}x{Rows} tiles of {TileWidth}x{TileHeight}, which is the smallest this engine will run ({Floor}px floor); failing the page instead of descending further.",
+                                Path.GetFileName(inputPath),
+                                Path.GetFileName(modelPath),
+                                attempt.Columns,
+                                attempt.Rows,
+                                attempt.TileWidth,
+                                attempt.TileHeight,
+                                OnnxTiler.EmergencyTileFloor
+                            );
+                            // Even the floor shape failed at this budget; remembering it keeps the next
+                            // page from planning it and hitting the same failure first — but only for
+                            // an allocation failure, not a device fault that says nothing about the shape.
+                            if (OnnxTiler.IsAllocationMemoryFailure(ex))
+                            {
+                                RecordTileShapeMemoryFailure(
+                                    modelPath,
+                                    scale,
+                                    isFp16,
+                                    attempt,
+                                    budget
+                                );
+                            }
+                            ForgetSingleSessionResidency();
+                            sessionFactory.InvalidateSession(modelPath);
+                            throw;
                         }
-                    }
-                    catch (Exception ex) when (OnnxTiler.IsMemoryException(ex))
-                    {
-                        // The descent has bottomed out: halving again would leave a tile below
-                        // EmergencyTileFloor, where the model has no receptive-field context left and
-                        // the page would be upscaled in postage stamps — saving nothing but the failure
-                        // itself. Surfaced as the memory failure it is (the worker classifies that as
-                        // retryable) with a line that says which floor stopped it, so the log explains
-                        // the outcome rather than only reporting memory pressure.
-                        logger.LogWarning(
-                            ex,
-                            "Memory pressure upscaling {InputPath} with {Model} persists at {Columns}x{Rows} tiles of {TileWidth}x{TileHeight}, which is the smallest this engine will run ({Floor}px floor); failing the page instead of descending further.",
-                            Path.GetFileName(inputPath),
-                            Path.GetFileName(modelPath),
-                            attempt.Columns,
-                            attempt.Rows,
-                            attempt.TileWidth,
-                            attempt.TileHeight,
-                            OnnxTiler.EmergencyTileFloor
-                        );
-                        // Even the floor shape failed at this budget; remembering it keeps the next
-                        // page from planning it and hitting the same failure first — but only for
-                        // an allocation failure, not a device fault that says nothing about the shape.
-                        if (OnnxTiler.IsAllocationMemoryFailure(ex))
-                        {
-                            RecordTileShapeMemoryFailure(modelPath, scale, isFp16, attempt, budget);
-                        }
-                        sessionFactory.InvalidateSession(modelPath);
-                        throw;
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
@@ -2753,6 +3010,7 @@ public class OnnxUpscaleEngine(
                         // arena in a state a rebuild can change.
                         if (IsModelFault(ex))
                         {
+                            ForgetSingleSessionResidency();
                             sessionFactory.InvalidateSession(modelPath);
                         }
 
@@ -2776,6 +3034,18 @@ public class OnnxUpscaleEngine(
                         profile
                     );
                     _ownSessionPeakBytes = predictedPeak;
+                    if (
+                        acquiredVariant is null
+                        && sessionFactory.GetEffectiveSessionCapacity() <= 1
+                    )
+                    {
+                        // The page actually ran its attempt on the single-session path's
+                        // default-namespace session, so the registered shape's arena is resident
+                        // until something flushes, invalidates or replaces that session. Requiring
+                        // the null variant keeps a mid-page capacity flip to multi-session from
+                        // marking default-namespace residency for a variant-run page.
+                        _singleSessionShapeResident = true;
+                    }
                     if (acquiredVariant is not null)
                     {
                         // Multi-session path: the variant's predicted peak joins the per-variant
@@ -2980,23 +3250,465 @@ public class OnnxUpscaleEngine(
     /// The slice of the page's budget the GPU AVIF accumulator reserves. Isolated as a seam so the
     /// reservation can be asserted without a GPU: the accumulator holds the page's RGB buffer and the
     /// per-tile scratch on the device for the whole page, and the tile planner must not size tiles
-    /// against memory the encoder already owns. Clamped — the reservation can never make the budget
-    /// negative, so a page with a tiny explicit budget still plans something.
+    /// against memory the encoder already owns.
+    /// <para>
+    /// The reservation is size-aware rather than a fixed 1280 MiB floor: it is the larger of that
+    /// floor and <see cref="AvifGpuSelection.EstimateGpuAvifEncodeBytes"/> for the page's output
+    /// pixel count, using the tiled estimate for the first plan and the larger whole-page estimate
+    /// when the plan is a single whole-page tile (the planner replans once in that case). Clamped —
+    /// the reservation can never make the budget negative, so a page with a tiny explicit budget
+    /// still plans something.
+    /// </para>
     /// </summary>
-    protected internal virtual long ApplyGpuAvifReservation(long budget, bool gpuActive)
+    protected internal virtual long ApplyGpuAvifReservation(
+        long budget,
+        bool gpuActive,
+        long outputPixels,
+        bool wholePage
+    )
     {
         if (!gpuActive)
         {
             return budget;
         }
 
-        long reserved = Math.Min(AvifGpuSelection.GpuReservationBytes, Math.Max(0, budget));
+        long reserved = Math.Min(
+            AvifGpuSelection.EstimateGpuAvifEncodeBytes(outputPixels, wholePage),
+            Math.Max(0, budget)
+        );
         logger.LogDebug(
             "Reserving {ReservedMb} MB of the {TotalMb} MB page budget for the GPU AVIF accumulator.",
             reserved / (1024.0 * 1024.0),
             budget / (1024.0 * 1024.0)
         );
         return budget - reserved;
+    }
+
+    /// <summary>
+    /// The free device memory NVML reports for <paramref name="deviceId"/>, isolated as a seam so
+    /// the proactive eviction decision can be driven deterministically in tests. Never spawns
+    /// <c>nvidia-smi</c>: this is a guarded direct NVML query and returns false when the driver or
+    /// figure is unavailable (including the sentinel values), which the engine treats as "do not
+    /// evict" rather than guessing.
+    /// </summary>
+    protected internal virtual bool TryReadNvmlFreeBytes(int deviceId, out long freeBytes) =>
+        NvmlMemoryProvider.TryGetFreeBytes(deviceId, out freeBytes);
+
+    private void WarnGpuAvifVramFallbackOnce(string reason)
+    {
+        if (_avifGpuVramFallbackWarned)
+        {
+            return;
+        }
+
+        _avifGpuVramFallbackWarned = true;
+        logger.LogWarning(
+            "The GPU AVIF encoder cannot be used for this page because {Reason}; the page falls back to the NetVips encoder. This warning is logged once per process.",
+            reason
+        );
+    }
+
+    private enum GpuAvifHeadroomDecision
+    {
+        /// <summary>Free device memory meets the page's need (after any eviction).</summary>
+        Sufficient,
+
+        /// <summary>
+        /// Free device memory is still below the need after maximal idle-session eviction; the
+        /// caller should fall back to the CPU tiler / NetVips writer instead of attempting the GPU
+        /// encode.
+        /// </summary>
+        Insufficient,
+
+        /// <summary>
+        /// NVML was unavailable or the check failed; the caller continues with the GPU path as
+        /// though there were no figure to act on.
+        /// </summary>
+        Unknown,
+    }
+
+    private readonly record struct GpuAvifHeadroomResult(
+        GpuAvifHeadroomDecision Decision,
+        long FreeBytes,
+        long NeedBytes,
+        bool FreeBytesKnown
+    );
+
+    /// <summary>
+    /// Proactively frees idle upscale-namespace sessions before a GPU AVIF page starts when live
+    /// free device memory is below the page's encode estimate plus
+    /// <see cref="AvifGpuSelection.EvictionHeadroomBytes"/>, and reports whether free memory suffices.
+    /// When the planned session is not already resident the planned session's predicted tile peak is
+    /// added to the need, because that session will allocate alongside the other residents and the
+    /// encoder's accumulator; a resident planned session allocates nothing new and needs only the
+    /// encode estimate. Above capacity one residency is a matching upscale-namespace cache variant;
+    /// at capacity one (no upscale-namespace cache entries) the single-session path is resident only
+    /// when the engine's registered tensor shape matches this model and split and its single-session
+    /// residency marker is set (set only after a completed page ran on that default-namespace
+    /// session and shape, cleared on flush, invalidation or rebuild — a registered shape alone can
+    /// outlive the session). The current planned session
+    /// variant (if resident) is protected and counted as the floor to keep; otherwise unrelated idle
+    /// sessions are evicted so the session about to be built has room.
+    /// <para>
+    /// Returns <see cref="GpuAvifHeadroomDecision.Insufficient"/> when free memory remains below the
+    /// need after maximal eviction, so the caller can fall back to the CPU tiler; a free-memory
+    /// re-read that fails after an eviction is treated as insufficient too (conservative fallback).
+    /// Returns <see cref="GpuAvifHeadroomDecision.Unknown"/> when the initial NVML read is unavailable
+    /// or fails — proactive eviction is skipped and the page continues on the GPU path as before.
+    /// Failures other than shutdown's <see cref="ObjectDisposedException"/> are logged at debug and
+    /// return Unknown.
+    /// </para>
+    /// </summary>
+    private GpuAvifHeadroomResult EnsureGpuAvifHeadroom(
+        int deviceId,
+        string modelPath,
+        bool isFp16,
+        int scale,
+        OnnxTiler.TileSplit split,
+        long outputPixels,
+        long modelSizeBytes,
+        DeviceMemoryProfile? profile
+    )
+    {
+        try
+        {
+            bool wholePage = split.Columns <= 1 && split.Rows <= 1;
+            long baseNeed = SaturatingAdd(
+                AvifGpuSelection.EstimateGpuAvifEncodeBytes(outputPixels, wholePage),
+                AvifGpuSelection.EvictionHeadroomBytes
+            );
+            long sessionPeak = Math.Max(
+                0,
+                OnnxTiler.PredictTilePeakBytes(
+                    split,
+                    scale,
+                    modelPath,
+                    modelSizeBytes,
+                    isFp16,
+                    profile
+                )
+            );
+            long maxNeed = SaturatingAdd(baseNeed, sessionPeak);
+
+            if (!TryReadNvmlFreeBytes(deviceId, out long freeBytes))
+            {
+                logger.LogDebug(
+                    "NVML free memory is unavailable for device {Device}; skipping proactive GPU AVIF session eviction for {Model}.",
+                    deviceId,
+                    Path.GetFileName(modelPath)
+                );
+                return new(GpuAvifHeadroomDecision.Unknown, 0, 0, false);
+            }
+
+            // Upper bound on the need: if free memory covers the encode plus a fresh planned session
+            // there is nothing to rethink, so the resident query is skipped entirely.
+            if (freeBytes >= maxNeed)
+            {
+                return new(GpuAvifHeadroomDecision.Sufficient, freeBytes, baseNeed, true);
+            }
+
+            (int paddedWidth, int paddedHeight) = OnnxTiler.UniformTileTensorShape(split);
+            string plannedVariant = SessionKey.ForUpscale(
+                sessionFactory.GetEffectiveBackend(),
+                isFp16,
+                paddedWidth,
+                paddedHeight,
+                scale
+            );
+            string fullModelPath = NormalizeFailureMemoryModelPath(modelPath);
+            IReadOnlyList<(string ModelPath, string Variant)> resident =
+                sessionFactory.GetResidentUpscaleSessionVariants();
+            bool plannedResident;
+            if (sessionFactory.GetEffectiveSessionCapacity() > 1)
+            {
+                plannedResident = resident.Any(r =>
+                    string.Equals(r.ModelPath, fullModelPath, StringComparison.Ordinal)
+                    && string.Equals(r.Variant, plannedVariant, StringComparison.Ordinal)
+                );
+            }
+            else
+            {
+                // Capacity 1 reports no upscale-namespace cache entries, so residency is the
+                // engine's own marker plus the registered tensor shape: only a session that ran a
+                // page of this model and shape (and has not since been flushed, invalidated or
+                // rebuilt) holds the shape's arena. A fresh or recreated session allocates its
+                // arena this page, so the session peak belongs in the need.
+                lock (_sessionShapeGate)
+                {
+                    plannedResident =
+                        _singleSessionShapeResident
+                        && _sessionShapeModel is not null
+                        && string.Equals(_sessionShapeModel, modelPath, StringComparison.Ordinal)
+                        && _sessionShape == (paddedWidth, paddedHeight);
+                }
+            }
+            long need = plannedResident ? baseNeed : maxNeed;
+            if (freeBytes >= need)
+            {
+                return new(GpuAvifHeadroomDecision.Sufficient, freeBytes, need, true);
+            }
+
+            int keepAtLeast = plannedResident ? 1 : 0;
+            int maxEvictions = Math.Max(0, resident.Count - keepAtLeast);
+            if (maxEvictions == 0)
+            {
+                logger.LogDebug(
+                    "GPU AVIF free memory {FreeMb} MB is below the {NeedMb} MB needed for {Model}, but there are no idle sessions to evict (resident {Resident}, keep {Keep}).",
+                    freeBytes / (1024 * 1024),
+                    need / (1024 * 1024),
+                    Path.GetFileName(modelPath),
+                    resident.Count,
+                    keepAtLeast
+                );
+                return new(GpuAvifHeadroomDecision.Insufficient, freeBytes, need, true);
+            }
+
+            int evictionsDone = 0;
+            bool rereadFailed = false;
+            while (freeBytes < need && evictionsDone < maxEvictions)
+            {
+                int evicted = sessionFactory.EvictIdleUpscaleSessions(
+                    1,
+                    keepAtLeast,
+                    fullModelPath,
+                    plannedVariant
+                );
+                if (evicted <= 0)
+                {
+                    break;
+                }
+
+                evictionsDone += evicted;
+                if (!TryReadNvmlFreeBytes(deviceId, out long reread))
+                {
+                    // The initial NVML read said there was not enough memory and an eviction just
+                    // ran; without a figure proving the eviction freed enough, do not gamble on the
+                    // GPU encode. The page falls back to the CPU tiler conservatively.
+                    freeBytes = 0;
+                    rereadFailed = true;
+                    break;
+                }
+                freeBytes = reread;
+            }
+
+            if (rereadFailed)
+            {
+                logger.LogDebug(
+                    "NVML free memory re-read for {Model} failed after evicting idle sessions; treating headroom as insufficient and falling back to the CPU tiler.",
+                    Path.GetFileName(modelPath)
+                );
+            }
+
+            if (evictionsDone > 0)
+            {
+                lock (_sessionShapeGate)
+                {
+                    PruneResidentPeakBytesLocked();
+                }
+
+                if (rereadFailed)
+                {
+                    logger.LogInformation(
+                        "Evicted {Evicted} idle upscale session(s) for GPU AVIF encoding of {Model}; free memory re-read failed, treating headroom as insufficient.",
+                        evictionsDone,
+                        Path.GetFileName(modelPath)
+                    );
+                }
+                else
+                {
+                    logger.LogInformation(
+                        "Evicted {Evicted} idle upscale session(s) for GPU AVIF encoding of {Model}; {FreeMb} MB free, {NeedMb} MB needed.",
+                        evictionsDone,
+                        Path.GetFileName(modelPath),
+                        freeBytes / (1024 * 1024),
+                        need / (1024 * 1024)
+                    );
+                }
+            }
+
+            if (freeBytes < need)
+            {
+                if (!rereadFailed)
+                {
+                    logger.LogDebug(
+                        "GPU AVIF free memory for {Model} remains {FreeMb} MB below the {NeedMb} MB needed after proactive eviction; falling back to the CPU tiler.",
+                        Path.GetFileName(modelPath),
+                        freeBytes / (1024 * 1024),
+                        need / (1024 * 1024)
+                    );
+                }
+                return new(GpuAvifHeadroomDecision.Insufficient, freeBytes, need, !rereadFailed);
+            }
+
+            return new(GpuAvifHeadroomDecision.Sufficient, freeBytes, need, true);
+        }
+        catch (ObjectDisposedException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "Proactive GPU AVIF eviction for {Model} failed; continuing with the planned grid.",
+                Path.GetFileName(modelPath)
+            );
+            return new(GpuAvifHeadroomDecision.Unknown, 0, 0, false);
+        }
+    }
+
+    private enum GpuAvifVramDecision
+    {
+        /// <summary>No retry: descend the existing halving/floor path.</summary>
+        None,
+
+        /// <summary>Eviction (or freed memory) makes a same-grid GPU retry worth one attempt.</summary>
+        Retry,
+
+        /// <summary>
+        /// After eviction the live free memory is still below the encode need (or NVML says so):
+        /// the page falls back to the CPU tiler / NetVips writer instead of retrying or halving.
+        /// </summary>
+        FallbackToCpu,
+    }
+
+    private readonly record struct GpuAvifVramOutcome(
+        GpuAvifVramDecision Decision,
+        int Evicted,
+        long FreeBytes,
+        long RequiredBytes
+    );
+
+    /// <summary>
+    /// The reactive one-shot eviction backstop after a GPU AVIF encode hit memory pressure: evicts
+    /// every idle upscale-namespace session above the current attempt's protected variant (or above
+    /// zero when that variant is not resident) in one factory call and then decides from live NVML
+    /// free memory. When the post-eviction NVML read succeeds, free below the encode need is
+    /// <see cref="GpuAvifVramDecision.FallbackToCpu"/> (regardless of whether the pre-eviction read
+    /// succeeded) so the page can move to the CPU tiler instead of halving toward a failed floor,
+    /// and free at or above the need is <see cref="GpuAvifVramDecision.Retry"/> only when something
+    /// was evicted or the before figure (when readable) was short. When the post-eviction NVML read
+    /// fails, it falls back to the old evidence — retry only when something was evicted — so a card
+    /// without NVML keeps the existing descent. Never touches the detector's default namespace.
+    /// </summary>
+    private GpuAvifVramOutcome TryFreeVramForGpuAvifRetry(
+        int deviceId,
+        string modelPath,
+        OnnxTiler.TileSplit split,
+        bool isFp16,
+        int scale,
+        long outputPixels
+    )
+    {
+        try
+        {
+            bool wholePage = split.Columns <= 1 && split.Rows <= 1;
+            long required = SaturatingAdd(
+                AvifGpuSelection.EstimateGpuAvifEncodeBytes(outputPixels, wholePage),
+                AvifGpuSelection.EvictionHeadroomBytes
+            );
+
+            IReadOnlyList<(string ModelPath, string Variant)> resident =
+                sessionFactory.GetResidentUpscaleSessionVariants();
+            (int paddedWidth, int paddedHeight) = OnnxTiler.UniformTileTensorShape(split);
+            string variant = SessionKey.ForUpscale(
+                sessionFactory.GetEffectiveBackend(),
+                isFp16,
+                paddedWidth,
+                paddedHeight,
+                scale
+            );
+            string fullModelPath = NormalizeFailureMemoryModelPath(modelPath);
+            bool currentResident = resident.Any(r =>
+                string.Equals(r.ModelPath, fullModelPath, StringComparison.Ordinal)
+                && string.Equals(r.Variant, variant, StringComparison.Ordinal)
+            );
+            int keepAtLeast = currentResident ? 1 : 0;
+            int maxToEvict = resident.Count - keepAtLeast;
+
+            bool hasBefore = TryReadNvmlFreeBytes(deviceId, out long before);
+            int evicted = 0;
+            if (maxToEvict > 0)
+            {
+                evicted = sessionFactory.EvictIdleUpscaleSessions(
+                    maxToEvict,
+                    keepAtLeast,
+                    fullModelPath,
+                    variant
+                );
+                if (evicted > 0)
+                {
+                    lock (_sessionShapeGate)
+                    {
+                        PruneResidentPeakBytesLocked();
+                    }
+
+                    logger.LogInformation(
+                        "Evicted {Evicted} idle upscale session(s) after GPU AVIF memory pressure for {Model}.",
+                        evicted,
+                        Path.GetFileName(modelPath)
+                    );
+                }
+            }
+
+            bool hasAfter = TryReadNvmlFreeBytes(deviceId, out long after);
+            if (!hasAfter)
+            {
+                // No post-eviction figure to judge by: keep the old evidence-based heuristic, so a
+                // card without NVML retries only when something was actually evicted and otherwise
+                // descends as before.
+                return new(
+                    evicted > 0 ? GpuAvifVramDecision.Retry : GpuAvifVramDecision.None,
+                    evicted,
+                    after,
+                    required
+                );
+            }
+
+            if (after < required)
+            {
+                // The post-eviction reading alone is enough to know a retry cannot fit, even when
+                // the pre-eviction read failed.
+                return new(GpuAvifVramDecision.FallbackToCpu, evicted, after, required);
+            }
+
+            return new(
+                evicted > 0 || (hasBefore && before < required)
+                    ? GpuAvifVramDecision.Retry
+                    : GpuAvifVramDecision.None,
+                evicted,
+                after,
+                required
+            );
+        }
+        catch (ObjectDisposedException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "Reactive GPU AVIF session eviction for {Model} failed; falling through to the memory descent.",
+                Path.GetFileName(modelPath)
+            );
+            return new(GpuAvifVramDecision.None, 0, 0, 0);
+        }
+    }
+
+    private static long SaturatingAdd(long left, long right)
+    {
+        if (left < 0)
+        {
+            left = 0;
+        }
+
+        if (right < 0)
+        {
+            right = 0;
+        }
+
+        return left > long.MaxValue - right ? long.MaxValue : left + right;
     }
 
     /// <summary>
@@ -3192,7 +3904,8 @@ public class OnnxUpscaleEngine(
         long budget,
         long modelSizeBytes,
         bool isFp16,
-        DeviceMemoryProfile? profile
+        DeviceMemoryProfile? profile,
+        bool ignoreStickyPlan = false
     )
     {
         lock (_stickyPlanGate)
@@ -3200,7 +3913,8 @@ public class OnnxUpscaleEngine(
             GpuBackend backend = GetEffectiveBackendForStickyPlan(modelPath);
 
             if (
-                string.Equals(_stickyPlan.Model, modelPath, StringComparison.Ordinal)
+                !ignoreStickyPlan
+                && string.Equals(_stickyPlan.Model, modelPath, StringComparison.Ordinal)
                 && _stickyPlan.Width == width
                 && _stickyPlan.Height == height
                 && _stickyPlan.Scale == scale
@@ -3633,6 +4347,7 @@ public class OnnxUpscaleEngine(
                 // The flush frees every resident session, so the per-variant figures the budget
                 // fallback discounts go with them.
                 _residentPeakBytes.Clear();
+                _singleSessionShapeResident = false;
                 sessionFactory.ReleaseCachedSessions();
                 GC.Collect();
             }
@@ -3678,7 +4393,22 @@ public class OnnxUpscaleEngine(
             // the multi-session cache does not soften — so the per-variant figures the budget
             // fallback discounts go with them.
             _residentPeakBytes.Clear();
+            _singleSessionShapeResident = false;
             sessionFactory.ReleaseCachedSessions();
+        }
+    }
+
+    /// <summary>
+    /// Clears the single-session residency marker: invalidating, flushing or rebuilding the
+    /// default-namespace session drops the arena the registered shape depended on, so the next
+    /// headroom check must count the session peak again. Callers run this without an inference
+    /// scope or lease held, to keep the gate/scope lock order.
+    /// </summary>
+    private void ForgetSingleSessionResidency()
+    {
+        lock (_sessionShapeGate)
+        {
+            _singleSessionShapeResident = false;
         }
     }
 
@@ -3693,6 +4423,7 @@ public class OnnxUpscaleEngine(
         lock (_sessionShapeGate)
         {
             _residentPeakBytes.Clear();
+            _singleSessionShapeResident = false;
         }
 
         sessionFactory.ReleaseCachedSessions();
@@ -3844,26 +4575,41 @@ public class OnnxUpscaleEngine(
                     }
                     else
                     {
-                        // The scope is taken before the fetch so an eviction cannot dispose the
-                        // session between the lookup and the Run below.
-                        using (sessionFactory.EnterInferenceScope())
+                        try
                         {
-                            InferenceSession session = sessionFactory.GetOrCreateSession(modelPath);
+                            // The scope is taken before the fetch so an eviction cannot dispose the
+                            // session between the lookup and the Run below.
+                            using (sessionFactory.EnterInferenceScope())
+                            {
+                                InferenceSession session = sessionFactory.GetOrCreateSession(
+                                    modelPath
+                                );
 
-                            // The decode is what rejects a broken model, so the probe goes
-                            // through it. It runs on the pages' thread, so the provider's
-                            // per-thread context for this session is the one the pages then
-                            // reuse instead of a second one.
-                            _ = SingleThreadInferenceExecutor.Run(() =>
-                                OnnxTiler.UpscaleTile(
-                                    CreateProbeTile(ModelProbeTilePixels),
-                                    ModelProbeTilePixels,
-                                    ModelProbeTilePixels,
-                                    scale,
-                                    session,
-                                    cancellationToken
-                                )
-                            );
+                                // The decode is what rejects a broken model, so the probe goes
+                                // through it. It runs on the pages' thread, so the provider's
+                                // per-thread context for this session is the one the pages then
+                                // reuse instead of a second one.
+                                _ = SingleThreadInferenceExecutor.Run(() =>
+                                    OnnxTiler.UpscaleTile(
+                                        CreateProbeTile(ModelProbeTilePixels),
+                                        ModelProbeTilePixels,
+                                        ModelProbeTilePixels,
+                                        scale,
+                                        session,
+                                        cancellationToken
+                                    )
+                                );
+                            }
+                        }
+                        finally
+                        {
+                            // A capacity-1 usability probe runs on the default-namespace session
+                            // and can rebuild it for the probe tile, so whatever arena the
+                            // registered page shape held is no longer guaranteed resident; the
+                            // next headroom check must count the session peak again. Cleared
+                            // after the inference scope has ended (a flush waits for scopes), so
+                            // the gate is never taken while a factory read scope is held.
+                            ForgetSingleSessionResidency();
                         }
                     }
 
@@ -3898,6 +4644,7 @@ public class OnnxUpscaleEngine(
             // permanent "no model can upscale" error, so the probe path defeated the retry before
             // the real page was ever reached. The type is handed to the caller instead, so a probe
             // that only failed this way surfaces as the retryable failure it is.
+            ForgetSingleSessionResidency();
             sessionFactory.InvalidateSession(modelPath);
             logger.LogWarning(
                 ex,
@@ -3915,6 +4662,7 @@ public class OnnxUpscaleEngine(
             // so a later page retries it once the resource is available again. The exception is
             // returned to the caller so that, when no candidate can be probed, its type survives
             // instead of being flattened into a permanent "no model works" error.
+            ForgetSingleSessionResidency();
             sessionFactory.InvalidateSession(modelPath);
             logger.LogWarning(
                 ex,
@@ -3944,6 +4692,7 @@ public class OnnxUpscaleEngine(
             // per page until the config was fixed.
             if (IsModelFault(ex))
             {
+                ForgetSingleSessionResidency();
                 sessionFactory.InvalidateSession(modelPath);
             }
 
