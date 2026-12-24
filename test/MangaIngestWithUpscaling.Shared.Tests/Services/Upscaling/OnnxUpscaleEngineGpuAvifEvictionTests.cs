@@ -33,6 +33,13 @@ public class OnnxUpscaleEngineGpuAvifEvictionTests : IDisposable
     private const long HighFree = 64L * 1024 * 1024 * 1024;
     private const long LowFree = 1L * 1024 * 1024 * 1024;
     private const long EnoughFree = 4L * 1024 * 1024 * 1024;
+
+    /// <summary>A 12 GiB card's total VRAM — the smallest capacity the GPU AVIF headroom must fit.</summary>
+    private const long Card12GiB = 12L * 1024 * 1024 * 1024;
+
+    /// <summary>A 16 GiB card's total VRAM.</summary>
+    private const long Card16GiB = 16L * 1024 * 1024 * 1024;
+
     private const long OutputPixels = (long)Width * Height * Scale * Scale;
 
     private static readonly byte[] FakeAvifBytes = Encoding.UTF8.GetBytes("GPU-AVIF-EVICTION");
@@ -227,11 +234,17 @@ public class OnnxUpscaleEngineGpuAvifEvictionTests : IDisposable
     [Trait("Category", "Unit")]
     public async Task ProactiveEviction_WhenOnlyPlannedResident_RespectsFloorWithoutEvicting()
     {
+        // The page's need is 1536 MiB (1280 MiB encode floor + 256 MiB headroom) and free is 1 GiB.
+        // The planned variant is the only resident, so there is nothing idle to evict and the page
+        // must fall back to the CPU tiler instead of attempting the GPU encode. The memory-driven
+        // warning is logged once per process; the CPU fallback happens for each page.
         AvifGpuNative.BackendOverride.Value = new FakeProbeBackend(available: true);
         EvictionSessionFactory factory = new();
         factory.SeedResident(_fullModelPath, PlannedWholePageVariant(factory));
         factory.EvictionResults.Enqueue(1);
-        EvictionSeamEngine engine = CreateEngine(factory);
+        RecordingLogger logger = new();
+        EvictionSeamEngine engine = CreateEngine(factory, logger);
+        engine.NvmlFree.Enqueue((true, LowFree));
         engine.NvmlFree.Enqueue((true, LowFree));
 
         string outputPath = Path.Combine(_tempDir, "floor.avif");
@@ -243,11 +256,582 @@ public class OnnxUpscaleEngineGpuAvifEvictionTests : IDisposable
             quality: 80,
             TestContext.Current.CancellationToken
         );
+        string secondOutputPath = Path.Combine(_tempDir, "floor_second.avif");
+        await engine.UpscaleFileAsync(
+            CreateColorJpeg(),
+            secondOutputPath,
+            Scale,
+            CompressionFormat.Avif,
+            quality: 80,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(2, engine.NvmlReads);
+        Assert.Empty(factory.Evictions);
+        Assert.Equal(0, engine.GpuCalls);
+        Assert.Equal(2, engine.CpuTilerCalls);
+        Assert.True(File.Exists(outputPath));
+        Assert.True(File.Exists(secondOutputPath));
+        Assert.NotEqual(
+            FakeAvifBytes,
+            await File.ReadAllBytesAsync(outputPath, TestContext.Current.CancellationToken)
+        );
+        Assert.NotEqual(
+            FakeAvifBytes,
+            await File.ReadAllBytesAsync(secondOutputPath, TestContext.Current.CancellationToken)
+        );
+        Assert.Equal(
+            1,
+            logger.Warnings.Count(w =>
+                w.Contains("GPU AVIF encoder cannot be used", StringComparison.Ordinal)
+            )
+        );
+        Assert.Contains(logger.Warnings, w =>
+            w.Contains("GPU AVIF encoder cannot be used", StringComparison.Ordinal)
+            && w.Contains("free device memory", StringComparison.Ordinal)
+            && w.Contains("1536 MB", StringComparison.Ordinal)
+        );
+        // The fallback dropped the GPU reservation: the page ran with the full 8 GiB budget
+        // (8192 MB) rather than the smaller planned budget with the encode reserved out.
+        Assert.Contains(logger.Debugs, d =>
+            d.Contains("budget: 8192 MB", StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ProactiveEviction_WhenIdleEvictedButFreeRemainsShort_FallsBackToCpu()
+    {
+        // The planned variant is resident and one idle session can be evicted, but evicting it only
+        // lifts free from 1 GiB to 1408 MiB — still under the 1536 MiB needed. Once nothing is left
+        // to evict the page must fall back to the CPU tiler rather than attempt the GPU encode.
+        AvifGpuNative.BackendOverride.Value = new FakeProbeBackend(available: true);
+        EvictionSessionFactory factory = new();
+        factory.SeedResident(_fullModelPath, PlannedWholePageVariant(factory));
+        factory.SeedResident(Path.Combine(_tempDir, "other.onnx"), "CUDA|fp32|64x64|2x");
+        factory.EvictionResults.Enqueue(1);
+        RecordingLogger logger = new();
+        EvictionSeamEngine engine = CreateEngine(factory, logger);
+        engine.NvmlFree.Enqueue((true, LowFree));
+        engine.NvmlFree.Enqueue((true, 1408 * MiB));
+
+        string outputPath = Path.Combine(_tempDir, "evict_short.avif");
+        await engine.UpscaleFileAsync(
+            CreateColorJpeg(),
+            outputPath,
+            Scale,
+            CompressionFormat.Avif,
+            quality: 80,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(2, engine.NvmlReads);
+        Assert.Equal(0, engine.GpuCalls);
+        Assert.Equal(1, engine.CpuTilerCalls);
+        (
+            int MaxToEvict,
+            int KeepAtLeast,
+            string? ProtectPath,
+            string? ProtectVariant,
+            int Returned
+        ) call = Assert.Single(factory.Evictions);
+        Assert.Equal(1, call.MaxToEvict);
+        Assert.Equal(1, call.KeepAtLeast);
+        Assert.Equal(_fullModelPath, call.ProtectPath);
+        Assert.Equal(PlannedWholePageVariant(factory), call.ProtectVariant);
+        Assert.Equal(1, call.Returned);
+        Assert.True(File.Exists(outputPath));
+        Assert.NotEqual(
+            FakeAvifBytes,
+            await File.ReadAllBytesAsync(outputPath, TestContext.Current.CancellationToken)
+        );
+        Assert.Contains(logger.Warnings, w =>
+            w.Contains("GPU AVIF encoder cannot be used", StringComparison.Ordinal)
+            && w.Contains("free device memory", StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ProactiveEviction_WhenPlannedVariantAbsent_NeedIncludesPlannedSessionPeak()
+    {
+        // With the planned variant absent the planned session will allocate a fresh arena, so the
+        // need must cover the encode estimate + headroom + the session's predicted tile peak.
+        long baseNeed =
+            AvifGpuSelection.EstimateGpuAvifEncodeBytes(OutputPixels, wholePage: true)
+            + AvifGpuSelection.EvictionHeadroomBytes;
+        long tilePeak = OnnxTiler.PredictTilePeakBytes(
+            new OnnxTiler.TileSplit(1, 1, Width, Height),
+            Scale,
+            _modelPath,
+            new FileInfo(_modelPath).Length,
+            isFp16: true,
+            profile: null
+        );
+        Assert.True(tilePeak > 0);
+
+        // Scenario A: free covers the encode need but not encode + planned session peak; evicting
+        // the one idle session succeeds but the post-eviction free is still only the encode need,
+        // so the page must fall back to the CPU tiler.
+        {
+            AvifGpuNative.BackendOverride.Value = new FakeProbeBackend(available: true);
+            EvictionSessionFactory factory = new();
+            factory.SeedResident(Path.Combine(_tempDir, "other.onnx"), "CUDA|fp32|64x64|2x");
+            factory.EvictionResults.Enqueue(1);
+            RecordingLogger logger = new();
+            EvictionSeamEngine engine = CreateEngine(factory, logger);
+            engine.NvmlFree.Enqueue((true, baseNeed));
+            engine.NvmlFree.Enqueue((true, baseNeed));
+
+            string outputPath = Path.Combine(_tempDir, "absent_short.avif");
+            await engine.UpscaleFileAsync(
+                CreateColorJpeg(),
+                outputPath,
+                Scale,
+                CompressionFormat.Avif,
+                quality: 80,
+                TestContext.Current.CancellationToken
+            );
+
+            Assert.Equal(2, engine.NvmlReads);
+            Assert.Equal(0, engine.GpuCalls);
+            Assert.Equal(1, engine.CpuTilerCalls);
+            (
+                int MaxToEvict,
+                int KeepAtLeast,
+                string? ProtectPath,
+                string? ProtectVariant,
+                int Returned
+            ) call = Assert.Single(factory.Evictions);
+            Assert.Equal(1, call.Returned);
+            Assert.True(File.Exists(outputPath));
+            Assert.NotEqual(
+                FakeAvifBytes,
+                await File.ReadAllBytesAsync(outputPath, TestContext.Current.CancellationToken)
+            );
+            Assert.Contains(logger.Warnings, w =>
+                w.Contains("GPU AVIF encoder cannot be used", StringComparison.Ordinal)
+            );
+        }
+
+        // Scenario B: one byte past encode + planned session peak takes the upper-bound fast path.
+        {
+            AvifGpuNative.BackendOverride.Value = new FakeProbeBackend(available: true);
+            EvictionSessionFactory factory = new();
+            factory.SeedResident(Path.Combine(_tempDir, "other.onnx"), "CUDA|fp32|64x64|2x");
+            RecordingLogger logger = new();
+            EvictionSeamEngine engine = CreateEngine(factory, logger);
+            engine.NvmlFree.Enqueue((true, baseNeed + tilePeak + MiB));
+
+            string outputPath = Path.Combine(_tempDir, "absent_enough.avif");
+            await engine.UpscaleFileAsync(
+                CreateColorJpeg(),
+                outputPath,
+                Scale,
+                CompressionFormat.Avif,
+                quality: 80,
+                TestContext.Current.CancellationToken
+            );
+
+            Assert.Equal(1, engine.NvmlReads);
+            Assert.Equal(1, engine.GpuCalls);
+            Assert.Equal(0, engine.CpuTilerCalls);
+            Assert.Empty(factory.Evictions);
+            Assert.Equal(
+                FakeAvifBytes,
+                await File.ReadAllBytesAsync(outputPath, TestContext.Current.CancellationToken)
+            );
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ProactiveEviction_WhenForcedTileSizeInsufficient_KeepsForcedGridOnCpuTiler()
+    {
+        // A configured TileSize is a manual grid: when the headroom check falls back to the CPU
+        // tiler, the forced grid must survive rather than be replanned under the larger CPU budget.
+        foreach (int tileSize in new[] { 128, -1 })
+        {
+            AvifGpuNative.BackendOverride.Value = new FakeProbeBackend(available: true);
+            EvictionSessionFactory factory = new();
+            RecordingLogger logger = new();
+            EvictionSeamEngine engine = CreateEngine(
+                factory,
+                logger,
+                config: new UpscalerConfig
+                {
+                    ModelsDirectory = _tempDir,
+                    UseCPU = true,
+                    TileSize = tileSize,
+                }
+            );
+            engine.NvmlFree.Enqueue((true, LowFree));
+
+            string outputPath = Path.Combine(_tempDir, $"forced_fallback_{tileSize}.avif");
+            await engine.UpscaleFileAsync(
+                CreateColorJpeg(),
+                outputPath,
+                Scale,
+                CompressionFormat.Avif,
+                quality: 80,
+                TestContext.Current.CancellationToken
+            );
+
+            OnnxTiler.TileSplit expected =
+                tileSize > 0
+                    ? OnnxTiler.TileSplit.For(Width, Height, tileSize)
+                    : OnnxTiler.TileSplit.For(Width, Height, 0);
+            Assert.Equal(0, engine.GpuCalls);
+            Assert.Equal(1, engine.CpuTilerCalls);
+            OnnxTiler.TileSplit cpuSplit = Assert.Single(engine.CpuSplits);
+            Assert.Equal(expected, cpuSplit);
+            Assert.True(File.Exists(outputPath));
+            Assert.NotEqual(
+                FakeAvifBytes,
+                await File.ReadAllBytesAsync(outputPath, TestContext.Current.CancellationToken)
+            );
+            Assert.Contains(logger.Warnings, w =>
+                w.Contains("GPU AVIF encoder cannot be used", StringComparison.Ordinal)
+            );
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ProactiveEviction_WhenCapacityOneAndShapeResident_IgnoresSessionPeak()
+    {
+        // Capacity 1 reports no upscale-namespace cache entries, so residency must come from the
+        // engine's registered shape. After the first page registers the 1x1 shape, a second page
+        // with free equal to the encode need only (below encode + session peak) must still run on
+        // the GPU: the shape-reusing session allocates nothing new.
+        long baseNeed =
+            AvifGpuSelection.EstimateGpuAvifEncodeBytes(OutputPixels, wholePage: true)
+            + AvifGpuSelection.EvictionHeadroomBytes;
+        AvifGpuNative.BackendOverride.Value = new FakeProbeBackend(available: true);
+        EvictionSessionFactory factory = new() { Capacity = 1 };
+        RecordingLogger logger = new();
+        EvictionSeamEngine engine = CreateEngine(factory, logger);
+        engine.NvmlFree.Enqueue((true, HighFree));
+        engine.NvmlFree.Enqueue((true, baseNeed));
+
+        string firstOutput = Path.Combine(_tempDir, "cap1_first.avif");
+        await engine.UpscaleFileAsync(
+            CreateColorJpeg(),
+            firstOutput,
+            Scale,
+            CompressionFormat.Avif,
+            quality: 80,
+            TestContext.Current.CancellationToken
+        );
+        string secondOutput = Path.Combine(_tempDir, "cap1_second.avif");
+        await engine.UpscaleFileAsync(
+            CreateColorJpeg(),
+            secondOutput,
+            Scale,
+            CompressionFormat.Avif,
+            quality: 80,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(2, engine.GpuCalls);
+        Assert.Equal(0, engine.CpuTilerCalls);
+        Assert.Empty(factory.Evictions);
+        Assert.Equal(2, engine.NvmlReads);
+        Assert.Equal(
+            FakeAvifBytes,
+            await File.ReadAllBytesAsync(firstOutput, TestContext.Current.CancellationToken)
+        );
+        Assert.Equal(
+            FakeAvifBytes,
+            await File.ReadAllBytesAsync(secondOutput, TestContext.Current.CancellationToken)
+        );
+        Assert.DoesNotContain(logger.Warnings, w =>
+            w.Contains("GPU AVIF encoder cannot be used", StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ProactiveEviction_WhenNvmlRereadFails_FallsBackToCpuWithClearWarning()
+    {
+        // The initial NVML read is below the 1536 MiB need; evicting the one idle session succeeds
+        // but the post-eviction re-read fails. Treating that as insufficient is the conservative
+        // choice, and the warning must say the re-read failed rather than print a misleading "0 MB".
+        AvifGpuNative.BackendOverride.Value = new FakeProbeBackend(available: true);
+        EvictionSessionFactory factory = new();
+        factory.SeedResident(_fullModelPath, PlannedWholePageVariant(factory));
+        factory.SeedResident(Path.Combine(_tempDir, "other.onnx"), "CUDA|fp32|64x64|2x");
+        factory.EvictionResults.Enqueue(1);
+        RecordingLogger logger = new();
+        EvictionSeamEngine engine = CreateEngine(factory, logger);
+        engine.NvmlFree.Enqueue((true, LowFree));
+        engine.NvmlFree.Enqueue((false, 0));
+
+        string outputPath = Path.Combine(_tempDir, "reread_failed.avif");
+        await engine.UpscaleFileAsync(
+            CreateColorJpeg(),
+            outputPath,
+            Scale,
+            CompressionFormat.Avif,
+            quality: 80,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(2, engine.NvmlReads);
+        Assert.Equal(0, engine.GpuCalls);
+        Assert.Equal(1, engine.CpuTilerCalls);
+        (
+            int MaxToEvict,
+            int KeepAtLeast,
+            string? ProtectPath,
+            string? ProtectVariant,
+            int Returned
+        ) call = Assert.Single(factory.Evictions);
+        Assert.Equal(1, call.Returned);
+        Assert.True(File.Exists(outputPath));
+        Assert.NotEqual(
+            FakeAvifBytes,
+            await File.ReadAllBytesAsync(outputPath, TestContext.Current.CancellationToken)
+        );
+        Assert.Contains(logger.Warnings, w =>
+            w.Contains("GPU AVIF encoder cannot be used", StringComparison.Ordinal)
+            && w.Contains("could not be re-read", StringComparison.Ordinal)
+            && w.Contains("1536 MB", StringComparison.Ordinal)
+        );
+        Assert.DoesNotContain(logger.Warnings, w => w.Contains("(0 MB)", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ProactiveEviction_WhenCapacityOneAndShapeNotRegistered_FallsBackToCpu()
+    {
+        // A fresh capacity-1 engine has registered no shape yet, so the first page will build a
+        // new session and allocate its arena. Free equal to the encode need only is therefore not
+        // enough (the session peak is missing) and the page falls back to the CPU tiler.
+        long baseNeed =
+            AvifGpuSelection.EstimateGpuAvifEncodeBytes(OutputPixels, wholePage: true)
+            + AvifGpuSelection.EvictionHeadroomBytes;
+        AvifGpuNative.BackendOverride.Value = new FakeProbeBackend(available: true);
+        EvictionSessionFactory factory = new() { Capacity = 1 };
+        RecordingLogger logger = new();
+        EvictionSeamEngine engine = CreateEngine(factory, logger);
+        engine.NvmlFree.Enqueue((true, baseNeed));
+
+        string outputPath = Path.Combine(_tempDir, "cap1_short.avif");
+        await engine.UpscaleFileAsync(
+            CreateColorJpeg(),
+            outputPath,
+            Scale,
+            CompressionFormat.Avif,
+            quality: 80,
+            TestContext.Current.CancellationToken
+        );
 
         Assert.Equal(1, engine.NvmlReads);
+        Assert.Equal(0, engine.GpuCalls);
+        Assert.Equal(1, engine.CpuTilerCalls);
         Assert.Empty(factory.Evictions);
-        Assert.Equal(1, engine.GpuCalls);
         Assert.True(File.Exists(outputPath));
+        Assert.NotEqual(
+            FakeAvifBytes,
+            await File.ReadAllBytesAsync(outputPath, TestContext.Current.CancellationToken)
+        );
+        Assert.Contains(logger.Warnings, w =>
+            w.Contains("GPU AVIF encoder cannot be used", StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ProactiveEviction_WhenCapacityOneDefaultSessionDropped_FallsBackToCpu()
+    {
+        // After the first page the 1x1 shape is registered and its session is resident, so the
+        // capacity-1 marker is set. If the default-namespace session is then evicted (the detector,
+        // calibrator or another model replaced it), the next page's metadata probe re-creates it; a
+        // recreated session has not allocated this shape's arena yet, so with free equal to the
+        // encode need only (below encode + session peak) the page must fall back to the CPU tiler.
+        long baseNeed =
+            AvifGpuSelection.EstimateGpuAvifEncodeBytes(OutputPixels, wholePage: true)
+            + AvifGpuSelection.EvictionHeadroomBytes;
+        AvifGpuNative.BackendOverride.Value = new FakeProbeBackend(available: true);
+        EvictionSessionFactory factory = new() { Capacity = 1 };
+        RecordingLogger logger = new();
+        EvictionSeamEngine engine = CreateEngine(factory, logger);
+        engine.NvmlFree.Enqueue((true, HighFree));
+        engine.NvmlFree.Enqueue((true, baseNeed));
+
+        string firstOutput = Path.Combine(_tempDir, "cap1_dropped_first.avif");
+        await engine.UpscaleFileAsync(
+            CreateColorJpeg(),
+            firstOutput,
+            Scale,
+            CompressionFormat.Avif,
+            quality: 80,
+            TestContext.Current.CancellationToken
+        );
+
+        // Simulate another default-namespace user evicting the single cached session.
+        factory.DropDefaultSession(_modelPath);
+
+        string secondOutput = Path.Combine(_tempDir, "cap1_dropped_second.avif");
+        await engine.UpscaleFileAsync(
+            CreateColorJpeg(),
+            secondOutput,
+            Scale,
+            CompressionFormat.Avif,
+            quality: 80,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(2, engine.NvmlReads);
+        Assert.Equal(1, engine.GpuCalls);
+        Assert.Equal(1, engine.CpuTilerCalls);
+        Assert.Equal(
+            FakeAvifBytes,
+            await File.ReadAllBytesAsync(firstOutput, TestContext.Current.CancellationToken)
+        );
+        Assert.NotEqual(
+            FakeAvifBytes,
+            await File.ReadAllBytesAsync(secondOutput, TestContext.Current.CancellationToken)
+        );
+        Assert.Contains(logger.Warnings, w =>
+            w.Contains("GPU AVIF encoder cannot be used", StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TwelveGiBCard_EvictionFreesEnoughForGpuAvif_Proceeds()
+    {
+        // A 12 GiB card: another session and the desktop leave ~1 GiB free before the check, and
+        // evicting that idle session lifts free to ~11.5 GiB — comfortably over the 1536 MiB need,
+        // so the GPU encode proceeds.
+        const long BeforeFree = 1L * 1024 * 1024 * 1024;
+        const long AfterFree = 11L * 1024 * 1024 * 1024 + 512L * 1024 * 1024;
+        Assert.True(BeforeFree < Card12GiB);
+        Assert.True(AfterFree < Card12GiB);
+
+        AvifGpuNative.BackendOverride.Value = new FakeProbeBackend(available: true);
+        EvictionSessionFactory factory = new();
+        factory.SeedResident(_fullModelPath, PlannedWholePageVariant(factory));
+        factory.SeedResident(Path.Combine(_tempDir, "other.onnx"), "CUDA|fp32|64x64|2x");
+        factory.EvictionResults.Enqueue(1);
+        RecordingLogger logger = new();
+        EvictionSeamEngine engine = CreateEngine(factory, logger);
+        engine.NvmlFree.Enqueue((true, BeforeFree));
+        engine.NvmlFree.Enqueue((true, AfterFree));
+
+        string outputPath = Path.Combine(_tempDir, "card12_proceed.avif");
+        await engine.UpscaleFileAsync(
+            CreateColorJpeg(),
+            outputPath,
+            Scale,
+            CompressionFormat.Avif,
+            quality: 80,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(2, engine.NvmlReads);
+        Assert.Equal(1, engine.GpuCalls);
+        Assert.Equal(0, engine.CpuTilerCalls);
+        Assert.Single(factory.Evictions);
+        Assert.Equal(
+            FakeAvifBytes,
+            await File.ReadAllBytesAsync(outputPath, TestContext.Current.CancellationToken)
+        );
+        Assert.DoesNotContain(logger.Warnings, w =>
+            w.Contains("GPU AVIF encoder cannot be used", StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TwelveGiBCard_AfterMaxEvictionStillShort_FallsBackToCpu()
+    {
+        // A 12 GiB card whose only idle session holds a little memory: evicting it leaves ~1.4 GiB
+        // free, still below the 1536 MiB need. The page must fall back instead of attempting the GPU
+        // encode and descending to a failed floor.
+        const long AfterEvictionFree = 1408 * MiB;
+        Assert.True(AfterEvictionFree < Card12GiB);
+
+        AvifGpuNative.BackendOverride.Value = new FakeProbeBackend(available: true);
+        EvictionSessionFactory factory = new();
+        factory.SeedResident(_fullModelPath, PlannedWholePageVariant(factory));
+        factory.SeedResident(Path.Combine(_tempDir, "other.onnx"), "CUDA|fp32|64x64|2x");
+        factory.EvictionResults.Enqueue(1);
+        RecordingLogger logger = new();
+        EvictionSeamEngine engine = CreateEngine(factory, logger);
+        engine.NvmlFree.Enqueue((true, LowFree));
+        engine.NvmlFree.Enqueue((true, AfterEvictionFree));
+
+        string outputPath = Path.Combine(_tempDir, "card12_short.avif");
+        await engine.UpscaleFileAsync(
+            CreateColorJpeg(),
+            outputPath,
+            Scale,
+            CompressionFormat.Avif,
+            quality: 80,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(2, engine.NvmlReads);
+        Assert.Equal(0, engine.GpuCalls);
+        Assert.Equal(1, engine.CpuTilerCalls);
+        Assert.Single(factory.Evictions);
+        Assert.True(File.Exists(outputPath));
+        Assert.NotEqual(
+            FakeAvifBytes,
+            await File.ReadAllBytesAsync(outputPath, TestContext.Current.CancellationToken)
+        );
+        Assert.Equal(
+            1,
+            logger.Warnings.Count(w =>
+                w.Contains("GPU AVIF encoder cannot be used", StringComparison.Ordinal)
+            )
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task SixteenGiBCard_WithRoomAfterEviction_Proceeds()
+    {
+        // A 16 GiB card with the same pre-eviction squeeze (~1 GiB free) has plenty of headroom after
+        // eviction (~14 GiB), so the GPU path is taken.
+        const long BeforeFree = 1L * 1024 * 1024 * 1024;
+        const long AfterFree = 14L * 1024 * 1024 * 1024;
+        Assert.True(AfterFree < Card16GiB);
+
+        AvifGpuNative.BackendOverride.Value = new FakeProbeBackend(available: true);
+        EvictionSessionFactory factory = new();
+        factory.SeedResident(_fullModelPath, PlannedWholePageVariant(factory));
+        factory.SeedResident(Path.Combine(_tempDir, "other.onnx"), "CUDA|fp32|64x64|2x");
+        factory.EvictionResults.Enqueue(1);
+        RecordingLogger logger = new();
+        EvictionSeamEngine engine = CreateEngine(factory, logger);
+        engine.NvmlFree.Enqueue((true, BeforeFree));
+        engine.NvmlFree.Enqueue((true, AfterFree));
+
+        string outputPath = Path.Combine(_tempDir, "card16_proceed.avif");
+        await engine.UpscaleFileAsync(
+            CreateColorJpeg(),
+            outputPath,
+            Scale,
+            CompressionFormat.Avif,
+            quality: 80,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(2, engine.NvmlReads);
+        Assert.Equal(1, engine.GpuCalls);
+        Assert.Equal(0, engine.CpuTilerCalls);
+        Assert.Single(factory.Evictions);
+        Assert.Equal(
+            FakeAvifBytes,
+            await File.ReadAllBytesAsync(outputPath, TestContext.Current.CancellationToken)
+        );
+        Assert.DoesNotContain(logger.Warnings, w =>
+            w.Contains("GPU AVIF encoder cannot be used", StringComparison.Ordinal)
+        );
     }
 
     [Fact]
@@ -413,6 +997,258 @@ public class OnnxUpscaleEngineGpuAvifEvictionTests : IDisposable
         Assert.Contains(
             engine.Events.Skip(evictIndex + 1).Take(gpuIndexes[1] - evictIndex - 1),
             e => e == "process"
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ReactiveRetry_WhenEvictionLeavesFreeBelowNeed_FallsBackToCpu()
+    {
+        // The proactive check sees enough free memory, so the page attempts the GPU encode and hits
+        // an allocation failure. The reactive eviction then frees a session, but live free memory is
+        // only 1408 MiB afterwards — still under the 1536 MiB the encode needs (1280 MiB floor +
+        // 256 MiB headroom). The page must fall back to the CPU tiler instead of retrying or halving.
+        AvifGpuNative.BackendOverride.Value = new FakeProbeBackend(available: true);
+        EvictionSessionFactory factory = new();
+        factory.SeedResident(Path.Combine(_tempDir, "other.onnx"), "CUDA|fp32|64x64|2x");
+        factory.EvictionResults.Enqueue(1);
+        RecordingLogger logger = new();
+        EvictionSeamEngine engine = CreateEngine(factory, logger);
+        engine.GpuResponse = _ =>
+            throw new OutOfMemoryException("simulated GPU AVIF allocation failure");
+        engine.NvmlFree.Enqueue((true, EnoughFree)); // proactive
+        engine.NvmlFree.Enqueue((true, LowFree)); // reactive before
+        engine.NvmlFree.Enqueue((true, 1408 * MiB)); // reactive after: still short
+
+        string outputPath = Path.Combine(_tempDir, "reactive_short.avif");
+        await engine.UpscaleFileAsync(
+            CreateColorJpeg(),
+            outputPath,
+            Scale,
+            CompressionFormat.Avif,
+            quality: 80,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(3, engine.NvmlReads);
+        Assert.Equal(1, engine.GpuCalls);
+        Assert.Equal(1, engine.CpuTilerCalls);
+        Assert.Single(factory.Evictions);
+        Assert.Equal(0, factory.ReleaseCalls);
+        Assert.Equal(0, factory.InvalidateCalls);
+        Assert.True(File.Exists(outputPath));
+        Assert.NotEqual(
+            FakeAvifBytes,
+            await File.ReadAllBytesAsync(outputPath, TestContext.Current.CancellationToken)
+        );
+        Assert.Contains(logger.Warnings, w =>
+            w.Contains("GPU AVIF encoder cannot be used", StringComparison.Ordinal)
+            && w.Contains("free device memory", StringComparison.Ordinal)
+            && w.Contains("1408 MB", StringComparison.Ordinal)
+        );
+        Assert.DoesNotContain(logger.Warnings, w =>
+            w.Contains("Memory pressure encountered", StringComparison.Ordinal)
+        );
+        Assert.DoesNotContain(logger.Warnings, w =>
+            w.Contains("idle session eviction freed device memory", StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ReactiveRetry_AfterRetryFailsAndFreeStillShort_FallsBackToCpu()
+    {
+        // The reactive eviction lifts free memory enough to allow one same-grid GPU retry, and that
+        // retry fails too. On that second failure the engine reads NVML and finds free still below
+        // the encode need, so it falls back to the CPU tiler rather than halving toward the floor.
+        AvifGpuNative.BackendOverride.Value = new FakeProbeBackend(available: true);
+        EvictionSessionFactory factory = new();
+        factory.SeedResident(Path.Combine(_tempDir, "other.onnx"), "CUDA|fp32|64x64|2x");
+        factory.EvictionResults.Enqueue(1);
+        RecordingLogger logger = new();
+        EvictionSeamEngine engine = CreateEngine(factory, logger);
+        engine.GpuResponse = call =>
+            call <= 2
+                ? throw new OutOfMemoryException("simulated GPU AVIF allocation failure")
+                : (FakeAvifBytes, true, default);
+        engine.NvmlFree.Enqueue((true, EnoughFree)); // proactive
+        engine.NvmlFree.Enqueue((true, LowFree)); // reactive before
+        engine.NvmlFree.Enqueue((true, EnoughFree)); // reactive after: retry allowed
+        engine.NvmlFree.Enqueue((true, LowFree)); // second failure check: still short
+
+        string outputPath = Path.Combine(_tempDir, "reactive_retry_short.avif");
+        await engine.UpscaleFileAsync(
+            CreateColorJpeg(),
+            outputPath,
+            Scale,
+            CompressionFormat.Avif,
+            quality: 80,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(4, engine.NvmlReads);
+        Assert.Equal(2, engine.GpuCalls);
+        Assert.Equal(engine.GpuSplits[0], engine.GpuSplits[1]);
+        Assert.Equal(1, engine.CpuTilerCalls);
+        Assert.Single(factory.Evictions);
+        Assert.Equal(0, factory.ReleaseCalls);
+        Assert.Equal(0, factory.InvalidateCalls);
+        Assert.True(File.Exists(outputPath));
+        Assert.NotEqual(
+            FakeAvifBytes,
+            await File.ReadAllBytesAsync(outputPath, TestContext.Current.CancellationToken)
+        );
+        Assert.Equal(
+            1,
+            logger.Warnings.Count(w =>
+                w.Contains("GPU AVIF encoder cannot be used", StringComparison.Ordinal)
+            )
+        );
+        Assert.Contains(logger.Warnings, w =>
+            w.Contains("idle session eviction freed device memory", StringComparison.Ordinal)
+        );
+        Assert.DoesNotContain(logger.Warnings, w =>
+            w.Contains("Memory pressure encountered", StringComparison.Ordinal)
+        );
+        Assert.DoesNotContain(logger.Warnings, w =>
+            w.Contains("persists at", StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ReactiveRetry_WhenOnlyPostEvictionNvmlReadSucceedsAndIsShort_FallsBackToCpu()
+    {
+        // The pre-eviction NVML read fails but the post-eviction read succeeds and shows 1408 MiB,
+        // below the 1536 MiB encode need. That alone is enough to know a retry cannot fit, so the
+        // page falls back to the CPU tiler.
+        AvifGpuNative.BackendOverride.Value = new FakeProbeBackend(available: true);
+        EvictionSessionFactory factory = new();
+        factory.SeedResident(Path.Combine(_tempDir, "other.onnx"), "CUDA|fp32|64x64|2x");
+        factory.EvictionResults.Enqueue(1);
+        RecordingLogger logger = new();
+        EvictionSeamEngine engine = CreateEngine(factory, logger);
+        engine.GpuResponse = _ =>
+            throw new OutOfMemoryException("simulated GPU AVIF allocation failure");
+        engine.NvmlFree.Enqueue((true, EnoughFree)); // proactive
+        engine.NvmlFree.Enqueue((false, 0)); // reactive before: unavailable
+        engine.NvmlFree.Enqueue((true, 1408 * MiB)); // reactive after: still short
+
+        string outputPath = Path.Combine(_tempDir, "reactive_after_only_short.avif");
+        await engine.UpscaleFileAsync(
+            CreateColorJpeg(),
+            outputPath,
+            Scale,
+            CompressionFormat.Avif,
+            quality: 80,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(3, engine.NvmlReads);
+        Assert.Equal(1, engine.GpuCalls);
+        Assert.Equal(1, engine.CpuTilerCalls);
+        Assert.Single(factory.Evictions);
+        Assert.Equal(0, factory.ReleaseCalls);
+        Assert.Equal(0, factory.InvalidateCalls);
+        Assert.True(File.Exists(outputPath));
+        Assert.NotEqual(
+            FakeAvifBytes,
+            await File.ReadAllBytesAsync(outputPath, TestContext.Current.CancellationToken)
+        );
+        Assert.Contains(logger.Warnings, w =>
+            w.Contains("GPU AVIF encoder cannot be used", StringComparison.Ordinal)
+        );
+        Assert.DoesNotContain(logger.Warnings, w =>
+            w.Contains("Memory pressure encountered", StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ReactiveRetry_WhenNvmlUnavailable_RetriesAfterEviction()
+    {
+        // Both reactive NVML reads fail. With no post-eviction figure the old evidence stands: an
+        // actual eviction justifies the one same-grid retry, which then succeeds.
+        AvifGpuNative.BackendOverride.Value = new FakeProbeBackend(available: true);
+        EvictionSessionFactory factory = new();
+        factory.SeedResident(Path.Combine(_tempDir, "other.onnx"), "CUDA|fp32|64x64|2x");
+        factory.EvictionResults.Enqueue(1);
+        RecordingLogger logger = new();
+        EvictionSeamEngine engine = CreateEngine(factory, logger);
+        engine.GpuResponse = call =>
+            call == 1
+                ? throw new OutOfMemoryException("simulated GPU AVIF allocation failure")
+                : (FakeAvifBytes, true, default);
+        engine.NvmlFree.Enqueue((true, HighFree)); // proactive
+        engine.NvmlFree.Enqueue((false, 0)); // reactive before: unavailable
+        engine.NvmlFree.Enqueue((false, 0)); // reactive after: unavailable
+
+        string outputPath = Path.Combine(_tempDir, "reactive_nvml_unavailable.avif");
+        await engine.UpscaleFileAsync(
+            CreateColorJpeg(),
+            outputPath,
+            Scale,
+            CompressionFormat.Avif,
+            quality: 80,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(3, engine.NvmlReads);
+        Assert.Equal(2, engine.GpuCalls);
+        Assert.Equal(engine.GpuSplits[0], engine.GpuSplits[1]);
+        Assert.Equal(0, engine.CpuTilerCalls);
+        Assert.Single(factory.Evictions);
+        Assert.Equal(
+            FakeAvifBytes,
+            await File.ReadAllBytesAsync(outputPath, TestContext.Current.CancellationToken)
+        );
+        Assert.DoesNotContain(logger.Warnings, w =>
+            w.Contains("GPU AVIF encoder cannot be used", StringComparison.Ordinal)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ReactiveRetry_WhenNvmlUnavailableAndNothingEvicted_FallsThroughToHalving()
+    {
+        // NVML is unavailable for the reactive reads and the eviction returns 0: there is no
+        // evidence the retry could fit, so the old descent halves the grid and succeeds there.
+        AvifGpuNative.BackendOverride.Value = new FakeProbeBackend(available: true);
+        EvictionSessionFactory factory = new();
+        factory.SeedResident(Path.Combine(_tempDir, "other.onnx"), "CUDA|fp32|64x64|2x");
+        RecordingLogger logger = new();
+        EvictionSeamEngine engine = CreateEngine(factory, logger);
+        engine.GpuResponse = call =>
+            call == 1
+                ? throw new OutOfMemoryException("simulated GPU AVIF allocation failure")
+                : (FakeAvifBytes, true, default);
+        engine.NvmlFree.Enqueue((true, HighFree)); // proactive
+        engine.NvmlFree.Enqueue((false, 0)); // reactive before: unavailable
+        engine.NvmlFree.Enqueue((false, 0)); // reactive after: unavailable
+
+        string outputPath = Path.Combine(_tempDir, "reactive_nvml_unavailable_halve.avif");
+        await engine.UpscaleFileAsync(
+            CreateColorJpeg(),
+            outputPath,
+            Scale,
+            CompressionFormat.Avif,
+            quality: 80,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(3, engine.NvmlReads);
+        Assert.Equal(2, engine.GpuCalls);
+        Assert.Equal(new OnnxTiler.TileSplit(1, 1, Width, Height), engine.GpuSplits[0]);
+        Assert.Equal(new OnnxTiler.TileSplit(2, 2, 128, 144), engine.GpuSplits[1]);
+        Assert.Equal(0, engine.CpuTilerCalls);
+        Assert.Single(factory.Evictions);
+        Assert.True(factory.ReleaseCalls > 0, "the halving flush should have run");
+        Assert.Equal(
+            FakeAvifBytes,
+            await File.ReadAllBytesAsync(outputPath, TestContext.Current.CancellationToken)
+        );
+        Assert.Contains(logger.Warnings, w =>
+            w.Contains("Memory pressure encountered", StringComparison.Ordinal)
         );
     }
 
@@ -832,6 +1668,24 @@ public class OnnxUpscaleEngineGpuAvifEvictionTests : IDisposable
             }
         }
 
+        /// <summary>
+        /// Drops the default-namespace session (keyed <c>(path, "")</c>) the way another
+        /// default-namespace user on a capacity-1 cache would replace or evict it.
+        /// </summary>
+        public void DropDefaultSession(string modelPath)
+        {
+            lock (_lock)
+            {
+                (string ModelPath, string Variant) key = (SafeFullPath(modelPath), string.Empty);
+                if (_sessions.Remove(key, out InferenceSession? session))
+                {
+                    session.Dispose();
+                }
+
+                _residents.Remove(key);
+            }
+        }
+
         public InferenceSession GetOrCreateSession(string modelPath) =>
             GetOrCreateCore(modelPath, string.Empty);
 
@@ -849,7 +1703,10 @@ public class OnnxUpscaleEngineGpuAvifEvictionTests : IDisposable
                     _sessions[key] = session;
                 }
 
-                if (!_residents.Contains(key))
+                // Only variant-keyed sessions live in the upscale namespace the resident list
+                // reports: the single-session path's default session is not an upscale-namespace
+                // cache entry, so reporting it would let a capacity-1 engine "evict" it.
+                if (!string.IsNullOrEmpty(variant) && !_residents.Contains(key))
                 {
                     _residents.Add(key);
                 }
@@ -871,7 +1728,7 @@ public class OnnxUpscaleEngineGpuAvifEvictionTests : IDisposable
                     _sessions[key] = session!;
                 }
 
-                if (!_residents.Contains(key))
+                if (!string.IsNullOrEmpty(keyVariant) && !_residents.Contains(key))
                 {
                     _residents.Add(key);
                 }
@@ -1039,6 +1896,8 @@ public class OnnxUpscaleEngineGpuAvifEvictionTests : IDisposable
 
         public List<OnnxTiler.TileSplit> GpuSplits { get; } = [];
 
+        public List<OnnxTiler.TileSplit> CpuSplits { get; } = [];
+
         public Queue<(bool Success, long Free)> NvmlFree { get; } = new();
 
         public (bool Success, long Free) DefaultNvmlFree { get; set; } = (true, HighFree);
@@ -1142,6 +2001,7 @@ public class OnnxUpscaleEngineGpuAvifEvictionTests : IDisposable
         )
         {
             CpuTilerCalls++;
+            CpuSplits.Add(split);
             return base.UpscaleViaTiler(
                 rgbBytes,
                 width,

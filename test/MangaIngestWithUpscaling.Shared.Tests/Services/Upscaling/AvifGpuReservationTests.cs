@@ -1,3 +1,4 @@
+using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling.AvifGpu;
 using Xunit;
 
@@ -11,6 +12,25 @@ namespace MangaIngestWithUpscaling.Shared.Tests.Services.Upscaling;
 public class AvifGpuReservationTests
 {
     private const long MiB = 1024L * 1024;
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void TwelveGiBCard_BudgetArithmeticStaysSane()
+    {
+        const long TwelveGiB = 12L * 1024 * 1024 * 1024;
+        const long OneGiB = 1024L * 1024 * 1024;
+
+        // With 1 GiB used the card counts as shared (> the 350 MiB exclusive threshold), so the
+        // adaptive 15% margin (1.8 GiB of 12 GiB) leaves ~9.2 GiB budget: above 8 GiB and below free.
+        long budget = OnnxTiler.CalculateVramBudget(TwelveGiB, OneGiB);
+        Assert.InRange(budget, 9L * OneGiB + 150L * MiB, 9L * OneGiB + 250L * MiB);
+        Assert.True(budget < TwelveGiB - OneGiB, $"budget {budget} must stay below free");
+
+        // Tiny or zero free must still give a positive, non-sentinel budget: the 512 MiB floor
+        // when the margin exceeds free, and the documented 4 GiB safe fallback on a full card.
+        Assert.Equal(512L * MiB, OnnxTiler.CalculateVramBudget(TwelveGiB, TwelveGiB - 64L * MiB));
+        Assert.Equal(4L * OneGiB, OnnxTiler.CalculateVramBudget(TwelveGiB, TwelveGiB));
+    }
 
     [Fact]
     [Trait("Category", "Unit")]

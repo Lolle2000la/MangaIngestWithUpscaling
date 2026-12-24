@@ -160,11 +160,27 @@ The GPU AVIF encoder's reservation is size-aware: a floor of 1280 MiB, otherwise
 per output pixel for tiled splits and ~256 MiB + 53 B per output pixel for whole-page 1×1 splits,
 plus a 256 MiB safety margin (see
 [Upscaler Configuration](UPSCALER_CONFIGURATION.md#avif-encoder)). Before acquiring the page's
-session the engine reads live NVML free VRAM; when it is below the encoder estimate plus 256 MiB
-headroom it calls `EvictIdleUpscaleSessions` synchronously until free suffices or nothing remains to
-evict, and skips the check when NVML is unavailable or fails. A reactive backstop grants one
-same-split retry after a partial synchronous eviction before falling through to the existing
-halve-tile/full-flush descent.
+session the engine reads live NVML free VRAM against the encoder estimate plus 256 MiB headroom plus
+the planned session's predicted tile peak when the planned variant is not already resident (a
+resident planned variant allocates nothing new and needs only the estimate plus headroom); when free
+is below that need it calls `EvictIdleUpscaleSessions` synchronously until free suffices or nothing
+remains to evict, and skips the check when the initial NVML read is unavailable or fails (a
+free-memory re-read that fails after an eviction is treated as insufficient and falls back to the CPU
+tiler). If free remains below the need after maximal eviction, the page falls back to the CPU tiler
+and NetVips writer with a one-shot warning instead of attempting the GPU encode. A reactive backstop
+retries the same split on the GPU once only when the post-eviction NVML reading reaches the encode
+need and either something was evicted or the pre-eviction reading (when readable) was short (or,
+when the post-eviction NVML read fails, only when something was evicted); if free is still below the
+need — including after that retry fails — the page falls back to the CPU tiler and NetVips instead
+of halving to a failed floor, and otherwise it falls through to the existing halve-tile/full-flush
+descent. For a 12 GB card this need — the encode estimate plus 256 MiB
+headroom plus the planned session's peak when that session is not already resident (~2.2 GiB encode
+for a 46.7 MP tiled page) — is met when idle sessions can be evicted or the resident session leaves
+room, and otherwise the page falls back cleanly to the CPU tiler. The eviction premise was measured
+on an RTX 5070 Ti with ORT 1.32.0 (Microsoft.ML.OnnxRuntime.Gpu, CUDA 13.5):
+`InferenceSession.Dispose()` returned CUDA VRAM promptly and synchronously, with only a ~246 MiB
+one-time CUDA-context residual per process and no per-session leak, and stacked sessions released
+together on dispose.
 
 The detector infers one window at a time, sized to the same budget tile sizing uses: the whole page in
 a single pass when it fits, otherwise the largest window that does (a window's context rows are

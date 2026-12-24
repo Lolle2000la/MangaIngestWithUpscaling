@@ -319,6 +319,65 @@ public class NvmlMemoryProviderTests
 
     [Fact]
     [Trait("Category", "Unit")]
+    public void TryGetFreeBytes_AcceptsATwelveGiBCard()
+    {
+        // A 12 GiB (12288 MiB) card is an ordinary valid reading at every edge the provider
+        // validates: free below total, free == total, tiny free and zero free. Only free above total
+        // is rejected.
+        const long TwelveGiB = 12L * 1024 * 1024 * 1024;
+        try
+        {
+            NvmlMemoryProvider.BackendOverride.Value = new FakeNvmlBackend(
+                available: true,
+                memory: new NvmlDeviceMemory(
+                    TwelveGiB,
+                    TwelveGiB - 1536L * 1024 * 1024,
+                    1536L * 1024 * 1024
+                )
+            );
+            Assert.True(NvmlMemoryProvider.TryGetFreeBytes(0, out long freeBytes));
+            Assert.Equal(1536L * 1024 * 1024, freeBytes);
+
+            NvmlMemoryProvider.BackendOverride.Value = new FakeNvmlBackend(
+                available: true,
+                memory: new NvmlDeviceMemory(TwelveGiB, 0, TwelveGiB)
+            );
+            Assert.True(NvmlMemoryProvider.TryGetFreeBytes(0, out freeBytes));
+            Assert.Equal(TwelveGiB, freeBytes);
+
+            NvmlMemoryProvider.BackendOverride.Value = new FakeNvmlBackend(
+                available: true,
+                memory: new NvmlDeviceMemory(
+                    TwelveGiB,
+                    TwelveGiB - 64L * 1024 * 1024,
+                    64L * 1024 * 1024
+                )
+            );
+            Assert.True(NvmlMemoryProvider.TryGetFreeBytes(0, out freeBytes));
+            Assert.Equal(64L * 1024 * 1024, freeBytes);
+
+            NvmlMemoryProvider.BackendOverride.Value = new FakeNvmlBackend(
+                available: true,
+                memory: new NvmlDeviceMemory(TwelveGiB, TwelveGiB, 0)
+            );
+            Assert.True(NvmlMemoryProvider.TryGetFreeBytes(0, out freeBytes));
+            Assert.Equal(0L, freeBytes);
+
+            NvmlMemoryProvider.BackendOverride.Value = new FakeNvmlBackend(
+                available: true,
+                memory: new NvmlDeviceMemory(TwelveGiB, 0, TwelveGiB + 1)
+            );
+            Assert.False(NvmlMemoryProvider.TryGetFreeBytes(0, out freeBytes));
+            Assert.Equal(0L, freeBytes);
+        }
+        finally
+        {
+            NvmlMemoryProvider.BackendOverride.Value = null;
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public void TryGetFreeBytes_UnavailableOrFailedQueryAnswersFalse()
     {
         NvmlMemoryProvider.BackendOverride.Value = new FakeNvmlBackend(available: false);

@@ -887,6 +887,11 @@ public class OnnxUpscaleEngineTests : IDisposable
         var factory = Substitute.For<IOnnxSessionFactory>();
         factory.GetEffectiveBackend().Returns(_ => backend);
         factory.GetOrCreateSession(Arg.Any<string>()).Returns(session);
+        // The capacity-one metadata probe leases the default-namespace session; NSubstitute does
+        // not run the interface's default AcquireSession implementation, so answer the lease.
+        factory
+            .AcquireSession(Arg.Any<string>(), Arg.Any<string?>())
+            .Returns(_ => new SessionLease(session, created: false, release: null));
         factory
             .DemoteBackend(GpuBackend.CUDA)
             .Returns(_ =>
