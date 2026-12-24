@@ -1,4 +1,4 @@
-ARG BASE_IMAGE=nvidia/cuda:13.5.0-cudnn-runtime-ubuntu24.04
+ARG BASE_IMAGE=nvidia/cuda:13.5.1-cudnn-runtime-ubuntu24.04
 # The devel image builds libavifgpu.so (native/av1gpu); only the shared library
 # reaches the final image.  AV1GPU_CUDA_ARCHITECTURES is the CUDA architecture
 # list for that build; the default 89 targets the NAS's Ada GPU (RTX 2000 Ada).
