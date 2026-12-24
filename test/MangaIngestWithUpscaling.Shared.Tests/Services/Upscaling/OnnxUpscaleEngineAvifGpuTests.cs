@@ -328,14 +328,30 @@ public class OnnxUpscaleEngineAvifGpuTests : IDisposable
             quality: 80,
             TestContext.Current.CancellationToken
         );
-        (long Budget, bool GpuActive, long Result) avifReservation = Assert.Single(
-            avifEngine.Reservations
-        );
+        // The tiny page's tiled and whole-page estimates both hit the 1280 MiB floor. The planner
+        // asks for the tiled reservation, checks the whole-page reservation (same budget, so no
+        // replan), and computes the final effective budget for the 1x1 grid: three calls.
+        Assert.Equal(3, avifEngine.Reservations.Count);
+        (
+            long Budget,
+            bool GpuActive,
+            long OutputPixels,
+            bool WholePage,
+            long Result
+        ) avifReservation = avifEngine.Reservations[0];
         Assert.True(avifReservation.GpuActive);
         Assert.Equal(FixedBudget, avifReservation.Budget);
+        Assert.Equal(256L * 288 * 4, avifReservation.OutputPixels);
+        Assert.False(avifReservation.WholePage);
         Assert.Equal(FixedBudget - AvifGpuSelection.GpuReservationBytes, avifReservation.Result);
+        Assert.True(avifEngine.Reservations[1].WholePage);
+        Assert.True(avifEngine.Reservations[2].WholePage);
+        Assert.All(avifEngine.Reservations, call =>
+            Assert.Equal(FixedBudget - AvifGpuSelection.GpuReservationBytes, call.Result)
+        );
 
-        // A page that never touches the GPU encoder must not have its budget reduced.
+        // A page that never touches the GPU encoder must not have its budget reduced or reach the
+        // reservation seam at all.
         GpuSeamEngine webpEngine = CreateEngine(new FakeSessionFactory());
         await webpEngine.UpscaleFileAsync(
             CreateColorJpeg(),
@@ -345,11 +361,7 @@ public class OnnxUpscaleEngineAvifGpuTests : IDisposable
             quality: 80,
             TestContext.Current.CancellationToken
         );
-        (long Budget, bool GpuActive, long Result) webpReservation = Assert.Single(
-            webpEngine.Reservations
-        );
-        Assert.False(webpReservation.GpuActive);
-        Assert.Equal(FixedBudget, webpReservation.Result);
+        Assert.Empty(webpEngine.Reservations);
     }
 
     [Fact]
@@ -365,15 +377,56 @@ public class OnnxUpscaleEngineAvifGpuTests : IDisposable
 
         // A budget smaller than the reservation: the whole of it goes, but the result never goes
         // negative — a page with a tiny explicit budget still plans something.
-        Assert.Equal(0, engine.ApplyGpuAvifReservation(100, gpuActive: true));
+        Assert.Equal(0, engine.ApplyGpuAvifReservation(100, gpuActive: true, 0, wholePage: false));
         // A negative budget passes through untouched (the reservation clamps at zero).
-        Assert.Equal(-50, engine.ApplyGpuAvifReservation(-50, gpuActive: true));
+        Assert.Equal(
+            -50,
+            engine.ApplyGpuAvifReservation(-50, gpuActive: true, 0, wholePage: false)
+        );
         // An inactive page keeps its full budget.
-        Assert.Equal(5000, engine.ApplyGpuAvifReservation(5000, gpuActive: false));
-        // Just over the reservation: exactly the reservation comes off.
+        Assert.Equal(
+            5000,
+            engine.ApplyGpuAvifReservation(5000, gpuActive: false, 0, wholePage: false)
+        );
+        // Just over the small-page floor reservation: exactly the floor comes off.
         Assert.Equal(
             10,
-            engine.ApplyGpuAvifReservation(AvifGpuSelection.GpuReservationBytes + 10, true)
+            engine.ApplyGpuAvifReservation(
+                AvifGpuSelection.GpuReservationBytes + 10,
+                gpuActive: true,
+                294_912,
+                wholePage: false
+            )
+        );
+        // A larger page reserves its size-aware tiled estimate, not the floor.
+        long tiledEstimate = AvifGpuSelection.EstimateGpuAvifEncodeBytes(
+            67_108_864,
+            wholePage: false
+        );
+        Assert.True(tiledEstimate > AvifGpuSelection.GpuReservationBytes);
+        Assert.Equal(
+            10,
+            engine.ApplyGpuAvifReservation(
+                tiledEstimate + 10,
+                gpuActive: true,
+                67_108_864,
+                wholePage: false
+            )
+        );
+        // The whole-page estimate is larger than the tiled one at the same pixel count.
+        long wholeEstimate = AvifGpuSelection.EstimateGpuAvifEncodeBytes(
+            67_108_864,
+            wholePage: true
+        );
+        Assert.True(wholeEstimate > tiledEstimate);
+        Assert.Equal(
+            10,
+            engine.ApplyGpuAvifReservation(
+                wholeEstimate + 10,
+                gpuActive: true,
+                67_108_864,
+                wholePage: true
+            )
         );
     }
 
@@ -601,7 +654,13 @@ public class OnnxUpscaleEngineAvifGpuTests : IDisposable
 
         public List<OnnxTiler.TileSplit> GpuSplits { get; } = [];
 
-        public List<(long Budget, bool GpuActive, long Result)> Reservations { get; } = [];
+        public List<(
+            long Budget,
+            bool GpuActive,
+            long OutputPixels,
+            bool WholePage,
+            long Result
+        )> Reservations { get; } = [];
 
         public int GpuCalls { get; private set; }
 
@@ -659,11 +718,22 @@ public class OnnxUpscaleEngineAvifGpuTests : IDisposable
             );
         }
 
-        protected internal override long ApplyGpuAvifReservation(long budget, bool gpuActive)
+        protected internal override long ApplyGpuAvifReservation(
+            long budget,
+            bool gpuActive,
+            long outputPixels,
+            bool wholePage
+        )
         {
-            long result = base.ApplyGpuAvifReservation(budget, gpuActive);
-            Reservations.Add((budget, gpuActive, result));
+            long result = base.ApplyGpuAvifReservation(budget, gpuActive, outputPixels, wholePage);
+            Reservations.Add((budget, gpuActive, outputPixels, wholePage, result));
             return result;
+        }
+
+        protected internal override bool TryReadNvmlFreeBytes(int deviceId, out long freeBytes)
+        {
+            freeBytes = 64L * 1024 * 1024 * 1024;
+            return true;
         }
 
         protected internal override long ReadAutoVramBudget(int deviceId, long ownSessionBytes) =>

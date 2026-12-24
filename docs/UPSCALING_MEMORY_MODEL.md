@@ -109,10 +109,10 @@ doubles `C` for no gain while consecutive chapters are the common case. The upsc
 holds sessions keyed by model and padded tile shape with the capacity `Upscaler:MaxCachedSessions`
 gives — automatic (0) is 3 on CUDA and 1 on every other resolved backend — so pages that alternate
 shapes or models reuse a resident session instead of paying a rebuild (and, on WebGPU, a GTT
-spill) on every change. Eviction is least-recently-used and skips entries a lease is held on (the
-cache is allowed to exceed capacity temporarily while every entry is leased, and trims back on
-release); the eviction is made safe by retiring the session and disposing it only once every scope
-has drained (`OnnxSessionFactory.RetireLocked` / `DrainRetired`). The multi-session cache trades
+spill) on every change. Capacity eviction is least-recently-used and skips entries a lease is held
+on (the cache is allowed to exceed capacity temporarily while every entry is leased, and trims
+back on release); the eviction is made safe by retiring the session and disposing it only once
+every scope has drained (`OnnxSessionFactory.RetireLocked` / `DrainRetired`). The multi-session cache trades
 device memory for fewer rebuilds: every resident session holds its own arena, the engine's budget
 fallback discounts the sum of the resident grids' predicted footprints where the driver has no
 per-process figure, and the out-of-memory descent and the chapter boundary release everything
@@ -141,6 +141,30 @@ waits on a preload; a preload failure is logged at debug and never fails inferen
 measurement of the preload benefit on the NAS is still pending; the feature is optional and off by
 default. The spool's `SpoolSoftLimitBytes` is a disk/temp-spool limit and has no effect on this
 VRAM budget.
+
+**Synchronous idle eviction for GPU AVIF headroom.** Beyond capacity eviction, the factory exposes
+`EvictIdleUpscaleSessions` — a synchronous API that evicts only idle entries in the upscale
+namespace (never leased, never protected planned entries, never the detector/calibrator sessions in
+the default namespace). It is hint-aware: unhinted entries go first, then the farthest next-use,
+with an LRU tiebreak; under memory pressure a hinted idle entry may be evicted. The capacity path
+uses the same hint-aware selector, and preload is the only path that refuses hinted entries. The
+caller may pass a floor (the resident planned session when present, counted as one of the
+survivors; otherwise 0). Disposal happens under the write lock and waits for other threads' scopes
+to drain; it is serialised with `ReleaseCachedSessions` through a disposal gate, and the caller
+holds no scope while calling it. Disposal assumes `InferenceSession.Dispose` frees the session's
+device allocations; live free VRAM is re-read after eviction and the engine's baselines are read
+after eviction so measurement is not mixed with pre-eviction readings. Calibration runs before
+planning/budget/eviction and may flush sessions on first use (the cache is warm afterwards).
+
+The GPU AVIF encoder's reservation is size-aware: a floor of 1280 MiB, otherwise ~512 MiB + 32 B
+per output pixel for tiled splits and ~256 MiB + 53 B per output pixel for whole-page 1×1 splits,
+plus a 256 MiB safety margin (see
+[Upscaler Configuration](UPSCALER_CONFIGURATION.md#avif-encoder)). Before acquiring the page's
+session the engine reads live NVML free VRAM; when it is below the encoder estimate plus 256 MiB
+headroom it calls `EvictIdleUpscaleSessions` synchronously until free suffices or nothing remains to
+evict, and skips the check when NVML is unavailable or fails. A reactive backstop grants one
+same-split retry after a partial synchronous eviction before falling through to the existing
+halve-tile/full-flush descent.
 
 The detector infers one window at a time, sized to the same budget tile sizing uses: the whole page in
 a single pass when it fits, otherwise the largest window that does (a window's context rows are

@@ -22,6 +22,16 @@ public sealed class OnnxSessionFactory(
     private static bool? _migraphxAvailable;
     private static bool? _directMlAvailable;
     private readonly Lock _lock = new();
+
+    /// <summary>
+    /// Serializes the two synchronous cache-flush paths (<see cref="ReleaseCachedSessions"/> and
+    /// <see cref="EvictIdleUpscaleSessions"/>) so a concurrent flush and eviction cannot interleave
+    /// their cache snapshots and return before the other's batch has been disposed. Taken before
+    /// <see cref="_lock"/> (never while holding it) and held across the whole operation, including
+    /// the write lock; <see cref="Dispose"/> deliberately does not take it.
+    /// </summary>
+    private readonly Lock _synchronousDisposeGate = new();
+
     private readonly Lock _backendGate = new();
     private GpuBackend? _resolvedBackend;
 
@@ -450,21 +460,48 @@ public sealed class OnnxSessionFactory(
     }
 
     /// <summary>
-    /// Retires one eviction candidate and returns false when every entry is leased (which tells
-    /// the callers above to stop rather than dispose a session a caller is running on).
-    /// <para>
-    /// The default namespace keeps pure LRU. The upscale namespace consults the upcoming-use
-    /// hints: an idle entry with no upcoming hint is evicted before any hinted idle entry, even
-    /// when the hinted one is older; when every idle candidate is hinted, the one whose next use
-    /// is farthest away (largest distance) goes first, with LRU order breaking ties. Leased
-    /// entries are never candidates. With no hints set the comparison has no hinted keys, so this
-    /// reduces to the existing pure LRU order. Called under <see cref="_lock"/>.
-    /// </para>
+    /// Retires one eviction candidate and returns false when there is no idle candidate (every
+    /// entry leased), which tells the callers above to stop rather than dispose a session a caller
+    /// is running on. Candidate order is chosen by
+    /// <see cref="TrySelectEvictionCandidateLocked"/>. Called under <see cref="_lock"/>.
     /// </summary>
     private bool TryEvictOldestIdleLocked(NamespaceCache cache)
     {
-        LinkedListNode<SessionCacheKey>? selectedNode = null;
-        CacheEntry? selectedEntry = null;
+        if (
+            !TrySelectEvictionCandidateLocked(
+                cache,
+                skipKey: null,
+                out LinkedListNode<SessionCacheKey>? selectedNode,
+                out CacheEntry? selectedEntry
+            )
+        )
+        {
+            return false;
+        }
+
+        EvictEntryLocked(cache, selectedNode!, selectedEntry!);
+        return true;
+    }
+
+    /// <summary>
+    /// Selects the next eviction candidate from <paramref name="cache"/> without removing or
+    /// retiring it, skipping <paramref name="skipKey"/> when supplied. The default namespace keeps
+    /// pure LRU. The upscale namespace consults the upcoming-use hints: an idle entry with no
+    /// upcoming hint is preferred before any hinted idle entry, even when the hinted one is older;
+    /// when every idle candidate is hinted, the one whose next use is farthest away (largest
+    /// distance) wins, with LRU order breaking ties. Leased entries and the skipped protected key
+    /// are never candidates. With no hints set the comparison has no hinted keys, so this reduces to
+    /// pure LRU order. Returns false when there is no candidate. Called under <see cref="_lock"/>.
+    /// </summary>
+    private bool TrySelectEvictionCandidateLocked(
+        NamespaceCache cache,
+        SessionCacheKey? skipKey,
+        out LinkedListNode<SessionCacheKey>? selectedNode,
+        out CacheEntry? selectedEntry
+    )
+    {
+        selectedNode = null;
+        selectedEntry = null;
 
         if (ReferenceEquals(cache, _upscaleSessions) && _upscaleHints.Count > 0)
         {
@@ -479,7 +516,8 @@ public sealed class OnnxSessionFactory(
             )
             {
                 if (
-                    !cache.Entries.TryGetValue(node.Value, out CacheEntry? candidate)
+                    (skipKey is { } skip && node.Value == skip)
+                    || !cache.Entries.TryGetValue(node.Value, out CacheEntry? candidate)
                     || candidate.Leases != 0
                 )
                 {
@@ -517,6 +555,11 @@ public sealed class OnnxSessionFactory(
                 node = node.Next
             )
             {
+                if (skipKey is { } skip && node.Value == skip)
+                {
+                    continue;
+                }
+
                 if (
                     cache.Entries.TryGetValue(node.Value, out CacheEntry? candidate)
                     && candidate.Leases == 0
@@ -529,13 +572,7 @@ public sealed class OnnxSessionFactory(
             }
         }
 
-        if (selectedNode is null || selectedEntry is null)
-        {
-            return false;
-        }
-
-        EvictEntryLocked(cache, selectedNode, selectedEntry);
-        return true;
+        return selectedNode is not null && selectedEntry is not null;
     }
 
     /// <summary>
@@ -1244,53 +1281,226 @@ public sealed class OnnxSessionFactory(
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        List<InferenceSession> batch;
-        lock (_lock)
+        // Reject a calling thread's own inference scope before waiting on the disposal gate: a
+        // concurrent eviction may hold the gate while blocked in EnterWriteLock on that very scope,
+        // so taking the gate first would deadlock instead of throwing. The interface contract
+        // promises LockRecursionException for a caller that holds a scope.
+        if (CallingThreadHoldsInferenceScope())
         {
-            if (_disposed)
-                return;
-
-            batch = [.. SnapshotAllLocked(), .. _retired];
-            foreach (NamespaceCache cache in new[] { _defaultSessions, _upscaleSessions })
-            {
-                cache.Entries.Clear();
-                cache.Lru.Clear();
-            }
-
-            _retired.Clear();
-            ClearUpscaleHintsLocked();
+            throw new LockRecursionException(
+                "ReleaseCachedSessions must not be called while holding an inference scope on the calling thread; "
+                    + "use InvalidateSession/InvalidateAllSessions or end the scope first."
+            );
         }
 
-        // The interface contract requires that the caller holds no inference scope, so taking the
-        // write lock here waits out only scopes on other threads and frees the sessions on this
-        // thread before returning. A pending background drain just finds _retired empty afterwards.
+        lock (_synchronousDisposeGate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+
+            List<InferenceSession> batch;
+            lock (_lock)
+            {
+                if (_disposed)
+                    return;
+
+                batch = [.. SnapshotAllLocked(), .. _retired];
+                foreach (NamespaceCache cache in new[] { _defaultSessions, _upscaleSessions })
+                {
+                    cache.Entries.Clear();
+                    cache.Lru.Clear();
+                }
+
+                _retired.Clear();
+                ClearUpscaleHintsLocked();
+            }
+
+            // The interface contract requires that the caller holds no inference scope, so taking
+            // the write lock here waits out only scopes on other threads and frees the sessions on
+            // this thread before returning. A pending background drain just finds _retired empty
+            // afterwards.
+            try
+            {
+                _activeExecutionLock.EnterWriteLock();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Dispose() raced this flush during shutdown. It takes the write lock before
+                // disposing the lock, so every scope has ended and none can start; free the batch
+                // here, with no scope possible, rather than throw or leak it.
+                foreach (var session in batch)
+                {
+                    DisposeSession(session, "released during factory disposal");
+                }
+
+                return;
+            }
+
+            try
+            {
+                foreach (var session in batch)
+                {
+                    DisposeSession(session, "released");
+                }
+            }
+            finally
+            {
+                _activeExecutionLock.ExitWriteLock();
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    public int EvictIdleUpscaleSessions(
+        int maxToEvict,
+        int keepAtLeast,
+        string? protectModelPath = null,
+        string? protectVariant = null
+    )
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        if (maxToEvict <= 0)
+        {
+            return 0;
+        }
+
+        keepAtLeast = Math.Max(0, keepAtLeast);
+
+        // Best-effort protection, like preload's key normalization: an unusable path protects
+        // nothing rather than failing the eviction.
+        SessionCacheKey? protectedKey = null;
+        if (!string.IsNullOrWhiteSpace(protectModelPath))
+        {
+            try
+            {
+                protectedKey = new SessionCacheKey(
+                    Path.GetFullPath(protectModelPath),
+                    protectVariant ?? string.Empty
+                );
+            }
+            catch (Exception ex)
+                when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                protectedKey = null;
+            }
+        }
+
+        // Reject a scope held on the calling thread before touching the disposal gate or the cache.
+        // Another eviction already waiting on that gate may be blocked in EnterWriteLock on this
+        // thread's read scope, so taking the gate first would block instead of throwing; the
+        // documented contract is InvalidOperationException before anything is removed. Treat a
+        // disposed reader-writer lock as "no scope held" — the factory's own disposed guards handle
+        // that shutdown race consistently below.
+        if (CallingThreadHoldsInferenceScope())
+        {
+            throw new InvalidOperationException(
+                "EvictIdleUpscaleSessions must not be called while holding an inference scope on the calling thread; "
+                    + "use a background drain or end the scope first."
+            );
+        }
+
+        lock (_synchronousDisposeGate)
+        {
+            if (_disposed)
+            {
+                return 0;
+            }
+
+            List<InferenceSession> batch = [];
+            lock (_lock)
+            {
+                if (_disposed)
+                {
+                    return 0;
+                }
+
+                while (batch.Count < maxToEvict && _upscaleSessions.Entries.Count > keepAtLeast)
+                {
+                    if (
+                        !TrySelectEvictionCandidateLocked(
+                            _upscaleSessions,
+                            protectedKey,
+                            out LinkedListNode<SessionCacheKey>? selectedNode,
+                            out CacheEntry? selectedEntry
+                        )
+                    )
+                    {
+                        break;
+                    }
+
+                    LinkedListNode<SessionCacheKey> node = selectedNode!;
+                    CacheEntry entry = selectedEntry!;
+                    _upscaleSessions.Entries.Remove(node.Value);
+                    _upscaleSessions.Lru.Remove(node);
+                    entry.Node = null;
+
+                    logger.LogInformation(
+                        "Evicting idle upscale session ({Model}, variant {Variant}) to free GPU memory for the GPU AVIF encoder.",
+                        Path.GetFileName(node.Value.ModelPath),
+                        node.Value.Variant.Length == 0 ? "-" : node.Value.Variant
+                    );
+
+                    // Not retired: the batch is disposed synchronously below, so the background
+                    // drain must not also take it.
+                    batch.Add(entry.Session);
+                }
+            }
+
+            if (batch.Count == 0)
+            {
+                return 0;
+            }
+
+            // Scopes on other threads are waited out by the write lock; the caller's own scope was
+            // rejected above, so this cannot deadlock on the calling thread.
+            try
+            {
+                _activeExecutionLock.EnterWriteLock();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Dispose() raced this eviction during shutdown: it takes the write lock before
+                // disposing the lock, so no scope can be running these; free the batch here rather
+                // than leak it.
+                foreach (var session in batch)
+                {
+                    DisposeSession(session, "evicted for memory during factory disposal");
+                }
+
+                return batch.Count;
+            }
+
+            try
+            {
+                foreach (var session in batch)
+                {
+                    DisposeSession(session, "evicted for memory");
+                }
+            }
+            finally
+            {
+                _activeExecutionLock.ExitWriteLock();
+            }
+
+            return batch.Count;
+        }
+    }
+
+    /// <summary>
+    /// Whether the calling thread currently holds a read or write inference scope. Used before the
+    /// disposal gate so a caller's own scope is rejected without waiting on a gate that a concurrent
+    /// synchronous flush/eviction may be holding while it waits for that same scope. A disposed
+    /// lock means shutdown raced this check; report false and let the caller's disposed guards decide.
+    /// </summary>
+    private bool CallingThreadHoldsInferenceScope()
+    {
         try
         {
-            _activeExecutionLock.EnterWriteLock();
+            return _activeExecutionLock.IsReadLockHeld || _activeExecutionLock.IsWriteLockHeld;
         }
         catch (ObjectDisposedException)
         {
-            // Dispose() raced this flush during shutdown. It takes the write lock before disposing
-            // the lock, so every scope has ended and none can start; free the batch here, with no
-            // scope possible, rather than throw or leak it.
-            foreach (var session in batch)
-            {
-                DisposeSession(session, "released during factory disposal");
-            }
-
-            return;
-        }
-
-        try
-        {
-            foreach (var session in batch)
-            {
-                DisposeSession(session, "released");
-            }
-        }
-        finally
-        {
-            _activeExecutionLock.ExitWriteLock();
+            return false;
         }
     }
 

@@ -133,6 +133,41 @@ public interface IOnnxSessionFactory : IDisposable
     void ReleaseCachedSessions() => InvalidateAllSessions();
 
     /// <summary>
+    /// Evicts up to <paramref name="maxToEvict"/> idle sessions from the <em>upscale</em> namespace
+    /// and disposes them synchronously before returning, to free device memory for the caller's
+    /// next step (the GPU AVIF encoder). Never touches the default namespace (the detector's and
+    /// calibrator's sessions).
+    /// <para>
+    /// Only idle entries are candidates: an entry with an active lease (<c>Leases != 0</c>) is
+    /// skipped and never disposed. The protected key — the pair of the full path of
+    /// <paramref name="protectModelPath"/> and <paramref name="protectVariant"/> (or <c>""</c>) — is
+    /// skipped if it is resident. Eviction stops when the upscale cache holds at most
+    /// <paramref name="keepAtLeast"/> entries (the resident count includes leased and protected
+    /// entries) or when there is no idle candidate left. Candidates are chosen in the existing
+    /// hint-aware LRU order: unhinted idle entries first, then hinted idle entries by farthest next
+    /// use, with LRU order breaking ties; hinted idle entries are evictable under memory pressure.
+    /// Hints are not cleared and <see cref="UpscaleSessionHintEpoch"/> is not bumped. Returns the
+    /// number of sessions evicted.
+    /// </para>
+    /// <para>
+    /// Disposal is synchronous: every evicted session is disposed before this returns. The caller
+    /// must hold no inference scope on the calling thread — the implementation takes the write
+    /// lock, and a scope held on this thread makes it throw <see cref="InvalidOperationException"/>
+    /// before removing anything. Scopes held on other threads are waited out by the write lock.
+    /// </para>
+    /// <para>
+    /// The default implementation returns 0, so test doubles and alternative factories do not have
+    /// to implement it.
+    /// </para>
+    /// </summary>
+    int EvictIdleUpscaleSessions(
+        int maxToEvict,
+        int keepAtLeast,
+        string? protectModelPath = null,
+        string? protectVariant = null
+    ) => 0;
+
+    /// <summary>
     /// Resolves and returns the effective hardware accelerator backend (e.g. CUDA, WebGPU, or CPU)
     /// based on configuration and platform availability.
     /// </summary>

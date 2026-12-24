@@ -272,6 +272,109 @@ public class NvmlMemoryProviderTests
         Assert.Equal(first, NvmlMemoryProvider.IsAvailable);
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void TryGetFreeBytes_ServesAValidReading()
+    {
+        NvmlMemoryProvider.BackendOverride.Value = new FakeNvmlBackend(
+            available: true,
+            memory: new NvmlDeviceMemory(
+                16L * 1024 * 1024 * 1024,
+                8L * 1024 * 1024 * 1024,
+                8L * 1024 * 1024 * 1024
+            )
+        );
+
+        try
+        {
+            Assert.True(NvmlMemoryProvider.TryGetFreeBytes(0, out long freeBytes));
+            Assert.Equal(8L * 1024 * 1024 * 1024, freeBytes);
+        }
+        finally
+        {
+            NvmlMemoryProvider.BackendOverride.Value = null;
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void TryGetFreeBytes_AcceptsAFullCardWithZeroFree()
+    {
+        // Zero free is a valid measurement (a full card) — the caller still needs to evict.
+        NvmlMemoryProvider.BackendOverride.Value = new FakeNvmlBackend(
+            available: true,
+            memory: new NvmlDeviceMemory(16L * 1024 * 1024 * 1024, 16L * 1024 * 1024 * 1024, 0)
+        );
+
+        try
+        {
+            Assert.True(NvmlMemoryProvider.TryGetFreeBytes(0, out long freeBytes));
+            Assert.Equal(0L, freeBytes);
+        }
+        finally
+        {
+            NvmlMemoryProvider.BackendOverride.Value = null;
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void TryGetFreeBytes_UnavailableOrFailedQueryAnswersFalse()
+    {
+        NvmlMemoryProvider.BackendOverride.Value = new FakeNvmlBackend(available: false);
+        try
+        {
+            Assert.False(NvmlMemoryProvider.TryGetFreeBytes(0, out long freeBytes));
+            Assert.Equal(0L, freeBytes);
+        }
+        finally
+        {
+            NvmlMemoryProvider.BackendOverride.Value = null;
+        }
+
+        NvmlMemoryProvider.BackendOverride.Value = new FakeNvmlBackend(
+            available: true,
+            deviceMemorySucceeds: false
+        );
+        try
+        {
+            Assert.False(NvmlMemoryProvider.TryGetFreeBytes(0, out _));
+        }
+        finally
+        {
+            NvmlMemoryProvider.BackendOverride.Value = null;
+        }
+    }
+
+    [Theory]
+    [Trait("Category", "Unit")]
+    [InlineData(long.MaxValue, 16L * 1024 * 1024 * 1024)]
+    [InlineData(20L * 1024 * 1024 * 1024, 16L * 1024 * 1024 * 1024)]
+    [InlineData(-1L, 16L * 1024 * 1024 * 1024)]
+    [InlineData(4L * 1024 * 1024 * 1024, 0L)]
+    public void TryGetFreeBytes_RejectsSentinelSaturatedAndInconsistentReadings(
+        long free,
+        long total
+    )
+    {
+        // TryDecodeMemory only rejects a bad total; a raw NOT_AVAILABLE/saturated free and a free
+        // above total are rejected here so they cannot read as an empty card (or as a sentinel).
+        NvmlMemoryProvider.BackendOverride.Value = new FakeNvmlBackend(
+            available: true,
+            memory: new NvmlDeviceMemory(total, 0, free)
+        );
+
+        try
+        {
+            Assert.False(NvmlMemoryProvider.TryGetFreeBytes(0, out long freeBytes));
+            Assert.Equal(0L, freeBytes);
+        }
+        finally
+        {
+            NvmlMemoryProvider.BackendOverride.Value = null;
+        }
+    }
+
     private sealed class FakeNvmlBackend(
         bool available,
         NvmlDeviceMemory? memory = null,

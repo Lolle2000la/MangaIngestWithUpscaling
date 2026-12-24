@@ -118,6 +118,13 @@ calls return `ERR_INVALID` until destroy. In `finish_encode` the argument-valida
 usable — correct the arguments and call again — while its execution and encode errors mark it
 failed the same way.
 
+Allocation failures split by owner: wrapper-owned CUDA allocations fail with
+`ERR_OUT_OF_MEMORY` (`-3`), while allocation failures inside the upstream encoder
+(`GpEncoder::init` / `encode` / `gp_entropy_gpu`) currently return `ERR_ENCODE` (`-5`) — direct
+upstream CUDA allocation errors format `CUDA: out of memory at ...`, but lazy table-upload failures
+can lose the CUDA error token. Managed callers handle non-CUDA encode failures by downloading the
+accumulated RGB for the NetVips fallback rather than treating them as a memory descent.
+
 `page_width`/`page_height` in `avifgpu_acc_desc` are the **final output pixels** (input side ×
 `scale`). `tensor_width`/`tensor_height` are the uniform padded *input* tensor dims; every
 `add_tile` must pass `tensor_out_w/h == tensor_side * scale`.
