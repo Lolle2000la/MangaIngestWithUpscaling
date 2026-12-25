@@ -1,0 +1,3 @@
+[submodule "native/av1gpu"]
+	path = native/av1gpu
+	url = https://github.com/Lolle2000la/MangaIngestWithUpscaling.AvifGpu.git

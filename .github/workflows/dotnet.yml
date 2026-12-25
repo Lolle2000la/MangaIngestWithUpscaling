@@ -12,7 +12,10 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
+      # AvifGpuSelectionTests reads native/av1gpu/wrapper/avifgpu.h from the submodule.
       - uses: actions/checkout@v7
+        with:
+          submodules: recursive
       - name: Setup .NET
         uses: actions/setup-dotnet@v6
         with:

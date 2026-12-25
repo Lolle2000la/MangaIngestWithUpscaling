@@ -309,6 +309,49 @@ public class AvifGpuSelectionTests
         );
     }
 
+    [Fact]
+    public void CudaDockerfilesPinTheSameAvifGpuReleaseAsset()
+    {
+        string root = FindRepositoryRoot();
+        string[] dockerfiles =
+        [
+            Path.Combine(root, "cuda.Dockerfile"),
+            Path.Combine(root, "src", "MangaIngestWithUpscaling.RemoteWorker", "cuda.Dockerfile"),
+        ];
+
+        string? url = null;
+        string? sha256 = null;
+        foreach (string dockerfile in dockerfiles)
+        {
+            Assert.True(File.Exists(dockerfile), $"CUDA Dockerfile not found at {dockerfile}");
+            string text = File.ReadAllText(dockerfile);
+            string fileUrl = ParseArg(text, "AV1GPU_LIB_URL", dockerfile);
+            string fileSha256 = ParseArg(text, "AV1GPU_LIB_SHA256", dockerfile);
+
+            Assert.Matches(
+                @"^https://github\.com/Lolle2000la/MangaIngestWithUpscaling\.AvifGpu/releases/download/v[^/]+/libavifgpu\.so$",
+                fileUrl
+            );
+            Assert.Matches("^[0-9a-f]{64}$", fileSha256);
+
+            url ??= fileUrl;
+            sha256 ??= fileSha256;
+            Assert.Equal(url, fileUrl);
+            Assert.Equal(sha256, fileSha256);
+        }
+    }
+
+    private static string ParseArg(string dockerfileText, string name, string dockerfilePath)
+    {
+        Match match = Regex.Match(
+            dockerfileText,
+            $@"^\s*ARG\s+{name}=(\S+)\s*$",
+            RegexOptions.Multiline
+        );
+        Assert.True(match.Success, $"ARG {name} not found in {dockerfilePath}");
+        return match.Groups[1].Value;
+    }
+
     private static long ParseDefine(string header, string name)
     {
         Match match = Regex.Match(
