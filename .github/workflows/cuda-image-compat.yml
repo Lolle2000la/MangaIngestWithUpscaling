@@ -1,0 +1,52 @@
+# The CUDA images do not compile libavifgpu.so: they download a SHA-256-pinned prebuilt release
+# asset. A Renovate bump of the CUDA `BASE_IMAGE` (or a re-pin of the asset) can therefore break the
+# runtime without touching any compiled code — a changed libcudart SONAME, a release built for a
+# newer toolkit, or a bad checksum — and that would otherwise only surface when a release is cut.
+#
+# This workflow rebuilds both CUDA images on CUDA-Dockerfile PRs so a broken pin, SONAME or runtime
+# incompatibility is caught before merge. The Dockerfiles run an `ldd -r` check over the installed
+# library during the build, so no GPU is needed, and the images are neither loaded nor published.
+name: CUDA Docker Image Compatibility
+
+on:
+  pull_request:
+    branches: ["main"]
+    paths:
+      - "cuda.Dockerfile"
+      - "src/MangaIngestWithUpscaling.RemoteWorker/cuda.Dockerfile"
+      - "native/av1gpu"
+      - ".github/workflows/cuda-image-compat.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  app-cuda-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Build the CUDA application image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: cuda.Dockerfile
+          push: false
+
+  worker-cuda-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Build the CUDA remote worker image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: src/MangaIngestWithUpscaling.RemoteWorker/cuda.Dockerfile
+          push: false
