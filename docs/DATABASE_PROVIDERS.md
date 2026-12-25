@@ -95,6 +95,13 @@ start both:
 docker compose --profile postgres up
 ```
 
+> **Upgrade caveat:** The bundled service uses `postgres:19`. Starting with PostgreSQL 18, the
+> official Docker image stores cluster data under `/var/lib/postgresql/<major>/docker` and refuses
+> to start if a volume is mounted at `/var/lib/postgresql/data`. Updating the mount path alone does
+> not migrate existing `postgres:17` (or earlier) data directories — upgrade them with
+> `pg_dumpall`/restore or `pg_upgrade`, or keep the image pinned to your previous major version
+> until you do.
+
 ## Developing migrations
 
 Each provider keeps its own migration history and model snapshot in its own assembly

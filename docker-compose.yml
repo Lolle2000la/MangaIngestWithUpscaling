@@ -83,7 +83,9 @@ services:
       - POSTGRES_PASSWORD=postgres
       - POSTGRES_DB=manga_ingest
     volumes:
-      - ./test_data/postgres:/var/lib/postgresql/data
+      # PostgreSQL 18+ images place PGDATA under /var/lib/postgresql/<major>/docker and refuse to
+      # start when a volume is mounted at /var/lib/postgresql/data.
+      - ./test_data/postgres:/var/lib/postgresql
     ports:
       - 5432:5432
     profiles:
