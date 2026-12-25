@@ -20,7 +20,8 @@ The repository has one git submodule, `native/av1gpu` (the native CUDA wrapper s
 <https://github.com/Lolle2000la/MangaIngestWithUpscaling.AvifGpu>). The CUDA Dockerfiles no longer compile
 it: they download a pinned prebuilt `libavifgpu.so` release asset instead. A fresh clone still needs
 `git submodule update --init --recursive` before running tests, because `AvifGpuSelectionTests` reads
-`native/av1gpu/wrapper/avifgpu.h`; the CI test workflows check it out with `submodules: recursive`.
+`native/av1gpu/wrapper/avifgpu.h`; the CI workflows that run the Shared.Tests suite (`dotnet.yml`,
+`dotnet-main.yml`) check it out with `submodules: recursive`.
 
 **CRITICAL TIMING EXPECTATIONS:**
 - **NEVER CANCEL** any build or dependency installation commands
