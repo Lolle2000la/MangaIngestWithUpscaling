@@ -48,12 +48,13 @@ jobs:
   # runner is a different machine, and only the application image is published for arm64 — the worker
   # and Compose images are not.
   #
-  # The CUDA images are deliberately not built (a multi-gigabyte base pull on every PR, and the release
-  # workflows build them anyway) but their base tag is resolved: a retired or mistyped nvidia/cuda tag
-  # is the failure that would otherwise only surface in a release. Only their build and publish stages
-  # resemble the WebGPU images'; their runtime stage is a different base (nvidia/cuda with the .NET
-  # runtime copied in and a CUDA-defaulting PreferredGpuBackend), so a break there is not covered by
-  # the WebGPU builds above.
+  # The CUDA images are built by the dedicated `CUDA Docker Image Compatibility` workflow on
+  # CUDA-Dockerfile PRs (a multi-gigabyte base pull on every PR would be wasteful, and the release
+  # workflows build them anyway). Their base tags are still resolved here: the tags are derived from
+  # the Dockerfiles, so a retired or mistyped nvidia/cuda tag is caught even on PRs that touch other
+  # container files. Only their build and publish stages resemble the WebGPU images'; their runtime
+  # stage is a different base (nvidia/cuda with the .NET runtime copied in and a CUDA-defaulting
+  # PreferredGpuBackend), so a break there is not covered by the WebGPU builds above.
   containers:
     runs-on: ubuntu-latest
     steps:
@@ -136,8 +137,18 @@ jobs:
             echo "::error::'--profile remote-only' must exclude the standard app service"
             exit 1
           fi
-      - name: Verify the CUDA base tag resolves
-        run: docker manifest inspect nvidia/cuda:13.4.2-cudnn-runtime-ubuntu24.04 > /dev/null
+      - name: Verify the CUDA base tags resolve
+        run: |
+          set -euo pipefail
+          images=$(sed -n 's/^ARG BASE_IMAGE=//p' cuda.Dockerfile src/MangaIngestWithUpscaling.RemoteWorker/cuda.Dockerfile | sort -u)
+          if [ -z "$images" ]; then
+            echo "::error::No ARG BASE_IMAGE found in the CUDA Dockerfiles."
+            exit 1
+          fi
+          while IFS= read -r image; do
+            echo "Checking $image"
+            docker manifest inspect "$image" > /dev/null
+          done <<< "$images"
 
   # The arm64 twin of the application-image half of `containers` above, on GitHub's native arm64 runner
   # (generally available and free for public repositories). The release workflows publish the WebGPU

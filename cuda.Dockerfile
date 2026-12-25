@@ -68,6 +68,25 @@ RUN set -eu; \
     install -m 0644 /tmp/libavifgpu.so /app/libavifgpu.so && \
     rm -f /tmp/libavifgpu.so
 
+# Fail the build if the prebuilt library cannot resolve against this runtime
+# image — e.g. a CUDA major bump changes libcudart.so's SONAME, or the pinned
+# release was built for a newer toolkit.  `ldd -r` also resolves symbols, and
+# it can exit 0 in trace mode, so parse its output.  No GPU is needed: the
+# library links `libcudart` only, not the driver (`libcuda.so.1`); if a future
+# build starts linking the driver, filter the `libcuda.so.1 => not found` line
+# (or check against a `-devel` image's stub) instead of adding a libcuda stub to
+# the final image.
+RUN set -eu; \
+    out=$(ldd -r /app/libavifgpu.so 2>&1 || true); \
+    printf '%s\n' "$out"; \
+    bad=$(printf '%s\n' "$out" \
+        | grep -E 'not found|undefined symbol:' \
+        | grep -vE '^[[:space:]]*libcuda\.so(\.[0-9]+)* => not found' || true); \
+    if [ -n "$bad" ]; then \
+        printf 'libavifgpu.so has unresolved dependencies against this runtime image:\n%s\n' "$bad" >&2; \
+        exit 1; \
+    fi
+
 COPY --from=publish /app/publish .
 
 ENV Ingest_Upscaler__SelectedDeviceIndex=1
