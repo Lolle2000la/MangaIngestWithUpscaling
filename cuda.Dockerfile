@@ -1,14 +1,14 @@
 ARG BASE_IMAGE=nvidia/cuda:13.5.1-cudnn-runtime-ubuntu24.04
-# The devel image builds libavifgpu.so (native/av1gpu); only the shared library
-# reaches the final image.  AV1GPU_CUDA_ARCHITECTURES is the CUDA architecture
-# list for that build; the default 89 targets the NAS's Ada GPU (RTX 2000 Ada).
-# Other GPUs need an explicit --build-arg AV1GPU_CUDA_ARCHITECTURES=<arch>
-# (e.g. Blackwell RTX 50 series = 120): without a matching kernel image
+# This image ships a prebuilt portable libavifgpu.so from a pinned GitHub release
+# instead of compiling CUDA during the image build.  The release is built from
+# https://github.com/Lolle2000la/MangaIngestWithUpscaling.AvifGpu (also the
+# native/av1gpu submodule) with cubins for sm_75/80/90/100/110/120
+# (binary-compatible within a major) plus compute_120 PTX, so it works on any
+# GPU the CUDA 13.5 toolkit supports.  AV1GPU_LIB_URL / AV1GPU_LIB_SHA256
+# override the pin for a custom build; without a matching kernel image
 # avifgpu_probe returns UNSUPPORTED and the app falls back to NetVips.
-# AV1GPU_BUILD_JOBS caps its parallelism (k_recon's units peak at ~18 GB RSS).
-ARG CUDA_DEVEL_IMAGE=nvidia/cuda:13.5.1-devel-ubuntu24.04
-ARG AV1GPU_CUDA_ARCHITECTURES=89
-ARG AV1GPU_BUILD_JOBS=3
+# linux/amd64 only (ONNX Runtime Gpu ships linux-x64 native payload only, hence
+# no arm64 CUDA image).
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble AS dotnet-runtime
 
@@ -35,22 +35,6 @@ RUN dotnet publish "./MangaIngestWithUpscaling.csproj" -c $BUILD_CONFIGURATION -
 RUN dotnet publish "/src/tools/MangaIngestWithUpscaling.DbMigrator/MangaIngestWithUpscaling.DbMigrator.csproj" -c $BUILD_CONFIGURATION -a $TARGETARCH -o /app/migrator /p:UseAppHost=false -p:OnnxRuntimeFlavor=Cuda
 RUN cp -rn /app/migrator/. /app/publish/
 
-# Stage: build libavifgpu.so — the on-device AVIF page encoder (pinned av1gpu
-# v0.14.0 + native/av1gpu/wrapper).  Everything here stays out of the final
-# image; only the shared library is copied across.
-FROM ${CUDA_DEVEL_IMAGE} AS av1gpu-build
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential cmake ninja-build pkg-config \
-    libjpeg-turbo8-dev libpng-dev libwebp-dev \
-    ca-certificates curl patch && \
-    rm -rf /var/lib/apt/lists/*
-COPY native/av1gpu /opt/av1gpu
-ARG AV1GPU_CUDA_ARCHITECTURES
-ENV AV1GPU_CUDA_ARCHITECTURES=${AV1GPU_CUDA_ARCHITECTURES}
-ARG AV1GPU_BUILD_JOBS
-ENV AV1GPU_BUILD_JOBS=${AV1GPU_BUILD_JOBS}
-RUN bash /opt/av1gpu/build.sh /opt/av1gpu-src /opt/av1gpu-build /out
-
 FROM ${BASE_IMAGE} AS final
 WORKDIR /app
 
@@ -70,11 +54,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libjpeg-dev zlib1g-dev libtiff-dev libwebp-dev libopenjp2-7-dev && \
     rm -rf /var/lib/apt/lists/*
 
-COPY --from=publish /app/publish .
+# The on-device AVIF page encoder: a prebuilt portable libavifgpu.so from the
+# pinned release (the managed worker P/Invokes avifgpu_* from
+# /app/libavifgpu.so; libcudart.so.13 and libstdc++6 are in this runtime image).
+# The SHA-256 check fails the build on a mismatch; override both ARGs to use a
+# custom build.  This layer is kept before the app copy so app source changes
+# do not re-download the ~111 MiB library.
+ARG AV1GPU_LIB_URL=https://github.com/Lolle2000la/MangaIngestWithUpscaling.AvifGpu/releases/download/v1.0.0/libavifgpu.so
+ARG AV1GPU_LIB_SHA256=c27cc9b47b628969662150e7fa6d3b02c54f112c3591f19069ddf836118f6a45
+RUN set -eu; \
+    wget -nv -O /tmp/libavifgpu.so "${AV1GPU_LIB_URL}" && \
+    echo "${AV1GPU_LIB_SHA256}  /tmp/libavifgpu.so" | sha256sum --check --strict && \
+    install -m 0644 /tmp/libavifgpu.so /app/libavifgpu.so && \
+    rm -f /tmp/libavifgpu.so
 
-# The on-device AVIF page encoder: the managed worker P/Invokes avifgpu_* from
-# /app/libavifgpu.so (libcudart.so.13 and libstdc++6 are in this runtime image).
-COPY --from=av1gpu-build --chmod=0644 /out/libavifgpu.so /app/libavifgpu.so
+COPY --from=publish /app/publish .
 
 ENV Ingest_Upscaler__SelectedDeviceIndex=1
 ENV Ingest_Upscaler__PreferredGpuBackend=CUDA
