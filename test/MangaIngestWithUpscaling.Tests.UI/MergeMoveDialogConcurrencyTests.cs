@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Data.Common;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -11,6 +12,7 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.MangaManagement;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using MangaIngestWithUpscaling.Tests.UI.Helpers;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -250,9 +252,7 @@ public class MergeMoveDialogConcurrencyTests : BunitContext
                 },
             }
         );
-        provider.WaitForAssertion(() =>
-            Assert.NotEmpty(provider.FindComponents<MudSelect<Library>>())
-        );
+        WaitForSeededLibraryLoaded(provider);
 
         Library target = new() { Id = 99, Name = "Target Library" };
         await provider.InvokeAsync(() =>
@@ -261,6 +261,10 @@ public class MergeMoveDialogConcurrencyTests : BunitContext
                 .First()
                 .Instance.ValueChanged.InvokeAsync(target)
         );
+        // Prove the dialog's async load has finished (_isLoading is false) and the selection has
+        // rendered before clicking Submit directly through the component instance, which bypasses
+        // the button's disabled attribute.
+        WaitForMoveButtonEnabled(provider);
 
         try
         {
@@ -327,9 +331,7 @@ public class MergeMoveDialogConcurrencyTests : BunitContext
                 },
             }
         );
-        provider.WaitForAssertion(() =>
-            Assert.NotEmpty(provider.FindComponents<MudSelect<Library>>())
-        );
+        WaitForSeededLibraryLoaded(provider);
 
         Library target = new() { Id = 99, Name = "Target Library" };
         await provider.InvokeAsync(() =>
@@ -338,6 +340,9 @@ public class MergeMoveDialogConcurrencyTests : BunitContext
                 .First()
                 .Instance.ValueChanged.InvokeAsync(target)
         );
+        // Prove the dialog's async load has finished (_isLoading is false) and the selection has
+        // rendered before clicking Submit directly through the component instance.
+        WaitForMoveButtonEnabled(provider);
 
         IRenderedComponent<MudButton> moveButton = provider
             .FindComponents<MudButton>()
@@ -400,6 +405,143 @@ public class MergeMoveDialogConcurrencyTests : BunitContext
     }
 
     [Fact]
+    public async Task MoveMangasToLibraryDialog_WhileLibrariesLoading_SubmitIsIgnoredUntilLoadCompletes()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        var interceptor = new BlockingQueryInterceptor();
+        await using InterceptingTestDatabase interceptedDb = InterceptingTestDatabase.Create(
+            interceptor,
+            interceptor.ReleaseAll
+        );
+
+        // Seed through the intercepted context so only the dialog's own Libraries query is gated.
+        interceptedDb.Context.Libraries.Add(
+            new Library
+            {
+                Name = "Target Library",
+                IngestPaths = [new LibraryIngestPath { Path = "/test/ingest" }],
+                NotUpscaledLibraryPath = "/test/library",
+                UpscaledLibraryPath = "/test/upscaled",
+                FilterRules = new List<LibraryFilterRule>(),
+                RenameRules = new ObservableCollection<LibraryRenameRule>(),
+            }
+        );
+        await interceptedDb.Context.SaveChangesAsync(ct);
+        interceptedDb.Context.ChangeTracker.Clear();
+        interceptor.ResetObservedQueries();
+        Services.RemoveAll<ApplicationDbContext>();
+        Services.AddSingleton(interceptedDb.Context);
+
+        QueryGate librariesGate = interceptor.Block(IsLibrariesQuery);
+
+        Manga first = CreateManga(1, "First");
+        var started = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var release = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        int moverCalls = 0;
+        _mover
+            .MoveMangaAsync(Arg.Any<Manga>(), Arg.Any<Library>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                Interlocked.Increment(ref moverCalls);
+                started.TrySetResult(true);
+                return release.Task;
+            });
+
+        IRenderedComponent<MudDialogProvider> provider = Render<MudDialogProvider>();
+        IDialogService dialogs = Services.GetRequiredService<IDialogService>();
+        IDialogReference dialog = await dialogs.ShowAsync<MoveMangasToLibraryDialog>(
+            null,
+            new DialogParameters<MoveMangasToLibraryDialog>
+            {
+                {
+                    x => x.Mangas,
+                    new List<Manga> { first }
+                },
+            }
+        );
+
+        try
+        {
+            await librariesGate.Started.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            provider.WaitForAssertion(() =>
+                Assert.NotEmpty(provider.FindComponents<MudSelect<Library>>())
+            );
+
+            // The libraries are still loading (_isLoading == true). Selecting and invoking Submit
+            // directly bypasses the DOM disabled attribute; Submit must refuse on its own guard so
+            // a move cannot start against a half-loaded dialog. This temporary selection only exists
+            // to prove the guard rejects on _isLoading; the real selection is made after loading.
+            Library loadingSelection = new() { Id = 99, Name = "Target" };
+            await provider.InvokeAsync(() =>
+                provider
+                    .FindComponents<MudSelect<Library>>()
+                    .First()
+                    .Instance.ValueChanged.InvokeAsync(loadingSelection)
+            );
+
+            IRenderedComponent<MudButton> moveButton = provider
+                .FindComponents<MudButton>()
+                .First(button => button.Markup.Contains("Button_Move"));
+            Assert.Contains("disabled", moveButton.Markup);
+
+            await provider
+                .InvokeAsync(() => moveButton.Instance.OnClick.InvokeAsync(new MouseEventArgs()))
+                .WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            Assert.Equal(0, moverCalls);
+            _ = _mover
+                .DidNotReceive()
+                .MoveMangaAsync(Arg.Any<Manga>(), Arg.Any<Library>(), Arg.Any<CancellationToken>());
+            Assert.False(dialog.Result.IsCompleted);
+
+            librariesGate.Release();
+            WaitForSeededLibraryLoaded(provider);
+            WaitForMoveButtonEnabled(provider);
+
+            // Reselect the rendered seeded item so the test's selection is one the dialog can
+            // actually produce; MudSelect only knows the loaded library.
+            Library loadedItem = provider
+                .FindComponents<MudSelectItem<Library>>()
+                .First(item => item.Instance.Value?.Name == "Target Library")
+                .Instance.Value!;
+            await provider.InvokeAsync(() =>
+                provider
+                    .FindComponents<MudSelect<Library>>()
+                    .First()
+                    .Instance.ValueChanged.InvokeAsync(loadedItem)
+            );
+            WaitForMoveButtonEnabled(provider);
+
+            moveButton = provider
+                .FindComponents<MudButton>()
+                .First(button => button.Markup.Contains("Button_Move"));
+            await provider.InvokeAsync(() =>
+            {
+                // Submit awaits the blocked mover; release it below once it has started.
+                _ = moveButton.Instance.OnClick.InvokeAsync(new MouseEventArgs());
+            });
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            release.TrySetResult(true);
+
+            DialogResult? result = await dialog.Result.WaitAsync(TimeSpan.FromSeconds(5), ct);
+            Assert.NotNull(result);
+            Assert.False(result.Canceled);
+            Assert.True(Assert.IsType<bool>(result.Data));
+            Assert.Equal(1, moverCalls);
+            _ = _mover.Received(1).MoveMangaAsync(first, loadedItem, Arg.Any<CancellationToken>());
+        }
+        finally
+        {
+            librariesGate.Release();
+            release.TrySetResult(true);
+        }
+    }
+
+    [Fact]
     public async Task MergeMangaDialog_DeclaresNonDismissibleDefaultOptions()
     {
         IRenderedComponent<MudDialogProvider> provider = Render<MudDialogProvider>();
@@ -455,9 +597,7 @@ public class MergeMoveDialogConcurrencyTests : BunitContext
                 },
             }
         );
-        provider.WaitForAssertion(() =>
-            Assert.NotEmpty(provider.FindComponents<MudSelect<Library>>())
-        );
+        WaitForSeededLibraryLoaded(provider);
 
         MudDialog mudDialog = provider.FindComponents<MudDialog>().Single().Instance;
         Assert.NotNull(mudDialog.Options);
@@ -465,6 +605,40 @@ public class MergeMoveDialogConcurrencyTests : BunitContext
         Assert.False(mudDialog.Options.CloseOnEscapeKey ?? true);
         Assert.False(mudDialog.Options.CloseOnNavigation ?? true);
         Assert.False(mudDialog.Options.CloseButton ?? true);
+    }
+
+    private static bool IsLibrariesQuery(DbCommand command) =>
+        command.CommandText.Contains("SELECT", StringComparison.OrdinalIgnoreCase)
+        && command.CommandText.Contains("Libraries", StringComparison.OrdinalIgnoreCase);
+
+    private static void WaitForSeededLibraryLoaded(IRenderedComponent<MudDialogProvider> provider)
+    {
+        // MoveMangasToLibraryDialog loads libraries in OnInitializedAsync and Submit() returns early
+        // while _isLoading is true. The select renders before the load completes, so readiness means
+        // the seeded item itself has rendered, not merely that a MudSelect exists.
+        provider.WaitForAssertion(
+            () =>
+            {
+                IReadOnlyList<IRenderedComponent<MudSelectItem<Library>>> items =
+                    provider.FindComponents<MudSelectItem<Library>>();
+                Assert.Contains(items, item => item.Instance.Value?.Name == "Target Library");
+            },
+            TimeSpan.FromSeconds(10)
+        );
+    }
+
+    private static void WaitForMoveButtonEnabled(IRenderedComponent<MudDialogProvider> provider)
+    {
+        provider.WaitForAssertion(
+            () =>
+            {
+                IRenderedComponent<MudButton> moveButton = provider
+                    .FindComponents<MudButton>()
+                    .First(button => button.Markup.Contains("Button_Move"));
+                Assert.DoesNotContain("disabled", moveButton.Markup);
+            },
+            TimeSpan.FromSeconds(10)
+        );
     }
 
     protected override async ValueTask DisposeAsyncCore()

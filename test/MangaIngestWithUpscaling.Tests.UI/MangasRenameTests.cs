@@ -298,20 +298,24 @@ public class MangasRenameTests : BunitContext
         IRenderedComponent<Mangas> component = RenderMangas();
         await BeginRenameAsync(component, "New Title");
 
+        // Wait on the TCS itself: WaitForAssertion only re-checks on component renders, and the
+        // fake blocks after setting started without rendering again.
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
+        Assert.True(started.Task.IsCompletedSuccessfully);
+
         // The fake never reports progress, so anything rendered here had to be rendered before the
         // changer was awaited. Without the pre-call RefreshAsync the bar/status/cancel stay absent.
         component.WaitForAssertion(
             () =>
             {
-                Assert.True(started.Task.IsCompletedSuccessfully);
                 Assert.Contains("Renaming to \"New Title\"...", component.Markup);
                 Assert.NotEmpty(component.FindComponents<MudProgressLinear>());
                 Assert.True(HasCancelButton(component));
                 Assert.False(capturedToken.IsCancellationRequested);
-                Assert.NotNull(capturedProgress);
             },
             TimeSpan.FromSeconds(10)
         );
+        Assert.NotNull(capturedProgress);
         Assert.Equal("New Title", capturedTitle);
 
         release.TrySetResult(RenameResult.Ok);
@@ -358,10 +362,10 @@ public class MangasRenameTests : BunitContext
         IRenderedComponent<Mangas> component = RenderMangas();
         await BeginRenameAsync(component, "New Title");
 
-        component.WaitForAssertion(
-            () => Assert.True(started.Task.IsCompletedSuccessfully),
-            TimeSpan.FromSeconds(10)
-        );
+        // Wait on the TCS itself: WaitForAssertion only re-checks on component renders, and the
+        // fake blocks after setting started without rendering again.
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
+        Assert.True(started.Task.IsCompletedSuccessfully);
         Assert.NotNull(capturedProgress);
 
         capturedProgress!.Report(new MangaRenameProgress(null, null, RenamePhase.Preparing, null));
@@ -446,12 +450,12 @@ public class MangasRenameTests : BunitContext
         IRenderedComponent<Mangas> component = RenderMangas();
         await BeginRenameAsync(component, "New Title");
 
+        // Wait on the TCS itself: WaitForAssertion only re-checks on component renders, and the
+        // fake blocks after setting started without rendering again.
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
+        Assert.True(started.Task.IsCompletedSuccessfully);
         component.WaitForAssertion(
-            () =>
-            {
-                Assert.True(started.Task.IsCompletedSuccessfully);
-                Assert.True(HasCancelButton(component));
-            },
+            () => Assert.True(HasCancelButton(component)),
             TimeSpan.FromSeconds(10)
         );
 
