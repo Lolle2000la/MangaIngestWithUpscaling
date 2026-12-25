@@ -253,10 +253,14 @@ public class EditMangaRenameTests : BunitContext
         IRenderedComponent<EditManga> component = RenderEditManga();
         await TriggerSaveAsync(component, "New Title");
 
+        // Wait on the TCS itself: WaitForAssertion only re-checks on component renders, and the
+        // fake blocks after setting started without rendering again.
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
+        Assert.True(started.Task.IsCompletedSuccessfully);
+
         component.WaitForAssertion(
             () =>
             {
-                Assert.True(started.Task.IsCompletedSuccessfully);
                 Assert.Contains("Renaming to \"New Title\"...", component.Markup);
                 Assert.NotEmpty(component.FindComponents<MudProgressLinear>());
                 Assert.NotNull(FindEnabledCancelButton(component));
@@ -363,12 +367,13 @@ public class EditMangaRenameTests : BunitContext
         IRenderedComponent<EditManga> component = RenderEditManga();
         await TriggerSaveAsync(component, "New Title");
 
+        // Wait on the TCS itself: WaitForAssertion only re-checks on component renders, and the
+        // fake blocks after setting started without rendering again.
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
+        Assert.True(started.Task.IsCompletedSuccessfully);
+
         component.WaitForAssertion(
-            () =>
-            {
-                Assert.True(started.Task.IsCompletedSuccessfully);
-                Assert.NotNull(FindEnabledCancelButton(component));
-            },
+            () => Assert.NotNull(FindEnabledCancelButton(component)),
             TimeSpan.FromSeconds(10)
         );
 
@@ -649,10 +654,10 @@ public class EditMangaRenameTests : BunitContext
 
         IRenderedComponent<EditManga> component = RenderEditManga();
         await TriggerSaveAsync(component, "New Title");
-        component.WaitForAssertion(
-            () => Assert.True(started.Task.IsCompletedSuccessfully),
-            TimeSpan.FromSeconds(10)
-        );
+        // Wait on the TCS itself: WaitForAssertion only re-checks on component renders, and the
+        // fake blocks after setting started without rendering again.
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
+        Assert.True(started.Task.IsCompletedSuccessfully);
 
         IElement chaptersTab = component
             .FindAll(".mud-tab")

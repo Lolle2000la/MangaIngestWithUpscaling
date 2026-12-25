@@ -2176,10 +2176,13 @@ public class ChapterListMergingTests : BunitContext
         );
         await BeginInlineTitleEditCommitAsync(component, "Renamed Chapter");
 
+        // Wait on the TCS itself: WaitForAssertion only re-checks on component renders, and the
+        // fake blocks after setting started without rendering again.
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
+        Assert.True(started.Task.IsCompletedSuccessfully);
         component.WaitForAssertion(
             () =>
             {
-                Assert.True(started.Task.IsCompletedSuccessfully);
                 Assert.Contains("Renaming Chapter 1.1.cbz...", component.Markup);
                 Assert.NotEmpty(component.FindComponents<MudProgressLinear>());
                 Assert.Contains(component.FindAll("button"), b => b.TextContent.Contains("Cancel"));
@@ -2238,12 +2241,13 @@ public class ChapterListMergingTests : BunitContext
         );
         await BeginInlineTitleEditCommitAsync(component, "Renamed Chapter");
 
+        // Wait on the TCS itself: WaitForAssertion only re-checks on component renders, and the
+        // fake blocks after setting started without rendering again.
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
+        Assert.True(started.Task.IsCompletedSuccessfully);
         component.WaitForAssertion(
             () =>
-            {
-                Assert.True(started.Task.IsCompletedSuccessfully);
-                Assert.Contains(component.FindAll("button"), b => b.TextContent.Contains("Cancel"));
-            },
+                Assert.Contains(component.FindAll("button"), b => b.TextContent.Contains("Cancel")),
             TimeSpan.FromSeconds(10)
         );
 
@@ -2334,12 +2338,13 @@ public class ChapterListMergingTests : BunitContext
         );
         await BeginInlineTitleEditCommitAsync(component, "Renamed Chapter");
 
+        // Wait on the TCS itself: WaitForAssertion only re-checks on component renders, and the
+        // fake blocks after setting started without rendering again.
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
+        Assert.True(started.Task.IsCompletedSuccessfully);
         component.WaitForAssertion(
             () =>
-            {
-                Assert.True(started.Task.IsCompletedSuccessfully);
-                Assert.Contains(component.FindAll("button"), b => b.TextContent.Contains("Cancel"));
-            },
+                Assert.Contains(component.FindAll("button"), b => b.TextContent.Contains("Cancel")),
             TimeSpan.FromSeconds(10)
         );
 
@@ -2420,10 +2425,13 @@ public class ChapterListMergingTests : BunitContext
         );
         await CommitInlineEditAsync(component);
 
+        // Wait on the TCS itself: WaitForAssertion only re-checks on component renders, and the
+        // fake blocks after setting started without rendering again.
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
+        Assert.True(started.Task.IsCompletedSuccessfully);
         component.WaitForAssertion(
             () =>
             {
-                Assert.True(started.Task.IsCompletedSuccessfully);
                 Assert.Equal("Renamed File.cbz", capturedFileName);
                 Assert.False(capturedToken.IsCancellationRequested);
                 Assert.Contains("Renaming file Renamed File.cbz...", component.Markup);

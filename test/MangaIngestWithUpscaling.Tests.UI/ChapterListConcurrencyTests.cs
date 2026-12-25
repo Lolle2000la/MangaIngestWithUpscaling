@@ -516,6 +516,14 @@ public class ChapterListConcurrencyTests : BunitContext
         IRenderedComponent<ChapterList> component = RenderChapterList(manga);
         try
         {
+            // Wait for the initial async chapter load (chapterItems is empty until it finishes);
+            // ApplySplits resolves the chapter against loaded items and would not find it.
+            component.WaitForAssertion(
+                () =>
+                    Assert.Contains("Chapter 1.1.cbz", component.Markup, StringComparison.Ordinal),
+                TimeSpan.FromSeconds(10)
+            );
+
             await component.InvokeAsync(() =>
                 InvokePrivateVoid(component.Instance, "ApplySplits", chapter)
             );
@@ -792,6 +800,14 @@ public class ChapterListConcurrencyTests : BunitContext
         IRenderedComponent<ChapterList> component = RenderChapterList(manga);
         try
         {
+            // Wait for the initial async chapter load (chapterItems is empty until it finishes);
+            // ApplySplits resolves the chapter against loaded items and would not find it.
+            component.WaitForAssertion(
+                () =>
+                    Assert.Contains("Chapter 1.1.cbz", component.Markup, StringComparison.Ordinal),
+                TimeSpan.FromSeconds(10)
+            );
+
             await component.InvokeAsync(() =>
                 InvokePrivateVoid(component.Instance, "ApplySplits", chapter)
             );
