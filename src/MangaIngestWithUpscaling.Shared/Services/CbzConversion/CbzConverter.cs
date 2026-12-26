@@ -1,8 +1,11 @@
 ﻿using System.IO.Compression;
+using System.Text.Json;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
+using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
 
@@ -12,7 +15,8 @@ namespace MangaIngestWithUpscaling.Shared.Services.CbzConversion;
 public class CbzConverter(
     IStringLocalizer<CbzConverter> localizer,
     IFileSystem fileSystem,
-    ILogger<CbzConverter> logger
+    ILogger<CbzConverter> logger,
+    IUpscalerJsonHandlingService upscalerJsonHandlingService
 ) : ICbzConverter
 {
     /// <inheritdoc/>
@@ -122,6 +126,16 @@ public class CbzConverter(
             ZipFile.ExtractToDirectory(cbzPath, tempExtractDir);
             cancellationToken.ThrowIfCancellationRequested();
 
+            // Read the marker once up front: the extension fix renames image entries, and a
+            // schema-2 marker's page records name the archive's entries — the names they carry
+            // must follow the renames. Read synchronously like the other staging flows: the
+            // reader never throws except on cancellation, which this method propagates anyway.
+            UpscalerMarkerReadResult markerRead = upscalerJsonHandlingService
+                .ReadUpscalerMarkerAsync(cbzPath, cancellationToken)
+                .GetAwaiter()
+                .GetResult();
+            var entryNameRenames = new Dictionary<string, string>(StringComparer.Ordinal);
+
             // Check if any extensions need fixing
             bool anyCorrections = false;
             foreach (
@@ -163,6 +177,13 @@ public class CbzConverter(
 
                         // Rename the file
                         File.Move(filePath, newFilePath);
+                        string oldEntryName = Path.GetRelativePath(tempExtractDir, filePath)
+                            .Replace('\\', '/');
+                        string newEntryName = Path.GetRelativePath(tempExtractDir, newFilePath)
+                            .Replace('\\', '/');
+                        entryNameRenames[
+                            PreprocessedPageMetadata.NormalizeEntryName(oldEntryName)
+                        ] = newEntryName;
                         anyCorrections = true;
                     }
                 }
@@ -177,6 +198,10 @@ public class CbzConverter(
             {
                 return new StagedCbzRewrite(null, fileSystem, changed: false);
             }
+
+            // The renames above changed the archive's entry names: correct the marker's page
+            // records to follow them before the repack publishes the extract.
+            RemapMarkerPageNames(tempExtractDir, markerRead, entryNameRenames);
 
             replacement = AtomicFileReplacement.Begin(cbzPath, "extfix", logger);
             try
@@ -259,5 +284,85 @@ public class CbzConverter(
 
             archive.CreateEntryFromFile(filePath, entryPath);
         }
+    }
+
+    /// <summary>
+    /// Corrects the extracted marker's page records so the entry names they carry follow the
+    /// extension fix's entry renames, then overwrites the extracted marker file in place so the
+    /// repack publishes the corrected document under the same entry name. Only a schema-2 marker
+    /// with pages is touched: a legacy (page-less), missing or unreadable marker stays verbatim,
+    /// and so does a marker whose page names none of the renamed entries. Everything the reader
+    /// preserved — root fields, schema version and unknown fields — round-trips with the
+    /// remapped document.
+    /// </summary>
+    private void RemapMarkerPageNames(
+        string tempExtractDir,
+        UpscalerMarkerReadResult markerRead,
+        Dictionary<string, string> entryNameRenames
+    )
+    {
+        if (
+            markerRead.Status != UpscalerMarkerReadStatus.Found
+            || markerRead.Document?.Pages is not { Count: > 0 } pages
+            || entryNameRenames.Count == 0
+        )
+        {
+            return;
+        }
+
+        bool anyNameChanged = false;
+        foreach (PageUpscaleJsonDto page in pages)
+        {
+            if (TryRemappedEntryName(page.SourceEntryName, entryNameRenames, out string? source))
+            {
+                page.SourceEntryName = source;
+                anyNameChanged = true;
+            }
+
+            if (TryRemappedEntryName(page.OutputEntryName, entryNameRenames, out string? output))
+            {
+                page.OutputEntryName = output;
+                anyNameChanged = true;
+            }
+        }
+
+        if (!anyNameChanged)
+        {
+            return;
+        }
+
+        File.WriteAllText(
+            Path.Combine(tempExtractDir, "upscaler.json"),
+            JsonSerializer.Serialize(
+                markerRead.Document,
+                UpscalerJsonContext.Default.UpscalerJsonDocumentDto
+            )
+        );
+        logger.LogDebug(
+            "Remapped the upscaler.json page entry names of {Path} to follow the extension fix's entry renames.",
+            tempExtractDir
+        );
+    }
+
+    /// <summary>
+    /// Resolves a marker page entry name through the rename map (canonical name comparison), or
+    /// false when the name is empty or names none of the renamed entries.
+    /// </summary>
+    private static bool TryRemappedEntryName(
+        string? entryName,
+        Dictionary<string, string> entryNameRenames,
+        out string? remappedName
+    )
+    {
+        remappedName = null;
+        if (string.IsNullOrWhiteSpace(entryName))
+        {
+            return false;
+        }
+
+        return entryNameRenames.TryGetValue(
+            PreprocessedPageMetadata.NormalizeEntryName(entryName),
+            out remappedName
+        );
     }
 }

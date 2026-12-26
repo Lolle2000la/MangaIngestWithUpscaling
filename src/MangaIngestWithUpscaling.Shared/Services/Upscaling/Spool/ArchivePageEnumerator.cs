@@ -21,6 +21,30 @@ public static class ArchivePageEnumerator
         Action<string>? onUnsafeEntry = null
     )
     {
+        // Natural order, not ordinal: page sequence is content-critical and an ordinal comparison
+        // would place "10" before "2".
+        return SelectImageEntries(archive, onUnsafeEntry)
+            .OrderBy(e => e.FullName, NaturalEntryNameComparer.Instance)
+            .ToList();
+    }
+
+    /// <summary>
+    /// Returns the supported, safe, unique image entries of <paramref name="archive"/> in the
+    /// archive's own entry order (the order the entries appear in, which for an archive built
+    /// entry-by-entry is the order they were created in) — the same selection as
+    /// <see cref="SelectOrderedImageEntries"/> without its natural re-sort. Use it when a
+    /// producer paired records with entries by position: the producer's position is its write
+    /// order, and a natural re-sort would mispair mixed-width stems ("10" and "2" swap between
+    /// the two orders).
+    /// </summary>
+    public static List<ZipArchiveEntry> SelectImageEntriesInArchiveOrder(ZipArchive archive) =>
+        SelectImageEntries(archive, onUnsafeEntry: null);
+
+    private static List<ZipArchiveEntry> SelectImageEntries(
+        ZipArchive archive,
+        Action<string>? onUnsafeEntry
+    )
+    {
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var eligible = new List<ZipArchiveEntry>();
         foreach (ZipArchiveEntry entry in archive.Entries)
@@ -50,9 +74,7 @@ public static class ArchivePageEnumerator
             eligible.Add(entry);
         }
 
-        // Natural order, not ordinal: page sequence is content-critical and an ordinal comparison
-        // would place "10" before "2".
-        return eligible.OrderBy(e => e.FullName, NaturalEntryNameComparer.Instance).ToList();
+        return eligible;
     }
 
     /// <summary>

@@ -355,10 +355,11 @@ public sealed class PageSpoolStore
     ///     Per-page execution metadata to journal with the page and record on the attempt. A
     ///     replacement commit replaces the previous entry for the index (and drops it when null,
     ///     since the old metadata described the old bytes). On <see cref="PageSpoolCommitResult.Duplicate"/>
-    ///     the existing journal record and its metadata are kept untouched: appending a second record
-    ///     for the same index would supersede the first and force a journal rewrite, and the first
-    ///     record's metadata still describes the bytes on disk — so metadata supplied for a
-    ///     duplicate while the attempt holds none is deliberately not persisted.
+    ///     the existing record is kept when the attempt already holds metadata for the index, but
+    ///     supplied metadata is never discarded: when the attempt holds none, an updated record
+    ///     (same bytes, plus the metadata) is appended — the last structurally valid record per
+    ///     index is the authoritative one, and the superseded record forces a clean journal rewrite
+    ///     on the next load.
     /// </param>
     public PageSpoolCommitResult CommitPage(
         PageSpoolAttempt attempt,
@@ -434,6 +435,28 @@ public sealed class PageSpoolStore
                     PageSpoolFileIo.TryDelete(tempPath);
                     if (attempt.Completed.Contains(pageIndex))
                     {
+                        // The page keeps its bytes, but a re-commit may still carry metadata the
+                        // attempt does not hold for the index (e.g. the first commit crashed before
+                        // journalling it, or the metadata arrived on a later retry): journal the
+                        // updated record instead of dropping it. The last structurally valid record
+                        // per index wins on load, so the superseded record is harmless and forces
+                        // the clean rewrite the journal performs on the next load.
+                        if (
+                            pageMetadata is not null
+                            && !attempt.PageMetadata.ContainsKey(pageIndex)
+                        )
+                        {
+                            PageSpoolJournal.Append(
+                                attempt,
+                                pageIndex,
+                                length,
+                                sha256,
+                                pageMetadata
+                            );
+                            RecordPageMetadata(attempt, pageIndex, pageMetadata);
+                            Touch(attempt);
+                        }
+
                         return PageSpoolCommitResult.Duplicate;
                     }
 

@@ -384,6 +384,98 @@ public class ChapterUpscaleMetadataServiceTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Replace_ConcurrentChapterDeletionBetweenCheckAndInsert_RollsBackWithoutPartialRows()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Chapter chapter = await ChapterUpscaleTestSupport.SeedChapterAsync(_context);
+
+        // The hook lands in the race window — the existence pre-check has passed, the write
+        // transaction has taken no lock — and deletes the chapter through a context that does
+        // not track the dependents, exactly like a concurrent deletion would.
+        int written = await ChapterUpscaleMetadataPersistence.ReplaceWithSyncStateAsync(
+            _context,
+            chapter.Id,
+            [new PageUpscaleMetadata { PageIndex = 0, ModelFileName = "race.onnx" }],
+            ChapterUpscaleSyncStateIntent.Synced,
+            cancellationToken: ct,
+            testHookBeforeWriteAttempts: async (_, token) =>
+            {
+                await using ApplicationDbContext deleter = _testDb.CreateContext();
+                await deleter.Chapters.Where(c => c.Id == chapter.Id).ExecuteDeleteAsync(token);
+            }
+        );
+
+        // The page insert violates the chapter foreign key; the rollback removed every partial
+        // row — including the model-file lookup flushed inside the transaction — the re-check
+        // after the rollback finds the chapter gone, and the write finishes quietly.
+        Assert.Equal(0, written);
+        await using ApplicationDbContext verifier = _testDb.CreateContext();
+        Assert.Equal(
+            0,
+            await verifier.ChapterPageUpscales.CountAsync(p => p.ChapterId == chapter.Id, ct)
+        );
+        Assert.Equal(
+            0,
+            await verifier.ChapterUpscaleSyncStates.CountAsync(s => s.ChapterId == chapter.Id, ct)
+        );
+        Assert.Equal(0, await verifier.UpscaleModelFiles.CountAsync(ct));
+        Assert.Equal(0, await verifier.Chapters.CountAsync(c => c.Id == chapter.Id, ct));
+    }
+
+    [Fact]
+    public async Task Replace_ModelFileUniqueViolation_RetriesTheWriteAndCommitsExactlyOnce()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Chapter chapter = await ChapterUpscaleTestSupport.SeedChapterAsync(_context);
+        int saveAttempts = 0;
+
+        // A real cross-connection unique race cannot be staged deterministically on SQLite:
+        // shared-cache table locks answer a concurrent writer's lookup INSERT with SQLITE_BUSY
+        // while this write's transaction holds its locks, instead of letting the race land. The
+        // hook below fails the flush with the exact violation text SQLite produces for that race
+        // ("UNIQUE constraint failed: UpscaleModelFiles.FileName"), which is what the retry
+        // decision keys on; the retry logic itself is provider-neutral.
+        int written = await ChapterUpscaleMetadataPersistence.ReplaceWithSyncStateAsync(
+            _context,
+            chapter.Id,
+            [new PageUpscaleMetadata { PageIndex = 0, ModelFileName = "race.onnx" }],
+            ChapterUpscaleSyncStateIntent.Synced,
+            cancellationToken: ct,
+            testHookBeforeSaveChanges: (_, _) =>
+            {
+                saveAttempts++;
+                if (saveAttempts == 1)
+                {
+                    throw new DbUpdateException(
+                        "UNIQUE constraint failed: UpscaleModelFiles.FileName"
+                    );
+                }
+
+                return Task.CompletedTask;
+            }
+        );
+
+        // The first flush's violation matched the unique-race heuristic, so the attempt rolled
+        // back and retried; the retry re-ran the whole write (the lookup re-query now sees the
+        // winner's row in a real race) and committed exactly once.
+        Assert.Equal(1, written);
+        Assert.Equal(2, saveAttempts);
+        Assert.Equal(1, await _context.UpscaleModelFiles.CountAsync(ct));
+        List<ChapterPageUpscale> rows = await _context
+            .ChapterPageUpscales.AsNoTracking()
+            .Include(p => p.ModelFile)
+            .Where(p => p.ChapterId == chapter.Id)
+            .ToListAsync(ct);
+        ChapterPageUpscale row = Assert.Single(rows);
+        Assert.Equal(0, row.PageIndex);
+        Assert.Equal("race.onnx", row.ModelFile!.FileName);
+        ChapterUpscaleSyncState state = await _context
+            .ChapterUpscaleSyncStates.AsNoTracking()
+            .SingleAsync(s => s.ChapterId == chapter.Id, ct);
+        Assert.Equal(ChapterUpscaleSyncStatus.Synced, state.Status);
+    }
+
+    [Fact]
     public async Task Replace_WithArchivePathRecordsSyncedStateWithTheCurrentFingerprint()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

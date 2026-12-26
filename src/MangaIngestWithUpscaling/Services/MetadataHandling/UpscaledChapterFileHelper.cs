@@ -1902,7 +1902,14 @@ public static class UpscaledChapterFileHelper
     private static bool IsDriveQualifiedPath(string normalizedPath) =>
         normalizedPath.Length >= 2 && char.IsLetter(normalizedPath[0]) && normalizedPath[1] == ':';
 
-    private static bool TryReadUpscalerProfileMarker(
+    /// <summary>
+    ///     Reads an archive's <c>upscaler.json</c> as a legacy five-field profile root, enforcing
+    ///     the same root rules the marker reader applies (exactly one entry, non-empty name,
+    ///     defined method/format, positive scaling factor, non-negative quality). Internal for
+    ///     direct seam tests of the legacy root rules; production callers go through the
+    ///     reconciliation flow.
+    /// </summary>
+    internal static bool TryReadUpscalerProfileMarker(
         string archivePath,
         out UpscalerProfileJsonDto? profile,
         out string failureReason

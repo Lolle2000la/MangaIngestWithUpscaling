@@ -164,9 +164,13 @@ public static class UpscaleMetadataArchiveMapper
 
     /// <summary>
     ///     Converts a readable marker root document into a transient <see cref="UpscalerProfile" />
-    ///     entity (never persisted): the five root fields with the scale factor cast only when its
-    ///     stored integer is a defined 1..4 member, else <see cref="ScaleFactor.Unknown" />.
-    ///     Returns null when no document was readable.
+    ///     entity (never persisted): the five root fields, with the scale factor preserved as its
+    ///     stored integer even when no 1..4 enum member is defined — the marker writer stores the
+    ///     root scalingFactor as a raw integer and the root validator only requires a positive
+    ///     integer, so an out-of-range stored value round-trips unchanged through a rewrite, while
+    ///     collapsing it to <see cref="ScaleFactor.Unknown" /> would make the rewrite write 0 and
+    ///     fail the root's own "non-positive scalingFactor" validation on the next read. Returns
+    ///     null when no document was readable.
     /// </summary>
     public static UpscalerProfile? TryBuildProfile(UpscalerJsonDocumentDto? document)
     {
@@ -179,9 +183,7 @@ public static class UpscaleMetadataArchiveMapper
         {
             Name = document.Name,
             UpscalerMethod = document.UpscalerMethod,
-            ScalingFactor = document.ScalingFactor is >= 1 and <= 4
-                ? (ScaleFactor)document.ScalingFactor
-                : ScaleFactor.Unknown,
+            ScalingFactor = (ScaleFactor)document.ScalingFactor,
             CompressionFormat = document.CompressionFormat,
             Quality = document.Quality,
         };

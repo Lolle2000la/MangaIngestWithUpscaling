@@ -232,9 +232,10 @@ public class UpscalerJsonHandlingService(
             return "upscaler.json has a non-integer schemaVersion";
         }
 
+        // A present-but-null 'pages' is an error like any other non-array: only an absent
+        // property means the legacy marker (the DTO's converter never runs for it).
         if (
             TryFindProperty(root, "pages", out JsonElement pages)
-            && pages.ValueKind != JsonValueKind.Null
             && pages.ValueKind != JsonValueKind.Array
         )
         {

@@ -91,6 +91,17 @@ internal static class ChapterUpscaleMetadataPersistence
     /// the <paramref name="stateIntent" /> in one atomic step. Returns the number of page rows
     /// written (0 when <paramref name="pages" /> is null or the chapter does not exist).
     /// </summary>
+    /// <param name="testHookBeforeWriteAttempts">
+    ///     Test-only seam: invoked once after the chapter-existence pre-check and before the first
+    ///     write attempt — the exact window in which a concurrent chapter deletion can land. It
+    ///     never affects production behaviour (callers leave it null); see the concurrency tests in
+    ///     <c>ChapterUpscaleMetadataServiceTests</c>.
+    /// </param>
+    /// <param name="testHookBeforeSaveChanges">
+    ///     Test-only seam: invoked before each attempt's <c>SaveChangesAsync</c> flush, so a test
+    ///     can fail (or inspect) the flush at the deterministic point where the transaction holds
+    ///     every staged row. Never affects production behaviour.
+    /// </param>
     internal static async Task<int> ReplaceWithSyncStateAsync(
         ApplicationDbContext dbContext,
         int chapterId,
@@ -99,7 +110,9 @@ internal static class ChapterUpscaleMetadataPersistence
         long? archiveLength = null,
         DateTime? archiveLastWriteUtc = null,
         string? failureMessage = null,
-        CancellationToken cancellationToken = default
+        CancellationToken cancellationToken = default,
+        Func<ApplicationDbContext, CancellationToken, Task>? testHookBeforeWriteAttempts = null,
+        Func<ApplicationDbContext, CancellationToken, Task>? testHookBeforeSaveChanges = null
     )
     {
         // The chapter is the lifecycle owner of both tables: a missing chapter is a no-op, never
@@ -118,6 +131,13 @@ internal static class ChapterUpscaleMetadataPersistence
         DateTime? fingerprintWriteUtc = archiveLastWriteUtc is DateTime write
             ? TruncateToMicroseconds(write)
             : null;
+
+        // Test-only: the concurrent-deletion race window is between the pre-check above and the
+        // first write; no production caller passes a hook.
+        if (testHookBeforeWriteAttempts is not null)
+        {
+            await testHookBeforeWriteAttempts(dbContext, cancellationToken);
+        }
 
         for (int attempt = 0; ; attempt++)
         {
@@ -149,6 +169,13 @@ internal static class ChapterUpscaleMetadataPersistence
                     addedEntities,
                     cancellationToken
                 );
+
+                // Test-only: the deterministic point at which the transaction holds every staged
+                // row, before anything is flushed. No production caller passes a hook.
+                if (testHookBeforeSaveChanges is not null)
+                {
+                    await testHookBeforeSaveChanges(dbContext, cancellationToken);
+                }
 
                 await dbContext.SaveChangesAsync(cancellationToken);
                 if (transaction is not null)
@@ -199,6 +226,60 @@ internal static class ChapterUpscaleMetadataPersistence
         int chapterId,
         CancellationToken cancellationToken
     ) => dbContext.Chapters.AnyAsync(c => c.Id == chapterId, cancellationToken);
+
+    /// <summary>
+    /// Deletes the chapter's page rows and its sync-state row (used when an archive becomes
+    /// genuinely original/reverted, or when the chapter stops being marked upscaled). A chapter
+    /// that does not exist is a no-op. Takes the caller's context on purpose: the deletion and
+    /// integrity flows run this on a short-lived context of their own, so the scoped metadata
+    /// service (and its circuit-scoped context) never has to enter those flows.
+    /// </summary>
+    internal static async Task ClearChapterRowsAsync(
+        ApplicationDbContext dbContext,
+        int chapterId,
+        CancellationToken cancellationToken
+    )
+    {
+        if (!await ChapterExistsAsync(dbContext, chapterId, cancellationToken))
+        {
+            return;
+        }
+
+        IDbContextTransaction? transaction = dbContext.Database.CurrentTransaction is null
+            ? await dbContext.Database.BeginTransactionAsync(cancellationToken)
+            : null;
+        try
+        {
+            await dbContext
+                .ChapterPageUpscales.Where(p => p.ChapterId == chapterId)
+                .ExecuteDeleteAsync(cancellationToken);
+            await dbContext
+                .ChapterUpscaleSyncStates.Where(s => s.ChapterId == chapterId)
+                .ExecuteDeleteAsync(cancellationToken);
+            if (transaction is not null)
+            {
+                await transaction.CommitAsync(cancellationToken);
+            }
+        }
+        catch (DbUpdateException)
+        {
+            // Concurrent deletion: the cascade already removed the rows and nothing partial can
+            // remain. Any other constraint failure must surface.
+            if (!await ChapterExistsAsync(dbContext, chapterId, CancellationToken.None))
+            {
+                return;
+            }
+
+            throw;
+        }
+        finally
+        {
+            if (transaction is not null)
+            {
+                await transaction.DisposeAsync();
+            }
+        }
+    }
 
     /// <summary>
     /// Sorts by <see cref="PageUpscaleMetadata.PageIndex" /> and drops later duplicates of an index
@@ -569,61 +650,13 @@ public sealed class ChapterUpscaleMetadataService(ApplicationDbContext dbContext
     }
 
     /// <inheritdoc />
-    public async Task ClearChapterPageMetadataAsync(
+    public Task ClearChapterPageMetadataAsync(
         int chapterId,
         CancellationToken cancellationToken = default
-    )
-    {
-        if (
-            !await ChapterUpscaleMetadataPersistence.ChapterExistsAsync(
-                dbContext,
-                chapterId,
-                cancellationToken
-            )
-        )
-        {
-            return;
-        }
-
-        IDbContextTransaction? transaction = dbContext.Database.CurrentTransaction is null
-            ? await dbContext.Database.BeginTransactionAsync(cancellationToken)
-            : null;
-        try
-        {
-            await dbContext
-                .ChapterPageUpscales.Where(p => p.ChapterId == chapterId)
-                .ExecuteDeleteAsync(cancellationToken);
-            await dbContext
-                .ChapterUpscaleSyncStates.Where(s => s.ChapterId == chapterId)
-                .ExecuteDeleteAsync(cancellationToken);
-            if (transaction is not null)
-            {
-                await transaction.CommitAsync(cancellationToken);
-            }
-        }
-        catch (DbUpdateException)
-        {
-            // Concurrent deletion: the cascade already removed the rows and nothing partial can
-            // remain. Any other constraint failure must surface.
-            if (
-                !await ChapterUpscaleMetadataPersistence.ChapterExistsAsync(
-                    dbContext,
-                    chapterId,
-                    CancellationToken.None
-                )
-            )
-            {
-                return;
-            }
-
-            throw;
-        }
-        finally
-        {
-            if (transaction is not null)
-            {
-                await transaction.DisposeAsync();
-            }
-        }
-    }
+    ) =>
+        ChapterUpscaleMetadataPersistence.ClearChapterRowsAsync(
+            dbContext,
+            chapterId,
+            cancellationToken
+        );
 }

@@ -404,7 +404,11 @@ public class IngestProcessorMetadataFallbackTests : IAsyncDisposable
             cbzConverter: new CbzConverter(
                 Substitute.For<IStringLocalizer<CbzConverter>>(),
                 fileSystem,
-                NullLogger<CbzConverter>.Instance
+                NullLogger<CbzConverter>.Instance,
+                new UpscalerJsonHandlingService(
+                    NullLogger<UpscalerJsonHandlingService>.Instance,
+                    fileSystem
+                )
             ),
             fileSystem: fileSystem
         );
@@ -463,7 +467,11 @@ public class IngestProcessorMetadataFallbackTests : IAsyncDisposable
             cbzConverter: new CbzConverter(
                 Substitute.For<IStringLocalizer<CbzConverter>>(),
                 fileSystem,
-                NullLogger<CbzConverter>.Instance
+                NullLogger<CbzConverter>.Instance,
+                new UpscalerJsonHandlingService(
+                    NullLogger<UpscalerJsonHandlingService>.Instance,
+                    fileSystem
+                )
             ),
             fileSystem: fileSystem
         );

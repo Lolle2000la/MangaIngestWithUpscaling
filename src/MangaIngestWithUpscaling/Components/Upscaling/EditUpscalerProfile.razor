@@ -95,6 +95,20 @@
             return;
         }
 
+        // Defense in depth: the form gates the button on a selectable scale factor, but the save
+        // path re-checks the value it is about to persist so a stale or forced profile can never
+        // store Unknown (the check constraint would reject it) or an undefined enum number.
+        if (!UpscalerProfileValidation.IsSelectableScalingFactor(Profile.ScalingFactor))
+        {
+            Logger.LogWarning(
+                "Rejected profile {ProfileId}: the scale factor {ScalingFactor} is not selectable.",
+                existingProfile.Id,
+                Profile.ScalingFactor
+            );
+            Snackbar.Add(Loc["Error_InvalidScalingFactor"], Severity.Error);
+            return;
+        }
+
         _isSaving = true;
         int oldProfileId = existingProfile.Id;
         try

@@ -260,6 +260,41 @@ public class UpscalerMarkerJsonTests : IDisposable
         Assert.Equal("third.onnx", pages[1].ModelFileName);
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ReadUpscalerMarkerAsync_MalformedEntryDoesNotClaimItsPageIndex()
+    {
+        CreateChapter();
+        WriteMarker(
+            """
+            {
+              "name": "P",
+              "upscalerMethod": 0,
+              "scalingFactor": 2,
+              "compressionFormat": 1,
+              "quality": 90,
+              "pages": [
+                { "pageIndex": 0, "modelFileName": { "not": "a string" } },
+                { "pageIndex": 0, "modelFileName": "valid.onnx" }
+              ]
+            }
+            """
+        );
+
+        UpscalerMarkerReadResult result = await _service.ReadUpscalerMarkerAsync(
+            _chapterPath,
+            TestContext.Current.CancellationToken
+        );
+
+        // The malformed entry is dropped, but a dropped entry never parsed successfully, so it
+        // must not claim its pageIndex: the later valid entry carrying the same index survives
+        // ("a repeated pageIndex keeps its first VALID occurrence").
+        Assert.Equal(UpscalerMarkerReadStatus.Found, result.Status);
+        PageUpscaleJsonDto page = Assert.Single(result.Document!.Pages!);
+        Assert.Equal(0, page.PageIndex);
+        Assert.Equal("valid.onnx", page.ModelFileName);
+    }
+
     [Theory]
     [InlineData(
         """{"name":"P","upscalerMethod":0,"scalingFactor":2,"compressionFormat":1,"quality":90,"pages":{}}"""
@@ -267,6 +302,9 @@ public class UpscalerMarkerJsonTests : IDisposable
     [InlineData(
         """{"name":"P","upscalerMethod":0,"scalingFactor":2,"compressionFormat":1,"quality":90,"pages":"x"}"""
     )]
+    [InlineData(
+        """{"name":"P","upscalerMethod":0,"scalingFactor":2,"compressionFormat":1,"quality":90,"pages":null}"""
+    )] // present-but-null is an error like any other non-array; only an ABSENT property is legacy
     [Trait("Category", "Unit")]
     public async Task ReadUpscalerMarkerAsync_PagesNotAnArray_IsUnreadable(string marker)
     {
@@ -967,6 +1005,45 @@ public class UpscalerMarkerJsonTests : IDisposable
         // Avif's defined 0 survives the round trip as Avif, not as null.
         Assert.Equal(CompressionFormat.Avif, roundTripped.CompressionFormat);
         Assert.Equal(metadata.Quality, roundTripped.Quality);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void Mapping_RoundTripsUnknownPageFields_ThroughTheRecordCarrier()
+    {
+        // Unknown per-page fields ride in the record's extension-data carrier, so a marker
+        // round-trip through the shared record (spool journal, merged marker, repair work
+        // archive) never drops them. The carrier elements anchor to the source document while it
+        // lives; the mapping must deep-copy them so the record outlives that document.
+        PageUpscaleMetadata roundTripped;
+        using (
+            JsonDocument carrier = JsonDocument.Parse(
+                """{"futureField":{"kept":true},"label":"x"}"""
+            )
+        )
+        {
+            var metadata = new PageUpscaleMetadata
+            {
+                PageIndex = 0,
+                ExtensionData = new Dictionary<string, JsonElement>(StringComparer.Ordinal)
+                {
+                    ["futureField"] = carrier.RootElement.GetProperty("futureField"),
+                    ["label"] = carrier.RootElement.GetProperty("label"),
+                },
+            };
+
+            roundTripped = PageUpscaleMetadataJsonMapping.FromJson(
+                PageUpscaleMetadataJsonMapping.ToJson(metadata)
+            );
+        }
+
+        // Read after the source document is disposed: the values survive because both mapping
+        // directions deep-copied the carrier instead of holding live elements.
+        Assert.NotNull(roundTripped.ExtensionData);
+        Assert.Equal(2, roundTripped.ExtensionData!.Count);
+        Assert.Equal(JsonValueKind.Object, roundTripped.ExtensionData["futureField"].ValueKind);
+        Assert.True(roundTripped.ExtensionData["futureField"].GetProperty("kept").GetBoolean());
+        Assert.Equal("x", roundTripped.ExtensionData["label"].GetString());
     }
 
     [Fact]

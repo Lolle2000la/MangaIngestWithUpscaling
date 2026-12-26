@@ -5833,7 +5833,11 @@ public class IngestMutationGateTests : IAsyncDisposable
         new(
             Substitute.For<IStringLocalizer<CbzConverter>>(),
             fileSystem,
-            NullLogger<CbzConverter>.Instance
+            NullLogger<CbzConverter>.Instance,
+            new UpscalerJsonHandlingService(
+                NullLogger<UpscalerJsonHandlingService>.Instance,
+                fileSystem
+            )
         );
 
     private async Task<(

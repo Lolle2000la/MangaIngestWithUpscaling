@@ -512,14 +512,11 @@ public sealed class PageUpscaleListJsonConverter : JsonConverter<List<PageUpscal
         JsonSerializerOptions options
     )
     {
-        if (reader.TokenType == JsonTokenType.Null)
-        {
-            return null;
-        }
-
+        // Present-but-null is an error like any other non-array, matching the class policy; a
+        // legacy marker's pages property is absent and never reaches this converter.
         if (reader.TokenType != JsonTokenType.StartArray)
         {
-            throw new JsonException("upscaler.json 'pages' must be a JSON array or null.");
+            throw new JsonException("upscaler.json 'pages' must be a JSON array.");
         }
 
         var pages = new List<PageUpscaleJsonDto>();
@@ -540,7 +537,8 @@ public sealed class PageUpscaleListJsonConverter : JsonConverter<List<PageUpscal
             }
 
             if (
-                !TryGetValidPageIndex(element, out int pageIndex) || !seenPageIndexes.Add(pageIndex)
+                !TryGetValidPageIndex(element, out int pageIndex)
+                || seenPageIndexes.Contains(pageIndex)
             )
             {
                 continue;
@@ -555,6 +553,9 @@ public sealed class PageUpscaleListJsonConverter : JsonConverter<List<PageUpscal
                 if (page is not null)
                 {
                     pages.Add(page);
+                    // The index is claimed only after a successful parse: a malformed entry must
+                    // not block a later valid entry carrying the same pageIndex.
+                    seenPageIndexes.Add(pageIndex);
                 }
             }
             catch (JsonException)
@@ -651,6 +652,7 @@ public static class PageUpscaleMetadataJsonMapping
             OutputEntryName = NormalizeEntryName(metadata.OutputEntryName),
             CompressionFormat = NormalizeCompressionFormat(metadata.CompressionFormat),
             Quality = metadata.Quality,
+            ExtensionData = CloneExtensionData(metadata.ExtensionData),
         };
     }
 
@@ -683,8 +685,25 @@ public static class PageUpscaleMetadataJsonMapping
             OutputEntryName = NormalizeEntryName(dto.OutputEntryName),
             CompressionFormat = NormalizeCompressionFormat(dto.CompressionFormat),
             Quality = dto.Quality,
+            ExtensionData = CloneExtensionData(dto.ExtensionData),
         };
     }
+
+    /// <summary>
+    ///     Deep-copies the unknown-field carrier: a <see cref="JsonElement" /> is only valid while
+    ///     the document that produced it lives, so a record must not hold elements anchored to a
+    ///     marker read or journal parse that is about to be disposed.
+    /// </summary>
+    private static Dictionary<string, JsonElement>? CloneExtensionData(
+        Dictionary<string, JsonElement>? extensionData
+    ) =>
+        extensionData is null
+            ? null
+            : extensionData.ToDictionary(
+                pair => pair.Key,
+                pair => pair.Value.Clone(),
+                StringComparer.Ordinal
+            );
 
     /// <summary>
     ///     Converts a page set for a full marker write: each record is normalized, duplicate

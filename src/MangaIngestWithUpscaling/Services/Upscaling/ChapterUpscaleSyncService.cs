@@ -188,22 +188,28 @@ public sealed class ChapterUpscaleSyncService(
                 {
                     IReadOnlyList<PageUpscaleMetadata> pages =
                         PageUpscaleMetadataJsonMapping.FromJsonList(document.Pages);
-                    // Best-effort identity for pages whose marker record carries no entry names:
-                    // enumerate the archive's image entries once (natural order, no decoding) and
-                    // fill the missing names by PageIndex. Marker names win.
-                    IReadOnlyList<string> entryNames = await TryEnumerateImageEntryNamesAsync(
+                    // Reconcile the marker records against the archive's actual image entries
+                    // (natural order, no decoding): the entries are the authoritative output-side
+                    // identity, so a stale marker output name (e.g. after an image-filter
+                    // extension rename) is refreshed, and a record whose PageIndex is beyond the
+                    // entry count describes a page the archive no longer carries — it is dropped
+                    // instead of being resurrected. The source side keeps the marker's value when
+                    // it has one (the upscaled archive attests the output, not the source); a
+                    // missing source name is completed best-effort from the same entry. When the
+                    // archive cannot be enumerated at all, the marker records stand as they are —
+                    // the sync stays tolerant and never fails on the enumeration itself.
+                    IReadOnlyList<string>? entryNames = await TryEnumerateImageEntryNamesAsync(
                         archivePath,
                         chapterId,
                         cancellationToken
                     );
-                    List<PageUpscaleMetadata> pagesWithNames =
-                    [
-                        .. pages.Select(page => FillMissingEntryNames(page, entryNames)),
-                    ];
+                    List<PageUpscaleMetadata> reconciledPages = entryNames is null
+                        ? pages.ToList()
+                        : ReconcilePagesAgainstEntries(pages, entryNames, chapterId);
                     int written = await ChapterUpscaleMetadataPersistence.ReplaceWithSyncStateAsync(
                         dbContext,
                         chapterId,
-                        pagesWithNames,
+                        reconciledPages,
                         ChapterUpscaleSyncStateIntent.Synced,
                         fingerprintLength,
                         fingerprintLastWriteUtc,
@@ -214,10 +220,38 @@ public sealed class ChapterUpscaleSyncService(
 
                 // Legacy marker: one row per image entry in the archive's natural page order, the
                 // same selection/ordering policy PageManifestBuilder uses (no image decoding).
-                IReadOnlyList<string> legacyEntryNames = await EnumerateImageEntryNamesAsync(
-                    archivePath,
-                    cancellationToken
-                );
+                // Unlike the best-effort completion above, an enumeration failure here is a real
+                // failure: the row set is defined by the archive's entries, so a chapter whose
+                // archive cannot be enumerated becomes Unreadable (existing rows stay) instead of
+                // a guessed empty set. The sync contract is outcome-based — the failure is
+                // reported, never thrown at the caller.
+                IReadOnlyList<string> legacyEntryNames;
+                try
+                {
+                    legacyEntryNames = await EnumerateImageEntryNamesAsync(
+                        archivePath,
+                        cancellationToken
+                    );
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(
+                        ex,
+                        "Chapter {ChapterId} archive could not be enumerated for its legacy-marker rows.",
+                        chapterId
+                    );
+                    return await ApplyUnreadableAsync(
+                        chapterId,
+                        $"the legacy marker's chapter archive could not be enumerated: {ex.Message}",
+                        fingerprintLength,
+                        fingerprintLastWriteUtc,
+                        cancellationToken
+                    );
+                }
                 ScaleFactor scaleFactor = document.ScalingFactor is >= 1 and <= 4
                     ? (ScaleFactor)document.ScalingFactor
                     : ScaleFactor.Unknown;
@@ -327,12 +361,12 @@ public sealed class ChapterUpscaleSyncService(
     }
 
     /// <summary>
-    ///     Best-effort variant of <see cref="EnumerateImageEntryNamesAsync" /> for completing
-    ///     marker pages' missing entry names: an archive that cannot be enumerated yields no names
-    ///     (the marker's own names, or none, stand) instead of failing the whole sync — the rows
-    ///     are still worth writing. Cancellation still propagates.
+    ///     Best-effort variant of <see cref="EnumerateImageEntryNamesAsync" /> for reconciling
+    ///     marker pages against the archive: an archive that cannot be enumerated yields null —
+    ///     the marker records stand as they are (no refresh, no drops) instead of failing the
+    ///     whole sync, because the rows are still worth writing. Cancellation still propagates.
     /// </summary>
-    private async Task<IReadOnlyList<string>> TryEnumerateImageEntryNamesAsync(
+    private async Task<IReadOnlyList<string>?> TryEnumerateImageEntryNamesAsync(
         string archivePath,
         int chapterId,
         CancellationToken cancellationToken
@@ -350,40 +384,76 @@ public sealed class ChapterUpscaleSyncService(
         {
             logger.LogDebug(
                 ex,
-                "Chapter {ChapterId} archive could not be enumerated for best-effort entry names.",
+                "Chapter {ChapterId} archive could not be enumerated for the marker reconciliation; the marker records stand as they are.",
                 chapterId
             );
-            return [];
+            return null;
         }
     }
 
     /// <summary>
-    ///     Completes a marker page's missing entry names from the archive's image entry at its
-    ///     <see cref="PageUpscaleMetadata.PageIndex" />: both names fall back to the same entry
-    ///     (best effort — the marker records no source/output distinction for legacy pages). An
-    ///     out-of-range index leaves the page untouched; marker names win.
+    ///     Reconciles marker page records against the archive's enumerated image entries: a record
+    ///     whose <see cref="PageUpscaleMetadata.PageIndex" /> is within the entry count is refreshed
+    ///     against the actual entry (see <see cref="ReconcileEntryNames" />); a record beyond the
+    ///     entry count describes a page the archive no longer carries and is dropped — counted and
+    ///     logged — so a stale marker cannot resurrect pages that are gone. Every other field,
+    ///     including the extension-data carrier, rides along untouched.
     /// </summary>
-    private static PageUpscaleMetadata FillMissingEntryNames(
-        PageUpscaleMetadata page,
-        IReadOnlyList<string> entryNames
+    private List<PageUpscaleMetadata> ReconcilePagesAgainstEntries(
+        IReadOnlyList<PageUpscaleMetadata> pages,
+        IReadOnlyList<string> entryNames,
+        int chapterId
     )
     {
-        if (page.PageIndex < 0 || page.PageIndex >= entryNames.Count)
+        var reconciled = new List<PageUpscaleMetadata>(pages.Count);
+        int dropped = 0;
+        foreach (PageUpscaleMetadata page in pages)
         {
-            return page;
+            if (page.PageIndex < 0 || page.PageIndex >= entryNames.Count)
+            {
+                dropped++;
+                continue;
+            }
+
+            reconciled.Add(ReconcileEntryNames(page, entryNames[page.PageIndex]));
         }
 
-        string? entryName = ChapterUpscaleMetadataPersistence.NormalizeEntryName(
-            entryNames[page.PageIndex]
+        if (dropped > 0)
+        {
+            logger.LogInformation(
+                "Chapter {ChapterId}: dropped {DroppedCount} marker page record(s) whose page index is no longer present in the archive ({EntryCount} image entries).",
+                chapterId,
+                dropped,
+                entryNames.Count
+            );
+        }
+
+        return reconciled;
+    }
+
+    /// <summary>
+    ///     Refreshes one marker record against the archive's actual image entry at its page index.
+    ///     The output side always takes the entry's name — the archive is the authority on what it
+    ///     carries, so a stale marker output name cannot survive the sync. The source side keeps
+    ///     the marker's value when present (the upscaled archive does not attest the source name);
+    ///     when the record carries none, the entry name completes it best-effort so the backfill
+    ///     does not leave the identity empty.
+    /// </summary>
+    private static PageUpscaleMetadata ReconcileEntryNames(
+        PageUpscaleMetadata page,
+        string archiveEntryName
+    )
+    {
+        string? normalizedEntryName = ChapterUpscaleMetadataPersistence.NormalizeEntryName(
+            archiveEntryName
         );
+        string? sourceEntryName = string.IsNullOrWhiteSpace(page.SourceEntryName)
+            ? normalizedEntryName
+            : page.SourceEntryName;
         return page with
         {
-            SourceEntryName = string.IsNullOrWhiteSpace(page.SourceEntryName)
-                ? entryName
-                : page.SourceEntryName,
-            OutputEntryName = string.IsNullOrWhiteSpace(page.OutputEntryName)
-                ? entryName
-                : page.OutputEntryName,
+            SourceEntryName = sourceEntryName,
+            OutputEntryName = normalizedEntryName,
         };
     }
 

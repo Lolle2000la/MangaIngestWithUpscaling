@@ -1113,10 +1113,10 @@ public partial class UpscalingDistributionService
     ///     number or a non-finite factor degrades to "unknown" instead of failing the upload. The
     ///     page index comes from the chunk itself (the record's own index is advisory) and the side
     ///     is always the worker: a page-streamed page is by definition produced by the worker,
-    ///     whatever the record claims. A missing timestamp falls back to now, so every committed
-    ///     page carries one. Entry names the worker did not report (or reported empty) are
-    ///     completed from the page descriptor when one is known; the encoding snapshot is never
-    ///     invented — an absent optional stays null.
+    ///     whatever the record claims. A missing or out-of-range timestamp falls back to now, so
+    ///     every committed page carries one. Entry names the worker did not report (or reported
+    ///     empty) are completed from the page descriptor when one is known; the encoding snapshot
+    ///     is never invented — an absent optional stays null.
     /// </summary>
     private static SharedPageUpscaleMetadata MapPageUpscaleMetadata(
         ProtoPageUpscaleMetadata proto,
@@ -1133,9 +1133,7 @@ public partial class UpscalingDistributionService
                 ? null
                 : proto.UpscalerVersion,
             ExecutionSide = UpscaleExecutionSide.Worker,
-            UpscaledAtUtc = proto.HasUpscaledAtUnixMs
-                ? DateTimeOffset.FromUnixTimeMilliseconds(proto.UpscaledAtUnixMs).UtcDateTime
-                : DateTime.UtcNow,
+            UpscaledAtUtc = SanitizeUpscaledAtUtc(proto),
             OriginalWidth = PositiveOrNull(proto.OriginalWidth),
             OriginalHeight = PositiveOrNull(proto.OriginalHeight),
             PreprocessedWidth = PositiveOrNull(proto.PreprocessedWidth),
@@ -1171,6 +1169,39 @@ public partial class UpscalingDistributionService
 
     /// <summary>A non-positive dimension reads as "unknown" rather than a zero/negative size.</summary>
     private static int? PositiveOrNull(int value) => value > 0 ? value : null;
+
+    /// <summary>
+    ///     The worker-reported instant as a UTC DateTime. The worker is a peer, not a trusted
+    ///     source, and <see cref="DateTimeOffset.FromUnixTimeMilliseconds" /> throws
+    ///     <see cref="ArgumentOutOfRangeException" /> for values outside the DateTime offset
+    ///     range, so an out-of-range report degrades to "now" instead of failing the upload.
+    /// </summary>
+    private static DateTime SanitizeUpscaledAtUtc(ProtoPageUpscaleMetadata proto) =>
+        SanitizeUpscaledAtUtc(proto.HasUpscaledAtUnixMs, proto.UpscaledAtUnixMs);
+
+    /// <summary>
+    ///     The timestamp sanitization on its own raw values, so the extreme/out-of-range behavior
+    ///     is unit-testable without a proto message: a missing report — or one whose value
+    ///     <see cref="DateTimeOffset.FromUnixTimeMilliseconds" /> rejects as out of range — falls
+    ///     back to <see cref="DateTime.UtcNow" />; every accepted value maps to its exact UTC
+    ///     instant. Never throws.
+    /// </summary>
+    internal static DateTime SanitizeUpscaledAtUtc(bool hasUpscaledAtUnixMs, long upscaledAtUnixMs)
+    {
+        if (!hasUpscaledAtUnixMs)
+        {
+            return DateTime.UtcNow;
+        }
+
+        try
+        {
+            return DateTimeOffset.FromUnixTimeMilliseconds(upscaledAtUnixMs).UtcDateTime;
+        }
+        catch (ArgumentOutOfRangeException)
+        {
+            return DateTime.UtcNow;
+        }
+    }
 
     /// <summary>
     ///     Maps the proto scale factor onto the shared enum. Only the defined 1x-4x members carry

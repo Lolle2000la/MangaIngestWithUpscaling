@@ -180,6 +180,70 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task DeleteChapter_WithPagesReferencingModelFiles_RemovesTheRowsButKeepsTheLookupRows()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Chapter chapter = await SeedChapterAsync(_context, ct);
+
+        // One page references a known model's lookup file, the other a custom one; both pages and
+        // the sync state belong to the chapter, the lookup rows outlive it.
+        UpscaleModelFile knownModelFile = new()
+        {
+            FileName = "2x_MangaJaNai_1200p_V1_ESRGAN_70k.onnx",
+        };
+        UpscaleModelFile customModelFile = new() { FileName = "custom-model.onnx" };
+        _context.UpscaleModelFiles.AddRange(knownModelFile, customModelFile);
+        await _context.SaveChangesAsync(ct);
+        _context.ChapterPageUpscales.Add(
+            new ChapterPageUpscale
+            {
+                ChapterId = chapter.Id,
+                PageIndex = 0,
+                Model = UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
+                ModelFileId = knownModelFile.Id,
+            }
+        );
+        _context.ChapterPageUpscales.Add(
+            new ChapterPageUpscale
+            {
+                ChapterId = chapter.Id,
+                PageIndex = 1,
+                ModelFileId = customModelFile.Id,
+            }
+        );
+        _context.ChapterUpscaleSyncStates.Add(
+            new ChapterUpscaleSyncState
+            {
+                ChapterId = chapter.Id,
+                Status = ChapterUpscaleSyncStatus.Synced,
+            }
+        );
+        await _context.SaveChangesAsync(ct);
+
+        // Delete through a context that does not track the dependents, so the database cascade —
+        // not EF client-side cascade — is what removes them.
+        await using ApplicationDbContext deleter = _testDb.CreateContext();
+        Chapter tracked = await deleter.Chapters.SingleAsync(c => c.Id == chapter.Id, ct);
+        deleter.Chapters.Remove(tracked);
+        await deleter.SaveChangesAsync(ct);
+
+        await using ApplicationDbContext verifier = _testDb.CreateContext();
+        Assert.Equal(
+            0,
+            await verifier.ChapterPageUpscales.CountAsync(p => p.ChapterId == chapter.Id, ct)
+        );
+        Assert.Equal(
+            0,
+            await verifier.ChapterUpscaleSyncStates.CountAsync(s => s.ChapterId == chapter.Id, ct)
+        );
+
+        // The lookup outlives the chapter: both model-file rows survive the cascade untouched.
+        Assert.Equal(2, await verifier.UpscaleModelFiles.CountAsync(ct));
+        Assert.True(await verifier.UpscaleModelFiles.AnyAsync(m => m.Id == knownModelFile.Id, ct));
+        Assert.True(await verifier.UpscaleModelFiles.AnyAsync(m => m.Id == customModelFile.Id, ct));
+    }
+
+    [Fact]
     public async Task NullableEnumColumns_StoreNullForNullAndUnknown()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

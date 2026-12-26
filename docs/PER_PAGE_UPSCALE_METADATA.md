@@ -75,7 +75,9 @@ make the archive unreadable). Root rules (strict validator, `UpscalerJsonHandlin
   rejected.
 - `pages`: array or null; absent on legacy markers. A non-array value makes the marker **unreadable**.
 - **Unknown root and page fields are preserved** (`JsonExtensionData`), so a read/write round-trip
-  never drops fields this build does not know.
+  never drops fields this build does not know. Page fields additionally ride the shared
+  `PageUpscaleMetadata` record's extension-data carrier, so they survive a round-trip through the
+  spool journal, a merged marker or a repair work archive as well.
 
 Page-entry policy in `PageUpscaleListJsonConverter`:
 
@@ -146,9 +148,9 @@ This capture runs on both the local whole-CBZ engine and the streamed worker ass
 | Revert (restore) | Old merged metadata sliced per restored part; rows reindexed. |
 | Image filtering | Removed pages dropped; surviving pages remapped; a legacy marker upgraded to a full write. |
 | Ingest of an already-upscaled archive | Marker synced into rows **without rewriting the archive**. |
-| Integrity transitions | Sync on mark-upscaled / orphan / extension fix; cleared on unmark / invalid delete; moves preserve rows. |
+| Integrity transitions | Sync on mark-upscaled / orphan / extension fix; cleared on unmark / invalid delete; deleting a chapter's upscaled archive (the chapter row survives) also clears its rows; moves preserve rows. |
 | Splits | Rewrite the original only; the repair remaps the upscaled rows later. |
-| CbzConverter | Preserves the marker. |
+| CbzConverter | Preserves the marker; the extension fix remaps a schema-2 marker's page entry names to follow the entry renames it makes (a legacy, missing or unreadable marker, and names no entry was renamed for, stay verbatim). |
 
 Unchanged legacy paths: the legacy non-journaled upscaled merge addition path keeps its existing
 marker handling, and a pure extension rename preserves indices because the natural stem order is
@@ -168,11 +170,22 @@ after migrations — it yields first so a large library never delays startup or 
   are *not* scanned — a limitation; see below.)
 - For each remaining chapter: a **missing or changed archive fingerprint** triggers a read-only
   marker read (`IChapterUpscaleSyncService`):
-  - **Marker with pages** → rows replaced exactly; status `Synced`.
+  - **Marker with pages** → rows replaced exactly after the records are **reconciled against the
+    archive's image entries** (natural order, **no decoding**): every record whose `pageIndex` is
+    within the entry count gets its `outputEntryName` refreshed to the archive's actual entry name
+    — the archive is the authority on what it carries, so a stale marker output name (e.g. after a
+    failed filter rewrite) cannot survive the sync — and a record whose `pageIndex` is beyond the
+    entry count describes a page the archive no longer carries: it is **dropped** (counted and
+    logged) instead of being resurrected. The `sourceEntryName` keeps the marker's value when
+    present (the upscaled archive attests the output, not the source); a missing one is completed
+    best-effort with the same entry name. When the archive cannot be enumerated at all, the marker
+    records stand as they are — the sync stays tolerant and never fails on the enumeration itself.
+    Status `Synced`.
   - **Legacy marker without `pages`** → one row per image entry enumerated from the archive
     (natural order, **no decoding**): `ScaleFactor` taken from the root `scalingFactor` when it is
     a valid 1..4, else `Unknown`; entry names filled in; dims/model/encoding/version/side/timestamp
-    left unknown/null; status `LegacyMarker`.
+    left unknown/null; status `LegacyMarker`. An archive that cannot be enumerated here becomes
+    `Unreadable` (the row set is defined by the archive's entries) instead of a guessed empty set.
   - **Readable archive without a marker** → rows cleared; status `NoMarker`.
   - **Unreadable/corrupt/missing archive** → existing rows left untouched; status `Unreadable`
     with an incremented failure count and message; retries back off exponentially

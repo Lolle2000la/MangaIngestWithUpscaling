@@ -273,6 +273,182 @@ public sealed class RepairServiceMetadataTests
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task MergeRepairResults_PairsNamelessRepairRecordsByWriteOrder_WhenStemsHaveMixedWidths()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        RepairMetadataHarness harness = await RepairMetadataHarness.CreateAsync(ct);
+        try
+        {
+            // Mixed-width stems: the producer enumerated the page descriptors ordinally ("10"
+            // sorts before "2") and wrote one work-archive entry per descriptor in that order,
+            // stamping each record's PageIndex from the same descriptor index. A natural re-sort
+            // would swap the two positions ("2" sorts before "10"), so nameless records must pair
+            // by their PageIndex position in the archive's WRITE order.
+            harness.CreateOldArchive(
+                [("2.jpg", [2, 2, 2]), ("10.jpg", [10, 10, 10])],
+                pages:
+                [
+                    OldRecord(0, ScaleFactor.TwoX, "2.jpg", "2.jpg"),
+                    OldRecord(1, ScaleFactor.TwoX, "10.jpg", "10.jpg"),
+                ]
+            );
+
+            // Both pages were repaired; the work archive's write order is the descriptor order
+            // ("10.jpg" first) and its records carry no output entry names.
+            File.WriteAllBytes(Path.Combine(harness.UpscaledDirectory, "2.jpg"), [2, 2, 2]);
+            File.WriteAllBytes(Path.Combine(harness.UpscaledDirectory, "10.jpg"), [9, 9, 9]);
+            harness.CreateRepairWorkArchive(
+                [("10.jpg", [9, 9, 9]), ("2.jpg", [2, 2, 2])],
+                pages:
+                [
+                    new PageUpscaleMetadata
+                    {
+                        PageIndex = 0,
+                        ExecutionSide = UpscaleExecutionSide.Worker,
+                        UpscaledAtUtc = OldUpscaledAtUtc,
+                        ScaleFactor = ScaleFactor.FourX,
+                        CompressionFormat = CompressionFormat.Webp,
+                        Quality = 60,
+                    },
+                    new PageUpscaleMetadata
+                    {
+                        PageIndex = 1,
+                        ExecutionSide = UpscaleExecutionSide.Worker,
+                        UpscaledAtUtc = OldUpscaledAtUtc,
+                        ScaleFactor = ScaleFactor.ThreeX,
+                        CompressionFormat = CompressionFormat.Jpg,
+                        Quality = 70,
+                    },
+                ]
+            );
+
+            harness.Service.MergeRepairResults(
+                harness.Context,
+                harness.Destination,
+                Substitute.For<ILogger>(),
+                harness.Index,
+                ownerChapterId: harness.ChapterId,
+                libraryRoots: harness.Roots,
+                upscalerProfile: harness.Profile
+            );
+
+            using ZipArchive archive = ZipFile.OpenRead(harness.Destination);
+            Assert.Equal([2, 2, 2], ReadEntry(archive, "2.jpg"));
+            Assert.Equal([9, 9, 9], ReadEntry(archive, "10.jpg"));
+
+            // Natural order over the final entries reindexes 0..1: "2.jpg" takes the record
+            // written at position 1 and "10.jpg" the one written at position 0 — each record
+            // stays with the page it describes, not with the position a natural re-sort hands it.
+            using JsonDocument marker = JsonDocument.Parse(ReadEntryText(archive, "upscaler.json"));
+            JsonElement markerPages = marker.RootElement.GetProperty("pages");
+            Assert.Equal(2, markerPages.GetArrayLength());
+            AssertRecord(markerPages[0], 0, UpscaleExecutionSide.Worker, ScaleFactor.ThreeX);
+            AssertRecordNames(markerPages[0], "2.jpg", "2.jpg");
+            AssertRecordEncoding(markerPages[0], CompressionFormat.Jpg, 70);
+            AssertRecord(markerPages[1], 1, UpscaleExecutionSide.Worker, ScaleFactor.FourX);
+            AssertRecordNames(markerPages[1], "10.jpg", "10.jpg");
+            AssertRecordEncoding(markerPages[1], CompressionFormat.Webp, 60);
+
+            // The rows carry the same merged set.
+            await using ApplicationDbContext verify = await harness.Database.CreateContextAsync(ct);
+            List<ChapterPageUpscale> rows = await verify
+                .ChapterPageUpscales.AsNoTracking()
+                .Where(p => p.ChapterId == harness.ChapterId)
+                .OrderBy(p => p.PageIndex)
+                .ToListAsync(ct);
+            Assert.Equal([0, 1], rows.Select(r => r.PageIndex).ToArray());
+            Assert.Equal(
+                new ScaleFactor?[] { ScaleFactor.ThreeX, ScaleFactor.FourX },
+                rows.Select(r => r.ScaleFactor).ToArray()
+            );
+        }
+        finally
+        {
+            await harness.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MergeRepairResults_PairsRepairRecordsByOutputEntryName_WhenItDisagreesWithWritePosition()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        RepairMetadataHarness harness = await RepairMetadataHarness.CreateAsync(ct);
+        try
+        {
+            // The work archive's write order is ("2.jpg", "10.jpg"), but record 0 names "10.jpg"
+            // and record 1 names "2.jpg": the record's own output entry name wins over the
+            // position its PageIndex would suggest.
+            harness.CreateOldArchive(
+                [("2.jpg", [2, 2, 2]), ("10.jpg", [10, 10, 10])],
+                pages:
+                [
+                    OldRecord(0, ScaleFactor.TwoX, "2.jpg", "2.jpg"),
+                    OldRecord(1, ScaleFactor.TwoX, "10.jpg", "10.jpg"),
+                ]
+            );
+
+            File.WriteAllBytes(Path.Combine(harness.UpscaledDirectory, "2.jpg"), [2, 2, 2]);
+            File.WriteAllBytes(Path.Combine(harness.UpscaledDirectory, "10.jpg"), [9, 9, 9]);
+            harness.CreateRepairWorkArchive(
+                [("2.jpg", [2, 2, 2]), ("10.jpg", [9, 9, 9])],
+                pages:
+                [
+                    new PageUpscaleMetadata
+                    {
+                        PageIndex = 0,
+                        ExecutionSide = UpscaleExecutionSide.Worker,
+                        UpscaledAtUtc = OldUpscaledAtUtc,
+                        ScaleFactor = ScaleFactor.FourX,
+                        OutputEntryName = "10.jpg",
+                        CompressionFormat = CompressionFormat.Webp,
+                        Quality = 60,
+                    },
+                    new PageUpscaleMetadata
+                    {
+                        PageIndex = 1,
+                        ExecutionSide = UpscaleExecutionSide.Worker,
+                        UpscaledAtUtc = OldUpscaledAtUtc,
+                        ScaleFactor = ScaleFactor.ThreeX,
+                        OutputEntryName = "2.jpg",
+                        CompressionFormat = CompressionFormat.Jpg,
+                        Quality = 70,
+                    },
+                ]
+            );
+
+            harness.Service.MergeRepairResults(
+                harness.Context,
+                harness.Destination,
+                Substitute.For<ILogger>(),
+                harness.Index,
+                ownerChapterId: harness.ChapterId,
+                libraryRoots: harness.Roots,
+                upscalerProfile: harness.Profile
+            );
+
+            using ZipArchive archive = ZipFile.OpenRead(harness.Destination);
+            using JsonDocument marker = JsonDocument.Parse(ReadEntryText(archive, "upscaler.json"));
+            JsonElement markerPages = marker.RootElement.GetProperty("pages");
+            Assert.Equal(2, markerPages.GetArrayLength());
+
+            // "2.jpg" (final position 0) takes the record that names it — record 1 — and "10.jpg"
+            // takes record 0, regardless of the write positions the indices would pair with.
+            AssertRecord(markerPages[0], 0, UpscaleExecutionSide.Worker, ScaleFactor.ThreeX);
+            AssertRecordNames(markerPages[0], "2.jpg", "2.jpg");
+            AssertRecordEncoding(markerPages[0], CompressionFormat.Jpg, 70);
+            AssertRecord(markerPages[1], 1, UpscaleExecutionSide.Worker, ScaleFactor.FourX);
+            AssertRecordNames(markerPages[1], "10.jpg", "10.jpg");
+            AssertRecordEncoding(markerPages[1], CompressionFormat.Webp, 60);
+        }
+        finally
+        {
+            await harness.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task MergeRepairResults_LegacyOldMarker_DegradesOldPagesToRootScale_AndKeepsRepairedRecords()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

@@ -212,6 +212,49 @@ public class PageSpoolMetadataTests
     }
 
     [Fact]
+    public void Duplicate_WithMetadataTheAttemptDoesNotHold_JournalsTheUpdatedRecord()
+    {
+        using var env = new SpoolTestEnvironment();
+        PageSpoolAttempt attempt = env.Store.OpenOrAdopt(SpoolTestEnvironment.Request());
+
+        // The first commit carries no metadata (a legacy build, or the metadata simply arrived
+        // late): the page is journaled without it and the attempt holds none.
+        Assert.Equal(
+            PageSpoolCommitResult.Committed,
+            SpoolTestEnvironment.Commit(env.Store, attempt, 0, [1, 2, 3])
+        );
+        Assert.Empty(attempt.PageMetadata);
+
+        // The same bytes come back with metadata: the duplicate must not discard it. An updated
+        // record (same length/hash, plus the metadata) is appended — the duplicate still wins the
+        // return value, and the last structurally valid record per index is the authoritative one.
+        PageUpscaleMetadata late = Metadata(0, "model-late.onnx");
+        Assert.Equal(
+            PageSpoolCommitResult.Duplicate,
+            CommitWithMetadata(env.Store, attempt, 0, [1, 2, 3], late)
+        );
+
+        Assert.Same(late, attempt.PageMetadata[0]);
+        string[] lines = File.ReadAllLines(attempt.JournalPath);
+        Assert.Equal(2, lines.Length);
+        PageSpoolJournal appended = JsonSerializer.Deserialize(
+            lines[^1],
+            PageSpoolJsonContext.Default.PageSpoolJournal
+        )!;
+        Assert.Equal(late, PageUpscaleMetadataJsonMapping.FromJson(appended.PageUpscaleMetadata!));
+
+        // On the next load the superseded record is cleaned away and the authoritative one —
+        // the updated record — is what adoption restores.
+        env.Store.CloseAttempt(attempt, PageSpoolState.Committed);
+        PageSpoolStore later = env.NewStore();
+        PageSpoolAttempt adopted = later.OpenOrAdopt(SpoolTestEnvironment.Request());
+
+        Assert.Equal([0], adopted.Completed.ToArray());
+        Assert.Equal(late, adopted.PageMetadata[0]);
+        Assert.Single(File.ReadAllLines(attempt.JournalPath));
+    }
+
+    [Fact]
     public async Task ImportPageAsync_WithMetadata_JournalsIt()
     {
         using var env = new SpoolTestEnvironment();

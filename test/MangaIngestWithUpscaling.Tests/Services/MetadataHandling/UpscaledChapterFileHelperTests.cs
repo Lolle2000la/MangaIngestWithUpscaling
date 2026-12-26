@@ -4,6 +4,7 @@ using System.Xml.Linq;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
@@ -2366,6 +2367,122 @@ public class UpscaledChapterFileHelperTests : IDisposable
             await File.ReadAllBytesAsync(targetPath, TestContext.Current.CancellationToken)
         );
         AssertWarningLogged("upscaler.json");
+    }
+
+    [Theory]
+    [Trait("Category", "Unit")]
+    // null expectedFailureReason: the failure message carries parser detail, so only its prefix
+    // is asserted.
+    [InlineData(null, false, "upscaler.json entry is missing")]
+    [InlineData("", false, null)]
+    [InlineData("null", false, "upscaler.json deserialized to null")]
+    [InlineData("not-json", false, null)]
+    [InlineData(
+        """{"name":"","upscalerMethod":0,"scalingFactor":2,"compressionFormat":1,"quality":90}""",
+        false,
+        "upscaler.json has an empty Name"
+    )]
+    [InlineData(
+        """{"name":"P","upscalerMethod":99,"scalingFactor":2,"compressionFormat":1,"quality":90}""",
+        false,
+        "upscaler.json has an undefined UpscalerMethod"
+    )]
+    [InlineData(
+        """{"name":"P","upscalerMethod":0,"scalingFactor":0,"compressionFormat":1,"quality":90}""",
+        false,
+        "upscaler.json has a non-positive ScalingFactor"
+    )]
+    [InlineData(
+        """{"name":"P","upscalerMethod":0,"scalingFactor":2,"compressionFormat":99,"quality":90}""",
+        false,
+        "upscaler.json has an undefined CompressionFormat"
+    )]
+    [InlineData(
+        """{"name":"P","upscalerMethod":0,"scalingFactor":2,"compressionFormat":1,"quality":-1}""",
+        false,
+        "upscaler.json has a negative Quality"
+    )]
+    // A required DTO property missing from the marker: deserialization fails before the rules run.
+    [InlineData(
+        """{"name":"P","scalingFactor":2,"compressionFormat":1,"quality":90}""",
+        false,
+        null
+    )]
+    [InlineData(
+        """{"name":"P","upscalerMethod":0,"scalingFactor":2,"compressionFormat":1,"quality":90}""",
+        true,
+        ""
+    )]
+    public void TryReadUpscalerProfileMarker_EnforcesTheLegacyRootRulesDirectly(
+        string? upscalerJson,
+        bool expectedValid,
+        string? expectedFailureReason
+    )
+    {
+        string cbzPath = Path.Combine(
+            _tempDir,
+            "marker-rules-" + Guid.NewGuid().ToString("N")[..8] + ".cbz"
+        );
+        CreateCbz(cbzPath, ["001.jpg"], comicInfoXml: null, upscalerJson);
+
+        bool valid = UpscaledChapterFileHelper.TryReadUpscalerProfileMarker(
+            cbzPath,
+            out UpscalerProfileJsonDto? profile,
+            out string failureReason
+        );
+
+        Assert.Equal(expectedValid, valid);
+        if (expectedValid)
+        {
+            Assert.NotNull(profile);
+            Assert.Equal("P", profile!.Name);
+            Assert.Equal(UpscalerMethod.MangaJaNai, profile.UpscalerMethod);
+            Assert.Equal(2, profile.ScalingFactor);
+            Assert.Equal(CompressionFormat.Png, profile.CompressionFormat);
+            Assert.Equal(90, profile.Quality);
+        }
+        else
+        {
+            Assert.Null(profile);
+            if (expectedFailureReason is null)
+            {
+                Assert.StartsWith(
+                    "upscaler.json could not be parsed as a valid profile",
+                    failureReason
+                );
+            }
+            else
+            {
+                Assert.Equal(expectedFailureReason, failureReason);
+            }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void TryReadUpscalerProfileMarker_WhenTheArchiveCarriesTwoMarkerEntries_ReportsTheDuplicate()
+    {
+        string cbzPath = Path.Combine(_tempDir, "duplicate-marker.cbz");
+        using (FileStream stream = File.Create(cbzPath))
+        using (var archive = new ZipArchive(stream, ZipArchiveMode.Create))
+        {
+            for (int index = 0; index < 2; index++)
+            {
+                ZipArchiveEntry entry = archive.CreateEntry("upscaler.json");
+                using Stream entryStream = entry.Open();
+                entryStream.Write(Encoding.UTF8.GetBytes(ValidUpscalerJson));
+            }
+        }
+
+        Assert.False(
+            UpscaledChapterFileHelper.TryReadUpscalerProfileMarker(
+                cbzPath,
+                out UpscalerProfileJsonDto? profile,
+                out string failureReason
+            )
+        );
+        Assert.Null(profile);
+        Assert.Equal("archive contains multiple upscaler.json entries", failureReason);
     }
 
     [Fact]

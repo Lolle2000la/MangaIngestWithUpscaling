@@ -7,6 +7,7 @@ using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
+using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
@@ -582,9 +583,10 @@ public class RepairService(
     /// records from the marker of the archive being repaired (its page indices name that archive's
     /// image entries in natural order; a legacy marker falls back to its root scale factor and a
     /// missing or unreadable marker degrades the old pages to Unknown), repaired pages take the
-    /// repair work archive's marker records paired with its image entries in archive order (its
-    /// producer stamps one record per page at the entry's position; the repaired record wins on a
-    /// name collision), dropped extra pages are absent and the surviving page set is enumerated in
+    /// repair work archive's marker records paired with its image entries (the record's output
+    /// entry name wins when it names an entry of that archive, else its PageIndex position in the
+    /// archive's write order — the order its producer created the entries in; a record that
+    /// pairs with nothing degrades), dropped extra pages are absent and the surviving page set is enumerated in
     /// natural order over the upscaled directory's relative names and reindexed. Every merged page
     /// is aligned with the final archive entry it lands under: its output entry name becomes the
     /// final entry name, its source entry name keeps the mapped record's identity (falling back to
@@ -636,12 +638,16 @@ public class RepairService(
                 );
         }
 
-        // The repair work archive's marker records pair with its image entries in archive order.
-        // The entry name behind each repaired page is kept alongside its record: a record that
-        // carries no source entry name falls back to it when the merged page is aligned.
+        // The repair work archive's marker records pair with its image entries: the record's
+        // output entry name wins when it names one of the archive's entries, else the record
+        // falls back to its PageIndex position in the archive's write order; a record that
+        // pairs with nothing degrades in the merge below. The entry name behind each repaired
+        // page is kept alongside its record: a record that carries no source entry name falls
+        // back to it when the merged page is aligned.
         UpscalerJsonDocumentDto? repairedDocument = null;
         var repairedByName = new Dictionary<string, PageUpscaleMetadata>(StringComparer.Ordinal);
         var repairedEntryNameByFile = new Dictionary<string, string>(StringComparer.Ordinal);
+        var claimedRepairEntryNames = new HashSet<string>(StringComparer.Ordinal);
         if (context.HasMissingPages && File.Exists(context.UpscaledMissingCbz))
         {
             UpscalerMarkerReadResult repairedRead = ReadMarkerSafely(
@@ -658,18 +664,35 @@ public class RepairService(
             try
             {
                 using ZipArchive repairArchive = ZipFile.OpenRead(context.UpscaledMissingCbz);
+                // Physical (write) order, not the natural order: the producer wrote one entry per
+                // page descriptor in descriptor order and stamped the marker's PageIndex from the
+                // same descriptor index, so a position names the entry at that write position. A
+                // natural re-sort would mispair mixed-width stems ("10" and "2" swap between the
+                // two orders).
                 List<ZipArchiveEntry> repairEntries =
-                    ArchivePageEnumerator.SelectOrderedImageEntries(repairArchive);
-                for (int index = 0; index < repairEntries.Count; index++)
+                    ArchivePageEnumerator.SelectImageEntriesInArchiveOrder(repairArchive);
+                foreach (ZipArchiveEntry entry in repairEntries)
                 {
-                    string repairEntryName = repairEntries[index].FullName;
-                    string fileName = Path.GetFileName(repairEntryName);
-                    repairedEntryNameByFile[fileName] = repairEntryName;
-                    if (repairedPageByIndex.TryGetValue(index, out PageUpscaleJsonDto? markerPage))
+                    repairedEntryNameByFile[Path.GetFileName(entry.FullName)] = entry.FullName;
+                }
+
+                // Pair each record in PageIndex order so a contested entry keeps the lower
+                // index's claim.
+                foreach (
+                    KeyValuePair<int, PageUpscaleJsonDto> record in repairedPageByIndex.OrderBy(
+                        pair => pair.Key
+                    )
+                )
+                {
+                    ZipArchiveEntry? entry = TryPairRepairEntry(
+                        record,
+                        repairEntries,
+                        claimedRepairEntryNames
+                    );
+                    if (entry is not null)
                     {
-                        repairedByName[fileName] = PageUpscaleMetadataJsonMapping.FromJson(
-                            markerPage
-                        );
+                        repairedByName[Path.GetFileName(entry.FullName)] =
+                            PageUpscaleMetadataJsonMapping.FromJson(record.Value);
                     }
                 }
             }
@@ -848,6 +871,51 @@ public class RepairService(
         }
 
         return byIndex;
+    }
+
+    /// <summary>
+    /// Pairs one repair work marker record with the work archive entry it describes. The
+    /// record's output entry name wins when it matches one of the archive's entries (canonical
+    /// name comparison); a record without a usable name falls back to its <c>PageIndex</c>
+    /// position in the archive's write order. An entry an earlier record (lower PageIndex)
+    /// already claimed is not claimed again. Returns null when the record pairs with nothing —
+    /// the merge degrades that page instead of guessing.
+    /// </summary>
+    private static ZipArchiveEntry? TryPairRepairEntry(
+        KeyValuePair<int, PageUpscaleJsonDto> record,
+        List<ZipArchiveEntry> repairEntries,
+        HashSet<string> claimedEntryNames
+    )
+    {
+        ZipArchiveEntry? entry = null;
+        string? outputEntryName = NormalizePairingEntryName(record.Value.OutputEntryName);
+        if (outputEntryName is not null)
+        {
+            entry = repairEntries.FirstOrDefault(candidate =>
+                NormalizePairingEntryName(candidate.FullName) == outputEntryName
+            );
+        }
+        else if (record.Key >= 0 && record.Key < repairEntries.Count)
+        {
+            entry = repairEntries[record.Key];
+        }
+
+        return entry is not null && claimedEntryNames.Add(entry.FullName) ? entry : null;
+    }
+
+    /// <summary>
+    /// Canonicalizes an entry name for pairing comparisons (the same rule
+    /// <see cref="PreprocessedPageMetadata.NormalizeEntryName" /> applies): null when empty.
+    /// </summary>
+    private static string? NormalizePairingEntryName(string? entryName)
+    {
+        if (string.IsNullOrWhiteSpace(entryName))
+        {
+            return null;
+        }
+
+        string normalized = PreprocessedPageMetadata.NormalizeEntryName(entryName);
+        return normalized.Length == 0 ? null : normalized;
     }
 
     /// <summary>

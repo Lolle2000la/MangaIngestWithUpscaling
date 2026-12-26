@@ -1,6 +1,7 @@
 ﻿using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Services.Upscaling;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.ChangeTracking;
 
@@ -454,6 +455,32 @@ public class ChapterDeletion(
 
             if (clearOutcome == IsUpscaledClearOutcome.Cleared)
             {
+                // The chapter is no longer marked upscaled: the per-page rows and the sync state
+                // described the archive that was just deleted, so they go with it. This runs on
+                // the short-lived context above — the scoped metadata service must not enter this
+                // flow, whose context is shared with whatever else the circuit is doing. A
+                // cleanup failure must not fail the deletion: the file is gone and the flag is
+                // cleared, and the rows self-heal on the chapter's next sync or re-upscale.
+                try
+                {
+                    await ChapterUpscaleMetadataPersistence
+                        .ClearChapterRowsAsync(db, chapterId, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogError(
+                        ex,
+                        "Deleted upscaled chapter archive {UpscaledPath} for chapter {ChapterId} and cleared IsUpscaled, but failed to clear its per-page metadata rows.",
+                        upscaledPath,
+                        chapterId
+                    );
+                }
+
                 session.MarkMutationStarting();
             }
             else

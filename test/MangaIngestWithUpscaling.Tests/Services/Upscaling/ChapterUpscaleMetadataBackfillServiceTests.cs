@@ -60,6 +60,16 @@ public class ChapterUpscaleMetadataBackfillServiceTests : IAsyncDisposable
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         List<Chapter> chapters = await SeedChaptersAsync(3);
+        // The marker below records pages 0 and 1, and the sync reconciles marker records against
+        // the archive's actual image entries: an out-of-range record is dropped. Give the archive
+        // the second entry the marker describes so both pages are within range.
+        File.Delete(chapters[0].UpscaledFullPath!);
+        ChapterUpscaleTestSupport.CreateArchiveFile(
+            _archiveRoot,
+            chapters[0],
+            ("001.jpg", ChapterUpscaleTestSupport.ImageBytes("001")),
+            ("002.jpg", ChapterUpscaleTestSupport.ImageBytes("002"))
+        );
         // One chapter carries a schema-2 marker; the others have none.
         _marker
             .ReadUpscalerMarkerAsync(chapters[0].UpscaledFullPath!, Arg.Any<CancellationToken>())

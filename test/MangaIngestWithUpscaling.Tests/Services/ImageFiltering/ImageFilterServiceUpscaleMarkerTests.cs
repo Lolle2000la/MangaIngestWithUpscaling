@@ -109,6 +109,63 @@ public class ImageFilterServiceUpscaleMarkerTests : IDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task LibraryMode_OutOfRangeRootScalingFactor_SurvivesTheRemapRewriteVerbatim()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string cbzPath = Path.Combine(_tempDir, "chapter-out-of-range-scale.cbz");
+        byte[] blockedBytes = CreateValidImageBytes(variant: 7);
+        CreateCbz(
+            cbzPath,
+            ("page2.jpg", CreateValidImageBytes(variant: 1)),
+            ("page3.jpg", blockedBytes),
+            ("page10.jpg", CreateValidImageBytes(variant: 2))
+        );
+        // The root scalingFactor 5 lies outside the defined 1x..4x members but is a valid
+        // positive integer. The rewrite must preserve it as stored — collapsing it to
+        // Unknown (0) would make the rewrite write "scalingFactor":0 and fail the root's own
+        // "non-positive scalingFactor" validation on the next read.
+        WriteMarkerEntry(
+            cbzPath,
+            """
+            {"name":"profile","upscalerMethod":0,"scalingFactor":5,"compressionFormat":0,"quality":90,"schemaVersion":2,"pages":[
+              {"pageIndex":0,"modelFileName":"model-a.onnx","sourceEntryName":"page2.jpg","outputEntryName":"page2.jpg","scaleFactor":3},
+              {"pageIndex":1,"modelFileName":"model-b.onnx","sourceEntryName":"page3.jpg","outputEntryName":"page3.jpg","scaleFactor":3},
+              {"pageIndex":2,"modelFileName":"model-c.onnx","sourceEntryName":"page10.jpg","outputEntryName":"page10.jpg","scaleFactor":3}
+            ]}
+            """
+        );
+
+        IChapterUpscaleSyncService sync = RecordingSyncService();
+        ImageFilterService service = CreateService(_markerService, sync, null);
+        await using LibraryModeFixture fixture = await CreateLibraryModeFixtureAsync(cbzPath, ct);
+
+        ImageFilterResult result = await service.ApplyFiltersToChapterAsync(
+            cbzPath,
+            null,
+            [BlockedFilter(blockedBytes)],
+            fixture.CreateScope(),
+            ct
+        );
+
+        Assert.Equal(1, result.FilteredCount);
+        Assert.Empty(result.ErrorMessages);
+
+        // The rewritten marker keeps the out-of-range root value verbatim …
+        UpscalerMarkerReadResult marker = await ReadMarkerAsync(cbzPath, ct);
+        Assert.Equal(UpscalerMarkerReadStatus.Found, marker.Status);
+        Assert.Equal(5, marker.Document!.ScalingFactor);
+        // … and stays readable by the marker reader: Found is reported only when the strict root
+        // validator accepted the whole document (scalingFactor >= 1 covers the stored 5).
+        // Surviving records keep their own per-page scale factor.
+        Assert.Equal(2, marker.Document.Pages!.Count);
+        Assert.Equal(3, (int)marker.Document.Pages[0].ScaleFactor);
+        Assert.Equal(3, (int)marker.Document.Pages[1].ScaleFactor);
+
+        await sync.Received(1).SyncChapterAsync(1, cbzPath, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task LibraryMode_LegacyMarker_BecomesFullPaginatedMarkerForSurvivors()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
