@@ -1896,17 +1896,21 @@ public class OnnxUpscaleEngine(
     ///     (the reference keeps the colour stored under a transparent pixel and simply discards
     ///     the band, as <see cref="UpscaleFileStagedWithSessionAsync"/> does for the model
     ///     input), converted to sRGB whenever the interpretation is neither already sRGB nor
-    ///     untagged — Rgb16, Scrgb, Cmyk and Lab all go through libvips' colourspace, which
+    ///     untagged 8-bit — Rgb16, Scrgb, Cmyk and Lab all go through libvips' colourspace, which
     ///     rescales 16-bit and linear-light values to genuine 8-bit sRGB (a bare Cast would
     ///     saturate 16-bit channels to 255 or truncate float to 0, every pixel would then be
     ///     skipped as pure white or black, and a colour page would count as colourless). Then
     ///     cast to Uchar if still needed and cut to the first three bands. Untagged/Multiband
-    ///     images carry no interpretation to honour and stay raw bytes; Srgb images already are
-    ///     sRGB bytes. The returned image is always one the caller owns (a transform of the
-    ///     input or a copy of it), never the input itself. If a transformation throws halfway,
-    ///     the partially built image is disposed before the exception propagates: the caller
-    ///     receives no image on the failure path, and the intermediate never leaks to the
-    ///     finalizer.
+    ///     images carry no interpretation to honour: 8-bit bytes stay raw (they are already
+    ///     sRGB-ordered), and 16-bit Ushort samples go through the same colourspace the
+    ///     model-input path applies to them — a bare Cast would saturate every channel above
+    ///     255, reading any non-black page as uniform white. Float, signed and 5+-band untagged
+    ///     images keep the bare Cast: untagged data carries no range to scale against and
+    ///     libvips' colourspace throws on 5+ bands. Srgb images already are sRGB bytes. The
+    ///     returned image is always one the caller owns (a transform of the input or a copy of
+    ///     it), never the input itself. If a transformation throws halfway, the partially built
+    ///     image is disposed before the exception propagates: the caller receives no image on the
+    ///     failure path, and the intermediate never leaks to the finalizer.
     /// </summary>
     private static NetVips.Image NormalizeForGrayscaleDetection(NetVips.Image image)
     {
@@ -1916,21 +1920,35 @@ public class OnnxUpscaleEngine(
 
         try
         {
-            if (
-                current.Bands >= 3
-                && current.Interpretation
+            // Colourspace is the same conversion the model-input path uses, so the detector and
+            // the model see the same bytes: it rescales Rgb16/Scrgb/Cmyk/Lab to 8-bit sRGB
+            // instead of the saturating or truncating Cast below. The legacy detector's
+            // icc_transform("srgb") would additionally apply an embedded profile, which the
+            // engine does not do anywhere else, so the detector and the model input stay
+            // consistent with each other instead.
+            //
+            // Untagged (Multiband) pages are skipped — except 16-bit Ushort ones. Their samples
+            // are raw values, not sRGB bytes: the Cast below would saturate every channel above
+            // 255 to 255 and read any non-black page as uniform white, and the model-input path
+            // puts these through Colourspace too (it only skips 3-band Srgb). The 3- and 4-band
+            // shapes rescale exactly (verified against the bundled libvips); 5+ bands make
+            // Colourspace throw, and float/signed untagged data carries no range to scale against
+            // — a float could hold 0..1 or 0..255, a signed sample either sign convention — so
+            // those keep the Cast and stay a documented limitation.
+            NetVips.Enums.Interpretation interpretation = current.Interpretation;
+            bool needsColourspace =
+                interpretation
                     is not (
                         NetVips.Enums.Interpretation.Srgb
                         or NetVips.Enums.Interpretation.Multiband
                     )
-            )
+                || (
+                    interpretation == NetVips.Enums.Interpretation.Multiband
+                    && current.Format == NetVips.Enums.BandFormat.Ushort
+                    && current.Bands is 3 or 4
+                );
+            if (current.Bands >= 3 && needsColourspace)
             {
-                // Colourspace is the same conversion the model-input path uses, so the detector and
-                // the model see the same bytes: it rescales Rgb16/Scrgb/Cmyk/Lab to 8-bit sRGB
-                // instead of the saturating or truncating Cast below. The legacy detector's
-                // icc_transform("srgb") would additionally apply an embedded profile, which the
-                // engine does not do anywhere else, so the detector and the model input stay
-                // consistent with each other instead.
                 NetVips.Image srgb = current.Colourspace(NetVips.Enums.Interpretation.Srgb);
                 current.Dispose();
                 current = srgb;

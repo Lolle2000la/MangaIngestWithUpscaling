@@ -288,6 +288,48 @@ public class PageStreamClientTests
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task RunAsync_PreprocessingJsonWithoutTheThresholdField_CarriesTheResolvedDefault()
+    {
+        // An older server whose PreprocessingJson predates GrayscaleDetectionThreshold: the
+        // payload parses, System.Text.Json leaves the property at ImagePreprocessingOptions'
+        // default (12.0), and that resolved default — not the worker's own config (here a
+        // distinguishable 20) — is what the chapter carries. Null would mean "no payload at
+        // all", which is a different case.
+        string directory = Directory
+            .CreateTempSubdirectory("page_stream_preprocess_old_server")
+            .FullName;
+        try
+        {
+            string source = CreateSourceCbz(directory);
+            string destination = Path.Combine(directory, "out.cbz");
+            var server = new FakePageServer(source, destination)
+            {
+                PreprocessingJson = """{"MaxDimension":1234}""",
+            };
+            var client = server.CreateClient();
+            var worker = new FakeWorkerClient();
+            var sut = CreateClient(
+                worker,
+                CreateScopeFactory(Substitute.For<IImageResizeService>()),
+                new UpscalerConfig
+                {
+                    ImageFormatConversionRules = [],
+                    GrayscaleDetectionThreshold = 20,
+                }
+            );
+
+            await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+            Assert.Equal(12.0, worker.LastRequest?.GrayscaleDetectionThreshold);
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task RunAsync_MalformedPreprocessingJson_FailsInsteadOfUsingWorkerConfig()
     {
         // A non-empty payload that cannot be parsed must not silently fall back to the worker's own

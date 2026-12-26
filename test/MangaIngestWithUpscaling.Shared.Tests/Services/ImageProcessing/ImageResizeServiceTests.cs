@@ -49,6 +49,14 @@ public class ImageResizeServiceTests
                 )
             );
 
+        _mockLocalizer["Error_GrayscaleDetectionThresholdOutOfRange"]
+            .Returns(
+                new LocalizedString(
+                    "Error_GrayscaleDetectionThresholdOutOfRange",
+                    "GrayscaleDetectionThreshold must be a finite value between 0 and 24"
+                )
+            );
+
         _service = new ImageResizeService(_mockLogger, _mockLocalizer);
     }
 
@@ -282,6 +290,90 @@ public class ImageResizeServiceTests
 
             Assert.Equal("options", exception.ParamName);
             Assert.Contains("SmartDownscaleFactor", exception.Message);
+        }
+        finally
+        {
+            if (File.Exists(tempInputPath))
+                File.Delete(tempInputPath);
+        }
+    }
+
+    [Theory]
+    [InlineData(24.1)]
+    [InlineData(25)]
+    [InlineData(-0.1)]
+    [InlineData(double.NaN)]
+    [InlineData(double.PositiveInfinity)]
+    [Trait("Category", "Unit")]
+    public async Task CreatePreprocessedTempCbzAsync_GrayscaleDetectionThresholdOutOfRange_ShouldThrowArgumentException(
+        double threshold
+    )
+    {
+        // The detector applies the value, so an out-of-range one would route pages under a
+        // deadband no operator asked for; Validate mirrors the boot-time range in
+        // UpscalerConfigPreprocessingValidation (finite, 0-24).
+        var tempInputPath = Path.Combine(Path.GetTempPath(), $"test_{Guid.NewGuid()}.cbz");
+        await File.WriteAllTextAsync(
+            tempInputPath,
+            "dummy content",
+            TestContext.Current.CancellationToken
+        );
+
+        try
+        {
+            var options = new ImagePreprocessingOptions { GrayscaleDetectionThreshold = threshold };
+
+            var exception = await Assert.ThrowsAsync<ArgumentException>(() =>
+                _service.CreatePreprocessedTempCbzAsync(
+                    tempInputPath,
+                    options,
+                    TestContext.Current.CancellationToken
+                )
+            );
+
+            Assert.Equal("options", exception.ParamName);
+            Assert.Contains("GrayscaleDetectionThreshold", exception.Message);
+        }
+        finally
+        {
+            if (File.Exists(tempInputPath))
+                File.Delete(tempInputPath);
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(24)]
+    [Trait("Category", "Unit")]
+    public async Task CreatePreprocessedTempCbzAsync_GrayscaleDetectionThresholdAtRangeBounds_ShouldNotThrow(
+        double threshold
+    )
+    {
+        // The bounds themselves are valid: the dummy CBZ then fails downstream (it is not a real
+        // archive), but validation must accept 0 and 24.
+        var tempInputPath = Path.Combine(Path.GetTempPath(), $"test_{Guid.NewGuid()}.cbz");
+        await File.WriteAllTextAsync(
+            tempInputPath,
+            "dummy content",
+            TestContext.Current.CancellationToken
+        );
+
+        try
+        {
+            var options = new ImagePreprocessingOptions { GrayscaleDetectionThreshold = threshold };
+
+            var exception = await Record.ExceptionAsync(() =>
+                _service.CreatePreprocessedTempCbzAsync(
+                    tempInputPath,
+                    options,
+                    TestContext.Current.CancellationToken
+                )
+            );
+
+            Assert.False(
+                exception is ArgumentException argEx && argEx.ParamName == "options",
+                $"Should not throw ArgumentException for GrayscaleDetectionThreshold = {threshold}"
+            );
         }
         finally
         {
