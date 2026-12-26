@@ -534,6 +534,420 @@ public class OnnxUpscaleEngineTests : IDisposable
     }
 
     [Fact]
+    public void IsGrayscale_GrayPageWithSmallColorSplash_ReturnsTrue()
+    {
+        // Regression: the old max-diff heuristic rejected any page holding a saturated pixel
+        // whose channel difference exceeded 25, so a grayscale page with a small colour splash
+        // or logo was misrouted to the colour IllustrationJaNai model. The legacy area-averaged
+        // rule weighs the splash against the whole page instead: 25 splash pixels out of 10000
+        // leave the ratio far below the threshold.
+        using var page = GrayPageWithRedSplash();
+
+        Assert.True(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_UniformChannelDiffAtThreshold_ReturnsTrue()
+    {
+        // |r-g| = |r-b| = 12 with the default deadband of 12: every saturating difference is 0,
+        // so the ratio is 0 no matter how large the page is.
+        using var page = UniformColorPage(140, 128, 128);
+
+        Assert.True(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_StrongColorPage_ReturnsFalse()
+    {
+        // Solid (200, 100, 100): each pixel contributes 88 + 88 + 0 past the deadband, so the
+        // ratio is 176/3 ~ 58.7, far above the 12/12 = 1 limit.
+        using var page = UniformColorPage(200, 100, 100);
+
+        Assert.False(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Theory]
+    [InlineData(5, 12.0, true)] // diff 5 within the deadband: free
+    [InlineData(5, 4.0, false)] // diff 5 past the deadband: 2 per pixel, ratio 2/3 > 4/12
+    [InlineData(13, 12.0, true)] // diff 13 past the deadband, but ratio 2/3 <= 12/12
+    public void IsGrayscale_ThresholdDeadband_FollowsTheLegacyFormula(
+        int diff,
+        double threshold,
+        bool expected
+    )
+    {
+        using var page = UniformColorPage((byte)(128 + diff), 128, 128);
+
+        Assert.Equal(expected, OnnxUpscaleEngine.IsGrayscale(page, threshold));
+    }
+
+    [Fact]
+    public void IsGrayscale_ThresholdZeroRejectsASingleColourSplash()
+    {
+        // threshold 0 is strict: the 5x5 splash contributes 255 + 255 + 0 = 510 per pixel, so
+        // the ratio is 12750/30000 = 0.425 > 0 and the page is not grayscale.
+        using var page = GrayPageWithRedSplash();
+
+        Assert.False(OnnxUpscaleEngine.IsGrayscale(page, 0));
+    }
+
+    [Fact]
+    public void IsGrayscale_PureBlackAndWhitePages_ReturnTrue()
+    {
+        // Deliberate deviation from the Python original, which returned False when no pixel was
+        // countable (a division-by-zero guard rather than a decision): blank pages carry no
+        // colour to route on, and the grayscale model is the right home for them.
+        using var black = UniformColorPage(0, 0, 0);
+        using var white = UniformColorPage(255, 255, 255);
+        using var mixed = HalfBlackHalfWhitePage();
+
+        Assert.True(OnnxUpscaleEngine.IsGrayscale(black));
+        Assert.True(OnnxUpscaleEngine.IsGrayscale(white));
+        Assert.True(OnnxUpscaleEngine.IsGrayscale(mixed));
+    }
+
+    [Fact]
+    public void IsGrayscale_SplashPageRoutesToTheGrayscaleModel()
+    {
+        // The regression at the routing seam it actually caused: the splash page classifies
+        // grayscale, and the candidate ladder for a grayscale page starts with MangaJaNai — the
+        // old max-diff heuristic sent this very page to the colour IllustrationJaNai model.
+        string[] modelFiles =
+        [
+            "2x_MangaJaNai_1200p_v1.onnx",
+            "2x_IllustrationJaNai_V3detail_v1.onnx",
+        ];
+        foreach (var file in modelFiles)
+        {
+            File.WriteAllText(Path.Combine(_tempDir, file), "dummy");
+        }
+
+        using var page = GrayPageWithRedSplash();
+        bool isGrayscale = OnnxUpscaleEngine.IsGrayscale(page);
+        Assert.True(isGrayscale);
+
+        IReadOnlyList<string> candidates = OnnxUpscaleEngine.SelectModelCandidates(
+            _tempDir,
+            isGrayscale,
+            height: 1200,
+            scale: 2
+        );
+
+        Assert.Equal(Path.Combine(_tempDir, "2x_MangaJaNai_1200p_v1.onnx"), candidates[0]);
+    }
+
+    [Fact]
+    public void IsGrayscale_FourBandUntaggedPage_ClassifiesLikeItsThreeBandEquivalent()
+    {
+        // A 4-band NewFromMemory image is Multiband with no alpha (verified against the bundled
+        // libvips), so it reaches the normalisation branch that cuts the page to its first three
+        // colour bands. The gray and the splash live in those bands; the filler band must not
+        // sway the verdict, and the classification must match the 3-band page's.
+        using var threeBand = GrayPageWithRedSplash();
+        using var fourBand = GrayPageWithRedSplash(bandCount: 4);
+
+        bool three = OnnxUpscaleEngine.IsGrayscale(threeBand);
+        bool four = OnnxUpscaleEngine.IsGrayscale(fourBand);
+
+        Assert.True(three);
+        Assert.Equal(three, four);
+    }
+
+    [Theory]
+    [InlineData(4)]
+    [InlineData(5)]
+    public void IsGrayscale_BandsPastTheThreeColourBands_AreCutNotMisread(int bandCount)
+    {
+        // Regression: the normalisation cut the page to its colour bands with ExtractBand(0, 2) —
+        // whose second argument is the number of bands to take, not an end index — so the buffer
+        // held two bands while the pixel loop stepped by three and read across pair boundaries.
+        // Uniform (200, 200, 100) is a colour page: the third band differs by 100. Dropping that
+        // band left the old code reading bands 0-1 as uniform gray and calling the page grayscale.
+        using var page = MultibandPage(10, bandCount, 200, 200, 100);
+
+        Assert.False(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_SixteenBitColourPage_IsNotSaturatedAway()
+    {
+        // 60000/30000/30000 is a salmon page. A bare Cast to Uchar saturates every channel to
+        // 255, all pixels are skipped as pure white, counted == 0, and the page is routed to
+        // the grayscale model; colourspace rescales it to 234/117/117, whose divergence (210
+        // per pixel past the deadband) is far beyond the 12/12 = 1 limit.
+        using var page = Rgb16Page(10, 60000, 30000, 30000);
+
+        Assert.False(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_SixteenBitUniformGrayPage_IsGrayscale()
+    {
+        // 32768/32768/32768 is genuine mid-grey: colourspace rescales it to 128/128/128, uniform
+        // across the page, so the ratio stays 0. Sanity check, not a discriminator: under the
+        // saturating Cast every pixel collapses to pure white, is skipped, and the counted == 0
+        // rule still returns true — the discriminating counterpart is
+        // IsGrayscale_SixteenBitColourPage_IsNotSaturatedAway.
+        using var page = Rgb16Page(10, 32768, 32768, 32768);
+
+        Assert.True(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_SplashInALaterStrip_StillGrayscale()
+    {
+        // Sanity check, not a discriminator: the splash is 25 saturated pixels in 360000, so the
+        // whole-page ratio stays far below the limit even with the splash counted — and a
+        // first-strip-only detector passes too, because the first strip is uniform gray here.
+        // What this pins is that a small later splash does not flip the verdict and that the
+        // second strip's rows are read without inventing divergence out of the grey rows. The
+        // first-strip-only failure mode is caught by
+        // IsGrayscale_SaturatedColourEntirelyAfterTheFirstStrip_IsColour, where the colour
+        // dominates the whole-page ratio.
+        using var page = GrayPageWithRedSplash(size: 600, splashTop: 550);
+
+        Assert.True(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_ColourBandAcrossTheStripBoundary_IsColour()
+    {
+        // The inverse: a colour band straddling the 512-row strip boundary (rows 500-519), so the
+        // whole-page ratio (~3.1) counts its rows across both strips. Note what this does not
+        // catch: the band bleeds into the first strip, whose 12 coloured rows alone push the
+        // first-strip-only ratio to ~2.2, past the limit — a first-strip-only detector still
+        // returns false here (that failure mode is caught by
+        // IsGrayscale_SaturatedColourEntirelyAfterTheFirstStrip_IsColour). What the straddle pins
+        // is that the boundary rows are measured at all: a tiling that skipped the boundary
+        // window — neither strip carrying its half of the band — would see uniform gray.
+        const int width = 100;
+        const int height = 600;
+        byte[] rgb = new byte[width * height * 3];
+        for (int i = 0; i < rgb.Length; i += 3)
+        {
+            rgb[i] = 128;
+            rgb[i + 1] = 128;
+            rgb[i + 2] = 128;
+        }
+
+        for (int y = 500; y < 520; y++)
+        {
+            for (int x = 0; x < width; x++)
+            {
+                int offset = (y * width + x) * 3;
+                rgb[offset] = 200;
+                rgb[offset + 1] = 50;
+                rgb[offset + 2] = 50;
+            }
+        }
+
+        using var page = Image.NewFromMemory(rgb, width, height, 3, NetVips.Enums.BandFormat.Uchar);
+
+        Assert.False(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_SaturatedColourEntirelyAfterTheFirstStrip_IsColour()
+    {
+        // 600 rows: rows 0-511 are uniform gray 128 — the detector's first 512-row strip in its
+        // entirety — and rows 512-599 are saturated pure red. A detector that only ever weighed
+        // the first strip (or any prefix ending at the boundary) sees gray only and calls the
+        // page grayscale; the whole-page ratio is (88 rows x 486) / (3 x 600 rows) ~ 23.8, far
+        // past the 12/12 = 1 limit. Unlike the boundary-straddling test above, nothing in the
+        // first strip hints at the colour, so only a whole-page measurement passes.
+        const int width = 8;
+        const int height = 600;
+        byte[] rgb = new byte[width * height * 3];
+        for (int y = 0; y < height; y++)
+        {
+            for (int x = 0; x < width; x++)
+            {
+                int offset = (y * width + x) * 3;
+                rgb[offset] = y < 512 ? (byte)128 : (byte)255;
+                rgb[offset + 1] = y < 512 ? (byte)128 : (byte)0;
+                rgb[offset + 2] = y < 512 ? (byte)128 : (byte)0;
+            }
+        }
+
+        using var page = Image.NewFromMemory(rgb, width, height, 3, NetVips.Enums.BandFormat.Uchar);
+
+        Assert.False(OnnxUpscaleEngine.IsGrayscale(page));
+
+        // The same page truncated to its first 512 rows is grayscale: the red rows are what flip
+        // the verdict, not the page height or the strip machinery itself.
+        using var firstStrip = page.Crop(0, 0, width, 512);
+        Assert.True(OnnxUpscaleEngine.IsGrayscale(firstStrip));
+    }
+
+    [Fact]
+    public void IsGrayscale_GrayPageWithAlpha_IsGrayscale()
+    {
+        // A 4-band Srgb page with alpha — the shape a real RGBA PNG loads as. The detector drops
+        // the alpha band (keeping the colour stored under it) and measures the RGB.
+        using var srgb = UniformColorPage(128, 128, 128);
+        using var page = srgb.AddAlpha();
+        Assert.Equal(4, page.Bands);
+        Assert.True(page.HasAlpha());
+
+        Assert.True(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_GrayPageWithRedSplashAndAlpha_IsGrayscale()
+    {
+        // The splash page under alpha: 25 saturated pixels out of 10000 still leave the ratio
+        // far below the limit once the alpha band is dropped.
+        using var page = GrayPageWithRedSplash().AddAlpha();
+        Assert.True(page.HasAlpha());
+
+        Assert.True(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_StrongColourPageWithAlpha_IsColour()
+    {
+        // Dropping the alpha band must not wash the colour out: the page stored under it is
+        // saturated, and the verdict matches the same page without alpha.
+        using var srgb = UniformColorPage(200, 100, 100);
+        using var page = srgb.AddAlpha();
+        Assert.True(page.HasAlpha());
+
+        Assert.False(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_ScrgbGrayPage_IsGrayscale()
+    {
+        // Linear-light (Scrgb) float page: colourspace back to sRGB restores the genuine 8-bit
+        // values (128/128/128 round-trips exactly), so the page measures as gray. Sanity check,
+        // not a discriminator: under the truncating Cast every channel collapses to 0, every pixel
+        // is skipped as pure black, and the counted == 0 rule still returns true — the
+        // discriminating counterpart is IsGrayscale_ScrgbColourPage_IsColour.
+        using var srgb = UniformColorPage(128, 128, 128);
+        using var page = srgb.Colourspace(NetVips.Enums.Interpretation.Scrgb);
+        Assert.Equal(3, page.Bands);
+        Assert.Equal(NetVips.Enums.BandFormat.Float, page.Format);
+
+        Assert.True(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_ScrgbColourPage_IsColour()
+    {
+        // The scrgb round trip is exact, so (200, 100, 100) is still (200, 100, 100) when the
+        // detector measures it. Under the truncating Cast every channel would collapse to 0,
+        // every pixel would be skipped as pure black, and the page would count as colourless.
+        using var srgb = UniformColorPage(200, 100, 100);
+        using var page = srgb.Colourspace(NetVips.Enums.Interpretation.Scrgb);
+
+        Assert.False(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_CmykGrayPage_IsGrayscale()
+    {
+        // A dark subtle tint (50, 45, 45) is gray within the deadband: in sRGB every channel pair
+        // differs by at most 5. The CMYK round trip is where this discriminates: it returns about
+        // (49, 47, 46) — still gray — but a detector that skipped the Colourspace conversion and
+        // measured the raw CMYK bands would see them amplified relative to sRGB, about
+        // (37, 25, 111), a ratio of ~45 far past the limit. Plain gray 128 cannot discriminate
+        // that way: its raw CMYK first three bands (4, 0, 3) sit inside the deadband too.
+        using var srgb = UniformColorPage(50, 45, 45);
+        using var page = srgb.Colourspace(NetVips.Enums.Interpretation.Cmyk);
+        Assert.Equal(4, page.Bands);
+
+        Assert.True(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_CmykColourPage_IsColour()
+    {
+        // (200, 100, 100) survives the CMYK round trip as about (199, 99, 99): still far past
+        // the limit, so the page is colour. Not a discriminator for the Colourspace branch on its
+        // own: the raw CMYK first three bands (0, 163, 125) measure as colour too (ratio ~97), so
+        // the verdict holds under either path — it pins the colour side of the pair.
+        using var srgb = UniformColorPage(200, 100, 100);
+        using var page = srgb.Colourspace(NetVips.Enums.Interpretation.Cmyk);
+
+        Assert.False(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_LabGrayPage_IsGrayscale()
+    {
+        // Lab is 3-band float; the round trip restores 128/128/128 exactly, so the page measures
+        // as gray.
+        using var srgb = UniformColorPage(128, 128, 128);
+        using var page = srgb.Colourspace(NetVips.Enums.Interpretation.Lab);
+        Assert.Equal(3, page.Bands);
+        Assert.Equal(NetVips.Enums.BandFormat.Float, page.Format);
+
+        Assert.True(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_LabColourPage_IsColour()
+    {
+        // The Lab round trip is exact for (200, 100, 100), so the page is still colour.
+        using var srgb = UniformColorPage(200, 100, 100);
+        using var page = srgb.Colourspace(NetVips.Enums.Interpretation.Lab);
+
+        Assert.False(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_UntaggedSixteenBitGrayPage_IsGrayscale()
+    {
+        // A 4-band Ushort NewFromMemory page is untagged (Multiband) with no alpha: its samples
+        // are raw 16-bit values, the shape the model-input path also puts through Colourspace
+        // (it only skips 3-band Srgb). The colourspace rescales 32768 to 128: uniform gray,
+        // ratio 0. Sanity check, not a discriminator: under the saturating Cast every sample
+        // above 255 collapses to 255, every pixel is skipped as pure white, and the counted == 0
+        // rule still returns true — the discriminating counterpart is
+        // IsGrayscale_UntaggedSixteenBitColourPage_IsColour.
+        using var page = MultibandUshortPage(10, 32768, 32768, 32768);
+
+        Assert.True(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_UntaggedSixteenBitColourPage_IsColour()
+    {
+        // The discriminator for the untagged-16-bit branch: 60000/30000/30000 rescales to
+        // 234/117/117, whose divergence (210 per pixel past the deadband) is far beyond the
+        // 12/12 = 1 limit. Without the branch the saturating Cast collapses every channel above
+        // 255 to 255, the page reads as uniform white, nothing is counted, and it would be
+        // called gray.
+        using var page = MultibandUshortPage(10, 60000, 30000, 30000);
+
+        Assert.False(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_PastelLowChromaColourPage_ReturnsFalse()
+    {
+        // (200, 190, 180) is a low-chroma pastel, but the red-blue difference of 20 exceeds
+        // the default deadband of 12 and contributes 8 per pixel: the ratio is 8/3 ~ 2.67,
+        // past the 12/12 = 1 limit, so the page is colour.
+        using var page = UniformColorPage(200, 190, 180);
+
+        Assert.False(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Theory]
+    [InlineData(138, true)] // diff 9, deadband 8: two pairs contribute 1 each, ratio 2/3 == 8/12
+    [InlineData(139, false)] // diff 10: two pairs contribute 2 each, ratio 4/3 > 8/12
+    public void IsGrayscale_RatioLimitIsInclusive(int red, bool expected)
+    {
+        // Pins the <= in diffSum / (3 * counted) <= threshold / 12: at threshold 8 the limit
+        // is exactly 2/3, and a uniform (red, 129, 129) page lands right on it when the red
+        // difference is 9.
+        using var page = UniformColorPage((byte)red, 129, 129);
+
+        Assert.Equal(expected, OnnxUpscaleEngine.IsGrayscale(page, threshold: 8));
+    }
+
+    [Fact]
     public void ReuseOrPlanTileSplit_KeepsThePlanAcrossABudgetWobble()
     {
         // The measured case: consecutive 1125x1600 pages of one model, the second planned against a
@@ -798,6 +1212,147 @@ public class OnnxUpscaleEngineTests : IDisposable
         using var outImg = Image.NewFromFile(outputPath);
         Assert.Equal(width * scale, outImg.Width);
         Assert.Equal(height * scale, outImg.Height);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UpscaleFileStagedAsync_TheThresholdOverride_ChoosesTheModelTheThresholdSelects()
+    {
+        // The streamed-chapter path hands the engine the threshold the server resolved for the
+        // chapter. A page of (13, 12, 11) is grayscale under the default 12 — every channel
+        // difference sits inside the deadband — and colour under 0, where the same differences
+        // weigh 4/3 past the limit. The override must therefore decide which of two
+        // differently-named models the page runs on: ignoring it (the pre-override behaviour)
+        // would run both pages on the grayscale model.
+        const int scale = 2;
+        TinyOnnxModel.WriteNearestUpscaler(
+            _tempDir,
+            scale,
+            fileName: "2x_MangaJaNai_1200p_v1.onnx"
+        );
+        TinyOnnxModel.WriteNearestUpscaler(
+            _tempDir,
+            scale,
+            fileName: "2x_IllustrationJaNai_V1_v1.onnx"
+        );
+
+        string inputPath = Path.Combine(_tempDir, "input.png");
+        using (var page = UniformColorPage(13, 12, 11, size: 90))
+        {
+            // PNG, not JPEG: the verdict turns on exact byte values, and JPEG would smear them.
+            page.WriteToFile(inputPath);
+        }
+
+        var config = Options.Create(
+            new UpscalerConfig { ModelsDirectory = _tempDir, UseCPU = true }
+        );
+        using var sessionFactory = new OnnxSessionFactory(
+            config,
+            NullLogger<OnnxSessionFactory>.Instance
+        );
+        var engine = new OnnxUpscaleEngine(
+            sessionFactory,
+            config,
+            Substitute.For<IDeviceMemoryCalibrator>(),
+            NullLogger<OnnxUpscaleEngine>.Instance
+        );
+
+        // 90 rows keep the page in the 1200p bucket the grayscale ladder names first.
+        Task defaultWrite = await engine.UpscaleFileStagedAsync(
+            inputPath,
+            Path.Combine(_tempDir, "default.webp"),
+            scale,
+            CompressionFormat.Webp,
+            quality: 80,
+            CancellationToken.None
+        );
+        await defaultWrite;
+
+        Assert.Equal(
+            "2x_MangaJaNai_1200p_v1.onnx",
+            Path.GetFileName(engine.LastObservedUpscaleSession?.ModelPath)
+        );
+
+        Task overrideWrite = await engine.UpscaleFileStagedAsync(
+            inputPath,
+            Path.Combine(_tempDir, "override.webp"),
+            scale,
+            CompressionFormat.Webp,
+            quality: 80,
+            CancellationToken.None,
+            grayscaleDetectionThreshold: 0
+        );
+        await overrideWrite;
+
+        Assert.Equal(
+            "2x_IllustrationJaNai_V1_v1.onnx",
+            Path.GetFileName(engine.LastObservedUpscaleSession?.ModelPath)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UpscaleFileStagedAsync_NullThresholdOverride_UsesTheEngineConfiguredThreshold()
+    {
+        // The staged path resolves the override against the engine's own configuration:
+        // grayscaleDetectionThreshold ?? config. A null override must therefore fall through to
+        // the configured threshold, not to the detector's default of 12. With the config at 0,
+        // the (13, 12, 11) page is colour — its channel differences weigh 4/3 past the 0 limit —
+        // and must run the colour model; a hard-coded fallback would route it to the grayscale
+        // model instead.
+        const int scale = 2;
+        TinyOnnxModel.WriteNearestUpscaler(
+            _tempDir,
+            scale,
+            fileName: "2x_MangaJaNai_1200p_v1.onnx"
+        );
+        TinyOnnxModel.WriteNearestUpscaler(
+            _tempDir,
+            scale,
+            fileName: "2x_IllustrationJaNai_V1_v1.onnx"
+        );
+
+        string inputPath = Path.Combine(_tempDir, "input.png");
+        using (var page = UniformColorPage(13, 12, 11, size: 90))
+        {
+            // PNG, not JPEG: the verdict turns on exact byte values, and JPEG would smear them.
+            page.WriteToFile(inputPath);
+        }
+
+        var config = Options.Create(
+            new UpscalerConfig
+            {
+                ModelsDirectory = _tempDir,
+                UseCPU = true,
+                GrayscaleDetectionThreshold = 0,
+            }
+        );
+        using var sessionFactory = new OnnxSessionFactory(
+            config,
+            NullLogger<OnnxSessionFactory>.Instance
+        );
+        var engine = new OnnxUpscaleEngine(
+            sessionFactory,
+            config,
+            Substitute.For<IDeviceMemoryCalibrator>(),
+            NullLogger<OnnxUpscaleEngine>.Instance
+        );
+
+        // No override argument: the null default must resolve through the engine configuration.
+        Task write = await engine.UpscaleFileStagedAsync(
+            inputPath,
+            Path.Combine(_tempDir, "configured.webp"),
+            scale,
+            CompressionFormat.Webp,
+            quality: 80,
+            CancellationToken.None
+        );
+        await write;
+
+        Assert.Equal(
+            "2x_IllustrationJaNai_V1_v1.onnx",
+            Path.GetFileName(engine.LastObservedUpscaleSession?.ModelPath)
+        );
     }
 
     [Fact]
@@ -1456,5 +2011,159 @@ public class OnnxUpscaleEngineTests : IDisposable
         string path = Path.Combine(directory, "input.jpg");
         rgb.WriteToFile(path);
         return path;
+    }
+
+    /// <summary>
+    /// A <paramref name="size"/>×<paramref name="size"/> page of gray 128 carrying a 5×5
+    /// saturated red splash at <paramref name="splashTop"/> — the shape of page that the old
+    /// max-diff heuristic misrouted to the colour model. With <paramref name="bandCount"/> above
+    /// 3 the page is an untagged (Multiband) image whose extra bands are arbitrary filler:
+    /// NewFromMemory gives it no alpha and no colour interpretation, which is the shape that
+    /// reaches the detector's >3-band normalisation branch.
+    /// </summary>
+    private static Image GrayPageWithRedSplash(
+        int size = 100,
+        int splashSize = 5,
+        int bandCount = 3,
+        int splashTop = 10
+    )
+    {
+        byte[] rgb = new byte[size * size * bandCount];
+        for (int i = 0; i < rgb.Length; i += bandCount)
+        {
+            for (int band = 0; band < bandCount; band++)
+            {
+                rgb[i + band] = band < 3 ? (byte)128 : (byte)64;
+            }
+        }
+
+        for (int y = splashTop; y < splashTop + splashSize; y++)
+        {
+            for (int x = 10; x < 10 + splashSize; x++)
+            {
+                int offset = (y * size + x) * bandCount;
+                rgb[offset] = 255;
+                rgb[offset + 1] = 0;
+                rgb[offset + 2] = 0;
+            }
+        }
+
+        return Image.NewFromMemory(rgb, size, size, bandCount, NetVips.Enums.BandFormat.Uchar);
+    }
+
+    /// <summary>
+    /// A page of one uniform 16-bit RGB colour, built the way a real 16-bit file loads: written
+    /// as a 16-bit PNG and read back, so libvips tags it Rgb16/Ushort. That is the shape a bare
+    /// Cast to Uchar saturates — every channel above 255 collapses to 255.
+    /// </summary>
+    private static Image Rgb16Page(int size, ushort red, ushort green, ushort blue)
+    {
+        ushort[] pixels = new ushort[size * size * 3];
+        for (int i = 0; i < pixels.Length; i += 3)
+        {
+            pixels[i] = red;
+            pixels[i + 1] = green;
+            pixels[i + 2] = blue;
+        }
+
+        using Image raw = Image.NewFromMemory(
+            pixels,
+            size,
+            size,
+            3,
+            NetVips.Enums.BandFormat.Ushort
+        );
+        byte[] png = raw.WriteToBuffer(".png");
+        return Image.NewFromBuffer(png);
+    }
+
+    /// <summary>
+    /// An untagged (Multiband) page of four interleaved 16-bit samples — the shape NewFromMemory
+    /// gives 4+ bands, with no alpha and no colour interpretation. The first three bands carry the
+    /// given colour and the filler band carries <paramref name="filler"/>.
+    /// </summary>
+    private static Image MultibandUshortPage(
+        int size,
+        ushort r,
+        ushort g,
+        ushort b,
+        ushort filler = 16384
+    )
+    {
+        ushort[] samples = new ushort[size * size * 4];
+        for (int i = 0; i < samples.Length; i += 4)
+        {
+            samples[i] = r;
+            samples[i + 1] = g;
+            samples[i + 2] = b;
+            samples[i + 3] = filler;
+        }
+
+        return Image.NewFromMemory(samples, size, size, 4, NetVips.Enums.BandFormat.Ushort);
+    }
+
+    /// <summary>
+    /// An untagged (Multiband) page of <paramref name="bandCount"/> interleaved Uchar bands whose
+    /// first three bands carry the given colour and whose extra bands carry
+    /// <paramref name="filler"/>.
+    /// </summary>
+    private static Image MultibandPage(
+        int size,
+        int bandCount,
+        byte r,
+        byte g,
+        byte b,
+        byte filler = 64
+    )
+    {
+        byte[] colour = [r, g, b];
+        byte[] rgb = new byte[size * size * bandCount];
+        for (int i = 0; i < rgb.Length; i += bandCount)
+        {
+            for (int band = 0; band < bandCount; band++)
+            {
+                rgb[i + band] = band < 3 ? colour[band] : filler;
+            }
+        }
+
+        return Image.NewFromMemory(rgb, size, size, bandCount, NetVips.Enums.BandFormat.Uchar);
+    }
+
+    /// <summary>
+    /// A page whose every pixel carries the same colour, so the detector's ratio reduces to the
+    /// per-pixel term sum divided by 3.
+    /// </summary>
+    private static Image UniformColorPage(byte r, byte g, byte b, int size = 10)
+    {
+        byte[] rgb = new byte[size * size * 3];
+        for (int i = 0; i < rgb.Length; i += 3)
+        {
+            rgb[i] = r;
+            rgb[i + 1] = g;
+            rgb[i + 2] = b;
+        }
+
+        return Image.NewFromMemory(rgb, size, size, 3, NetVips.Enums.BandFormat.Uchar);
+    }
+
+    /// <summary>
+    /// A page half pure black and half pure white: every pixel is skipped, so nothing is counted.
+    /// </summary>
+    private static Image HalfBlackHalfWhitePage(int size = 100)
+    {
+        byte[] rgb = new byte[size * size * 3];
+        for (int y = 0; y < size; y++)
+        {
+            byte value = (byte)(y < size / 2 ? 0 : 255);
+            for (int x = 0; x < size; x++)
+            {
+                int offset = (y * size + x) * 3;
+                rgb[offset] = value;
+                rgb[offset + 1] = value;
+                rgb[offset + 2] = value;
+            }
+        }
+
+        return Image.NewFromMemory(rgb, size, size, 3, NetVips.Enums.BandFormat.Uchar);
     }
 }

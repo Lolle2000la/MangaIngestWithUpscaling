@@ -19,13 +19,23 @@ public interface IOnnxUpscaleEngine
     /// Callers can start the next page's inference before awaiting it. The inner task must always
     /// be awaited so encode failures are observed.
     /// </summary>
+    /// <param name="grayscaleDetectionThreshold">
+    ///     Overrides <see
+    ///     cref="MangaIngestWithUpscaling.Shared.Configuration.UpscalerConfig.GrayscaleDetectionThreshold"/>
+    ///     for this page's
+    ///     grayscale/colour routing (legacy GUI 0-24 units). Null uses the worker's own
+    ///     configuration; the streamed-chapter path passes the threshold the server resolved for
+    ///     the chapter, so pages are routed under the setting the server described instead of the
+    ///     worker's.
+    /// </param>
     Task<Task> UpscaleFileStagedAsync(
         string inputPath,
         string outputPath,
         int scale,
         CompressionFormat format,
         int? quality,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        double? grayscaleDetectionThreshold = null
     );
 
     Task UpscaleCbzAsync(

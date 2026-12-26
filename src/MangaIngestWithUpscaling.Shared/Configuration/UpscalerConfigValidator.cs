@@ -243,6 +243,24 @@ public static class UpscalerConfigPreprocessingValidation
             }
         }
 
+        // The grayscale/colour detector's deadband is not part of smart downscale — a page needs
+        // routing whatever preprocessing runs — so the check sits outside that gate. The detector
+        // applies the configured value (its integer part per pixel, the value itself in the final
+        // ratio), so an out-of-range one would route pages under a deadband no operator asked for;
+        // fail the boot like the other ranges here.
+        if (!double.IsFinite(config.GrayscaleDetectionThreshold))
+        {
+            yield return $"{UpscalerConfig.Position}:{nameof(UpscalerConfig.GrayscaleDetectionThreshold)} = {config.GrayscaleDetectionThreshold}: expected a finite grayscale detection threshold";
+        }
+        else if (
+            config.GrayscaleDetectionThreshold
+            is < UpscalerConfig.MinGrayscaleDetectionThreshold
+                or > UpscalerConfig.MaxGrayscaleDetectionThreshold
+        )
+        {
+            yield return $"{UpscalerConfig.Position}:{nameof(UpscalerConfig.GrayscaleDetectionThreshold)} = {config.GrayscaleDetectionThreshold}: expected {UpscalerConfig.MinGrayscaleDetectionThreshold}-{UpscalerConfig.MaxGrayscaleDetectionThreshold}";
+        }
+
         if (!config.EnableSmartDownscale)
         {
             yield break;

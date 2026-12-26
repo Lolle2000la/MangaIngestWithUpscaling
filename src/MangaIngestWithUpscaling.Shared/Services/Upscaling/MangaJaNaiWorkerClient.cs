@@ -268,7 +268,15 @@ public class MangaJaNaiWorkerClient(
                         scale,
                         request.Format,
                         request.Quality,
-                        effectiveToken
+                        effectiveToken,
+                        // The chapter carries the threshold the server resolved for it. A null —
+                        // only possible when no preprocessing payload was sent at all, or the
+                        // request was built without one — leaves the engine on the worker's own
+                        // configuration. An older server is not that case: a PreprocessingJson
+                        // predating the field still deserializes to
+                        // ImagePreprocessingOptions' default (12.0), which is carried through and
+                        // deliberately overrides the worker config.
+                        request.GrayscaleDetectionThreshold
                     );
 
                     try

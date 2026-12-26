@@ -186,6 +186,7 @@ public class PageStreamClientTests
                 EnableSmartDownscale = true,
                 SmartDownscaleThreshold = 22.5,
                 SmartDownscaleFactor = 0.5,
+                GrayscaleDetectionThreshold = 7.5,
                 FormatConversionRules =
                 [
                     new ImageFormatConversionRule
@@ -222,6 +223,7 @@ public class PageStreamClientTests
                         && o.EnableSmartDownscale
                         && o.SmartDownscaleThreshold == 22.5
                         && o.SmartDownscaleFactor == 0.5
+                        && o.GrayscaleDetectionThreshold == 7.5
                         && o.FormatConversionRules.Count == 1
                         && o.FormatConversionRules[0].FromFormat == ".png"
                         && o.FormatConversionRules[0].ToFormat == ".webp"
@@ -229,6 +231,96 @@ public class PageStreamClientTests
                     ),
                     Arg.Any<CancellationToken>()
                 );
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_PassesTheServersGrayscaleThresholdToTheChapterRequest()
+    {
+        // The manifest's preprocessing threshold must reach the chapter request the worker drives
+        // the engine with: the server hashed its options into the chapter identity, so the pages
+        // have to be routed under the server's threshold, not the worker's own (here a
+        // distinguishable 20).
+        string directory = Directory
+            .CreateTempSubdirectory("page_stream_grayscale_threshold")
+            .FullName;
+        try
+        {
+            string source = CreateSourceCbz(directory);
+            string destination = Path.Combine(directory, "out.cbz");
+            var server = new FakePageServer(source, destination)
+            {
+                PreprocessingJson = JsonSerializer.Serialize(
+                    new ImagePreprocessingOptions
+                    {
+                        MaxDimension = 1234,
+                        GrayscaleDetectionThreshold = 7.5,
+                    },
+                    SharedJsonContext.Default.ImagePreprocessingOptions
+                ),
+            };
+            var client = server.CreateClient();
+            var worker = new FakeWorkerClient();
+            var sut = CreateClient(
+                worker,
+                CreateScopeFactory(Substitute.For<IImageResizeService>()),
+                new UpscalerConfig
+                {
+                    ImageFormatConversionRules = [],
+                    GrayscaleDetectionThreshold = 20,
+                }
+            );
+
+            await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+            Assert.Equal(7.5, worker.LastRequest?.GrayscaleDetectionThreshold);
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_PreprocessingJsonWithoutTheThresholdField_CarriesTheResolvedDefault()
+    {
+        // An older server whose PreprocessingJson predates GrayscaleDetectionThreshold: the
+        // payload parses, System.Text.Json leaves the property at ImagePreprocessingOptions'
+        // default (12.0), and that resolved default — not the worker's own config (here a
+        // distinguishable 20) — is what the chapter carries. Null would mean "no payload at
+        // all", which is a different case.
+        string directory = Directory
+            .CreateTempSubdirectory("page_stream_preprocess_old_server")
+            .FullName;
+        try
+        {
+            string source = CreateSourceCbz(directory);
+            string destination = Path.Combine(directory, "out.cbz");
+            var server = new FakePageServer(source, destination)
+            {
+                PreprocessingJson = """{"MaxDimension":1234}""",
+            };
+            var client = server.CreateClient();
+            var worker = new FakeWorkerClient();
+            var sut = CreateClient(
+                worker,
+                CreateScopeFactory(Substitute.For<IImageResizeService>()),
+                new UpscalerConfig
+                {
+                    ImageFormatConversionRules = [],
+                    GrayscaleDetectionThreshold = 20,
+                }
+            );
+
+            await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+            Assert.Equal(12.0, worker.LastRequest?.GrayscaleDetectionThreshold);
         }
         finally
         {
@@ -366,7 +458,8 @@ public class PageStreamClientTests
                     Arg.Any<int>(),
                     Arg.Any<SharedCompressionFormat>(),
                     Arg.Any<int?>(),
-                    Arg.Any<CancellationToken>()
+                    Arg.Any<CancellationToken>(),
+                    Arg.Any<double?>()
                 )
                 .Returns(ci =>
                     Task.FromResult<Task>(

@@ -378,7 +378,8 @@ public class OnnxUpscaleEngine(
         int scale,
         CompressionFormat format,
         int? quality,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        double? grayscaleDetectionThreshold = null
     ) =>
         (
             await UpscaleFileStagedWithSessionAsync(
@@ -387,7 +388,8 @@ public class OnnxUpscaleEngine(
                 scale,
                 format,
                 quality,
-                cancellationToken
+                cancellationToken,
+                grayscaleDetectionThreshold ?? config.Value.GrayscaleDetectionThreshold
             )
         ).Write;
 
@@ -404,7 +406,8 @@ public class OnnxUpscaleEngine(
         int scale,
         CompressionFormat format,
         int? quality,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        double grayscaleDetectionThreshold
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -423,7 +426,7 @@ public class OnnxUpscaleEngine(
                     inputPath,
                     access: NetVips.Enums.Access.Random
                 );
-                bool isGrayscale = IsGrayscale(vipsImage);
+                bool isGrayscale = IsGrayscale(vipsImage, grayscaleDetectionThreshold);
                 int origWidth = vipsImage.Width;
                 int origHeight = vipsImage.Height;
 
@@ -1148,7 +1151,11 @@ public class OnnxUpscaleEngine(
                                 scale,
                                 format,
                                 quality,
-                                cancellationToken
+                                cancellationToken,
+                                // The whole-CBZ path has no server-resolved preprocessing to
+                                // honour: the archive is upscaled under the worker's own
+                                // configuration, exactly as before the streamed threshold existed.
+                                config.Value.GrayscaleDetectionThreshold
                             );
 
                         try
@@ -1802,7 +1809,28 @@ public class OnnxUpscaleEngine(
         catch { }
     }
 
-    public static bool IsGrayscale(NetVips.Image image)
+    /// <summary>
+    ///     Classifies a page as grayscale or colour for model routing, with the legacy Python
+    ///     detector's area-averaged channel-divergence rule: over the first three bands of the
+    ///     sRGB-8-bit page, each pixel contributes
+    ///     <c>max(0, |r-g|-t) + max(0, |r-b|-t) + max(0, |g-b|-t)</c> (saturating subtract,
+    ///     integer arithmetic), pure black and pure white pixels are skipped, and the page is
+    ///     grayscale when the sum over counted pixels divided by <c>3 × counted</c> is at most
+    ///     <c>threshold / 12</c>.
+    ///     <para>
+    ///     <paramref name="threshold"/> is the legacy GUI's 0-24 slider deadband (default 12):
+    ///     per-pixel channel differences up to it are free, and the averaged remainder must stay
+    ///     within <c>threshold / 12</c> of zero. It is a <c>double</c> for configuration
+    ///     fidelity; the per-pixel deadband uses its integer part.
+    ///     </para>
+    ///     <para>
+    ///     Deliberate deviation from the Python original: a page with no countable pixel (all
+    ///     pure black/white) is grayscale. The Python code returned <c>False</c> there — a
+    ///     division-by-zero guard rather than a decision — which would route blank pages to the
+    ///     colour model.
+    ///     </para>
+    /// </summary>
+    public static bool IsGrayscale(NetVips.Image image, double threshold = 12.0)
     {
         if (
             image.Bands == 1
@@ -1814,32 +1842,146 @@ public class OnnxUpscaleEngine(
             return true;
         }
 
-        if (image.Bands >= 3)
+        if (image.Bands < 3)
         {
-            using var r = image[0];
-            using var g = image[1];
-            using var b = image[2];
-            using var diff1 = (r - g).Abs();
-            using var diff2 = (g - b).Abs();
-            double maxDiff = Math.Max(diff1.Max(), diff2.Max());
-            if (maxDiff <= 2.0)
-            {
-                return true;
-            }
-
-            // In scanned manga or digital releases with JPEG compression, isolated chroma noise or subtle paper tint
-            // can produce small max differences across isolated pixels even though the entire page is grayscale.
-            // Check average channel divergence: grayscale pages have mean divergence < 0.5, while color pages have >> 2.0.
-            if (maxDiff <= 25.0)
-            {
-                double meanDiff = Math.Max(diff1.Avg(), diff2.Avg());
-                return meanDiff <= 0.5;
-            }
-
             return false;
         }
 
-        return false;
+        using NetVips.Image normalized = NormalizeForGrayscaleDetection(image);
+
+        // The per-pixel deadband is the integer part of the threshold; byte differences cap at
+        // 255, so clamp before the cast — a huge or non-finite value must not wrap. The final
+        // ratio compares the raw threshold, which is what the configuration validated.
+        int deadband =
+            double.IsFinite(threshold) && threshold > 0 ? (int)Math.Min(threshold, 255.0) : 0;
+
+        // Horizontal strips so a scanned page never materialises its full pixel buffer at once.
+        const int stripRows = 512;
+        long diffSum = 0;
+        long counted = 0;
+
+        for (int top = 0; top < normalized.Height; top += stripRows)
+        {
+            int rows = Math.Min(stripRows, normalized.Height - top);
+            using NetVips.Image strip = normalized.Crop(0, top, normalized.Width, rows);
+            byte[] pixels = strip.WriteToMemory<byte>();
+
+            // A 3-band Uchar image writes r,g,b per pixel, row-major.
+            for (int i = 0; i + 2 < pixels.Length; i += 3)
+            {
+                int r = pixels[i];
+                int g = pixels[i + 1];
+                int b = pixels[i + 2];
+
+                // Pure black and pure white carry no colour signal worth weighing.
+                if ((r == 0 && g == 0 && b == 0) || (r == 255 && g == 255 && b == 255))
+                {
+                    continue;
+                }
+
+                counted++;
+                diffSum +=
+                    Math.Max(0, Math.Abs(r - g) - deadband)
+                    + Math.Max(0, Math.Abs(r - b) - deadband)
+                    + Math.Max(0, Math.Abs(g - b) - deadband);
+            }
+        }
+
+        // counted == 0 is the deviation documented above: blank pages have no colour to route on.
+        return counted == 0 || (double)diffSum / (3.0 * counted) <= threshold / 12.0;
+    }
+
+    /// <summary>
+    ///     Brings a page to the sRGB-8-bit, three-band form the detector measures: alpha dropped
+    ///     (the reference keeps the colour stored under a transparent pixel and simply discards
+    ///     the band, as <see cref="UpscaleFileStagedWithSessionAsync"/> does for the model
+    ///     input), converted to sRGB whenever the interpretation is neither already sRGB nor
+    ///     untagged 8-bit — Rgb16, Scrgb, Cmyk and Lab all go through libvips' colourspace, which
+    ///     rescales 16-bit and linear-light values to genuine 8-bit sRGB (a bare Cast would
+    ///     saturate 16-bit channels to 255 or truncate float to 0, every pixel would then be
+    ///     skipped as pure white or black, and a colour page would count as colourless). Then
+    ///     cast to Uchar if still needed and cut to the first three bands. Untagged/Multiband
+    ///     images carry no interpretation to honour: 8-bit bytes stay raw (they are already
+    ///     sRGB-ordered), and 16-bit Ushort samples go through the same colourspace the
+    ///     model-input path applies to them — a bare Cast would saturate every channel above
+    ///     255, reading any non-black page as uniform white. Float, signed and 5+-band untagged
+    ///     images keep the bare Cast: untagged data carries no range to scale against and
+    ///     libvips' colourspace throws on 5+ bands. Srgb images already are sRGB bytes. The
+    ///     returned image is always one the caller owns (a transform of the input or a copy of
+    ///     it), never the input itself. If a transformation throws halfway, the partially built
+    ///     image is disposed before the exception propagates: the caller receives no image on the
+    ///     failure path, and the intermediate never leaks to the finalizer.
+    /// </summary>
+    private static NetVips.Image NormalizeForGrayscaleDetection(NetVips.Image image)
+    {
+        NetVips.Image current = image.HasAlpha()
+            ? image.ExtractBand(0, image.Bands - 1)
+            : image.Copy();
+
+        try
+        {
+            // Colourspace is the same conversion the model-input path uses, so the detector and
+            // the model see the same bytes: it rescales Rgb16/Scrgb/Cmyk/Lab to 8-bit sRGB
+            // instead of the saturating or truncating Cast below. The legacy detector's
+            // icc_transform("srgb") would additionally apply an embedded profile, which the
+            // engine does not do anywhere else, so the detector and the model input stay
+            // consistent with each other instead.
+            //
+            // Untagged (Multiband) pages are skipped — except 16-bit Ushort ones. Their samples
+            // are raw values, not sRGB bytes: the Cast below would saturate every channel above
+            // 255 to 255 and read any non-black page as uniform white, and the model-input path
+            // puts these through Colourspace too (it only skips 3-band Srgb). The 3- and 4-band
+            // shapes rescale exactly (verified against the bundled libvips); 5+ bands make
+            // Colourspace throw, and float/signed untagged data carries no range to scale against
+            // — a float could hold 0..1 or 0..255, a signed sample either sign convention — so
+            // those keep the Cast and stay a documented limitation.
+            NetVips.Enums.Interpretation interpretation = current.Interpretation;
+            bool needsColourspace =
+                interpretation
+                    is not (
+                        NetVips.Enums.Interpretation.Srgb
+                        or NetVips.Enums.Interpretation.Multiband
+                    )
+                || (
+                    interpretation == NetVips.Enums.Interpretation.Multiband
+                    && current.Format == NetVips.Enums.BandFormat.Ushort
+                    && current.Bands is 3 or 4
+                );
+            if (current.Bands >= 3 && needsColourspace)
+            {
+                NetVips.Image srgb = current.Colourspace(NetVips.Enums.Interpretation.Srgb);
+                current.Dispose();
+                current = srgb;
+            }
+
+            if (current.Format != NetVips.Enums.BandFormat.Uchar)
+            {
+                NetVips.Image uchar = current.Cast(NetVips.Enums.BandFormat.Uchar);
+                current.Dispose();
+                current = uchar;
+            }
+
+            if (current.Bands > 3)
+            {
+                // The detector weighs the first three bands only, like the reference's [:, :, :3].
+                // ExtractBand's second argument is the number of bands to take, not an end index,
+                // and this branch guarantees at least four bands, so the result is exactly three —
+                // the stride the pixel loop in IsGrayscale assumes.
+                NetVips.Image firstThree = current.ExtractBand(0, 3);
+                current.Dispose();
+                current = firstThree;
+            }
+        }
+        catch
+        {
+            // Every successful step above disposes the image it replaces and reassigns
+            // <paramref name="current"/>, so the catch only ever sees the most recent
+            // intermediate — disposing it here cannot double-dispose one already freed.
+            current.Dispose();
+            throw;
+        }
+
+        return current;
     }
 
     /// <summary>

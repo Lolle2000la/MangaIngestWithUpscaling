@@ -38,7 +38,7 @@ public class ImagePreprocessingFingerprintTests
         };
 
         Assert.Equal(
-            "1600|True|1.5|0.5|.png>.webp@80,.jpg>.avif@-,",
+            "1600|True|1.5|0.5|.png>.webp@80,.jpg>.avif@-,|grayscale=12",
             ImagePreprocessingFingerprint.Compute(options)
         );
     }
@@ -60,7 +60,7 @@ public class ImagePreprocessingFingerprintTests
             FormatConversionRules = [],
         };
 
-        Assert.Equal("-|False|", ImagePreprocessingFingerprint.Compute(options));
+        Assert.Equal("-|False||grayscale=12", ImagePreprocessingFingerprint.Compute(options));
         Assert.Equal(
             ImagePreprocessingFingerprint.Compute(options),
             ImagePreprocessingFingerprint.Compute(options)
@@ -130,12 +130,23 @@ public class ImagePreprocessingFingerprintTests
                 ],
             }
         );
+        string grayscaleThreshold = ImagePreprocessingFingerprint.Compute(
+            new ImagePreprocessingOptions
+            {
+                MaxDimension = 1600,
+                EnableSmartDownscale = true,
+                SmartDownscaleThreshold = 15.0,
+                SmartDownscaleFactor = 0.75,
+                GrayscaleDetectionThreshold = 20.0,
+            }
+        );
 
         Assert.NotEqual(baseline, resized);
         Assert.NotEqual(baseline, noSmartDownscale);
         Assert.NotEqual(baseline, threshold);
         Assert.NotEqual(baseline, factor);
         Assert.NotEqual(baseline, rule);
+        Assert.NotEqual(baseline, grayscaleThreshold);
     }
 
     private static ImagePreprocessingOptions Options() =>

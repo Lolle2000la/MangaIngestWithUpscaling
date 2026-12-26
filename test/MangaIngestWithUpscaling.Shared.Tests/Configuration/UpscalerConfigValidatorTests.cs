@@ -409,6 +409,62 @@ public class UpscalerConfigValidatorTests
     }
 
     [Fact]
+    public void GrayscaleDetectionThreshold_DefaultsToTwelve()
+    {
+        // The value the legacy appstate2.json shipped, so an upgrade keeps its routing behaviour.
+        Assert.Equal(12.0, new UpscalerConfig().GrayscaleDetectionThreshold);
+    }
+
+    [Theory]
+    [InlineData(0.0)] // strict: any coloured pixel counts
+    [InlineData(12.0)]
+    [InlineData(24.0)] // the top of the legacy slider range
+    public void AcceptsGrayscaleDetectionThresholdsInRange(double value) =>
+        Assert.Empty(
+            new UpscalerConfig
+            {
+                GrayscaleDetectionThreshold = value,
+            }.FindInvalidPreprocessingSettings()
+        );
+
+    [Theory]
+    [InlineData(-1.0)]
+    [InlineData(24.5)]
+    [InlineData(25.0)]
+    [InlineData(double.NaN)]
+    [InlineData(double.PositiveInfinity)]
+    public void RejectsOutOfRangeGrayscaleDetectionThreshold(double value)
+    {
+        // The detector applies the configured value (its integer part per pixel, the value itself
+        // in the final ratio), so an out-of-range one would route pages under a deadband no
+        // operator asked for. Fail the boot like the other preprocessing ranges.
+        List<string> invalid = new UpscalerConfig { GrayscaleDetectionThreshold = value }
+            .FindInvalidPreprocessingSettings()
+            .ToList();
+
+        Assert.Single(invalid);
+        Assert.Contains(
+            "Upscaler:GrayscaleDetectionThreshold",
+            invalid[0],
+            StringComparison.Ordinal
+        );
+    }
+
+    [Fact]
+    public void GrayscaleDetectionThreshold_AppliesEvenWhileSmartDownscaleIsOff()
+    {
+        // The detector runs whatever preprocessing runs, so its range check sits outside the
+        // smart-downscale gate.
+        var config = new UpscalerConfig
+        {
+            EnableSmartDownscale = false,
+            GrayscaleDetectionThreshold = 25.0,
+        };
+
+        Assert.NotEmpty(config.FindInvalidPreprocessingSettings());
+    }
+
+    [Fact]
     public void IgnoresSmartDownscaleSettingsWhileTheFeatureIsDisabled()
     {
         // A nonsense value on a disabled feature is inert, matching ImageResizeService.Validate.

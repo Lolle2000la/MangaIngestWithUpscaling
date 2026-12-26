@@ -544,4 +544,31 @@ public record UpscalerConfig
     ///     Must be in the range (0, 1).
     /// </summary>
     public double SmartDownscaleFactor { get; set; } = 0.75;
+
+    /// <summary>
+    ///     Minimum <see cref="GrayscaleDetectionThreshold"/> the validator accepts.
+    /// </summary>
+    public const int MinGrayscaleDetectionThreshold = 0;
+
+    /// <summary>
+    ///     Maximum <see cref="GrayscaleDetectionThreshold"/> the validator accepts — the top of
+    ///     the legacy GUI's slider range.
+    /// </summary>
+    public const int MaxGrayscaleDetectionThreshold = 24;
+
+    /// <summary>
+    ///     Deadband the grayscale/colour detector applies to per-pixel channel differences, in
+    ///     the legacy GUI's 0-24 slider units. Bound from <c>Upscaler:GrayscaleDetectionThreshold</c>
+    ///     (or <c>Ingest_Upscaler__GrayscaleDetectionThreshold</c>).
+    ///     <para>
+    ///     A page is classified grayscale when its area-averaged channel divergence, after each
+    ///     per-pixel channel difference has the deadband subtracted from it (saturating), is at
+    ///     most <c>threshold / 12</c>. 0 is strict — any coloured pixel counts against the page —
+    ///     and 24 is the loosest the legacy slider offered. Must be within
+    ///     <see cref="MinGrayscaleDetectionThreshold"/>..<see cref="MaxGrayscaleDetectionThreshold"/>;
+    ///     anything else fails startup in <see cref="UpscalerConfigValidator"/>. The default 12
+    ///     is the value the legacy <c>appstate2.json</c> shipped.
+    ///     </para>
+    /// </summary>
+    public double GrayscaleDetectionThreshold { get; set; } = 12.0;
 }

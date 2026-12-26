@@ -274,6 +274,11 @@ public sealed class PageStreamClient(
                 ? profile
                 : RemoteTaskProcessor.GetProfileFromResponse(manifest.UpscalerProfile);
 
+            // Resolve the server's preprocessing once, before anything starts: the chapter request
+            // and the page fetch must preprocess under the same options, and a malformed payload
+            // must fail before the upload loop, the progress reporter or a single page exists.
+            ImagePreprocessingOptions preprocessing = ResolvePreprocessing(manifest);
+
             var chapterRequest = new ChapterJobRequest
             {
                 Id = $"task-{taskId}-{Guid.NewGuid():N}",
@@ -285,6 +290,10 @@ public sealed class PageStreamClient(
                 // AllPagesProcessed never becomes true on a resume and the postprocess grace period is
                 // never applied.
                 TotalPages = missing.Count,
+                // Route pages under the threshold the server resolved for the chapter, not the
+                // worker's own: the server hashed its preprocessing options into the chapter
+                // identity, and a different threshold would upscale pages it never described.
+                GrayscaleDetectionThreshold = preprocessing.GrayscaleDetectionThreshold,
             };
 
             // The channel itself is unbounded, but the number of finished-but-not-yet-uploaded pages is
@@ -419,7 +428,7 @@ public sealed class PageStreamClient(
                         nameByIndex,
                         effectiveProfile,
                         sourceDirectory,
-                        ResolvePreprocessing(manifest),
+                        preprocessing,
                         fetchedPagePaths,
                         uploadFailureCts.Token
                     ),

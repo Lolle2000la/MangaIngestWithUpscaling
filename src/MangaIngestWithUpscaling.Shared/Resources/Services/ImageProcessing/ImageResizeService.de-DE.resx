@@ -70,4 +70,7 @@
   <data name="Error_SmartDownscaleFactorOutOfRange" xml:space="preserve">
     <value>SmartDownscaleFactor muss im Bereich (0, 1) liegen</value>
   </data>
+  <data name="Error_GrayscaleDetectionThresholdOutOfRange" xml:space="preserve">
+    <value>GrayscaleDetectionThreshold muss ein endlicher Wert zwischen 0 und 24 sein</value>
+  </data>
 </root>

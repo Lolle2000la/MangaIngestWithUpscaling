@@ -28,6 +28,10 @@ internal sealed class FakeWorkerClient : IMangaJaNaiWorkerClient
     /// <summary>The inactivity timeout the chapter was driven with, for tests that pin the scaling.</summary>
     public TimeSpan? LastTimeout { get; private set; }
 
+    /// <summary>The chapter request the stream was driven with, for tests that pin what the
+    /// client handed the worker (output settings, the server-resolved grayscale threshold).</summary>
+    public ChapterJobRequest? LastRequest { get; private set; }
+
     /// <summary>
     /// Invoked with each consumed page right after it is reported done, so a test can observe what
     /// the page-done callback left on disk (for example whether the fetched source copy was deleted).
@@ -47,6 +51,7 @@ internal sealed class FakeWorkerClient : IMangaJaNaiWorkerClient
     )
     {
         LastTimeout = timeout;
+        LastRequest = request;
         var files = new List<UpscaleJobFile>();
         try
         {

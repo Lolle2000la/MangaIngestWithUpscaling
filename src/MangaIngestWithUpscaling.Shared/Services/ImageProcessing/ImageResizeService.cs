@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Numerics;
+using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
@@ -490,6 +491,22 @@ public class ImageResizeService(
                 );
             }
         }
+
+        // The grayscale/colour detector's deadband is not part of smart downscale — a page needs
+        // routing whatever preprocessing runs — so the check sits outside that gate, mirroring
+        // UpscalerConfigPreprocessingValidation, which fails the boot on the same range.
+        if (
+            !double.IsFinite(options.GrayscaleDetectionThreshold)
+            || options.GrayscaleDetectionThreshold
+                is < UpscalerConfig.MinGrayscaleDetectionThreshold
+                    or > UpscalerConfig.MaxGrayscaleDetectionThreshold
+        )
+        {
+            throw new ArgumentException(
+                localizer["Error_GrayscaleDetectionThresholdOutOfRange"],
+                nameof(options)
+            );
+        }
     }
 
     private async Task<
@@ -684,7 +701,7 @@ public class ImageResizeService(
                 ),
                 image.Width,
                 image.Height,
-                OnnxUpscaleEngine.IsGrayscale(image),
+                OnnxUpscaleEngine.IsGrayscale(image, options.GrayscaleDetectionThreshold),
                 HasConfidence: true
             );
         }
@@ -793,7 +810,7 @@ public class ImageResizeService(
                 ),
                 processedImage.Width,
                 processedImage.Height,
-                OnnxUpscaleEngine.IsGrayscale(processedImage),
+                OnnxUpscaleEngine.IsGrayscale(processedImage, options.GrayscaleDetectionThreshold),
                 HasConfidence: true
             );
         }
