@@ -64,7 +64,7 @@ public class ImageFilterServiceUpscaleMarkerTests : IDisposable
             cbzPath,
             """
             {"name":"profile","upscalerMethod":0,"scalingFactor":2,"compressionFormat":0,"quality":90,"schemaVersion":2,"pages":[
-              {"pageIndex":0,"modelFileName":"model-a.onnx","sourceEntryName":"page2.jpg","outputEntryName":"page2.jpg"},
+              {"pageIndex":0,"modelFileName":"model-a.onnx","sourceEntryName":"page2.jpg","outputEntryName":"page2.jpg","futureField":{"kept":true}},
               {"pageIndex":1,"modelFileName":"model-b.onnx","sourceEntryName":"page3.jpg","outputEntryName":"page3.jpg"},
               {"pageIndex":2,"modelFileName":"model-c.onnx","sourceEntryName":"page10.jpg","outputEntryName":"page10.jpg"}
             ]}
@@ -102,6 +102,10 @@ public class ImageFilterServiceUpscaleMarkerTests : IDisposable
         // into the reindexed survivor.
         Assert.Equal("page10.jpg", marker.Document.Pages[1].OutputEntryName);
         Assert.Equal("model-c.onnx", marker.Document.Pages[1].ModelFileName);
+        // The survivor's unknown per-page field rides the remap rewrite.
+        Assert.True(
+            marker.Document.Pages[0].ExtensionData!["futureField"].GetProperty("kept").GetBoolean()
+        );
         Assert.Equal(2, marker.Document.ScalingFactor);
 
         await sync.Received(1).SyncChapterAsync(1, cbzPath, Arg.Any<CancellationToken>());

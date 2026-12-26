@@ -97,7 +97,8 @@
 
         // Defense in depth: the form gates the button on a selectable scale factor, but the save
         // path re-checks the value it is about to persist so a stale or forced profile can never
-        // store Unknown (the check constraint would reject it) or an undefined enum number.
+        // store Unknown (no display resource; markers written with it would fail the marker's
+        // own strict validation) or an undefined enum number.
         if (!UpscalerProfileValidation.IsSelectableScalingFactor(Profile.ScalingFactor))
         {
             Logger.LogWarning(

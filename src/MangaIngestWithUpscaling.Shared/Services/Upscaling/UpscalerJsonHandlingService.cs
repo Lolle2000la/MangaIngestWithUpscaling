@@ -120,6 +120,65 @@ public class UpscalerJsonHandlingService(
     }
 
     /// <summary>
+    ///     Synchronous sibling of <see cref="ReadUpscalerMarkerAsync" /> with identical outcome
+    ///     and validation. Callers that run on a captured single-threaded
+    ///     <see cref="SynchronizationContext" /> (e.g. a Blazor renderer) must not block the
+    ///     async read on that context — it would deadlock — so they use this reader instead.
+    ///     Not on <see cref="IUpscalerJsonHandlingService" />: the interface stays async-only,
+    ///     and only the concrete service (the one DI registers) offers the sync path.
+    /// </summary>
+    public UpscalerMarkerReadResult ReadUpscalerMarker(
+        string cbzFilePath,
+        CancellationToken cancellationToken
+    )
+    {
+        if (!cbzFilePath.EndsWith(".cbz", StringComparison.OrdinalIgnoreCase))
+        {
+            return MarkerNotFound();
+        }
+
+        if (!File.Exists(cbzFilePath))
+        {
+            return MarkerNotFound();
+        }
+
+        try
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            using ZipArchive archive = ZipFile.OpenRead(cbzFilePath);
+            List<ZipArchiveEntry> markerEntries = archive
+                .Entries.Where(entry =>
+                    string.Equals(entry.FullName, MarkerEntryName, StringComparison.Ordinal)
+                )
+                .ToList();
+            if (markerEntries.Count == 0)
+            {
+                return MarkerNotFound();
+            }
+
+            if (markerEntries.Count > 1)
+            {
+                return MarkerUnreadable("archive contains multiple upscaler.json entries");
+            }
+
+            using Stream stream = markerEntries[0].Open();
+            using var reader = new StreamReader(stream);
+            string content = reader.ReadToEnd();
+            cancellationToken.ThrowIfCancellationRequested();
+            return ParseMarker(content);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Error reading upscaler.json from {Path}", cbzFilePath);
+            return MarkerUnreadable($"upscaler.json could not be read ({ex.Message})");
+        }
+    }
+
+    /// <summary>
     ///     Validates and parses marker content: the strict five-field root rules (matching the
     ///     legacy validator, with string enum spellings accepted for the two enums), an integer or
     ///     absent <c>schemaVersion</c> and an array-or-absent <c>pages</c>. Page entries go through
@@ -167,7 +226,9 @@ public class UpscalerJsonHandlingService(
     ///     The strict root rules of <c>UpscaledChapterFileHelper.TryReadUpscalerProfileMarker</c>,
     ///     re-implemented against the raw JSON so the failure can name the offending field: the
     ///     five legacy fields present with valid values, plus the marker schema's own constraints
-    ///     (integer <c>schemaVersion</c>, array-or-null <c>pages</c>). Returns null when valid.
+    ///     (integer <c>schemaVersion</c>, array-or-absent <c>pages</c> — a present-but-null
+    ///     <c>pages</c> is an error; only absence means the legacy marker). Returns null when
+    ///     valid.
     /// </summary>
     private static string? ValidateMarkerRoot(JsonElement root)
     {

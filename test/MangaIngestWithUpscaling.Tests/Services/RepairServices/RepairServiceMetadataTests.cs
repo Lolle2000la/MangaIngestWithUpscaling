@@ -449,6 +449,212 @@ public sealed class RepairServiceMetadataTests
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task MergeRepairResults_PairsRepairRecordWithStaleOutputEntryName_ByWritePosition()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        RepairMetadataHarness harness = await RepairMetadataHarness.CreateAsync(ct);
+        try
+        {
+            // The work archive's write order is ("2.jpg", "10.jpg"). Record 0 names its entry
+            // correctly; record 1 carries a stale name from before a rename that matches no
+            // entry, so it must fall back to its PageIndex position (1) — not degrade.
+            harness.CreateOldArchive(
+                [("2.jpg", [2, 2, 2]), ("10.jpg", [10, 10, 10])],
+                pages:
+                [
+                    OldRecord(0, ScaleFactor.TwoX, "2.jpg", "2.jpg", CompressionFormat.Png, 80),
+                    OldRecord(1, ScaleFactor.TwoX, "10.jpg", "10.jpg", CompressionFormat.Png, 90),
+                ]
+            );
+
+            File.WriteAllBytes(Path.Combine(harness.UpscaledDirectory, "2.jpg"), [2, 2, 2]);
+            File.WriteAllBytes(Path.Combine(harness.UpscaledDirectory, "10.jpg"), [9, 9, 9]);
+            harness.CreateRepairWorkArchive(
+                [("2.jpg", [2, 2, 2]), ("10.jpg", [9, 9, 9])],
+                pages:
+                [
+                    new PageUpscaleMetadata
+                    {
+                        PageIndex = 0,
+                        ExecutionSide = UpscaleExecutionSide.Worker,
+                        UpscaledAtUtc = OldUpscaledAtUtc,
+                        ScaleFactor = ScaleFactor.FourX,
+                        OutputEntryName = "2.jpg",
+                        CompressionFormat = CompressionFormat.Webp,
+                        Quality = 60,
+                    },
+                    new PageUpscaleMetadata
+                    {
+                        PageIndex = 1,
+                        ExecutionSide = UpscaleExecutionSide.Worker,
+                        UpscaledAtUtc = OldUpscaledAtUtc,
+                        ScaleFactor = ScaleFactor.ThreeX,
+                        OutputEntryName = "renamed-away-2019.jpg",
+                        CompressionFormat = CompressionFormat.Jpg,
+                        Quality = 70,
+                    },
+                ]
+            );
+
+            harness.Service.MergeRepairResults(
+                harness.Context,
+                harness.Destination,
+                Substitute.For<ILogger>(),
+                harness.Index,
+                ownerChapterId: harness.ChapterId,
+                libraryRoots: harness.Roots,
+                upscalerProfile: harness.Profile
+            );
+
+            using ZipArchive archive = ZipFile.OpenRead(harness.Destination);
+            using JsonDocument marker = JsonDocument.Parse(ReadEntryText(archive, "upscaler.json"));
+            JsonElement markerPages = marker.RootElement.GetProperty("pages");
+            Assert.Equal(2, markerPages.GetArrayLength());
+
+            // "10.jpg" (write position 1) takes record 1 by position despite its stale name:
+            // the work record's identity and encoding win over the old record's (which would
+            // otherwise leave the page at Server/TwoX/quality 90).
+            AssertRecord(markerPages[1], 1, UpscaleExecutionSide.Worker, ScaleFactor.ThreeX);
+            AssertRecordNames(markerPages[1], "10.jpg", "10.jpg");
+            AssertRecordEncoding(markerPages[1], CompressionFormat.Jpg, 70);
+        }
+        finally
+        {
+            await harness.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MergeRepairResults_StaleNamePositionFallback_DoesNotStealAnAlreadyClaimedEntry()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        RepairMetadataHarness harness = await RepairMetadataHarness.CreateAsync(ct);
+        try
+        {
+            // Record 0 names "10.jpg" and claims it by name (write position 1). Record 1 carries
+            // a stale name whose positional fallback points at position 1 — the entry record 0
+            // already claimed: record 1 must degrade instead of stealing it.
+            harness.CreateOldArchive(
+                [("2.jpg", [2, 2, 2]), ("10.jpg", [10, 10, 10])],
+                pages:
+                [
+                    OldRecord(0, ScaleFactor.TwoX, "2.jpg", "2.jpg", CompressionFormat.Png, 80),
+                    OldRecord(1, ScaleFactor.TwoX, "10.jpg", "10.jpg", CompressionFormat.Png, 90),
+                ]
+            );
+
+            File.WriteAllBytes(Path.Combine(harness.UpscaledDirectory, "2.jpg"), [2, 2, 2]);
+            File.WriteAllBytes(Path.Combine(harness.UpscaledDirectory, "10.jpg"), [9, 9, 9]);
+            harness.CreateRepairWorkArchive(
+                [("2.jpg", [2, 2, 2]), ("10.jpg", [9, 9, 9])],
+                pages:
+                [
+                    new PageUpscaleMetadata
+                    {
+                        PageIndex = 0,
+                        ExecutionSide = UpscaleExecutionSide.Worker,
+                        UpscaledAtUtc = OldUpscaledAtUtc,
+                        ScaleFactor = ScaleFactor.FourX,
+                        OutputEntryName = "10.jpg",
+                        CompressionFormat = CompressionFormat.Webp,
+                        Quality = 60,
+                    },
+                    new PageUpscaleMetadata
+                    {
+                        PageIndex = 1,
+                        ExecutionSide = UpscaleExecutionSide.Worker,
+                        UpscaledAtUtc = OldUpscaledAtUtc,
+                        ScaleFactor = ScaleFactor.ThreeX,
+                        OutputEntryName = "renamed-away-2019.jpg",
+                        CompressionFormat = CompressionFormat.Jpg,
+                        Quality = 70,
+                    },
+                ]
+            );
+
+            harness.Service.MergeRepairResults(
+                harness.Context,
+                harness.Destination,
+                Substitute.For<ILogger>(),
+                harness.Index,
+                ownerChapterId: harness.ChapterId,
+                libraryRoots: harness.Roots,
+                upscalerProfile: harness.Profile
+            );
+
+            using ZipArchive archive = ZipFile.OpenRead(harness.Destination);
+            using JsonDocument marker = JsonDocument.Parse(ReadEntryText(archive, "upscaler.json"));
+            JsonElement markerPages = marker.RootElement.GetProperty("pages");
+            Assert.Equal(2, markerPages.GetArrayLength());
+
+            // "10.jpg" keeps the record that claimed it by name (record 0).
+            AssertRecord(markerPages[1], 1, UpscaleExecutionSide.Worker, ScaleFactor.FourX);
+            AssertRecordEncoding(markerPages[1], CompressionFormat.Webp, 60);
+            // "2.jpg" (position 0) has no work record claiming it: it degrades to its old record
+            // rather than taking record 1, whose only reachable position was claimed.
+            AssertRecord(markerPages[0], 0, UpscaleExecutionSide.Server, ScaleFactor.TwoX);
+            AssertRecordEncoding(markerPages[0], CompressionFormat.Png, 80);
+        }
+        finally
+        {
+            await harness.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task MergeRepairResults_KeepsUnknownPageFieldsThroughTheMergeRewrite()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        RepairMetadataHarness harness = await RepairMetadataHarness.CreateAsync(ct);
+        try
+        {
+            // The old archive's record carries an unknown per-page field. The work archive
+            // carries no marker, so the merged page keeps the old record: the unknown field
+            // must survive the merge rewrite end to end.
+            harness.CreateOldArchive(
+                [("2.jpg", [2, 2, 2])],
+                pages:
+                [
+                    OldRecord(
+                        0,
+                        ScaleFactor.TwoX,
+                        "2.jpg",
+                        "2.jpg",
+                        CompressionFormat.Png,
+                        80,
+                        FutureField()
+                    ),
+                ]
+            );
+
+            File.WriteAllBytes(Path.Combine(harness.UpscaledDirectory, "2.jpg"), [2, 2, 2]);
+            harness.CreateRepairWorkArchive([("2.jpg", [2, 2, 2])], pages: null);
+
+            harness.Service.MergeRepairResults(
+                harness.Context,
+                harness.Destination,
+                Substitute.For<ILogger>(),
+                harness.Index,
+                ownerChapterId: harness.ChapterId,
+                libraryRoots: harness.Roots,
+                upscalerProfile: harness.Profile
+            );
+
+            using ZipArchive archive = ZipFile.OpenRead(harness.Destination);
+            using JsonDocument marker = JsonDocument.Parse(ReadEntryText(archive, "upscaler.json"));
+            JsonElement page = marker.RootElement.GetProperty("pages")[0];
+            Assert.True(page.GetProperty("futureField").GetProperty("kept").GetBoolean());
+        }
+        finally
+        {
+            await harness.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task MergeRepairResults_LegacyOldMarker_DegradesOldPagesToRootScale_AndKeepsRepairedRecords()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -741,7 +947,8 @@ public sealed class RepairServiceMetadataTests
         string? sourceEntryName = null,
         string? outputEntryName = null,
         CompressionFormat? compressionFormat = null,
-        int? quality = null
+        int? quality = null,
+        Dictionary<string, JsonElement>? extensionData = null
     ) =>
         new()
         {
@@ -754,7 +961,21 @@ public sealed class RepairServiceMetadataTests
             OutputEntryName = outputEntryName,
             CompressionFormat = compressionFormat,
             Quality = quality,
+            ExtensionData = extensionData,
         };
+
+    /// <summary>
+    ///     An unknown per-page field: the repair merge rewrite (marker read → record mapping →
+    ///     record <c>with</c> → marker write) must carry it through or drop it.
+    /// </summary>
+    private static Dictionary<string, JsonElement> FutureField()
+    {
+        using JsonDocument document = JsonDocument.Parse("""{"kept":true}""");
+        return new Dictionary<string, JsonElement>
+        {
+            ["futureField"] = document.RootElement.Clone(),
+        };
+    }
 
     private static void AssertRecord(
         JsonElement page,

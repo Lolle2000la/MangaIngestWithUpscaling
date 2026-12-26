@@ -876,10 +876,12 @@ public class RepairService(
     /// <summary>
     /// Pairs one repair work marker record with the work archive entry it describes. The
     /// record's output entry name wins when it matches one of the archive's entries (canonical
-    /// name comparison); a record without a usable name falls back to its <c>PageIndex</c>
-    /// position in the archive's write order. An entry an earlier record (lower PageIndex)
-    /// already claimed is not claimed again. Returns null when the record pairs with nothing —
-    /// the merge degrades that page instead of guessing.
+    /// name comparison). When the record carries no usable name — or its name matches none of
+    /// the entries (a stale name from before a rename) — the record falls back to its
+    /// <c>PageIndex</c> position in the archive's write order. An entry an earlier record (lower
+    /// PageIndex) already claimed is not claimed again: when the fallback position points at an
+    /// already-claimed entry the record degrades instead of stealing it. Returns null when the
+    /// record pairs with nothing — the merge degrades that page instead of guessing.
     /// </summary>
     private static ZipArchiveEntry? TryPairRepairEntry(
         KeyValuePair<int, PageUpscaleJsonDto> record,
@@ -895,7 +897,12 @@ public class RepairService(
                 NormalizePairingEntryName(candidate.FullName) == outputEntryName
             );
         }
-        else if (record.Key >= 0 && record.Key < repairEntries.Count)
+
+        // Positional fallback: a missing name or a name that matches nothing leaves the record
+        // unpaired; its PageIndex still names a write-order position. If an earlier record
+        // already claimed that position's entry, the claim check below degrades this record
+        // instead of stealing the entry back.
+        if (entry is null && record.Key >= 0 && record.Key < repairEntries.Count)
         {
             entry = repairEntries[record.Key];
         }

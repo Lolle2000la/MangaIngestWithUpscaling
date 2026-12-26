@@ -73,7 +73,9 @@ make the archive unreadable). Root rules (strict validator, `UpscalerJsonHandlin
 - `schemaVersion`: integer or null; **absent = legacy marker**. Current full per-page writes stamp
   `2`. Any integer — including a future version's number — is accepted on read and preserved, never
   rejected.
-- `pages`: array or null; absent on legacy markers. A non-array value makes the marker **unreadable**.
+- `pages`: a JSON array; **absent** on legacy markers — a present-but-null `pages` is an error
+  like any other non-array, so only absence means legacy. A non-array value makes the marker
+  **unreadable**.
 - **Unknown root and page fields are preserved** (`JsonExtensionData`), so a read/write round-trip
   never drops fields this build does not know. Page fields additionally ride the shared
   `PageUpscaleMetadata` record's extension-data carrier, so they survive a round-trip through the

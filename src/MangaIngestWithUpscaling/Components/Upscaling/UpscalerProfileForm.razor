@@ -16,8 +16,8 @@
                 @foreach (ScaleFactor factor in Enum.GetValues(typeof(ScaleFactor)))
                 {
                     @* Unknown is not a selectable profile scale factor: it has no display name
-                       resource, and persisting it would store a value the entity's check
-                       constraint rejects. *@
+                       resource, and markers written with it would fail the marker's own strict
+                       root validation (scalingFactor >= 1). *@
                     if (factor == ScaleFactor.Unknown)
                     {
                         continue;

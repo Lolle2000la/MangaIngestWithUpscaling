@@ -39,9 +39,9 @@
       "description": "Marker schema version. Absent on legacy markers; current full per-page writes stamp 2. Any integer (including a future version's number) is accepted on read and preserved, never rejected; null is tolerated by the reader and omitted from writes."
     },
     "pages": {
-      "type": ["array", "null"],
+      "type": "array",
       "items": { "$ref": "#/$defs/page" },
-      "description": "Per-page metadata. Absent on legacy markers; a full write replaces the array wholesale. The reader accepts an array or null; a non-array value makes the marker unreadable. Malformed entries are dropped per the documented policy, never fail the read."
+      "description": "Per-page metadata. Absent on legacy markers; a full write replaces the array wholesale. The reader accepts only an absent property or a JSON array: a present-but-null pages makes the marker unreadable (only absence means legacy). Malformed entries are dropped per the documented policy, never fail the read."
     }
   },
   "required": [

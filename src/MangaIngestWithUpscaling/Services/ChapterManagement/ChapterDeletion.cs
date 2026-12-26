@@ -249,6 +249,29 @@ public class ChapterDeletion(
 
         if (!chapter.IsUpscaled)
         {
+            // A chapter that is not marked upscaled can still carry stale per-page rows or sync
+            // state (e.g. a transition that failed halfway through). There is no archive for this
+            // metadata to describe, so clear it here instead of leaving it behind. A cleanup
+            // failure must not fail the deletion: the rows self-heal on the chapter's next sync.
+            try
+            {
+                await ChapterUpscaleMetadataPersistence
+                    .ClearChapterRowsAsync(db, chapterId, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(
+                    ex,
+                    "Chapter {ChapterId} is not marked as upscaled, but clearing its stale per-page metadata rows failed.",
+                    chapterId
+                );
+            }
+
             return new UpscaledFileDeletionResult(
                 chapterId,
                 null,

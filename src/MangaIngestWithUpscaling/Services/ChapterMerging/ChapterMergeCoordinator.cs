@@ -3101,6 +3101,26 @@ public class ChapterMergeCoordinator(
         // Mark the chapter as not upscaled since new parts were added
         existingMergedChapter.IsUpscaled = false;
 
+        // The transition to non-upscaled must not leave stale per-page rows or sync state behind:
+        // they described the upscaled archive that is about to be replaced. Removing them as
+        // tracked deletes commits them in the caller's same SaveChanges as the flag update, so a
+        // failed save leaves the rows (and the flag) intact and consistent.
+        List<ChapterPageUpscale> stalePageRows = await dbContext
+            .ChapterPageUpscales.Where(row => row.ChapterId == existingMergedChapter.Id)
+            .ToListAsync(cancellationToken);
+        if (stalePageRows.Count > 0)
+        {
+            dbContext.ChapterPageUpscales.RemoveRange(stalePageRows);
+        }
+
+        List<ChapterUpscaleSyncState> staleSyncStates = await dbContext
+            .ChapterUpscaleSyncStates.Where(state => state.ChapterId == existingMergedChapter.Id)
+            .ToListAsync(cancellationToken);
+        if (staleSyncStates.Count > 0)
+        {
+            dbContext.ChapterUpscaleSyncStates.RemoveRange(staleSyncStates);
+        }
+
         // Remove any existing upscaled version since it's now outdated
         string upscaledChapterPath = ChapterArchivePath.In(
             existingMergedChapter,

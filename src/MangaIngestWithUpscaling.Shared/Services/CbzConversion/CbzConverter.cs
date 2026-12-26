@@ -127,13 +127,27 @@ public class CbzConverter(
             cancellationToken.ThrowIfCancellationRequested();
 
             // Read the marker once up front: the extension fix renames image entries, and a
-            // schema-2 marker's page records name the archive's entries — the names they carry
-            // must follow the renames. Read synchronously like the other staging flows: the
-            // reader never throws except on cancellation, which this method propagates anyway.
+            // schema-2 marker's page records name the archive's entries — the output names they
+            // carry must follow the renames (the source names belong to the source archive and
+            // stay). This staging flow runs on the caller's thread, which may be a single-
+            // threaded renderer context that cannot pump the async reader's continuations, so
+            // the read must not block on them: the registered marker service is the concrete
+            // UpscalerJsonHandlingService, whose synchronous reader shares the async one's
+            // validation; any other implementation is read on the thread pool (no context
+            // capture). The reader never throws except on cancellation, which propagates.
             UpscalerMarkerReadResult markerRead = upscalerJsonHandlingService
-                .ReadUpscalerMarkerAsync(cbzPath, cancellationToken)
-                .GetAwaiter()
-                .GetResult();
+                is UpscalerJsonHandlingService synchronousReader
+                ? synchronousReader.ReadUpscalerMarker(cbzPath, cancellationToken)
+                : Task.Run(
+                        () =>
+                            upscalerJsonHandlingService.ReadUpscalerMarkerAsync(
+                                cbzPath,
+                                cancellationToken
+                            ),
+                        cancellationToken
+                    )
+                    .GetAwaiter()
+                    .GetResult();
             var entryNameRenames = new Dictionary<string, string>(StringComparer.Ordinal);
 
             // Check if any extensions need fixing
@@ -287,13 +301,15 @@ public class CbzConverter(
     }
 
     /// <summary>
-    /// Corrects the extracted marker's page records so the entry names they carry follow the
-    /// extension fix's entry renames, then overwrites the extracted marker file in place so the
-    /// repack publishes the corrected document under the same entry name. Only a schema-2 marker
-    /// with pages is touched: a legacy (page-less), missing or unreadable marker stays verbatim,
-    /// and so does a marker whose page names none of the renamed entries. Everything the reader
-    /// preserved — root fields, schema version and unknown fields — round-trips with the
-    /// remapped document.
+    /// Corrects the extracted marker's page records so their <c>outputEntryName</c> values follow
+    /// the extension fix's entry renames — the upscaled archive is the authority on the entries it
+    /// carries — then overwrites the extracted marker file in place so the repack publishes the
+    /// corrected document under the same entry name. <c>sourceEntryName</c> values are never
+    /// remapped: they belong to the source/original archive, whose entries this fix does not
+    /// touch. Only a schema-2 marker with pages is touched: a legacy (page-less), missing or
+    /// unreadable marker stays verbatim, and so does a marker whose output names none of the
+    /// renamed entries. Everything the reader preserved — root fields, schema version and unknown
+    /// fields — round-trips with the remapped document.
     /// </summary>
     private void RemapMarkerPageNames(
         string tempExtractDir,
@@ -313,12 +329,10 @@ public class CbzConverter(
         bool anyNameChanged = false;
         foreach (PageUpscaleJsonDto page in pages)
         {
-            if (TryRemappedEntryName(page.SourceEntryName, entryNameRenames, out string? source))
-            {
-                page.SourceEntryName = source;
-                anyNameChanged = true;
-            }
-
+            // Only the output side follows the renames: SourceEntryName belongs to the
+            // source/original archive, whose entries the extension fix never touches. Mapping it
+            // through the upscaled archive's rename map could rewrite a source name that merely
+            // collides with a renamed upscaled entry.
             if (TryRemappedEntryName(page.OutputEntryName, entryNameRenames, out string? output))
             {
                 page.OutputEntryName = output;

@@ -70,6 +70,85 @@ public class UpscalerMarkerJsonTests : IDisposable
         Assert.Equal(90, result.Document.Quality);
     }
 
+    private const string FullMarker =
+        """{"name":"Full","upscalerMethod":0,"scalingFactor":3,"compressionFormat":1,"quality":80,"schemaVersion":2,"pages":[{"pageIndex":0,"outputEntryName":"0001.png","futureField":{"kept":true}}]}""";
+
+    [Theory]
+    [InlineData(LegacyMarker)]
+    [InlineData(FullMarker)]
+    // A blank name fails the strict root rules: both readers must report Unreadable the same way.
+    [InlineData(
+        """{"name":"","upscalerMethod":0,"scalingFactor":2,"compressionFormat":1,"quality":90}"""
+    )]
+    // A present-but-null pages is an error like any other non-array: only absence means legacy.
+    [InlineData(
+        """{"name":"X","upscalerMethod":0,"scalingFactor":2,"compressionFormat":1,"quality":90,"pages":null}"""
+    )]
+    [Trait("Category", "Unit")]
+    public async Task ReadUpscalerMarker_SynchronousTwin_MatchesTheAsyncReader(string markerJson)
+    {
+        // The synchronous reader serves staging callers that run on a captured
+        // SynchronizationContext and must not block on the async one; it shares the async
+        // reader's validation, so its outcome must match on every documented branch.
+        CreateChapter();
+        WriteMarker(markerJson);
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        UpscalerMarkerReadResult syncResult = _service.ReadUpscalerMarker(_chapterPath, ct);
+        UpscalerMarkerReadResult asyncResult = await _service.ReadUpscalerMarkerAsync(
+            _chapterPath,
+            ct
+        );
+
+        Assert.Equal(asyncResult.Status, syncResult.Status);
+        Assert.Equal(asyncResult.ErrorMessage, syncResult.ErrorMessage);
+        if (asyncResult.Document is null)
+        {
+            Assert.Null(syncResult.Document);
+            return;
+        }
+
+        Assert.NotNull(syncResult.Document);
+        Assert.Equal(asyncResult.Document.Name, syncResult.Document.Name);
+        Assert.Equal(asyncResult.Document.ScalingFactor, syncResult.Document.ScalingFactor);
+        Assert.Equal(asyncResult.Document.SchemaVersion, syncResult.Document.SchemaVersion);
+        Assert.Equal(asyncResult.Document.Pages?.Count, syncResult.Document.Pages?.Count);
+        if (asyncResult.Document.Pages is not null && syncResult.Document.Pages is not null)
+        {
+            for (int i = 0; i < asyncResult.Document.Pages.Count; i++)
+            {
+                Assert.Equal(
+                    asyncResult.Document.Pages[i].OutputEntryName,
+                    syncResult.Document.Pages[i].OutputEntryName
+                );
+                Assert.Equal(
+                    asyncResult.Document.Pages[i].ExtensionData?["futureField"].ToString(),
+                    syncResult.Document.Pages[i].ExtensionData?["futureField"].ToString()
+                );
+            }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void ReadUpscalerMarker_MissingFileAndNonCbzPath_MatchTheAsyncReader()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        string missing = Path.Combine(_chapterDir, "missing.cbz");
+        Assert.Equal(
+            UpscalerMarkerReadStatus.NotFound,
+            _service.ReadUpscalerMarker(missing, ct).Status
+        );
+
+        string notCbz = Path.Combine(_chapterDir, "notes.txt");
+        File.WriteAllText(notCbz, "not an archive");
+        Assert.Equal(
+            UpscalerMarkerReadStatus.NotFound,
+            _service.ReadUpscalerMarker(notCbz, ct).Status
+        );
+    }
+
     [Theory]
     [InlineData(
         """{"name":"P","upscalerMethod":"MangaJaNai","scalingFactor":2,"compressionFormat":"Png","quality":90}"""

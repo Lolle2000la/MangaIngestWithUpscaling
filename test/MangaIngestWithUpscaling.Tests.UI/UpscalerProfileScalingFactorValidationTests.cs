@@ -214,4 +214,15 @@ public class UpscalerProfileScalingFactorValidationTests : BunitContext
         await using ApplicationDbContext db = await _database.CreateContextAsync(Ct);
         return await db.UpscalerProfiles.CountAsync(Ct);
     }
+
+    protected override async ValueTask DisposeAsyncCore()
+    {
+        await Task.Run(DisposeCoreAsync).ConfigureAwait(false);
+    }
+
+    private async Task DisposeCoreAsync()
+    {
+        await base.DisposeAsyncCore().ConfigureAwait(false);
+        await _database.DisposeAsync().ConfigureAwait(false);
+    }
 }

@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using System.Text;
+using System.Text.Json;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.Analysis;
@@ -130,7 +131,7 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
             profile,
             [
                 Page(0, "p1-0", "base1.png", "base1.png", CompressionFormat.Png, 80),
-                Page(1, "p1-1", null, null, CompressionFormat.Webp, 60),
+                Page(1, "p1-1", null, null, CompressionFormat.Webp, 60, FutureField()),
             ],
             ct
         );
@@ -199,6 +200,14 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
             mergedMarker.Document.Pages.Select(p => p.CompressionFormat).ToArray()
         );
         Assert.Equal([80, 60, 70], mergedMarker.Document.Pages.Select(p => p.Quality).ToArray());
+        // The unknown per-page field rides the record through the merge rewrite.
+        Assert.True(
+            mergedMarker
+                .Document.Pages[1]
+                .ExtensionData!["futureField"]
+                .GetProperty("kept")
+                .GetBoolean()
+        );
 
         // The committed merge synced the target row's per-page metadata from that marker.
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
@@ -271,7 +280,7 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
             profile,
             [
                 Page(0, "p1-0", "base1.png", "base1.png", CompressionFormat.Png, 80),
-                Page(1, "p1-1", null, null, CompressionFormat.Webp, 60),
+                Page(1, "p1-1", null, null, CompressionFormat.Webp, 60, FutureField()),
             ],
             ct
         );
@@ -326,8 +335,9 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
             upscaledPart3,
             profile,
             // Avif is the defined format value 0: it must survive the merge as 0, never collapse
-            // to null. The name-less record falls back to the part's entry name.
-            [Page(0, "p3-0", null, null, CompressionFormat.Avif, 95)],
+            // to null. The name-less record falls back to the part's entry name. The unknown
+            // field must ride the appended record through the extend rewrite too.
+            [Page(0, "p3-0", null, null, CompressionFormat.Avif, 95, FutureField())],
             ct
         );
 
@@ -382,6 +392,22 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
             [80, 60, 70, 95],
             mergedMarker.Document.Pages.Select(p => p.Quality).ToArray()
         );
+        // The unknown field survives the extend rewrite on both a preserved page and the
+        // appended one.
+        Assert.True(
+            mergedMarker
+                .Document.Pages[1]
+                .ExtensionData!["futureField"]
+                .GetProperty("kept")
+                .GetBoolean()
+        );
+        Assert.True(
+            mergedMarker
+                .Document.Pages[3]
+                .ExtensionData!["futureField"]
+                .GetProperty("kept")
+                .GetBoolean()
+        );
     }
 
     [Fact]
@@ -432,7 +458,7 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
             profile,
             [
                 Page(0, "p1-0", "base1.png", "base1.png", CompressionFormat.Png, 80),
-                Page(1, "p1-1", null, null, CompressionFormat.Webp, 60),
+                Page(1, "p1-1", null, null, CompressionFormat.Webp, 60, FutureField()),
             ],
             ct
         );
@@ -503,6 +529,14 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
             firstMarker.Document!.Pages!.Select(p => p.CompressionFormat).ToArray()
         );
         Assert.Equal([80, 60], firstMarker.Document!.Pages!.Select(p => p.Quality).ToArray());
+        // The sliced record keeps its unknown field through the revert slice rewrite.
+        Assert.True(
+            firstMarker
+                .Document!.Pages![1]
+                .ExtensionData!["futureField"]
+                .GetProperty("kept")
+                .GetBoolean()
+        );
 
         UpscalerMarkerReadResult secondMarker = await markerService.ReadUpscalerMarkerAsync(
             Path.Combine(upscaledSeriesDir, "Chapter 20.2.cbz"),
@@ -725,7 +759,8 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
         string? sourceEntryName = null,
         string? outputEntryName = null,
         CompressionFormat? compressionFormat = null,
-        int? quality = null
+        int? quality = null,
+        Dictionary<string, JsonElement>? extensionData = null
     ) =>
         new()
         {
@@ -736,7 +771,21 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
             OutputEntryName = outputEntryName,
             CompressionFormat = compressionFormat,
             Quality = quality,
+            ExtensionData = extensionData,
         };
+
+    /// <summary>
+    ///     An unknown per-page field: the merge, revert and repair rewrites must carry it through
+    ///     the record round-trip (FromJson clones, record <c>with</c>, ToJson clones) or drop it.
+    /// </summary>
+    private static Dictionary<string, JsonElement> FutureField()
+    {
+        using JsonDocument document = JsonDocument.Parse("""{"kept":true}""");
+        return new Dictionary<string, JsonElement>
+        {
+            ["futureField"] = document.RootElement.Clone(),
+        };
+    }
 
     private static IUpscalerJsonHandlingService CreateMarkerService() =>
         new UpscalerJsonHandlingService(
