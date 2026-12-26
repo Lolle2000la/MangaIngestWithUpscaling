@@ -9,6 +9,7 @@ using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Services.RepairServices;
 using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Constants;
@@ -2348,6 +2349,19 @@ public partial class UpscalingDistributionService
                     sourcePath,
                     chapter.UpscaledFullPath
                 );
+
+                // A forced page is present in the upscaled archive, so the raw difference can look
+                // equal/empty even though the user asked for that page to be re-upscaled. Resolve
+                // the forced stems against the source archive and let the effective difference
+                // drive the manifest, identity and cache below.
+                RepairPageSelectionResult selection = await RepairPageSelection.ResolveAsync(
+                    differences,
+                    sourcePath,
+                    repairTask.ReupscalePageStems,
+                    ct
+                );
+                differences = selection.Differences;
+
                 if (differences.Corrupt)
                 {
                     // AnalyzePageDifferencesAsync reports a malformed archive as an empty result; the

@@ -24,7 +24,8 @@ public class RepairService(IFileSystem fileSystem) : IRepairService
         string originalPath,
         string upscaledPath,
         ILogger logger,
-        bool prepareMissingPagesCbz = true
+        bool prepareMissingPagesCbz = true,
+        IReadOnlyCollection<string>? forcedReupscaleStems = null
     )
     {
         string tempWorkDir = Path.Combine(Path.GetTempPath(), $"manga_repair_{Guid.NewGuid()}");
@@ -73,6 +74,40 @@ public class RepairService(IFileSystem fileSystem) : IRepairService
             {
                 File.Delete(file);
                 logger.LogDebug("Removed extra page: {fileName}", Path.GetFileName(file));
+            }
+        }
+
+        // A forced re-upscaled page may already exist in the upscaled archive under an older output
+        // extension (e.g. 001.jpg when the profile now writes .webp). Removing the stale file from
+        // the extracted temp output before merging keeps the merged archive from carrying two
+        // entries for the same page. Only this temp work copy is touched; the live archive is only
+        // ever replaced by the atomic merge.
+        if (forcedReupscaleStems is { Count: > 0 })
+        {
+            var forcedStemSet = new HashSet<string>(
+                forcedReupscaleStems.Where(stem => !string.IsNullOrEmpty(stem)),
+                StringComparer.OrdinalIgnoreCase
+            );
+            if (forcedStemSet.Count > 0)
+            {
+                foreach (
+                    string file in Directory.GetFiles(
+                        tempUpscaledDir,
+                        "*",
+                        SearchOption.AllDirectories
+                    )
+                )
+                {
+                    string stem = Path.GetFileNameWithoutExtension(file);
+                    if (forcedStemSet.Contains(stem))
+                    {
+                        File.Delete(file);
+                        logger.LogDebug(
+                            "Removed forced re-upscaled page: {fileName}",
+                            Path.GetFileName(file)
+                        );
+                    }
+                }
             }
         }
 

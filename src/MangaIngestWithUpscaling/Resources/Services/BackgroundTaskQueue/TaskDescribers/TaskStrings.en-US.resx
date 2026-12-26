@@ -96,4 +96,13 @@
     <data name="Progress_UpdatePerceptualHashesTask_Indeterminate" xml:space="preserve">
         <value>Hashed {0} images</value>
     </data>
+    <data name="Title_GrayscaleRoutingRecheckTask" xml:space="preserve">
+        <value>Grayscale routing check: {0}</value>
+    </data>
+    <data name="Progress_GrayscaleRoutingRecheckTask" xml:space="preserve">
+        <value>Checked {0} of {1} chapters</value>
+    </data>
+    <data name="Progress_GrayscaleRoutingRecheckTask_Indeterminate" xml:space="preserve">
+        <value>Checked {0} chapters</value>
+    </data>
 </root>

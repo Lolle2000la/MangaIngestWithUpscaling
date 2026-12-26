@@ -3,6 +3,7 @@
 @using MangaIngestWithUpscaling.Services.BackgroundTaskQueue
 @using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks
 @using MangaIngestWithUpscaling.Services.LibraryIntegrity
+@using MangaIngestWithUpscaling.Services.Upscaling
 @using MangaIngestWithUpscaling.Shared.Helpers
 @using Humanizer
 @using System.Globalization
@@ -12,7 +13,7 @@
 @inject IDbContextFactory<ApplicationDbContext> DbContextFactory
 @inject IDialogService DialogService
 @inject ISnackbar Snackbar
-@inject TaskQueue TaskQueue
+@inject ITaskQueue TaskQueue
 @inject IStringLocalizer<Libraries> Loc
 @inject IStringLocalizer<SharedResource> SharedLoc
 @inject ILogger<Libraries> Logger
@@ -185,6 +186,11 @@
                                         Size="Size.Small" OnClick="@(e => OnCheckIntegrity(context))" />
                                 </MudTooltip>
 
+                                <MudTooltip Text="@Loc["Tooltip_GrayscaleRoutingRecheck"]">
+                                    <MudIconButton Icon="@Icons.Material.Filled.InvertColors" Color="Color.Info"
+                                        Size="Size.Small" OnClick="@(e => OnGrayscaleRoutingRecheck(context))" />
+                                </MudTooltip>
+
                                 <MudTooltip Text="@Loc["Tooltip_Filters"]">
                                     <MudIconButton Href="@($"libraries/{context.Id}/filtered-images")"
                                         Icon="@Icons.Material.Filled.FilterAlt" Color="Color.Default" Size="Size.Small" />
@@ -307,6 +313,7 @@
                     }
 
                     LibraryIntegrityRecoveryScheduler.ForgetLibrary(library.Id);
+                    GrayscaleRoutingRecheckScheduler.ForgetLibrary(library.Id);
                 }
                 catch (Exception ex)
                 {
@@ -358,6 +365,11 @@
     protected async Task OnCheckIntegrity(Library library)
     {
         await TaskQueue.EnqueueAsync(new LibraryIntegrityCheckTask(library));
+    }
+
+    protected async Task OnGrayscaleRoutingRecheck(Library library)
+    {
+        await TaskQueue.EnqueueAsync(new GrayscaleRoutingRecheckTask(library));
     }
 
     public void Dispose()

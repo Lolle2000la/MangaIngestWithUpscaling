@@ -136,6 +136,9 @@
   <data name="Tooltip_Integrity" xml:space="preserve">
     <value>Check Integrity</value>
   </data>
+  <data name="Tooltip_GrayscaleRoutingRecheck" xml:space="preserve">
+    <value>Recheck grayscale routing and repair misrouted pages</value>
+  </data>
   <data name="Tooltip_Filters" xml:space="preserve">
     <value>Filtered Images</value>
   </data>

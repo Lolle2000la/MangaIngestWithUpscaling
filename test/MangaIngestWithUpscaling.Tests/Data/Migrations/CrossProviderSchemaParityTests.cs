@@ -52,6 +52,7 @@ public class CrossProviderSchemaParityTests
         "ApiKeys.Expiration: sqlite=text|False, postgres=datetime|False",
         "AspNetUsers.LockoutEnd: sqlite=text|False, postgres=datetime|False",
         "ChapterSplitProcessingStates.ModifiedAt: sqlite=text|False, postgres=datetime|False",
+        "ChapterGrayscaleRoutingRechecks.CheckedAt: sqlite=text|False, postgres=datetime|False",
         "Chapters.CreatedAt: sqlite=text|True, postgres=datetime|False",
         "Chapters.ModifiedAt: sqlite=text|True, postgres=datetime|False",
         "FilteredImages.DateAdded: sqlite=text|False, postgres=datetime|False",

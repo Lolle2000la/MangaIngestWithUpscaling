@@ -1596,6 +1596,19 @@ public class DistributedUpscaleTaskProcessor(
                 originalPath,
                 upscaledPath
             );
+
+            // Completion re-analyzes before merging: a forced page still exists in the upscaled
+            // archive, so the raw difference would look equal/empty even though the user asked for
+            // that page to be re-upscaled. Resolve the forced stems against the source archive and
+            // let the effective difference drive the branches below.
+            RepairPageSelectionResult selection = await RepairPageSelection.ResolveAsync(
+                differences,
+                originalPath,
+                repairTask.ReupscalePageStems,
+                serviceStoppingToken
+            );
+            differences = selection.Differences;
+
             if (differences.Corrupt)
             {
                 // A malformed archive reports no missing pages; completing here would discard the
@@ -2183,6 +2196,17 @@ public class DistributedUpscaleTaskProcessor(
                 upscaleTargetPath
             );
 
+            // A forced page is present in both archives, so the raw difference above can look equal
+            // even though the user asked for that page to be re-upscaled. Resolve the forced stems
+            // against the source archive and let the effective difference drive the branches below.
+            RepairPageSelectionResult selection = await RepairPageSelection.ResolveAsync(
+                differences,
+                currentStoragePath,
+                repairTask.ReupscalePageStems,
+                cancellationToken
+            );
+            differences = selection.Differences;
+
             if (differences.Corrupt)
             {
                 // A malformed archive reports no missing pages; completing the task here would mark a
@@ -2255,7 +2279,8 @@ public class DistributedUpscaleTaskProcessor(
                 currentStoragePath,
                 upscaleTargetPath,
                 logger,
-                prepareMissingPagesCbz: false
+                prepareMissingPagesCbz: false,
+                forcedReupscaleStems: selection.ForcedStems
             );
 
             if (differences.MissingPages.Count > 0)

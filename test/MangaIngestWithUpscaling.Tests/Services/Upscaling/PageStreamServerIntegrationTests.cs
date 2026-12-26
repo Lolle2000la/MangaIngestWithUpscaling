@@ -3312,6 +3312,116 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task GetPageManifest_RepairWithForcedPageStems_IncludesTheForcedPageInManifest()
+    {
+        // The upscaled chapter holds every source page, so the raw difference is empty; the forced
+        // stem must still produce a manifest page because the user asked for it to be re-upscaled.
+        Directory.CreateDirectory(Path.GetDirectoryName(_upscaledPath)!);
+        using (ZipArchive zip = ZipFile.Open(_upscaledPath, ZipArchiveMode.Create))
+        {
+            WriteEntry(zip, "001.webp", new byte[] { 1, 1, 1 });
+            WriteEntry(zip, "002.webp", new byte[] { 2, 2, 2 });
+        }
+
+        _metadata
+            .AnalyzePageDifferencesAsync(Arg.Any<string?>(), Arg.Any<string?>())
+            .Returns(new PageDifferenceResult(Array.Empty<string>(), Array.Empty<string>()));
+        await SetRepairStemsAsync(_repairTaskId, ["001"]);
+
+        var client = new RemoteUpscalingServiceClient(_channel);
+        RemotePageManifestResponse manifest = await client.GetPageManifestAsync(
+            new RemotePageManifestRequest
+            {
+                TaskId = _repairTaskId,
+                EngineIdentity = UpscalerEngineIdentity,
+            },
+            deadline: DateTime.UtcNow.AddSeconds(30),
+            cancellationToken: TestContext.Current.CancellationToken
+        );
+
+        Assert.False(manifest.Complete);
+        // The forced page appears in the manifest even though it exists in the upscaled archive.
+        Assert.Single(manifest.Pages);
+        Assert.Equal("001.jpg", manifest.Pages[0].SourceName);
+        Assert.Equal("001.webp", manifest.Pages[0].OutputName);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RepairsAForcedPageOverRealGrpc_ReplacesTheOldOutputWithoutDuplicate()
+    {
+        // The upscaled chapter holds "001" under an older output extension (.jpg) and "002" under
+        // the current one (.webp); the raw difference is empty. Forcing "001" must stream the
+        // source page, drop the stale entry during preparation and merge the new output exactly
+        // once, so the repaired archive has no duplicate entry for the page.
+        Directory.CreateDirectory(Path.GetDirectoryName(_upscaledPath)!);
+        using (ZipArchive zip = ZipFile.Open(_upscaledPath, ZipArchiveMode.Create))
+        {
+            WriteEntry(zip, "001.jpg", new byte[] { 7, 7, 7 });
+            WriteEntry(zip, "002.webp", new byte[] { 6, 5, 4 });
+        }
+
+        _metadata
+            .AnalyzePageDifferencesAsync(Arg.Any<string?>(), Arg.Any<string?>())
+            .Returns(new PageDifferenceResult(Array.Empty<string>(), Array.Empty<string>()));
+        await SetRepairStemsAsync(_repairTaskId, ["001"]);
+
+        // Prepare the real remote repair state; the internal preparation method is invoked
+        // directly to avoid driving the whole dispatch loop.
+        var processor = _app.Services.GetRequiredService<DistributedUpscaleTaskProcessor>();
+        using (IServiceScope scope = _app.Services.CreateScope())
+        {
+            PersistedTask repairTask = await LoadTaskAsync(_repairTaskId);
+            Assert.Equal(
+                DistributedUpscaleTaskProcessor.RepairPreparationOutcome.Prepared,
+                await processor.PrepareRepairTaskForRemote(
+                    (RepairUpscaleTask)repairTask.Data,
+                    repairTask,
+                    scope.ServiceProvider,
+                    CancellationToken.None
+                )
+            );
+        }
+
+        var client = new RemoteUpscalingServiceClient(_channel);
+        var sut = CreatePageStreamClient(new FakeWorkerClient());
+
+        await sut.RunAsync(client, _repairTaskId, _profile, TestContext.Current.CancellationToken);
+
+        using ZipArchive result = ZipFile.OpenRead(_upscaledPath);
+        // The forced page was re-upscaled (FakeWorkerClient reverses the source bytes 1,2,3 into
+        // 3,2,1) and the stale old-extension entry is gone: the page exists exactly once.
+        Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(result, "001.webp"));
+        Assert.Null(result.GetEntry("001.jpg"));
+        Assert.Equal(new byte[] { 6, 5, 4 }, ReadEntry(result, "002.webp"));
+
+        await using ApplicationDbContext context = await _database.CreateContextAsync(
+            TestContext.Current.CancellationToken
+        );
+        PersistedTask task = await context.PersistedTasks.FirstAsync(
+            t => t.Id == _repairTaskId,
+            TestContext.Current.CancellationToken
+        );
+        Assert.Equal(PersistedTaskStatus.Completed, task.Status);
+    }
+
+    /// <summary>
+    /// Sets the forced re-upscaled stems on a persisted repair task. <c>Data</c> is a
+    /// value-converted JSON column, so the row is flagged modified explicitly: mutating the
+    /// deserialized instance in place would be invisible to change tracking.
+    /// </summary>
+    private async Task SetRepairStemsAsync(int taskId, string[] stems)
+    {
+        await using ApplicationDbContext context = await _database.CreateContextAsync();
+        PersistedTask task = await context.PersistedTasks.FirstAsync(t => t.Id == taskId);
+        RepairUpscaleTask data = (RepairUpscaleTask)task.Data;
+        data.ReupscalePageStems.AddRange(stems);
+        context.Entry(task).Property(t => t.Data).IsModified = true;
+        await context.SaveChangesAsync(TestContext.Current.CancellationToken);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task RepairFinalizeWithoutPreparedStateRestartsNonTerminally()
     {
         // The upscaled chapter is missing "001"; the source still has it.

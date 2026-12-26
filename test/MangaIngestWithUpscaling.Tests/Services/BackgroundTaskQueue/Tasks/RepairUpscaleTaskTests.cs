@@ -1107,6 +1107,325 @@ public class RepairUpscaleTaskTests : IAsyncDisposable
         }
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ProcessAsync_WithForcedPageStem_ReplacesTheOldOutputPageWithoutDuplicate()
+    {
+        // A forced stem names a page present in BOTH archives (the raw difference looks equal), so
+        // the repair must still re-upscale it. Its stale upscaled file may carry an older output
+        // extension (001.jpg while the engine now writes .webp); preparation removes that file from
+        // the temp output before merging, so the merged archive holds the page exactly once.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        string notUpscaledRoot = Directory
+            .CreateTempSubdirectory("repair-forced-original-")
+            .FullName;
+        string upscaledRoot = Directory.CreateTempSubdirectory("repair-forced-upscaled-").FullName;
+        try
+        {
+            const string relativePath = "Series/Chapter 1.cbz";
+            string originalPath = Path.Combine(notUpscaledRoot, relativePath);
+            string upscaledPath = Path.Combine(upscaledRoot, relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+
+            CreateCbz(
+                originalPath,
+                ("001.jpg", Encoding.UTF8.GetBytes("original 001")),
+                ("002.jpg", Encoding.UTF8.GetBytes("original 002")),
+                ("003.jpg", Encoding.UTF8.GetBytes("original 003"))
+            );
+            CreateCbz(
+                upscaledPath,
+                ("001.jpg", Encoding.UTF8.GetBytes("stale 001, old extension")),
+                ("002.webp", Encoding.UTF8.GetBytes("upscaled 002")),
+                ("003.webp", Encoding.UTF8.GetBytes("upscaled 003"))
+            );
+            byte[] originalBytes = await File.ReadAllBytesAsync(originalPath, ct);
+
+            (int chapterId, int profileId) = await SeedRepairChapterAsync(
+                notUpscaledRoot,
+                upscaledRoot,
+                relativePath,
+                ct
+            );
+
+            // Stand-in for the engine: records the input pages and writes .webp outputs regardless
+            // of the input extension, like a profile change from jpg to webp.
+            List<string[]> upscaledPageSets = [];
+            _provider
+                .GetRequiredService<IUpscaler>()
+                .Upscale(
+                    Arg.Any<string>(),
+                    Arg.Any<string>(),
+                    Arg.Any<UpscalerProfile>(),
+                    Arg.Any<CancellationToken>()
+                )
+                .Returns(callInfo =>
+                {
+                    string inputPath = callInfo.ArgAt<string>(0);
+                    string outputPath = callInfo.ArgAt<string>(1);
+                    using ZipArchive input = ZipFile.OpenRead(inputPath);
+                    string[] pages = input
+                        .Entries.Select(e => e.FullName)
+                        .OrderBy(n => n, StringComparer.Ordinal)
+                        .ToArray();
+                    upscaledPageSets.Add(pages);
+                    CreateCbz(
+                        outputPath,
+                        pages
+                            .Select(n =>
+                                (
+                                    Path.ChangeExtension(n, ".webp"),
+                                    Encoding.UTF8.GetBytes($"upscaled {n}")
+                                )
+                            )
+                            .ToArray()
+                    );
+                    return Task.CompletedTask;
+                });
+
+            var task = new RepairUpscaleTask
+            {
+                ChapterId = chapterId,
+                UpscalerProfileId = profileId,
+            };
+            task.ReupscalePageStems.AddRange(["001"]);
+
+            await task.ProcessAsync(_provider, ct);
+
+            // Only the forced page was upscaled, exactly once.
+            string[] upscaledPages = Assert.Single(upscaledPageSets);
+            Assert.Equal(["001.jpg"], upscaledPages);
+            // The effective difference (forced stem joins the empty raw missing set) drives the
+            // progress total.
+            Assert.Equal(1, task.Progress.Total);
+
+            using ZipArchive repaired = ZipFile.OpenRead(upscaledPath);
+            Assert.Equal(
+                ["001.webp", "002.webp", "003.webp"],
+                repaired.Entries.Select(e => e.FullName).OrderBy(n => n, StringComparer.Ordinal)
+            );
+            // The stale old-extension entry is gone and the page exists exactly once.
+            Assert.Null(repaired.GetEntry("001.jpg"));
+            Assert.Equal(
+                Encoding.UTF8.GetBytes("upscaled 001.jpg"),
+                await ReadEntryBytesAsync(repaired, "001.webp", ct)
+            );
+            // Untouched pages kept their existing upscaled bytes; the source was not modified.
+            Assert.Equal(
+                Encoding.UTF8.GetBytes("upscaled 002"),
+                await ReadEntryBytesAsync(repaired, "002.webp", ct)
+            );
+            Assert.Equal(
+                Encoding.UTF8.GetBytes("upscaled 003"),
+                await ReadEntryBytesAsync(repaired, "003.webp", ct)
+            );
+            Assert.Equal(originalBytes, await File.ReadAllBytesAsync(originalPath, ct));
+        }
+        finally
+        {
+            Directory.Delete(notUpscaledRoot, recursive: true);
+            Directory.Delete(upscaledRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ProcessAsync_WithForcedStemAbsentFromSource_IgnoresItAndLeavesArchivesUntouched()
+    {
+        // A forced stem the source archive does not hold must never be upscaled from nothing: the
+        // raw difference stays equal, the task completes without upscaling and neither archive is
+        // rewritten.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        string notUpscaledRoot = Directory
+            .CreateTempSubdirectory("repair-forced-absent-original-")
+            .FullName;
+        string upscaledRoot = Directory
+            .CreateTempSubdirectory("repair-forced-absent-upscaled-")
+            .FullName;
+        try
+        {
+            const string relativePath = "Series/Chapter 1.cbz";
+            string originalPath = Path.Combine(notUpscaledRoot, relativePath);
+            string upscaledPath = Path.Combine(upscaledRoot, relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+
+            CreateCbz(
+                originalPath,
+                ("001.jpg", Encoding.UTF8.GetBytes("original 001")),
+                ("002.jpg", Encoding.UTF8.GetBytes("original 002"))
+            );
+            CreateCbz(
+                upscaledPath,
+                ("001.webp", Encoding.UTF8.GetBytes("upscaled 001")),
+                ("002.webp", Encoding.UTF8.GetBytes("upscaled 002"))
+            );
+            byte[] originalBytes = await File.ReadAllBytesAsync(originalPath, ct);
+            byte[] upscaledBytes = await File.ReadAllBytesAsync(upscaledPath, ct);
+
+            (int chapterId, int profileId) = await SeedRepairChapterAsync(
+                notUpscaledRoot,
+                upscaledRoot,
+                relativePath,
+                ct
+            );
+
+            var task = new RepairUpscaleTask
+            {
+                ChapterId = chapterId,
+                UpscalerProfileId = profileId,
+            };
+            task.ReupscalePageStems.AddRange(["999"]);
+
+            await task.ProcessAsync(_provider, ct);
+
+            await _provider
+                .GetRequiredService<IUpscaler>()
+                .DidNotReceive()
+                .Upscale(
+                    Arg.Any<string>(),
+                    Arg.Any<string>(),
+                    Arg.Any<UpscalerProfile>(),
+                    Arg.Any<CancellationToken>()
+                );
+            Assert.Equal(originalBytes, await File.ReadAllBytesAsync(originalPath, ct));
+            Assert.Equal(upscaledBytes, await File.ReadAllBytesAsync(upscaledPath, ct));
+        }
+        finally
+        {
+            Directory.Delete(notUpscaledRoot, recursive: true);
+            Directory.Delete(upscaledRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ProcessAsync_WithForcedStemPlusMissingAndExtraPages_RepairsTheUnionAndDropsExtra()
+    {
+        // The union case: "001" is genuinely missing, "002" exists in both archives but is forced,
+        // "999" exists only in the upscaled archive. The effective difference upscales 001 and 002
+        // (each exactly once), removes 999, and leaves 003 untouched.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        string notUpscaledRoot = Directory
+            .CreateTempSubdirectory("repair-union-original-")
+            .FullName;
+        string upscaledRoot = Directory.CreateTempSubdirectory("repair-union-upscaled-").FullName;
+        try
+        {
+            const string relativePath = "Series/Chapter 1.cbz";
+            string originalPath = Path.Combine(notUpscaledRoot, relativePath);
+            string upscaledPath = Path.Combine(upscaledRoot, relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+
+            CreateCbz(
+                originalPath,
+                ("001.jpg", Encoding.UTF8.GetBytes("original 001")),
+                ("002.jpg", Encoding.UTF8.GetBytes("original 002")),
+                ("003.jpg", Encoding.UTF8.GetBytes("original 003"))
+            );
+            CreateCbz(
+                upscaledPath,
+                ("002.webp", Encoding.UTF8.GetBytes("old upscaled 002")),
+                ("003.webp", Encoding.UTF8.GetBytes("upscaled 003")),
+                ("999.webp", Encoding.UTF8.GetBytes("extra page"))
+            );
+
+            (int chapterId, int profileId) = await SeedRepairChapterAsync(
+                notUpscaledRoot,
+                upscaledRoot,
+                relativePath,
+                ct
+            );
+
+            List<string[]> upscaledPageSets = [];
+            _provider
+                .GetRequiredService<IUpscaler>()
+                .Upscale(
+                    Arg.Any<string>(),
+                    Arg.Any<string>(),
+                    Arg.Any<UpscalerProfile>(),
+                    Arg.Any<CancellationToken>()
+                )
+                .Returns(callInfo =>
+                {
+                    string inputPath = callInfo.ArgAt<string>(0);
+                    string outputPath = callInfo.ArgAt<string>(1);
+                    using ZipArchive input = ZipFile.OpenRead(inputPath);
+                    string[] pages = input
+                        .Entries.Select(e => e.FullName)
+                        .OrderBy(n => n, StringComparer.Ordinal)
+                        .ToArray();
+                    upscaledPageSets.Add(pages);
+                    CreateCbz(
+                        outputPath,
+                        pages
+                            .Select(n =>
+                                (
+                                    Path.ChangeExtension(n, ".webp"),
+                                    Encoding.UTF8.GetBytes($"upscaled {n}")
+                                )
+                            )
+                            .ToArray()
+                    );
+                    return Task.CompletedTask;
+                });
+
+            var task = new RepairUpscaleTask
+            {
+                ChapterId = chapterId,
+                UpscalerProfileId = profileId,
+            };
+            task.ReupscalePageStems.AddRange(["002"]);
+
+            await task.ProcessAsync(_provider, ct);
+
+            // Missing (001) and forced (002) were upscaled together, each exactly once.
+            string[] upscaledPages = Assert.Single(upscaledPageSets);
+            Assert.Equal(["001.jpg", "002.jpg"], upscaledPages);
+            Assert.Equal(2, task.Progress.Total);
+
+            using ZipArchive repaired = ZipFile.OpenRead(upscaledPath);
+            Assert.Equal(
+                ["001.webp", "002.webp", "003.webp"],
+                repaired.Entries.Select(e => e.FullName).OrderBy(n => n, StringComparer.Ordinal)
+            );
+            // The extra page is gone; the re-upscaled forced page replaced the old one exactly once.
+            Assert.Null(repaired.GetEntry("999.webp"));
+            Assert.Equal(
+                Encoding.UTF8.GetBytes("upscaled 002.jpg"),
+                await ReadEntryBytesAsync(repaired, "002.webp", ct)
+            );
+            // The untouched page kept its existing upscaled bytes.
+            Assert.Equal(
+                Encoding.UTF8.GetBytes("upscaled 003"),
+                await ReadEntryBytesAsync(repaired, "003.webp", ct)
+            );
+        }
+        finally
+        {
+            Directory.Delete(notUpscaledRoot, recursive: true);
+            Directory.Delete(upscaledRoot, recursive: true);
+        }
+    }
+
+    private static async Task<byte[]> ReadEntryBytesAsync(
+        ZipArchive archive,
+        string name,
+        CancellationToken ct
+    )
+    {
+        ZipArchiveEntry entry = archive.GetEntry(name)!;
+        await using Stream stream = entry.Open();
+        using var memory = new MemoryStream();
+        await stream.CopyToAsync(memory, ct);
+        return memory.ToArray();
+    }
+
     private async Task<(int ChapterId, int ProfileId)> SeedRepairChapterAsync(
         string notUpscaledRoot,
         string upscaledRoot,

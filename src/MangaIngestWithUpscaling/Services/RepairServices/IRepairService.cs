@@ -18,12 +18,19 @@ public interface IRepairService
     /// The remote page-streaming path reads the missing pages from the original source, so it passes
     /// false to skip that I/O.
     /// </param>
+    /// <param name="forcedReupscaleStems">
+    /// Page stems whose existing upscaled files are removed from the extracted temp output before
+    /// merging, so an old output extension (e.g. a stale <c>001.jpg</c> when the profile now writes
+    /// <c>.webp</c>) cannot leave a duplicate archive entry for the same page. Only the temp work
+    /// copy is touched; the live archive is only replaced by the existing atomic merge.
+    /// </param>
     RepairContext PrepareRepairContext(
         PageDifferenceResult differences,
         string originalPath,
         string upscaledPath,
         ILogger logger,
-        bool prepareMissingPagesCbz = true
+        bool prepareMissingPagesCbz = true,
+        IReadOnlyCollection<string>? forcedReupscaleStems = null
     );
 
     /// <summary>

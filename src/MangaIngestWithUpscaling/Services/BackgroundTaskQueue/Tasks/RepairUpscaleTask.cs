@@ -51,6 +51,15 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
     public int UpscalerProfileId { get; set; }
     public int ChapterId { get; set; }
 
+    /// <summary>
+    ///     Page stems (file names without extension) to force re-upscaling even though the page is
+    ///     present in both the source and the upscaled archive. Defaults to empty, which is an
+    ///     ordinary repair; persisted JSON written before this property existed deserializes to an
+    ///     empty list, so old rows keep working. Stems that are absent from the source archive are
+    ///     ignored rather than upscaled from nothing.
+    /// </summary>
+    public List<string> ReupscalePageStems { get; set; } = new();
+
     public string FriendlyEntryName { get; set; } = string.Empty;
 
     public override int RetryFor { get; set; } = 3;
@@ -274,6 +283,36 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
             );
         }
 
+        // A forced page is present in both archives, so the raw difference above can look equal
+        // even though the user asked for that page to be re-upscaled. Resolve the forced stems
+        // against the source archive and let the effective difference drive the branches below.
+        RepairPageSelectionResult selection = await RepairPageSelection.ResolveAsync(
+            differences,
+            currentStoragePath,
+            ReupscalePageStems,
+            cancellationToken
+        );
+        differences = selection.Differences;
+
+        // Re-check after the forced-stem resolution: reading the source archive can itself reveal
+        // corruption or a transient read failure that the raw analysis did not see.
+        if (differences.Corrupt)
+        {
+            // A malformed archive reports no missing pages; returning here would mark a corrupt source
+            // as successfully repaired. Fail terminally instead.
+            throw new InvalidDataException(
+                $"The source archive for chapter \"{chapter.FileName}\" is corrupt."
+            );
+        }
+
+        if (differences.ReadFailed)
+        {
+            // The local path has no requeue signal; fail rather than silently completing the repair.
+            throw new IOException(
+                $"Could not read the source archive for chapter \"{chapter.FileName}\"."
+            );
+        }
+
         if (differences.AreEqual)
         {
             logger.LogInformation(
@@ -306,6 +345,7 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
                 upscaleTargetPath,
                 upscalerProfile,
                 differences,
+                selection.ForcedStems,
                 logger,
                 cancellationToken,
                 protectedOriginals!,
@@ -395,6 +435,7 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
         string upscaledPath,
         UpscalerProfile profile,
         PageDifferenceResult differences,
+        IReadOnlyCollection<string> forcedStems,
         ILogger logger,
         CancellationToken cancellationToken,
         OriginalArchiveIndex protectedOriginals,
@@ -407,7 +448,9 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
             differences,
             originalPath,
             upscaledPath,
-            logger
+            logger,
+            prepareMissingPagesCbz: true,
+            forcedReupscaleStems: forcedStems
         );
 
         try

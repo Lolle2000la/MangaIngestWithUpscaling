@@ -18,6 +18,8 @@ public class TaskDescriberFactory(IServiceProvider services) : ITaskDescriberFac
                 services.GetRequiredService<RenameUpscaledChaptersSeriesTaskDescriber>(),
             LibraryIntegrityCheckTask =>
                 services.GetRequiredService<LibraryIntegrityCheckTaskDescriber>(),
+            GrayscaleRoutingRecheckTask =>
+                services.GetRequiredService<GrayscaleRoutingRecheckTaskDescriber>(),
             MergeMangaTask => services.GetRequiredService<MergeMangaTaskDescriber>(),
             ApplyImageFiltersTask => services.GetRequiredService<ApplyImageFiltersTaskDescriber>(),
             UpdatePerceptualHashesTask =>
