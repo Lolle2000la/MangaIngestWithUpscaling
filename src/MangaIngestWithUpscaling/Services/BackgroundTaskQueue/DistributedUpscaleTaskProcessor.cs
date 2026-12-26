@@ -1426,6 +1426,7 @@ public class DistributedUpscaleTaskProcessor(
             Chapter? chapter = await dbContext
                 .Chapters.Include(c => c.Manga)
                     .ThenInclude(m => m.Library)
+                .Include(c => c.UpscalerProfile)
                 .FirstOrDefaultAsync(c => c.Id == repairTask.ChapterId);
 
             if (chapter == null)
@@ -1671,6 +1672,12 @@ public class DistributedUpscaleTaskProcessor(
                     library.NotUpscaledLibraryPath,
                     library.UpscaledLibraryPath,
                 ];
+                // The repair task's own profile stamps the merged marker; the chapter's current
+                // profile is the fallback when the task's profile row is gone.
+                UpscalerProfile? mergeProfile =
+                    await dbContext.UpscalerProfiles.FirstOrDefaultAsync(c =>
+                        c.Id == repairTask.UpscalerProfileId
+                    ) ?? chapter.UpscalerProfile;
                 repairService.MergeRepairResults(
                     repairContext,
                     upscaledPath,
@@ -1682,7 +1689,8 @@ public class DistributedUpscaleTaskProcessor(
                         OriginalArchiveIndex
                             .LoadForLibraryAsync(dbContext, library, CancellationToken.None)
                             .GetAwaiter()
-                            .GetResult()
+                            .GetResult(),
+                    mergeProfile
                 );
 
                 logger.LogInformation(
@@ -2300,6 +2308,13 @@ public class DistributedUpscaleTaskProcessor(
                     library.NotUpscaledLibraryPath,
                     library.UpscaledLibraryPath,
                 ];
+                // The repair task's own profile stamps the merged marker; the preparation's
+                // resolved profile is the fallback when the task's profile row is gone.
+                UpscalerProfile? mergeProfile =
+                    await dbContext.UpscalerProfiles.FirstOrDefaultAsync(
+                        c => c.Id == repairTask.UpscalerProfileId,
+                        cancellationToken
+                    ) ?? upscalerProfile;
                 repairService.MergeRepairResults(
                     repairContext,
                     upscaleTargetPath,
@@ -2311,7 +2326,8 @@ public class DistributedUpscaleTaskProcessor(
                         OriginalArchiveIndex
                             .LoadForLibraryAsync(dbContext, library, CancellationToken.None)
                             .GetAwaiter()
-                            .GetResult()
+                            .GetResult(),
+                    mergeProfile
                 );
                 repairContext.Dispose();
 

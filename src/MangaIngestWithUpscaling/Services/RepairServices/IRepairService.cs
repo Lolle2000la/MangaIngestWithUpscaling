@@ -40,7 +40,18 @@ public interface IRepairService
     /// destination that changed between staging and publishing throw without overwriting the
     /// destination. The previous destination is backed up to a durable
     /// <c>.miwu-backup-*</c> sibling and the published archive is verified after the commit.
+    /// The per-page upscale metadata is merged before staging: untouched old pages keep their
+    /// marker records, repaired pages take the repair work archive's records, dropped extra pages
+    /// disappear and the surviving page set is reindexed in natural order. The merged
+    /// <c>upscaler.json</c> marker is written into the staged archive before the commit and the
+    /// chapter's rows are persisted after the published archive verifies; a persistence failure is
+    /// logged, not thrown (the archive and its marker remain the source of truth).
     /// </summary>
+    /// <param name="upscalerProfile">
+    /// The profile whose root fields stamp the merged marker. When null, the merge falls back to
+    /// the root recorded in the old archive's marker, then the repair work archive's marker; with
+    /// no resolvable profile the marker write and the row persistence are skipped with a warning.
+    /// </param>
     void MergeRepairResults(
         RepairContext context,
         string finalUpscaledPath,
@@ -48,7 +59,8 @@ public interface IRepairService
         OriginalArchiveIndex? protectedOriginals = null,
         int ownerChapterId = 0,
         IReadOnlyCollection<string?>? libraryRoots = null,
-        Func<OriginalArchiveIndex?>? freshOriginalsLoader = null
+        Func<OriginalArchiveIndex?>? freshOriginalsLoader = null,
+        UpscalerProfile? upscalerProfile = null
     );
 
     /// <summary>

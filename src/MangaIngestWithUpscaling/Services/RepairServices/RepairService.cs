@@ -2,11 +2,14 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using AutoRegisterInject;
 using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Constants;
+using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 
 namespace MangaIngestWithUpscaling.Services.RepairServices;
 
@@ -14,8 +17,15 @@ namespace MangaIngestWithUpscaling.Services.RepairServices;
 /// Service for handling chapter repair operations, including preparation and merging of upscaled content.
 /// </summary>
 [RegisterScoped]
-public class RepairService(IFileSystem fileSystem) : IRepairService
+public class RepairService(
+    IFileSystem fileSystem,
+    IUpscalerJsonHandlingService? upscalerJsonHandlingService = null,
+    IChapterUpscaleMetadataService? metadataService = null
+) : IRepairService
 {
+    /// <summary>The marker's zip entry name, mirroring the shared marker writer's exact name.</summary>
+    private const string MarkerEntryName = "upscaler.json";
+
     /// <summary>
     /// Prepares a repair context by analyzing differences, extracting pages, and creating temporary CBZ files.
     /// </summary>
@@ -116,7 +126,10 @@ public class RepairService(IFileSystem fileSystem) : IRepairService
     /// Merges upscaled missing pages back into the upscaled directory and creates the final CBZ.
     /// The repaired ZIP is staged as a sibling temp under the chapter gate only; the library
     /// session is then acquired briefly to revalidate the destination fingerprint and the
-    /// protected-original snapshot, and to mark/commit/publish under the gate.
+    /// protected-original snapshot, and to mark/commit/publish under the gate. The per-page
+    /// upscale metadata is merged before staging (see <see cref="TryBuildMergedPageMetadata" />),
+    /// written into the staged archive as the full marker before the commit, and persisted to the
+    /// chapter's rows after the published archive verifies.
     /// </summary>
     public void MergeRepairResults(
         RepairContext context,
@@ -125,7 +138,8 @@ public class RepairService(IFileSystem fileSystem) : IRepairService
         OriginalArchiveIndex? protectedOriginals = null,
         int ownerChapterId = 0,
         IReadOnlyCollection<string?>? libraryRoots = null,
-        Func<OriginalArchiveIndex?>? freshOriginalsLoader = null
+        Func<OriginalArchiveIndex?>? freshOriginalsLoader = null,
+        UpscalerProfile? upscalerProfile = null
     )
     {
         // The library mutation gate/version protocol is mandatory: without a root the protected
@@ -170,15 +184,63 @@ public class RepairService(IFileSystem fileSystem) : IRepairService
                 }
             }
 
-            // Copy upscaled missing pages back to the upscaled directory
+            // Copy upscaled missing pages back to the upscaled directory. The repair work archive
+            // can carry non-page entries (its upscaler.json marker, metadata sidecars): only image
+            // pages are merged back; the marker is rebuilt by the metadata merge below instead of
+            // being copied verbatim into the chapter.
             foreach (var upscaledFile in Directory.GetFiles(tempUpscaledMissingDir))
             {
+                if (
+                    !ImageConstants.IsSupportedImageExtension(
+                        Path.GetExtension(upscaledFile).ToLowerInvariant()
+                    )
+                )
+                {
+                    logger.LogDebug(
+                        "Skipped non-image entry from the repair work archive: {fileName}",
+                        Path.GetFileName(upscaledFile)
+                    );
+                    continue;
+                }
+
                 var destFile = Path.Combine(
                     context.UpscaledDirectory,
                     Path.GetFileName(upscaledFile)
                 );
                 File.Copy(upscaledFile, destFile, true);
                 logger.LogDebug("Added repaired page: {fileName}", Path.GetFileName(upscaledFile));
+            }
+        }
+
+        // Merge the per-page upscale metadata before staging: untouched old pages keep their
+        // marker records, repaired pages take the repair work archive's records, dropped extra
+        // pages disappear and the surviving page set is reindexed in natural order. The merged
+        // marker is written into the staged archive below before the commit; the chapter's rows
+        // are persisted after the published archive verifies. Any metadata failure degrades to
+        // the pre-metadata behaviour instead of failing the repair.
+        IReadOnlyList<PageUpscaleMetadata>? mergedPages = null;
+        UpscalerProfile? markerProfile = null;
+        if (upscalerJsonHandlingService is not null)
+        {
+            try
+            {
+                mergedPages = TryBuildMergedPageMetadata(
+                    context,
+                    finalUpscaledPath,
+                    upscalerProfile,
+                    logger,
+                    out markerProfile
+                );
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(
+                    ex,
+                    "Could not merge per-page upscale metadata for the repair publishing to '{Path}'; the repaired archive will be published without a merged marker and without row persistence.",
+                    finalUpscaledPath
+                );
+                mergedPages = null;
+                markerProfile = null;
             }
         }
 
@@ -189,6 +251,9 @@ public class RepairService(IFileSystem fileSystem) : IRepairService
         AtomicFileReplacement? replacement = null;
         TargetProbeState stagedTargetState;
         LibraryMutationSession? librarySession = null;
+        // True when the staged archive carries the merged marker entry (which the post-publish
+        // verification must then expect even when the upscaled directory holds no marker file).
+        bool mergedMarkerWritten = false;
         try
         {
             {
@@ -224,6 +289,22 @@ public class RepairService(IFileSystem fileSystem) : IRepairService
                 try
                 {
                     ZipFile.CreateFromDirectory(context.UpscaledDirectory, replacement.TempPath);
+                    if (mergedPages is not null && markerProfile is not null)
+                    {
+                        // Write the merged full marker into the staged archive in update mode:
+                        // the entry the directory build carried (if any) is replaced by the
+                        // merged one, and a directory without a marker gains exactly the merged
+                        // entry. A failure here fails the staging (the destination is still
+                        // untouched) rather than publishing an archive whose marker state is
+                        // unknown to the verification below.
+                        WriteMergedMarkerToStagedArchive(
+                            upscalerJsonHandlingService!,
+                            replacement.TempPath,
+                            markerProfile,
+                            mergedPages
+                        );
+                        mergedMarkerWritten = true;
+                    }
                 }
                 catch
                 {
@@ -392,7 +473,18 @@ public class RepairService(IFileSystem fileSystem) : IRepairService
                     );
                 }
 
-                VerifyPublishedRepairArchive(context, finalUpscaledPath, logger);
+                VerifyPublishedRepairArchive(
+                    context,
+                    finalUpscaledPath,
+                    logger,
+                    mergedMarkerWritten
+                );
+                PersistRepairedChapterPageMetadata(
+                    ownerChapterId,
+                    finalUpscaledPath,
+                    mergedPages,
+                    logger
+                );
             }
             catch (Exception publishEx)
             {
@@ -483,6 +575,294 @@ public class RepairService(IFileSystem fileSystem) : IRepairService
         }
 
         return distinct.ToArray();
+    }
+
+    /// <summary>
+    /// Builds the merged per-page metadata for the repaired chapter: untouched old pages keep the
+    /// records from the marker of the archive being repaired (its page indices name that archive's
+    /// image entries in natural order; a legacy marker falls back to its root scale factor and a
+    /// missing or unreadable marker degrades the old pages to Unknown), repaired pages take the
+    /// repair work archive's marker records paired with its image entries in archive order (its
+    /// producer stamps one record per page at the entry's position; the repaired record wins on a
+    /// name collision), dropped extra pages are absent and the surviving page set is enumerated in
+    /// natural order over the upscaled directory's relative names and reindexed. Returns null (with
+    /// a warning) when no root profile can be resolved, so the caller skips the marker write and
+    /// the row persistence.
+    /// </summary>
+    private IReadOnlyList<PageUpscaleMetadata>? TryBuildMergedPageMetadata(
+        RepairContext context,
+        string finalUpscaledPath,
+        UpscalerProfile? upscalerProfile,
+        ILogger logger,
+        out UpscalerProfile? markerProfile
+    )
+    {
+        markerProfile = null;
+
+        // The old archive being repaired defines the marker's index space: its image entries in
+        // natural order are what the marker's page indices name.
+        UpscalerMarkerReadResult oldRead = ReadMarkerSafely(finalUpscaledPath, logger);
+        UpscalerJsonDocumentDto? oldDocument =
+            oldRead.Status == UpscalerMarkerReadStatus.Found ? oldRead.Document : null;
+        List<string> oldPageNames = EnumerateArchiveImageEntryNames(finalUpscaledPath, logger);
+        Dictionary<int, PageUpscaleJsonDto> oldPageByIndex = MarkerPageByIndex(oldDocument);
+
+        // A legacy marker (no pages) or a missing/unreadable marker leaves the old pages without
+        // per-page records: degrade them to the root scale factor (1..4) or, without a usable
+        // marker at all, to Unknown.
+        ScaleFactor degradedScaleFactor =
+            oldDocument is not null && oldDocument.ScalingFactor is >= 1 and <= 4
+                ? (ScaleFactor)oldDocument.ScalingFactor
+                : ScaleFactor.Unknown;
+
+        var oldByName = new Dictionary<string, PageUpscaleMetadata>(StringComparer.Ordinal);
+        for (int index = 0; index < oldPageNames.Count; index++)
+        {
+            oldByName[oldPageNames[index]] = oldPageByIndex.TryGetValue(
+                index,
+                out PageUpscaleJsonDto? markerPage
+            )
+                ? PageUpscaleMetadataJsonMapping.FromJson(markerPage)
+                : new PageUpscaleMetadata { PageIndex = index, ScaleFactor = degradedScaleFactor };
+        }
+
+        // The repair work archive's marker records pair with its image entries in archive order.
+        UpscalerJsonDocumentDto? repairedDocument = null;
+        var repairedByName = new Dictionary<string, PageUpscaleMetadata>(StringComparer.Ordinal);
+        if (context.HasMissingPages && File.Exists(context.UpscaledMissingCbz))
+        {
+            UpscalerMarkerReadResult repairedRead = ReadMarkerSafely(
+                context.UpscaledMissingCbz,
+                logger
+            );
+            repairedDocument =
+                repairedRead.Status == UpscalerMarkerReadStatus.Found
+                    ? repairedRead.Document
+                    : null;
+            if (repairedDocument is not null)
+            {
+                Dictionary<int, PageUpscaleJsonDto> repairedPageByIndex = MarkerPageByIndex(
+                    repairedDocument
+                );
+                using ZipArchive repairArchive = ZipFile.OpenRead(context.UpscaledMissingCbz);
+                List<ZipArchiveEntry> repairEntries =
+                    ArchivePageEnumerator.SelectOrderedImageEntries(repairArchive);
+                for (int index = 0; index < repairEntries.Count; index++)
+                {
+                    if (repairedPageByIndex.TryGetValue(index, out PageUpscaleJsonDto? markerPage))
+                    {
+                        repairedByName[Path.GetFileName(repairEntries[index].FullName)] =
+                            PageUpscaleMetadataJsonMapping.FromJson(markerPage);
+                    }
+                }
+            }
+        }
+
+        markerProfile = upscalerProfile
+            ?? ProfileFromMarkerDocument(oldDocument)
+            ?? ProfileFromMarkerDocument(repairedDocument);
+        if (markerProfile is null)
+        {
+            logger.LogWarning(
+                "Could not resolve a root profile for the repaired chapter's merged {MarkerEntry} marker (no profile was supplied and neither the old nor the repair work archive carries a usable marker); the merged marker write and the per-page row persistence are skipped.",
+                MarkerEntryName
+            );
+            return null;
+        }
+
+        // The final page set is the upscaled directory's image files in natural order over their
+        // relative names; the reindexed page indices are what the published archive and the rows
+        // carry. A page with neither an old nor a repaired record (only possible when the old
+        // archive could not be inspected at all) degrades to Unknown like a missing marker does.
+        List<string> finalPageNames = Directory
+            .EnumerateFiles(context.UpscaledDirectory, "*", SearchOption.AllDirectories)
+            .Where(file =>
+                ImageConstants.IsSupportedImageExtension(Path.GetExtension(file).ToLowerInvariant())
+            )
+            .Select(file =>
+                Path.GetRelativePath(context.UpscaledDirectory, file).Replace('\\', '/')
+            )
+            .OrderBy(name => name, NaturalEntryNameComparer.Instance)
+            .ToList();
+
+        var merged = new List<PageUpscaleMetadata>(finalPageNames.Count);
+        for (int index = 0; index < finalPageNames.Count; index++)
+        {
+            string name = finalPageNames[index];
+            PageUpscaleMetadata page =
+                repairedByName.TryGetValue(name, out PageUpscaleMetadata? repaired) ? repaired
+                : oldByName.TryGetValue(name, out PageUpscaleMetadata? old) ? old
+                : new PageUpscaleMetadata { PageIndex = index, ScaleFactor = ScaleFactor.Unknown };
+            merged.Add(page with { PageIndex = index });
+        }
+
+        return merged;
+    }
+
+    /// <summary>
+    /// Reads an archive's marker without ever throwing: a reader exception is classified as
+    /// Unreadable so the merge degrades instead of failing the repair.
+    /// </summary>
+    private UpscalerMarkerReadResult ReadMarkerSafely(string archivePath, ILogger logger)
+    {
+        try
+        {
+            return upscalerJsonHandlingService!
+                .ReadUpscalerMarkerAsync(archivePath, CancellationToken.None)
+                .GetAwaiter()
+                .GetResult();
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Could not read the {MarkerEntry} marker from '{Path}'; treating it as unusable.",
+                MarkerEntryName,
+                archivePath
+            );
+            return new UpscalerMarkerReadResult(
+                UpscalerMarkerReadStatus.Unreadable,
+                null,
+                ex.Message
+            );
+        }
+    }
+
+    /// <summary>
+    /// The archive's image entry names in the shared page-selection order (supported image
+    /// extension, safe entry name, first occurrence of a repeated name, natural name order).
+    /// An archive that cannot be opened or read contributes no pages.
+    /// </summary>
+    private static List<string> EnumerateArchiveImageEntryNames(string archivePath, ILogger logger)
+    {
+        if (!File.Exists(archivePath))
+        {
+            return [];
+        }
+
+        try
+        {
+            using ZipArchive archive = ZipFile.OpenRead(archivePath);
+            return ArchivePageEnumerator
+                .SelectOrderedImageEntries(archive)
+                .Select(entry => entry.FullName.Replace('\\', '/'))
+                .ToList();
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Could not enumerate the image entries of '{Path}'; its marker pages cannot be paired with page names.",
+                archivePath
+            );
+            return [];
+        }
+    }
+
+    /// <summary>
+    /// The marker document's pages keyed by their page index. The reader already dropped malformed
+    /// entries and duplicates (keeping the first occurrence); <see cref="Dictionary{TKey,TValue}.TryAdd" />
+    /// preserves that policy defensively.
+    /// </summary>
+    private static Dictionary<int, PageUpscaleJsonDto> MarkerPageByIndex(
+        UpscalerJsonDocumentDto? document
+    )
+    {
+        var byIndex = new Dictionary<int, PageUpscaleJsonDto>();
+        if (document?.Pages is null)
+        {
+            return byIndex;
+        }
+
+        foreach (PageUpscaleJsonDto page in document.Pages)
+        {
+            byIndex.TryAdd(page.PageIndex, page);
+        }
+
+        return byIndex;
+    }
+
+    /// <summary>
+    /// Rebuilds a profile entity from a marker document's root fields so the merged marker can be
+    /// written when the caller supplied no profile. An undefined stored scale factor is preserved
+    /// as-is (the marker reader only accepts a positive integer there).
+    /// </summary>
+    private static UpscalerProfile? ProfileFromMarkerDocument(UpscalerJsonDocumentDto? document) =>
+        document is null
+            ? null
+            : new UpscalerProfile
+            {
+                Name = document.Name,
+                UpscalerMethod = document.UpscalerMethod,
+                ScalingFactor = (ScaleFactor)document.ScalingFactor,
+                CompressionFormat = document.CompressionFormat,
+                Quality = document.Quality,
+            };
+
+    /// <summary>
+    /// Writes the merged full marker into the staged repaired archive in update mode, replacing
+    /// any marker entry the directory build carried. Throws on failure so the caller fails the
+    /// staging (the destination is still untouched) instead of publishing an archive whose marker
+    /// state the verification could not predict.
+    /// </summary>
+    private static void WriteMergedMarkerToStagedArchive(
+        IUpscalerJsonHandlingService upscalerJsonHandlingService,
+        string stagedArchivePath,
+        UpscalerProfile markerProfile,
+        IReadOnlyList<PageUpscaleMetadata> mergedPages
+    )
+    {
+        using FileStream stream = new(
+            stagedArchivePath,
+            FileMode.Open,
+            FileAccess.ReadWrite,
+            FileShare.Read
+        );
+        using ZipArchive archive = new(stream, ZipArchiveMode.Update);
+        upscalerJsonHandlingService
+            .WriteUpscalerJsonAsync(archive, markerProfile, mergedPages, CancellationToken.None)
+            .GetAwaiter()
+            .GetResult();
+    }
+
+    /// <summary>
+    /// Persists the merged per-page rows for the repaired chapter after its archive published and
+    /// verified. A failure is logged, not thrown: the archive and its marker are the source of
+    /// truth and the rows are a projection the marker sync can rebuild.
+    /// </summary>
+    private void PersistRepairedChapterPageMetadata(
+        int ownerChapterId,
+        string finalUpscaledPath,
+        IReadOnlyList<PageUpscaleMetadata>? mergedPages,
+        ILogger logger
+    )
+    {
+        if (ownerChapterId <= 0 || metadataService is null || mergedPages is null)
+        {
+            return;
+        }
+
+        try
+        {
+            metadataService
+                .ReplaceChapterPageMetadataAsync(
+                    ownerChapterId,
+                    mergedPages,
+                    finalUpscaledPath,
+                    CancellationToken.None
+                )
+                .GetAwaiter()
+                .GetResult();
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(
+                ex,
+                "Failed to persist per-page upscale metadata for chapter {ChapterId} after repairing its upscaled archive at '{Path}'; the archive and its marker remain the source of truth.",
+                ownerChapterId,
+                finalUpscaledPath
+            );
+        }
     }
 
     private bool FileExists(string path) => File.Exists(path) || fileSystem.FileExists(path);
@@ -676,7 +1056,8 @@ public class RepairService(IFileSystem fileSystem) : IRepairService
     private static void VerifyPublishedRepairArchive(
         RepairContext context,
         string finalUpscaledPath,
-        ILogger logger
+        ILogger logger,
+        bool mergedMarkerWritten
     )
     {
         if (!File.Exists(finalUpscaledPath))
@@ -709,11 +1090,21 @@ public class RepairService(IFileSystem fileSystem) : IRepairService
         string[] expectedEntries;
         try
         {
-            expectedEntries = Directory
+            IEnumerable<string> expected = Directory
                 .EnumerateFiles(context.UpscaledDirectory, "*", SearchOption.AllDirectories)
                 .Select(file =>
                     Path.GetRelativePath(context.UpscaledDirectory, file).Replace('\\', '/')
-                )
+                );
+            if (mergedMarkerWritten)
+            {
+                // The staged archive carries the merged upscaler.json even when the upscaled
+                // directory holds no marker file (the first marker for a chapter that never had
+                // one), so the expected entry set must include it.
+                expected = expected.Append(MarkerEntryName);
+            }
+
+            expectedEntries = expected
+                .Distinct(StringComparer.Ordinal)
                 .OrderBy(name => name, StringComparer.Ordinal)
                 .ToArray();
         }

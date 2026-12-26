@@ -3371,6 +3371,128 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task RepairsAMissingPageOverRealGrpcAndMergesPerPageMetadata()
+    {
+        // The upscaled chapter is missing "001"; the old archive still carries a full marker
+        // recording the surviving 002 page (server side, 3x), and the source has both pages.
+        Directory.CreateDirectory(Path.GetDirectoryName(_upscaledPath)!);
+        IUpscalerJsonHandlingService markerWriter =
+            _app.Services.GetRequiredService<IUpscalerJsonHandlingService>();
+        await using (
+            ZipArchive zip = await ZipFile.OpenAsync(
+                _upscaledPath,
+                ZipArchiveMode.Create,
+                TestContext.Current.CancellationToken
+            )
+        )
+        {
+            WriteEntry(zip, "002.webp", new byte[] { 6, 5, 4 });
+            await markerWriter.WriteUpscalerJsonAsync(
+                zip,
+                _profile,
+                [
+                    new SharedPageUpscaleMetadata
+                    {
+                        PageIndex = 0,
+                        Model = UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
+                        ExecutionSide = UpscaleExecutionSide.Server,
+                        UpscaledAtUtc = new DateTime(2025, 11, 2, 3, 4, 5, DateTimeKind.Utc),
+                        ScaleFactor = SharedScaleFactor.ThreeX,
+                    },
+                ],
+                TestContext.Current.CancellationToken
+            );
+        }
+
+        _metadata
+            .AnalyzePageDifferencesAsync(Arg.Any<string?>(), Arg.Any<string?>())
+            .Returns(new PageDifferenceResult(new[] { "001" }, Array.Empty<string>()));
+
+        // Prepare the real remote repair state (extracts the archives, builds the missing-pages
+        // CBZ); the internal preparation method is invoked directly to avoid driving the whole
+        // dispatch loop.
+        var processor = _app.Services.GetRequiredService<DistributedUpscaleTaskProcessor>();
+        using (IServiceScope scope = _app.Services.CreateScope())
+        {
+            PersistedTask repairTask = await LoadTaskAsync(_repairTaskId);
+            Assert.Equal(
+                DistributedUpscaleTaskProcessor.RepairPreparationOutcome.Prepared,
+                await processor.PrepareRepairTaskForRemote(
+                    (RepairUpscaleTask)repairTask.Data,
+                    repairTask,
+                    scope.ServiceProvider,
+                    CancellationToken.None
+                )
+            );
+        }
+
+        var client = new RemoteUpscalingServiceClient(_channel);
+        var sut = CreatePageStreamClient(new FakeWorkerClient());
+
+        await sut.RunAsync(client, _repairTaskId, _profile, TestContext.Current.CancellationToken);
+
+        // The merged archive keeps both pages and carries the merged full marker: the repaired
+        // 001 page keeps the worker-side record from the repair work archive, the untouched 002
+        // page keeps the old archive's server-side record.
+        using ZipArchive result = ZipFile.OpenRead(_upscaledPath);
+        Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(result, "001.webp"));
+        Assert.Equal(new byte[] { 6, 5, 4 }, ReadEntry(result, "002.webp"));
+
+        string markerJson = ReadEntryText(result, "upscaler.json");
+        using JsonDocument marker = JsonDocument.Parse(markerJson);
+        JsonElement markerRoot = marker.RootElement;
+        Assert.Equal(2, markerRoot.GetProperty("schemaVersion").GetInt32());
+        JsonElement markerPages = markerRoot.GetProperty("pages");
+        Assert.Equal(2, markerPages.GetArrayLength());
+        Assert.Equal(0, markerPages[0].GetProperty("pageIndex").GetInt32());
+        Assert.Equal(
+            (int)UpscaleExecutionSide.Worker,
+            markerPages[0].GetProperty("executionSide").GetInt32()
+        );
+        Assert.Equal(1, markerPages[1].GetProperty("pageIndex").GetInt32());
+        Assert.Equal(
+            (int)UpscaleExecutionSide.Server,
+            markerPages[1].GetProperty("executionSide").GetInt32()
+        );
+        Assert.Equal(
+            (int)SharedScaleFactor.ThreeX,
+            markerPages[1].GetProperty("scaleFactor").GetInt32()
+        );
+        Assert.Equal(
+            (int)UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
+            markerPages[1].GetProperty("model").GetInt32()
+        );
+
+        // The chapter's rows come from the merged set and are synced against the published bytes.
+        await using ApplicationDbContext context = await _database.CreateContextAsync(
+            TestContext.Current.CancellationToken
+        );
+        List<ChapterPageUpscale> rows = await context
+            .ChapterPageUpscales.AsNoTracking()
+            .Where(p => p.ChapterId == _chapterId)
+            .OrderBy(p => p.PageIndex)
+            .ToListAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(new[] { 0, 1 }, rows.Select(r => r.PageIndex).ToArray());
+        Assert.Equal(UpscaleExecutionSide.Worker, rows[0].ExecutionSide);
+        Assert.Equal(UpscaleExecutionSide.Server, rows[1].ExecutionSide);
+        Assert.Equal(SharedScaleFactor.ThreeX, rows[1].ScaleFactor);
+        Assert.Equal(UpscaleModel.MangaJaNai2x1200pV1Esrgan70k, rows[1].Model);
+
+        ChapterUpscaleSyncState syncState = await context
+            .ChapterUpscaleSyncStates.AsNoTracking()
+            .SingleAsync(s => s.ChapterId == _chapterId, TestContext.Current.CancellationToken);
+        Assert.Equal(ChapterUpscaleSyncStatus.Synced, syncState.Status);
+        Assert.Equal(new FileInfo(_upscaledPath).Length, syncState.ArchiveLength);
+
+        PersistedTask task = await context.PersistedTasks.FirstAsync(
+            t => t.Id == _repairTaskId,
+            TestContext.Current.CancellationToken
+        );
+        Assert.Equal(PersistedTaskStatus.Completed, task.Status);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task RepairFinalizeWithoutPreparedStateRestartsNonTerminally()
     {
         // The upscaled chapter is missing "001"; the source still has it.

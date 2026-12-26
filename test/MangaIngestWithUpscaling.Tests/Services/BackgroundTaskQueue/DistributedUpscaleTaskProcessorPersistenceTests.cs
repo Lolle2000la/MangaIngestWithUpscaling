@@ -1171,7 +1171,10 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
                     Arg.Is<IReadOnlyCollection<string?>>(roots =>
                         roots.Contains(originalRoot) && roots.Contains(upscaledRoot)
                     ),
-                    Arg.Any<Func<OriginalArchiveIndex?>>()
+                    Arg.Any<Func<OriginalArchiveIndex?>>(),
+                    // The repair task's own profile stamps the merged marker; the seeded task
+                    // references the seeded profile row.
+                    Arg.Is<UpscalerProfile>(p => p.Id == profileId)
                 );
             await _metadataChanger
                 .Received(1)
