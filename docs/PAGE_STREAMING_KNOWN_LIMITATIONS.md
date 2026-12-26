@@ -238,7 +238,9 @@ The page-streaming design itself is described in [REMOTE_WORKER.md](REMOTE_WORKE
   writes the full marker. Pages without metadata — a legacy worker, or the capability not
   negotiated — get a degraded record (index, worker side, completion time), so the assembled
   `upscaler.json` and the per-page rows describe every page; the rows are persisted only after the
-  publish/mark succeeds and are a projection the marker sync can rebuild.
+  publish/mark succeeds and are a projection the marker sync can rebuild. See
+  [Per-page upscale metadata](PER_PAGE_UPSCALE_METADATA.md) for the marker schema, the database
+  mirror and the startup backfill.
 - **Session metrics:** when `SessionMetrics` is negotiated, a manifest carries the optional
   `spool_committed_bytes` (the attempt's committed total, including pages adopted by a resumed
   manifest) and `spool_max_task_bytes` (the server's resolved per-task hard budget). The worker logs

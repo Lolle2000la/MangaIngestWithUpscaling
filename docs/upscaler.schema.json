@@ -1,32 +1,47 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "Upscaler Profile",
+  "title": "Upscaler Profile / upscaler.json marker",
+  "description": "The embedded upscaler.json marker of an upscaled CBZ: the five legacy profile fields plus the optional schemaVersion/pages extensions. Legacy five-field markers remain valid (schemaVersion and pages absent). Unknown root and page fields are tolerated by the app's reader and preserved on profile-only rewrites.",
   "type": "object",
+  "additionalProperties": true,
   "properties": {
     "name": {
       "type": "string",
-      "description": "An identifier for this specific config."
+      "minLength": 1,
+      "description": "An identifier for this specific config. Must be a non-blank string; the strict marker reader rejects a missing or blank name."
     },
     "upscalerMethod": {
-      "type": "string",
-      "enum": ["MangaJaNai"],
-      "description": "The upscaler method used."
+      "anyOf": [
+        { "type": "integer", "enum": [0] },
+        { "type": "string", "enum": ["MangaJaNai"] }
+      ],
+      "description": "The upscaler method used. Always written as the numeric value (0 = MangaJaNai); the strict reader also accepts the enum's string spelling (case-insensitive, as its JsonStringEnumConverter does). Anything else makes the marker unreadable."
     },
     "scalingFactor": {
       "type": "integer",
-      "enum": [1, 2, 3, 4],
-      "description": "The scaling factor used for upscaling."
+      "minimum": 1,
+      "description": "The scaling factor used for upscaling. The strict reader requires a positive integer; there is no upper bound check."
     },
     "compressionFormat": {
-      "type": "string",
-      "enum": ["Avif", "Png", "Webp", "Jpg"],
-      "description": "The compression format for the output."
+      "anyOf": [
+        { "type": "integer", "enum": [0, 1, 2, 3] },
+        { "type": "string", "enum": ["Avif", "Png", "Webp", "Jpg"] }
+      ],
+      "description": "The compression format for the output. Written as the shared numeric value (0 = Avif, 1 = Png, 2 = Webp, 3 = Jpg); the strict reader also accepts the enum's string spellings. Anything undefined makes the marker unreadable."
     },
     "quality": {
       "type": "integer",
-      "minimum": 1,
-      "maximum": 100,
-      "description": "The quality of the compression."
+      "minimum": 0,
+      "description": "The quality of the compression. The strict reader requires an integer >= 0; there is no upper bound check."
+    },
+    "schemaVersion": {
+      "type": ["integer", "null"],
+      "description": "Marker schema version. Absent on legacy markers; current full per-page writes stamp 2. Any integer (including a future version's number) is accepted on read and preserved, never rejected; null is tolerated by the reader and omitted from writes."
+    },
+    "pages": {
+      "type": ["array", "null"],
+      "items": { "$ref": "#/$defs/page" },
+      "description": "Per-page metadata. Absent on legacy markers; a full write replaces the array wholesale. The reader accepts an array or null; a non-array value makes the marker unreadable. Malformed entries are dropped per the documented policy, never fail the read."
     }
   },
   "required": [
@@ -35,6 +50,118 @@
     "scalingFactor",
     "compressionFormat",
     "quality"
-  ]
+  ],
+  "$defs": {
+    "page": {
+      "type": "object",
+      "description": "One page's marker entry. Every member is optional in the schema, but pageIndex is effectively required by the reader's policy: an entry without a valid non-negative integer pageIndex is dropped (a repeated pageIndex keeps its first valid occurrence; surviving entries are sorted by pageIndex). Unknown page fields are preserved on read/write round-trips.",
+      "additionalProperties": true,
+      "properties": {
+        "pageIndex": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Zero-based position of the page within the upscaled chapter. Entries lacking a valid value are dropped by the reader."
+        },
+        "model": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 64,
+          "description": "The shipped model that produced the page, written as its frozen numeric identity: 0 = Unknown, 1..32 the fp16 package variants, 33..64 their fp32 counterparts (never renumbered). The tolerant reader also accepts a numeric string, the enum member name (case-insensitive) or a shipped model file name/path; anything unrecognized reads as 0 (Unknown) instead of throwing."
+        },
+        "modelFileName": {
+          "type": ["string", "null"],
+          "description": "Base name of the actually selected model file (e.g. xxx.onnx). Included for every page for forward readability (null when not provided), including known models."
+        },
+        "upscalerVersion": {
+          "type": ["string", "null"],
+          "description": "Informational upscaler/engine version string from the process that ran the page, when known."
+        },
+        "executionSide": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2,
+          "description": "Which side produced the page: 0 = Unknown, 1 = Server (the main application's local engine), 2 = Worker (a remote upscaling worker). Written as the numeric value; the tolerant reader also accepts numeric strings and member names (case-insensitive), mapping anything unrecognized to 0 (Unknown)."
+        },
+        "upscaledAt": {
+          "type": ["string", "null"],
+          "format": "date-time",
+          "description": "UTC instant the page was upscaled, when known; null otherwise."
+        },
+        "originalWidth": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Decoded width of the original page, when known."
+        },
+        "originalHeight": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Decoded height of the original page, when known."
+        },
+        "preprocessedWidth": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Width of the page handed to the engine after preprocessing, when known."
+        },
+        "preprocessedHeight": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Height of the page handed to the engine after preprocessing, when known."
+        },
+        "upscaledWidth": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Width of the final upscaled page, when known."
+        },
+        "upscaledHeight": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Height of the final upscaled page, when known."
+        },
+        "scaleFactor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4,
+          "description": "The profile's scale factor, written as the numeric value: 0 = Unknown, 1 = OneX, 2 = TwoX, 3 = ThreeX, 4 = FourX. The tolerant reader also accepts numeric strings, member names and the 1x..4x display spellings (case-insensitive), mapping anything unrecognized to 0 (Unknown)."
+        },
+        "maxDimension": {
+          "type": ["integer", "null"],
+          "description": "The configured max dimension when one was selected, null otherwise."
+        },
+        "maxDimensionSelected": {
+          "type": ["boolean", "null"],
+          "description": "Whether a positive max dimension was selected in the options, null when unknown."
+        },
+        "maxDimensionApplied": {
+          "type": ["boolean", "null"],
+          "description": "Whether the max-dimension resize actually applied to this page, null when unknown."
+        },
+        "smartDownscaleFactor": {
+          "type": ["number", "null"],
+          "description": "The smart-downscale factor applied to this page, null when none applied."
+        },
+        "isGrayscale": {
+          "type": ["boolean", "null"],
+          "description": "Whether the page was detected as grayscale, null when unknown."
+        },
+        "sourceEntryName": {
+          "type": ["string", "null"],
+          "description": "Relative archive entry name of the source page this record describes (canonicalized: forward slashes, no leading ./), null when unknown. Paired with outputEntryName for source-to-upscaled pairing; pageIndex remains the ordering key and the names carry format-conversion renames and collision suffixes."
+        },
+        "outputEntryName": {
+          "type": ["string", "null"],
+          "description": "Relative archive entry name of the produced upscaled page, normalized like sourceEntryName, null when unknown."
+        },
+        "compressionFormat": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "maximum": 3,
+          "description": "The compression format the page was encoded with, written as the shared numeric value (0 = Avif, 1 = Png, 2 = Webp, 3 = Jpg); null means unknown (a legacy marker page or row that did not record it). Note 0 = Avif is a defined value, never 'unknown'. The tolerant reader also accepts a numeric string, an enum/display spelling (AVIF, PNG, WebP, JPEG, JPG) and null; anything unrecognized reads as null instead of throwing."
+        },
+        "quality": {
+          "type": ["integer", "null"],
+          "description": "The encoder quality the page was encoded with (the profile's quality actually used), null when unknown or when the format encodes without one (legacy/old-worker pages may not carry it)."
+        }
+      }
+    }
+  }
 }
-
