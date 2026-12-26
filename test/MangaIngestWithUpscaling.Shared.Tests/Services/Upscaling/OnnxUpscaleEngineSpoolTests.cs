@@ -212,6 +212,313 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task UpscaleCbzWithMetadataAsync_FreshRun_ReturnsSortedPerPageMetadataWithPreprocessingFields()
+    {
+        // A fresh whole-chapter run reports one metadata entry per page, sorted by page index.
+        // Pages whose preprocessing metadata the caller supplied carry its decisions; a page
+        // without one falls back to the engine's own decode and keeps the decision fields null —
+        // and neither neighbour's decisions bleed into it.
+        string source = CreateColourImageCbz(
+            "meta.cbz",
+            ("1.png", 20, 30),
+            ("2.png", 24, 32),
+            ("3.png", 28, 36)
+        );
+        string output = Path.Combine(_workDir, "meta-out.cbz");
+        PageUpscaleSpoolContext context = new(
+            "chapter-201",
+            Convert.ToHexStringLower(SHA256.HashData(File.ReadAllBytes(source))),
+            Path.Combine(_workDir, "meta-final.cbz"),
+            PipelineFingerprint: null,
+            SourcePath: source,
+            PageMetadata: new Dictionary<string, PreprocessedPageMetadata>
+            {
+                ["1.png"] = new(
+                    EntryName: "1.png",
+                    Width: 20,
+                    Height: 30,
+                    IsGrayscale: null,
+                    OriginalWidth: 40,
+                    OriginalHeight: 60,
+                    MaxDimension: 800,
+                    MaxDimensionSelected: true,
+                    MaxDimensionApplied: true,
+                    SmartDownscaleFactor: 0.5
+                ),
+                ["3.png"] = new(
+                    EntryName: "3.png",
+                    Width: 28,
+                    Height: 36,
+                    IsGrayscale: null,
+                    OriginalWidth: 56,
+                    OriginalHeight: 72,
+                    MaxDimension: 1200,
+                    MaxDimensionSelected: true,
+                    MaxDimensionApplied: false,
+                    SmartDownscaleFactor: null
+                ),
+            }
+        );
+
+        UpscalerConfig config = CreateConfig();
+        var (engine, _) = CreateEngine(config);
+        IReadOnlyList<PageUpscaleMetadata>? pages = await engine.UpscaleCbzWithMetadataAsync(
+            source,
+            output,
+            2,
+            CompressionFormat.Webp,
+            80,
+            null,
+            context,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.NotNull(pages);
+        Assert.Equal(3, pages.Count);
+        Assert.Equal([0, 1, 2], pages.Select(page => page.PageIndex).ToArray());
+        foreach (PageUpscaleMetadata page in pages)
+        {
+            Assert.Equal("tiny-upscaler.onnx", page.ModelFileName);
+            Assert.Equal(EngineIdentity.BuildVersion(), page.UpscalerVersion);
+            Assert.Equal(UpscaleExecutionSide.Unknown, page.ExecutionSide);
+            Assert.Equal(ScaleFactor.TwoX, page.ScaleFactor);
+            Assert.False(page.IsGrayscale);
+            Assert.NotNull(page.UpscaledAtUtc);
+        }
+
+        // Page 0 carried preprocessing metadata: the engine copied its decisions.
+        Assert.Equal(40, pages[0].OriginalWidth);
+        Assert.Equal(60, pages[0].OriginalHeight);
+        Assert.Equal(20, pages[0].PreprocessedWidth);
+        Assert.Equal(30, pages[0].PreprocessedHeight);
+        Assert.Equal(40, pages[0].UpscaledWidth);
+        Assert.Equal(60, pages[0].UpscaledHeight);
+        Assert.Equal(800, pages[0].MaxDimension);
+        Assert.Equal(true, pages[0].MaxDimensionSelected);
+        Assert.Equal(true, pages[0].MaxDimensionApplied);
+        Assert.Equal(0.5, pages[0].SmartDownscaleFactor);
+
+        // Page 1 carried none: the engine's own decode is the source for its dimensions and the
+        // preprocessing decisions stay null.
+        Assert.Equal(24, pages[1].OriginalWidth);
+        Assert.Equal(32, pages[1].OriginalHeight);
+        Assert.Equal(24, pages[1].PreprocessedWidth);
+        Assert.Equal(32, pages[1].PreprocessedHeight);
+        Assert.Equal(48, pages[1].UpscaledWidth);
+        Assert.Equal(64, pages[1].UpscaledHeight);
+        Assert.Null(pages[1].MaxDimension);
+        Assert.Null(pages[1].MaxDimensionSelected);
+        Assert.Null(pages[1].MaxDimensionApplied);
+        Assert.Null(pages[1].SmartDownscaleFactor);
+
+        // Page 2 carried different preprocessing: its own decisions, not page 0's.
+        Assert.Equal(56, pages[2].OriginalWidth);
+        Assert.Equal(72, pages[2].OriginalHeight);
+        Assert.Equal(28, pages[2].PreprocessedWidth);
+        Assert.Equal(36, pages[2].PreprocessedHeight);
+        Assert.Equal(56, pages[2].UpscaledWidth);
+        Assert.Equal(72, pages[2].UpscaledHeight);
+        Assert.Equal(1200, pages[2].MaxDimension);
+        Assert.Equal(true, pages[2].MaxDimensionSelected);
+        Assert.Equal(false, pages[2].MaxDimensionApplied);
+        Assert.Null(pages[2].SmartDownscaleFactor);
+
+        Assert.True(File.Exists(output));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UpscaleCbzWithMetadataAsync_AdoptedPage_RestoresJournalMetadata()
+    {
+        // An interrupted run journals page 0's metadata with the page. The retry adopts page 0
+        // instead of re-running it, and the metadata it reports for that page must be the
+        // journaled one — page 0's original inference timestamp included, not a fresh one.
+        string source = CreateImageCbz(
+            "meta-adopt.cbz",
+            ("1.png", 20, 30),
+            ("2.png", 24, 32),
+            ("3.png", 28, 36)
+        );
+        string finalTarget = Path.Combine(_workDir, "meta-adopt-final.cbz");
+        string firstOutput = Path.Combine(_workDir, "meta-adopt-run1.cbz");
+        string secondOutput = Path.Combine(_workDir, "meta-adopt-run2.cbz");
+        PageUpscaleSpoolContext context = CreateContext("chapter-202", source, finalTarget);
+        UpscalerConfig config = CreateConfig();
+
+        using var cts = new CancellationTokenSource();
+        var (engine1, _) = CreateEngine(config);
+        var cancelAfterFirstCommit = new InlineProgress<UpscaleProgress>(p =>
+        {
+            if (
+                p.Current == 1
+                && p.StatusMessage?.StartsWith("Upscaled ", StringComparison.Ordinal) == true
+            )
+            {
+                cts.Cancel();
+            }
+        });
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            engine1.UpscaleCbzWithMetadataAsync(
+                source,
+                firstOutput,
+                2,
+                CompressionFormat.Webp,
+                80,
+                cancelAfterFirstCommit,
+                context,
+                cts.Token
+            )
+        );
+
+        string taskDir = Path.Combine(_spoolDir, "k-chapter-202");
+        string attemptDir = Assert.Single(Directory.GetDirectories(taskDir, "attempt-*"));
+        string journalLine = Assert.Single(
+            File.ReadAllLines(Path.Combine(attemptDir, "journal.jsonl"))
+        );
+        PageSpoolJournal journaled = JsonSerializer.Deserialize(
+            journalLine,
+            PageSpoolJsonContext.Default.PageSpoolJournal
+        )!;
+        Assert.Equal(0, journaled.Index);
+        Assert.NotNull(journaled.PageUpscaleMetadata);
+        PageUpscaleMetadata expected = PageUpscaleMetadataJsonMapping.FromJson(
+            journaled.PageUpscaleMetadata!
+        );
+
+        var (engine2, _) = CreateEngine(config);
+        IReadOnlyList<PageUpscaleMetadata>? pages = await engine2.UpscaleCbzWithMetadataAsync(
+            source,
+            secondOutput,
+            2,
+            CompressionFormat.Webp,
+            80,
+            null,
+            context,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.NotNull(pages);
+        Assert.Equal(3, pages.Count);
+        // Only pages 1 and 2 ran on the retry: page 0 was adopted from the journal.
+        Assert.Equal(2, engine2.TilerCalls);
+        Assert.Equal(expected, pages[0]);
+        Assert.Equal("tiny-upscaler.onnx", pages[1].ModelFileName);
+        Assert.Equal("tiny-upscaler.onnx", pages[2].ModelFileName);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UpscaleCbzWithMetadataAsync_AdoptedPageWithoutJournalMetadata_ReturnsDegradedEntry()
+    {
+        // A spool committed before per-page metadata existed journals no metadata with its pages.
+        // Adopting such an attempt must still describe every page of the chapter: the adopted page
+        // gets a degraded entry (page index and this run's scale) rather than being left out or
+        // described with facts nobody recorded.
+        string source = CreateImageCbz(
+            "meta-degraded.cbz",
+            ("1.png", 20, 30),
+            ("2.png", 24, 32),
+            ("3.png", 28, 36)
+        );
+        string finalTarget = Path.Combine(_workDir, "meta-degraded-final.cbz");
+        string firstOutput = Path.Combine(_workDir, "meta-degraded-run1.cbz");
+        string secondOutput = Path.Combine(_workDir, "meta-degraded-run2.cbz");
+        PageUpscaleSpoolContext context = CreateContext("chapter-203", source, finalTarget);
+        UpscalerConfig config = CreateConfig();
+
+        using var cts = new CancellationTokenSource();
+        var (engine1, _) = CreateEngine(config);
+        var cancelAfterFirstCommit = new InlineProgress<UpscaleProgress>(p =>
+        {
+            if (
+                p.Current == 1
+                && p.StatusMessage?.StartsWith("Upscaled ", StringComparison.Ordinal) == true
+            )
+            {
+                cts.Cancel();
+            }
+        });
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            engine1.UpscaleCbzWithMetadataAsync(
+                source,
+                firstOutput,
+                2,
+                CompressionFormat.Webp,
+                80,
+                cancelAfterFirstCommit,
+                context,
+                cts.Token
+            )
+        );
+
+        // Rewrite page 0's journal record the way a pre-metadata build would have written it: the
+        // same length/hash fields, no metadata property. The page file is untouched, so validation
+        // still accepts it — but there is no metadata to restore.
+        string taskDir = Path.Combine(_spoolDir, "k-chapter-203");
+        string attemptDir = Assert.Single(Directory.GetDirectories(taskDir, "attempt-*"));
+        string journalPath = Path.Combine(attemptDir, "journal.jsonl");
+        PageSpoolJournal journaled = JsonSerializer.Deserialize(
+            Assert.Single(File.ReadAllLines(journalPath)),
+            PageSpoolJsonContext.Default.PageSpoolJournal
+        )!;
+        Assert.NotNull(journaled.PageUpscaleMetadata);
+        File.WriteAllText(
+            journalPath,
+            JsonSerializer.Serialize(
+                journaled with
+                {
+                    PageUpscaleMetadata = null,
+                },
+                PageSpoolJsonContext.Default.PageSpoolJournal
+            ) + "\n"
+        );
+
+        var (engine2, _) = CreateEngine(config);
+        IReadOnlyList<PageUpscaleMetadata>? pages = await engine2.UpscaleCbzWithMetadataAsync(
+            source,
+            secondOutput,
+            2,
+            CompressionFormat.Webp,
+            80,
+            null,
+            context,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.NotNull(pages);
+        Assert.Equal(3, pages.Count);
+        // Only pages 1 and 2 ran on the retry: page 0 was adopted from the journal.
+        Assert.Equal(2, engine2.TilerCalls);
+
+        PageUpscaleMetadata degraded = pages[0];
+        Assert.Equal(0, degraded.PageIndex);
+        Assert.Equal(ScaleFactor.TwoX, degraded.ScaleFactor);
+        Assert.Equal(UpscaleModel.Unknown, degraded.Model);
+        Assert.Null(degraded.ModelFileName);
+        Assert.Null(degraded.UpscalerVersion);
+        Assert.Equal(UpscaleExecutionSide.Unknown, degraded.ExecutionSide);
+        Assert.Null(degraded.UpscaledAtUtc);
+        Assert.Null(degraded.OriginalWidth);
+        Assert.Null(degraded.OriginalHeight);
+        Assert.Null(degraded.PreprocessedWidth);
+        Assert.Null(degraded.PreprocessedHeight);
+        Assert.Null(degraded.UpscaledWidth);
+        Assert.Null(degraded.UpscaledHeight);
+        Assert.Null(degraded.MaxDimension);
+        Assert.Null(degraded.MaxDimensionSelected);
+        Assert.Null(degraded.MaxDimensionApplied);
+        Assert.Null(degraded.SmartDownscaleFactor);
+        Assert.Null(degraded.IsGrayscale);
+
+        // The pages this run actually encoded are described in full.
+        Assert.Equal("tiny-upscaler.onnx", pages[1].ModelFileName);
+        Assert.Equal("tiny-upscaler.onnx", pages[2].ModelFileName);
+        Assert.NotNull(pages[1].UpscaledAtUtc);
+        Assert.NotNull(pages[2].UpscaledAtUtc);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task UpscaleCbzAsync_TamperedCommittedPageAndPartialJournal_IsReEncoded()
     {
         string source = CreateImageCbz("tamper.cbz", ("1.png", 20, 30), ("2.png", 24, 32));
@@ -1049,7 +1356,7 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
         );
         var engine = Substitute.For<IOnnxUpscaleEngine>();
         engine
-            .UpscaleCbzAsync(
+            .UpscaleCbzWithMetadataAsync(
                 Arg.Any<string>(),
                 Arg.Any<string>(),
                 Arg.Any<int>(),
@@ -1059,7 +1366,11 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
                 Arg.Any<PageUpscaleSpoolContext?>(),
                 Arg.Any<CancellationToken>()
             )
-            .Returns(Task.CompletedTask);
+            .Returns(
+                Task.FromResult<IReadOnlyList<PageUpscaleMetadata>?>([
+                    new PageUpscaleMetadata { PageIndex = 0 },
+                ])
+            );
         var client = new MangaJaNaiWorkerClient(
             engine,
             Substitute.For<IOnnxSessionFactory>(),
@@ -1076,11 +1387,16 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
             SpoolContext = context,
         };
 
-        await client.RunJobAsync(request, null, TestContext.Current.CancellationToken, null);
+        UpscaleJobResult result = await client.RunJobAsync(
+            request,
+            null,
+            TestContext.Current.CancellationToken,
+            null
+        );
 
         await engine
             .Received(1)
-            .UpscaleCbzAsync(
+            .UpscaleCbzWithMetadataAsync(
                 inputPath,
                 Arg.Any<string>(),
                 (int)ScaleFactor.TwoX,
@@ -1090,6 +1406,13 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
                 context,
                 Arg.Any<CancellationToken>()
             );
+
+        // The metadata the engine reported rides out on the job result, not on the single
+        // whole-archive file entry.
+        Assert.NotNull(result.Pages);
+        Assert.Single(result.Pages!);
+        Assert.Equal(0, result.Pages![0].PageIndex);
+        Assert.Null(result.Files[0].Metadata);
     }
 
     private UpscalerConfig CreateConfig(string? maxSpoolBytesPerTask = null) =>
@@ -1186,6 +1509,44 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
         stream.CopyTo(buffer);
         using Image image = Image.NewFromBuffer(buffer.ToArray());
         return (image.Width, image.Height);
+    }
+
+    /// <summary>
+    /// A CBZ of solid-colour pages. The noise helper above builds its three bands from copies of
+    /// one plane (R=G=B), which the detector correctly calls grayscale; a chapter whose routing
+    /// decision the test asserts must therefore be encoded with genuinely colour pages.
+    /// </summary>
+    private string CreateColourImageCbz(
+        string fileName,
+        params (string EntryName, int Width, int Height)[] pages
+    )
+    {
+        string path = Path.Combine(_workDir, fileName);
+        using ZipArchive archive = ZipFile.Open(path, ZipArchiveMode.Create);
+        foreach ((string entryName, int width, int height) in pages)
+        {
+            byte[] rgb = new byte[width * height * 3];
+            for (int i = 0; i < rgb.Length; i += 3)
+            {
+                rgb[i] = 200;
+                rgb[i + 1] = 100;
+                rgb[i + 2] = 100;
+            }
+
+            using Image image = Image.NewFromMemory(
+                rgb,
+                width,
+                height,
+                3,
+                NetVips.Enums.BandFormat.Uchar
+            );
+            byte[] bytes = image.WriteToBuffer(".png");
+            ZipArchiveEntry entry = archive.CreateEntry(entryName, CompressionLevel.Optimal);
+            using Stream stream = entry.Open();
+            stream.Write(bytes);
+        }
+
+        return path;
     }
 
     private sealed class FakePreprocessedInput(string inputPath) : IPreprocessedInput

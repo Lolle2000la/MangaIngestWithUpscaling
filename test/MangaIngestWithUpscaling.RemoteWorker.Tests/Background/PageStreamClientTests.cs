@@ -452,18 +452,22 @@ public class PageStreamClientTests
             // output path, exactly as FakeWorkerClient does, so the upload carries upscaled bytes.
             var engine = Substitute.For<IOnnxUpscaleEngine>();
             engine
-                .UpscaleFileStagedAsync(
+                .UpscaleFileStagedWithMetadataAsync(
                     Arg.Any<string>(),
                     Arg.Any<string>(),
                     Arg.Any<int>(),
                     Arg.Any<SharedCompressionFormat>(),
                     Arg.Any<int?>(),
                     Arg.Any<CancellationToken>(),
-                    Arg.Any<double?>()
+                    Arg.Any<double?>(),
+                    Arg.Any<PreprocessedPageMetadata?>()
                 )
                 .Returns(ci =>
-                    Task.FromResult<Task>(
-                        ReverseIntoAsync(ci.ArgAt<string>(0), ci.ArgAt<string>(1))
+                    Task.FromResult(
+                        new StagedUpscaleResult(
+                            ReverseIntoAsync(ci.ArgAt<string>(0), ci.ArgAt<string>(1)),
+                            null
+                        )
                     )
                 );
 

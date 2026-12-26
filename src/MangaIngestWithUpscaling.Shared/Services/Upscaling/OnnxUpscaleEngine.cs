@@ -395,11 +395,21 @@ public class OnnxUpscaleEngine(
 
     /// <summary>
     ///     Like <see cref="UpscaleFileStagedAsync"/>, but also reports the model/variant session the
-    ///     page's inference resolved to so the whole-CBZ scheduler can observe it.
+    ///     page's inference resolved to so the whole-CBZ scheduler can observe it, plus the per-page
+    ///     execution metadata captured when inference completed.
     /// </summary>
+    /// <param name="preprocessing">
+    ///     What preprocessing learned about this page, or null when it reached the engine
+    ///     unprocessed; the metadata copies the fields it carries.
+    /// </param>
+    /// <param name="pageIndex">
+    ///     Page position to record on the metadata: the descriptor index in the whole-CBZ path, 0
+    ///     for a standalone page (the streamed caller stamps its manifest index at emit).
+    /// </param>
     private async Task<(
         Task Write,
-        ObservedUpscaleSession Session
+        ObservedUpscaleSession Session,
+        PageUpscaleMetadata Metadata
     )> UpscaleFileStagedWithSessionAsync(
         string inputPath,
         string outputPath,
@@ -407,7 +417,9 @@ public class OnnxUpscaleEngine(
         CompressionFormat format,
         int? quality,
         CancellationToken cancellationToken,
-        double grayscaleDetectionThreshold
+        double grayscaleDetectionThreshold,
+        PreprocessedPageMetadata? preprocessing = null,
+        int pageIndex = 0
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -417,7 +429,11 @@ public class OnnxUpscaleEngine(
             throw new FileNotFoundException($"Input image not found: {inputPath}", inputPath);
         }
 
-        (UpscaledPage Upscaled, ObservedUpscaleSession Session) inferred = await Task.Run(
+        (
+            UpscaledPage Upscaled,
+            ObservedUpscaleSession Session,
+            PageUpscaleMetadata Metadata
+        ) inferred = await Task.Run(
             async () =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -513,6 +529,33 @@ public class OnnxUpscaleEngine(
                 );
                 ObservedUpscaleSession session = new(model, variant);
 
+                // Captured the moment inference completed, from the model path the ladder actually
+                // resolved to — including the fp32/fallback/demotion outcomes, because that is the
+                // file the pixels came from. The execution side is stamped by whoever persists the
+                // page (the server for its local runs, the worker client for streamed pages); this
+                // engine runs on both sides and cannot know which.
+                PageUpscaleMetadata metadata = new()
+                {
+                    PageIndex = pageIndex,
+                    Model = UpscaleModelMapping.FromFileNameOrUnknown(model),
+                    ModelFileName = Path.GetFileName(model),
+                    UpscalerVersion = EngineIdentity.BuildVersion(),
+                    ExecutionSide = UpscaleExecutionSide.Unknown,
+                    UpscaledAtUtc = DateTime.UtcNow,
+                    OriginalWidth = preprocessing?.OriginalWidth ?? origWidth,
+                    OriginalHeight = preprocessing?.OriginalHeight ?? origHeight,
+                    PreprocessedWidth = preprocessing?.Width ?? origWidth,
+                    PreprocessedHeight = preprocessing?.Height ?? origHeight,
+                    UpscaledWidth = page.Width,
+                    UpscaledHeight = page.Height,
+                    ScaleFactor = scale is >= 1 and <= 4 ? (ScaleFactor)scale : ScaleFactor.Unknown,
+                    MaxDimension = preprocessing?.MaxDimension,
+                    MaxDimensionSelected = preprocessing?.MaxDimensionSelected,
+                    MaxDimensionApplied = preprocessing?.MaxDimensionApplied,
+                    SmartDownscaleFactor = preprocessing?.SmartDownscaleFactor,
+                    IsGrayscale = isGrayscale,
+                };
+
                 // Compared against the reading taken before the page, not an absolute threshold: the
                 // GTT baseline alone already sits near 1 GB on a desktop, so an absolute figure fires
                 // on every page and turns the per-shape buffer cache's own reuse into a rebuild per
@@ -563,7 +606,7 @@ public class OnnxUpscaleEngine(
 
                 cancellationToken.ThrowIfCancellationRequested();
 
-                return (page, session);
+                return (page, session, metadata);
             },
             cancellationToken
         );
@@ -616,7 +659,37 @@ public class OnnxUpscaleEngine(
             cancellationToken
         );
 
-        return (write, inferred.Session);
+        return (write, inferred.Session, inferred.Metadata);
+    }
+
+    /// <summary>
+    ///     Staged single-page upscale that also reports the per-page execution metadata captured at
+    ///     inference completion, alongside the deferred write task.
+    /// </summary>
+    public async Task<StagedUpscaleResult> UpscaleFileStagedWithMetadataAsync(
+        string inputPath,
+        string outputPath,
+        int scale,
+        CompressionFormat format,
+        int? quality,
+        CancellationToken cancellationToken,
+        double? grayscaleDetectionThreshold = null,
+        PreprocessedPageMetadata? preprocessing = null
+    )
+    {
+        (Task Write, ObservedUpscaleSession Session, PageUpscaleMetadata Metadata) staged =
+            await UpscaleFileStagedWithSessionAsync(
+                inputPath,
+                outputPath,
+                scale,
+                format,
+                quality,
+                cancellationToken,
+                grayscaleDetectionThreshold ?? config.Value.GrayscaleDetectionThreshold,
+                preprocessing
+            );
+
+        return new StagedUpscaleResult(staged.Write, staged.Metadata);
     }
 
     /// <summary>
@@ -700,7 +773,60 @@ public class OnnxUpscaleEngine(
         PageUpscaleSpoolContext? spoolContext,
         CancellationToken cancellationToken
     ) =>
-        RewriteCbzAsync(
+        // The metadata the rewrite collects is for callers that persist it; this overload's
+        // contract is the archive alone, so the list is dropped here.
+        DiscardPagesAsync(
+            RewriteCbzAsync(
+                inputCbzPath,
+                outputCbzPath,
+                scale,
+                format,
+                quality,
+                progress,
+                MaxArchiveEntryBytes,
+                MaxArchiveBytes,
+                spoolContext,
+                cancellationToken
+            )
+        );
+
+    /// <summary>
+    ///     Whole-CBZ upscale that also reports the per-page execution metadata of every page of the
+    ///     chapter, sorted by page index. Pages adopted from an existing spool carry the metadata
+    ///     their journal records hold; pages whose records hold none get a degraded entry (page
+    ///     index and the run's scale) rather than being left out.
+    /// </summary>
+    public Task<IReadOnlyList<PageUpscaleMetadata>?> UpscaleCbzWithMetadataAsync(
+        string inputCbzPath,
+        string outputCbzPath,
+        int scale,
+        CompressionFormat format,
+        int? quality,
+        IProgress<UpscaleProgress>? progress,
+        CancellationToken cancellationToken
+    ) =>
+        UpscaleCbzWithMetadataAsync(
+            inputCbzPath,
+            outputCbzPath,
+            scale,
+            format,
+            quality,
+            progress,
+            (PageUpscaleSpoolContext?)null,
+            cancellationToken
+        );
+
+    public async Task<IReadOnlyList<PageUpscaleMetadata>?> UpscaleCbzWithMetadataAsync(
+        string inputCbzPath,
+        string outputCbzPath,
+        int scale,
+        CompressionFormat format,
+        int? quality,
+        IProgress<UpscaleProgress>? progress,
+        PageUpscaleSpoolContext? spoolContext,
+        CancellationToken cancellationToken
+    ) =>
+        await RewriteCbzAsync(
             inputCbzPath,
             outputCbzPath,
             scale,
@@ -713,12 +839,17 @@ public class OnnxUpscaleEngine(
             cancellationToken
         );
 
+    private static async Task DiscardPagesAsync(Task<IReadOnlyList<PageUpscaleMetadata>?> rewrite)
+    {
+        await rewrite;
+    }
+
     /// <summary>
     /// The whole-CBZ implementation with the decompression caps as parameters.
     /// <see cref="UpscaleCbzAsync"/> passes the production constants; a test passes small values to
     /// exercise the caps against a crafted archive without generating a half-gigabyte entry.
     /// </summary>
-    internal Task RewriteCbzAsync(
+    internal Task<IReadOnlyList<PageUpscaleMetadata>?> RewriteCbzAsync(
         string inputCbzPath,
         string outputCbzPath,
         int scale,
@@ -746,8 +877,10 @@ public class OnnxUpscaleEngine(
     /// Whole-CBZ rewrite with an optional caller-supplied spool identity. Encoded pages live in the
     /// semi-durable <see cref="PageSpoolStore"/> attempt so a retry of the same source and pipeline
     /// adopts the committed pages; decode/extract scratch and the assembled archive stay ephemeral.
+    /// Completes with the per-page execution metadata of the chapter (see
+    /// <see cref="UpscaleCbzWithMetadataAsync" />); callers that only want the archive drop it.
     /// </summary>
-    internal async Task RewriteCbzAsync(
+    internal async Task<IReadOnlyList<PageUpscaleMetadata>?> RewriteCbzAsync(
         string inputCbzPath,
         string outputCbzPath,
         int scale,
@@ -1009,7 +1142,13 @@ public class OnnxUpscaleEngine(
 
                 // Pipelined: while the next page runs its inference, the previous page's encode is
                 // awaited and committed to the spool. Only this loop drives the pending tuple.
-                (PlannedPage Page, string TempIn, string TempOut, Task Write)? pending = null;
+                (
+                    PlannedPage Page,
+                    string TempIn,
+                    string TempOut,
+                    Task Write,
+                    PageUpscaleMetadata Metadata
+                )? pending = null;
 
                 async Task FinalizePendingAsync()
                 {
@@ -1028,7 +1167,10 @@ public class OnnxUpscaleEngine(
                             p.TempOut,
                             deleteSource: true,
                             maxTaskBytes,
-                            cancellationToken
+                            cancellationToken,
+                            // Journaled with the page so an adoption of this attempt — by a later
+                            // run or a restart — recovers the metadata instead of degrading it.
+                            p.Metadata
                         );
                         switch (commitResult)
                         {
@@ -1144,19 +1286,32 @@ public class OnnxUpscaleEngine(
                             );
                         }
 
-                        Task<(Task Write, ObservedUpscaleSession Session)> inference =
-                            UpscaleFileStagedWithSessionAsync(
-                                tempInPage,
-                                tempOutPage,
-                                scale,
-                                format,
-                                quality,
-                                cancellationToken,
-                                // The whole-CBZ path has no server-resolved preprocessing to
-                                // honour: the archive is upscaled under the worker's own
-                                // configuration, exactly as before the streamed threshold existed.
-                                config.Value.GrayscaleDetectionThreshold
-                            );
+                        // The page's preprocessing metadata, when preprocessing recorded one: the
+                        // execution metadata copies the fields it carries, and the engine's own
+                        // decode remains the source for anything it does not.
+                        metadataLookup.TryGet(
+                            page.Descriptor.SourceName,
+                            out PreprocessedPageMetadata? pagePreprocessing
+                        );
+
+                        Task<(
+                            Task Write,
+                            ObservedUpscaleSession Session,
+                            PageUpscaleMetadata Metadata
+                        )> inference = UpscaleFileStagedWithSessionAsync(
+                            tempInPage,
+                            tempOutPage,
+                            scale,
+                            format,
+                            quality,
+                            cancellationToken,
+                            // The whole-CBZ path has no server-resolved preprocessing to
+                            // honour: the archive is upscaled under the worker's own
+                            // configuration, exactly as before the streamed threshold existed.
+                            config.Value.GrayscaleDetectionThreshold,
+                            pagePreprocessing,
+                            page.Descriptor.Index
+                        );
 
                         try
                         {
@@ -1172,7 +1327,11 @@ public class OnnxUpscaleEngine(
                             throw;
                         }
 
-                        (Task Write, ObservedUpscaleSession Session) inferred;
+                        (
+                            Task Write,
+                            ObservedUpscaleSession Session,
+                            PageUpscaleMetadata Metadata
+                        ) inferred;
                         try
                         {
                             inferred = await inference;
@@ -1183,7 +1342,13 @@ public class OnnxUpscaleEngine(
                             TryDeleteFile(tempOutPage);
                             throw;
                         }
-                        pending = (page, tempInPage, tempOutPage, inferred.Write);
+                        pending = (
+                            page,
+                            tempInPage,
+                            tempOutPage,
+                            inferred.Write,
+                            inferred.Metadata
+                        );
                         tracker.MarkProcessed(pageIndex);
                         currentObserved = inferred.Session;
 
@@ -1269,6 +1434,31 @@ public class OnnxUpscaleEngine(
 
             _pageSpoolStore.MarkState(committedAttempt, PageSpoolState.Published);
             _pageSpoolStore.CloseAttempt(committedAttempt, PageSpoolState.Published);
+
+            // Every page is committed: report the metadata the spool holds for each, in page
+            // order. A page whose journal record carries none (a spool committed before per-page
+            // metadata existed, or a duplicate re-commit that kept the old record) gets a degraded
+            // entry — page index and this run's scale — rather than being left out, so the caller
+            // can describe every page of the chapter.
+            return
+            [
+                .. descriptors
+                    .OrderBy(descriptor => descriptor.Index)
+                    .Select(descriptor =>
+                        committedAttempt.PageMetadata.TryGetValue(
+                            descriptor.Index,
+                            out PageUpscaleMetadata? stored
+                        )
+                            ? stored
+                            : new PageUpscaleMetadata
+                            {
+                                PageIndex = descriptor.Index,
+                                ScaleFactor = scale is >= 1 and <= 4
+                                    ? (ScaleFactor)scale
+                                    : ScaleFactor.Unknown,
+                            }
+                    ),
+            ];
         }
         catch (OperationCanceledException)
         {
@@ -1443,6 +1633,9 @@ public class OnnxUpscaleEngine(
                 {
                     attempt.Completed.Remove(index);
                     attempt.PageSizes.Remove(index);
+                    // The metadata described a page that is no longer on disk; keeping it would
+                    // report a page the spool does not hold.
+                    attempt.PageMetadata.Remove(index);
                 }
             }
 
@@ -1789,12 +1982,12 @@ public class OnnxUpscaleEngine(
     }
 
     private static async Task ObserveStagedWithSessionAsync(
-        Task<(Task Write, ObservedUpscaleSession Session)> staged
+        Task<(Task Write, ObservedUpscaleSession Session, PageUpscaleMetadata Metadata)> staged
     )
     {
         try
         {
-            (Task write, _) = await staged;
+            (Task write, _, _) = await staged;
             await write;
         }
         catch { }

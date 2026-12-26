@@ -59,6 +59,9 @@ public class MangaJaNaiWorkerClient(
 
         int scale = (int)request.Scale;
         List<UpscaleJobFile> files = [];
+        // Per-page execution metadata of a whole-CBZ run; stays null for single-image jobs and
+        // for chapters, whose pages report their metadata on each UpscaleJobFile instead.
+        IReadOnlyList<PageUpscaleMetadata>? pages = null;
 
         try
         {
@@ -80,7 +83,7 @@ public class MangaJaNaiWorkerClient(
 
                 if (request.SpoolContext is null)
                 {
-                    await upscaleEngine.UpscaleCbzAsync(
+                    pages = await upscaleEngine.UpscaleCbzWithMetadataAsync(
                         request.InputPath,
                         outCbz,
                         scale,
@@ -92,7 +95,7 @@ public class MangaJaNaiWorkerClient(
                 }
                 else
                 {
-                    await upscaleEngine.UpscaleCbzAsync(
+                    pages = await upscaleEngine.UpscaleCbzWithMetadataAsync(
                         request.InputPath,
                         outCbz,
                         scale,
@@ -153,7 +156,7 @@ public class MangaJaNaiWorkerClient(
             request.Id,
             sw.Elapsed.TotalSeconds
         );
-        return new UpscaleJobResult(request.Id, "success", files, sw.Elapsed.TotalSeconds);
+        return new UpscaleJobResult(request.Id, "success", files, sw.Elapsed.TotalSeconds, pages);
     }
 
     public async Task<UpscaleJobResult> RunChapterAsync(
@@ -188,7 +191,15 @@ public class MangaJaNaiWorkerClient(
         try
         {
             // Pipelined: page N-1 finishes encoding and is reported done while page N runs on the GPU.
-            (ChapterPage Page, string OutPath, Task Write)? pending = null;
+            // The metadata travels with the pending page so each page's report describes its own
+            // inference — the engine's shared session observation belongs to whichever page ran
+            // last, not to the page being finalized.
+            (
+                ChapterPage Page,
+                string OutPath,
+                Task Write,
+                PageUpscaleMetadata? Metadata
+            )? pending = null;
 
             void RecordPage(UpscaleJobFile jobFile, string pageName)
             {
@@ -221,7 +232,14 @@ public class MangaJaNaiWorkerClient(
                     // page name (ChapterPage.Name), not the local temp path. Report the name so a
                     // finished page maps back to its manifest index; reporting p.Page.Path makes
                     // every page an unmatched error, so nothing uploads and the chapter fails.
-                    jobFile = new UpscaleJobFile(p.Page.Name, p.OutPath, UpscaleJobStatus.Success);
+                    // The engine captured the metadata with page index 0 (it does not know the
+                    // manifest position); stamp the real index here, on the page that is reported.
+                    jobFile = new UpscaleJobFile(
+                        p.Page.Name,
+                        p.OutPath,
+                        UpscaleJobStatus.Success,
+                        p.Metadata is null ? null : p.Metadata with { PageIndex = p.Page.Index }
+                    );
                 }
                 catch (OperationCanceledException) when (effectiveToken.IsCancellationRequested)
                 {
@@ -262,22 +280,26 @@ public class MangaJaNaiWorkerClient(
                         )
                     );
 
-                    Task<Task> inference = upscaleEngine.UpscaleFileStagedAsync(
-                        page.Path,
-                        outPath,
-                        scale,
-                        request.Format,
-                        request.Quality,
-                        effectiveToken,
-                        // The chapter carries the threshold the server resolved for it. A null —
-                        // only possible when no preprocessing payload was sent at all, or the
-                        // request was built without one — leaves the engine on the worker's own
-                        // configuration. An older server is not that case: a PreprocessingJson
-                        // predating the field still deserializes to
-                        // ImagePreprocessingOptions' default (12.0), which is carried through and
-                        // deliberately overrides the worker config.
-                        request.GrayscaleDetectionThreshold
-                    );
+                    Task<StagedUpscaleResult> staged =
+                        upscaleEngine.UpscaleFileStagedWithMetadataAsync(
+                            page.Path,
+                            outPath,
+                            scale,
+                            request.Format,
+                            request.Quality,
+                            effectiveToken,
+                            // The chapter carries the threshold the server resolved for it. A null —
+                            // only possible when no preprocessing payload was sent at all, or the
+                            // request was built without one — leaves the engine on the worker's own
+                            // configuration. An older server is not that case: a PreprocessingJson
+                            // predating the field still deserializes to
+                            // ImagePreprocessingOptions' default (12.0), which is carried through and
+                            // deliberately overrides the worker config.
+                            request.GrayscaleDetectionThreshold,
+                            // What the server's preprocessing learned about this page; the engine's
+                            // execution metadata copies the fields it carries.
+                            page.PreprocessedMetadata
+                        );
 
                     try
                     {
@@ -288,7 +310,8 @@ public class MangaJaNaiWorkerClient(
                         // Don't leave inference or an encode running behind a failed/cancelled job.
                         try
                         {
-                            await await inference;
+                            StagedUpscaleResult observed = await staged;
+                            await observed.Write;
                         }
                         catch (Exception inferenceEx)
                         {
@@ -308,7 +331,8 @@ public class MangaJaNaiWorkerClient(
 
                     try
                     {
-                        pending = (page, outPath, await inference);
+                        StagedUpscaleResult stagedResult = await staged;
+                        pending = (page, outPath, stagedResult.Write, stagedResult.Metadata);
                     }
                     catch (OperationCanceledException) when (effectiveToken.IsCancellationRequested)
                     {

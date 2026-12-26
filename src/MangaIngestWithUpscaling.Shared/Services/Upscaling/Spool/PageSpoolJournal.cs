@@ -38,7 +38,13 @@ public sealed record PageSpoolJournal(
     [property: JsonPropertyName("file")] string File,
     [property: JsonPropertyName("length")] long Length,
     [property: JsonPropertyName("sha256")] string Sha256,
-    [property: JsonPropertyName("committed_utc")] DateTime CommittedUtc
+    [property: JsonPropertyName("committed_utc")] DateTime CommittedUtc,
+    // Per-page execution metadata, omitted when absent so legacy lines stay byte-identical and an
+    // older build reading a newer journal simply ignores the unknown property. It never takes part
+    // in validation: a record is satisfied by the page file's length and SHA-256 alone.
+    [property: JsonPropertyName("page_upscale_metadata")]
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        PageUpscaleJsonDto? PageUpscaleMetadata = null
 )
 {
     /// <summary>Streams one file's SHA-256 as lowercase hex.</summary>
@@ -52,14 +58,25 @@ public sealed record PageSpoolJournal(
     ///     Appends one journal record and flushes it to disk. The caller must hold the attempt commit
     ///     gate: interleaved appends would corrupt the line-based format.
     /// </summary>
-    public static void Append(PageSpoolAttempt attempt, int pageIndex, long length, string sha256)
+    /// <param name="metadata">
+    ///     Per-page execution metadata to record with the page; null writes the legacy line shape
+    ///     with no <c>page_upscale_metadata</c> property.
+    /// </param>
+    public static void Append(
+        PageSpoolAttempt attempt,
+        int pageIndex,
+        long length,
+        string sha256,
+        PageUpscaleMetadata? metadata = null
+    )
     {
         PageSpoolJournal entry = new(
             pageIndex,
             Path.GetFileName(attempt.PagePath(pageIndex)),
             length,
             sha256,
-            DateTime.UtcNow
+            DateTime.UtcNow,
+            metadata is null ? null : PageUpscaleMetadataJsonMapping.ToJson(metadata)
         );
         byte[] line = JsonSerializer.SerializeToUtf8Bytes(
             entry,

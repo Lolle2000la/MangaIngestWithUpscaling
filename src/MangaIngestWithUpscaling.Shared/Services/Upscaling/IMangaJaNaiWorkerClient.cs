@@ -1,4 +1,5 @@
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 
 namespace MangaIngestWithUpscaling.Shared.Services.Upscaling;
 
@@ -105,7 +106,18 @@ public enum UpscaleJobStatus
     Error,
 }
 
-public sealed record UpscaleJobFile(string Input, string Output, UpscaleJobStatus Status);
+/// <summary>
+///     One page's outcome in a job. <see cref="Metadata" /> carries the per-page execution metadata
+///     the engine captured when inference completed (model actually selected, dimensions, routing
+///     decision, version), stamped with this page's index; null when the page failed or the
+///     producer could not describe the run.
+/// </summary>
+public sealed record UpscaleJobFile(
+    string Input,
+    string Output,
+    UpscaleJobStatus Status,
+    PageUpscaleMetadata? Metadata = null
+);
 
 /// <summary>Output settings for a streamed chapter. Pages arrive later via the page stream.</summary>
 public sealed record ChapterJobRequest
@@ -129,12 +141,30 @@ public sealed record ChapterJobRequest
     public double? GrayscaleDetectionThreshold { get; init; }
 }
 
-/// <summary>One page of a streamed chapter.</summary>
-public sealed record ChapterPage(int Index, string Name, string Path);
+/// <summary>
+///     One page of a streamed chapter. <see cref="PreprocessedMetadata" /> carries what the server's
+///     preprocessing learned about the page (dimensions, max-dimension and smart-downscale
+///     decisions); the worker copies it into the page's execution metadata. Null when no
+///     preprocessing payload was sent.
+/// </summary>
+public sealed record ChapterPage(
+    int Index,
+    string Name,
+    string Path,
+    PreprocessedPageMetadata? PreprocessedMetadata = null
+);
 
+/// <summary>
+///     Outcome of a job or streamed chapter. <see cref="Pages" /> carries the per-page execution
+///     metadata of a whole-CBZ run (every page, sorted by page index, so a consumer can persist it
+///     with the archive); null for single-image jobs and for producers that do not capture
+///     metadata. The streamed-chapter path reports metadata per <see cref="UpscaleJobFile" />
+///     instead, leaving this null.
+/// </summary>
 public sealed record UpscaleJobResult(
     string Id,
     string Status,
     IReadOnlyList<UpscaleJobFile> Files,
-    double ElapsedSeconds
+    double ElapsedSeconds,
+    IReadOnlyList<PageUpscaleMetadata>? Pages = null
 );
