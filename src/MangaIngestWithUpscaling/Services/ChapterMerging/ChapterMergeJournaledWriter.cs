@@ -3208,10 +3208,14 @@ public static class ChapterMergeJournaledWriter
     ///     archive before its post-hash is computed: one record per final image entry in natural
     ///     order, mapped from the marker of the archive each page was copied from (the existing
     ///     merged target for preserved pages, the part's upscaled source for new pages), degraded
-    ///     tolerantly where a source carries no usable marker. The root profile comes from the
-    ///     existing merged target's marker root when readable, else the first readable source
-    ///     upscaled archive marker; when no root is resolvable the write is skipped and the archive
-    ///     keeps its previous marker state (callers must then treat the target's rows as stale).
+    ///     tolerantly where a source carries no usable marker. Every record is aligned with the
+    ///     final entry it lands under — the output entry name becomes that entry, the source entry
+    ///     name keeps the mapped record's identity (falling back to the source archive's entry
+    ///     name) — and the encoding snapshot rides along with the record. The root profile comes
+    ///     from the existing merged target's marker root when readable, else the first readable
+    ///     source upscaled archive marker; when no root is resolvable the write is skipped and the
+    ///     archive keeps its previous marker state (callers must then treat the target's rows as
+    ///     stale).
     ///     <para>
     ///     A null <paramref name="upscalerJsonHandlingService" /> (direct-test constructions that do
     ///     not supply one) leaves the previous behavior: no full marker is written.
@@ -3296,14 +3300,16 @@ public static class ChapterMergeJournaledWriter
             ? (ScaleFactor)rootDocument.ScalingFactor
             : ScaleFactor.Unknown;
 
-        // Final archive entry name -> the metadata of the page copied into it. Both builder modes
-        // rename deterministically, so the names can be simulated exactly: extend preserves the
-        // existing entries' names and appends generated D4 names after the existing maximum page
-        // number; rebuild/create renames every copied page to a generated D4 name in descriptor
-        // order.
-        var metadataByOutputName = new Dictionary<string, PageUpscaleMetadata>(
-            StringComparer.Ordinal
-        );
+        // Final archive entry name -> the metadata of the page copied into it plus the entry name
+        // the page aligns with in the archive it was copied from (its best-effort source identity
+        // when the mapped record carries none). Both builder modes rename deterministically, so
+        // the names can be simulated exactly: extend preserves the existing entries' names and
+        // appends generated D4 names after the existing maximum page number; rebuild/create
+        // renames every copied page to a generated D4 name in descriptor order.
+        var metadataByOutputName = new Dictionary<
+            string,
+            (PageUpscaleMetadata Metadata, string SourceEntryName)
+        >(StringComparer.Ordinal);
 
         if (plan.Action == ChapterMergePlanAction.ExtendExistingMerged && existingMergedTarget)
         {
@@ -3311,8 +3317,12 @@ public static class ChapterMergeJournaledWriter
             {
                 for (int i = 0; i < existingMergedRead.ImageEntryNames.Count; i++)
                 {
-                    metadataByOutputName[existingMergedRead.ImageEntryNames[i]] =
-                        existingMergedRead.Pages[i];
+                    // Extend preserves the existing entries' names, so the final entry name and
+                    // the source entry name coincide for a preserved page.
+                    metadataByOutputName[existingMergedRead.ImageEntryNames[i]] = (
+                        existingMergedRead.Pages[i],
+                        existingMergedRead.ImageEntryNames[i]
+                    );
                 }
             }
 
@@ -3341,10 +3351,12 @@ public static class ChapterMergeJournaledWriter
                 for (int j = 0; j < partEntryNames.Count; j++)
                 {
                     string outputName = $"{pageCounter:D4}{Path.GetExtension(partEntryNames[j])}";
-                    metadataByOutputName[outputName] =
+                    metadataByOutputName[outputName] = (
                         j < SourcePages.Count
                             ? SourcePages[j]
-                            : UpscaleMetadataArchiveMapper.DegradedPage(0, degradedScaleFactor);
+                            : UpscaleMetadataArchiveMapper.DegradedPage(0, degradedScaleFactor),
+                        partEntryNames[j]
+                    );
                     pageCounter++;
                 }
             }
@@ -3377,7 +3389,10 @@ public static class ChapterMergeJournaledWriter
                     {
                         string outputName =
                             $"{pageCounter:D4}{Path.GetExtension(existingMergedRead.ImageEntryNames[p])}";
-                        metadataByOutputName[outputName] = existingMergedRead.Pages[p];
+                        metadataByOutputName[outputName] = (
+                            existingMergedRead.Pages[p],
+                            existingMergedRead.ImageEntryNames[p]
+                        );
                         pageCounter++;
                     }
 
@@ -3392,10 +3407,12 @@ public static class ChapterMergeJournaledWriter
                 for (int j = 0; j < partEntryNames.Count; j++)
                 {
                     string outputName = $"{pageCounter:D4}{Path.GetExtension(partEntryNames[j])}";
-                    metadataByOutputName[outputName] =
+                    metadataByOutputName[outputName] = (
                         j < SourcePages.Count
                             ? SourcePages[j]
-                            : UpscaleMetadataArchiveMapper.DegradedPage(0, degradedScaleFactor);
+                            : UpscaleMetadataArchiveMapper.DegradedPage(0, degradedScaleFactor),
+                        partEntryNames[j]
+                    );
                     pageCounter++;
                 }
             }
@@ -3403,7 +3420,10 @@ public static class ChapterMergeJournaledWriter
 
         // Enumerate the staged archive in the shared natural page order and reindex every mapped
         // (or degraded) record to its final position; unexpected/missing names degrade instead of
-        // shifting the list.
+        // shifting the list. Each record is aligned with the final entry it lands under: the
+        // output entry name becomes that entry (a source archive's stale name never survives the
+        // rename), the source entry name keeps the mapped record's identity with the source
+        // archive's entry name as the fallback, and the encoding snapshot rides along.
         var finalPages = new List<PageUpscaleMetadata>();
         await using (
             ZipArchive staging = await ZipFile.OpenReadAsync(stagingTempPath, cancellationToken)
@@ -3414,17 +3434,37 @@ public static class ChapterMergeJournaledWriter
                 ZipArchiveEntry entry in ArchivePageEnumerator.SelectOrderedImageEntries(staging)
             )
             {
-                PageUpscaleMetadata metadata =
+                PageUpscaleMetadata metadata;
+                string fallbackSourceEntryName;
+                if (
                     metadataByOutputName.TryGetValue(
                         entry.FullName,
-                        out PageUpscaleMetadata? mapped
-                    ) && mapped is not null
-                        ? mapped
-                        : UpscaleMetadataArchiveMapper.DegradedPage(
-                            finalIndex,
-                            degradedScaleFactor
-                        );
-                finalPages.Add(metadata with { PageIndex = finalIndex });
+                        out (PageUpscaleMetadata Metadata, string SourceEntryName) mapped
+                    )
+                )
+                {
+                    metadata = mapped.Metadata;
+                    fallbackSourceEntryName = mapped.SourceEntryName;
+                }
+                else
+                {
+                    metadata = UpscaleMetadataArchiveMapper.DegradedPage(
+                        finalIndex,
+                        degradedScaleFactor
+                    );
+                    fallbackSourceEntryName = entry.FullName;
+                }
+
+                finalPages.Add(
+                    UpscaleMetadataArchiveMapper.WithFinalEntryName(
+                        metadata,
+                        entry.FullName,
+                        fallbackSourceEntryName
+                    ) with
+                    {
+                        PageIndex = finalIndex,
+                    }
+                );
                 finalIndex++;
             }
         }

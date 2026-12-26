@@ -224,6 +224,32 @@ public static class UpscaleMetadataArchiveMapper
             : page;
 
     /// <summary>
+    ///     Aligns a page record with the final archive entry it will be published under: the output
+    ///     entry name becomes <paramref name="finalEntryName" /> (normalized), because the archive
+    ///     the record lands in is about to be built with exactly that entry — a stale name from the
+    ///     source archive's marker (a rename, reindex or collision suffix) never survives. The
+    ///     source entry name keeps the record's own identity when it carries one, else the supplied
+    ///     <paramref name="fallbackSourceEntryName" /> (the entry name the page aligns with in the
+    ///     archive it was mapped from, best-effort). Every other field — including the encoding
+    ///     snapshot — is preserved verbatim.
+    /// </summary>
+    public static PageUpscaleMetadata WithFinalEntryName(
+        PageUpscaleMetadata metadata,
+        string finalEntryName,
+        string? fallbackSourceEntryName = null
+    )
+    {
+        ArgumentNullException.ThrowIfNull(metadata);
+
+        return metadata with
+        {
+            SourceEntryName = NormalizeEntryNameOrNull(metadata.SourceEntryName)
+                ?? NormalizeEntryNameOrNull(fallbackSourceEntryName),
+            OutputEntryName = NormalizeEntryNameOrNull(finalEntryName),
+        };
+    }
+
+    /// <summary>
     ///     Normalizes a relative archive entry name to the canonical form (forward slashes, no
     ///     leading <c>./</c> or <c>/</c>), or null when empty.
     /// </summary>

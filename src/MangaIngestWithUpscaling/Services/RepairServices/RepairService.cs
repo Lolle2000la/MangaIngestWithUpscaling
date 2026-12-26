@@ -585,9 +585,12 @@ public class RepairService(
     /// repair work archive's marker records paired with its image entries in archive order (its
     /// producer stamps one record per page at the entry's position; the repaired record wins on a
     /// name collision), dropped extra pages are absent and the surviving page set is enumerated in
-    /// natural order over the upscaled directory's relative names and reindexed. Returns null (with
-    /// a warning) when no root profile can be resolved, so the caller skips the marker write and
-    /// the row persistence.
+    /// natural order over the upscaled directory's relative names and reindexed. Every merged page
+    /// is aligned with the final archive entry it lands under: its output entry name becomes the
+    /// final entry name, its source entry name keeps the mapped record's identity (falling back to
+    /// the old entry name for untouched pages, the repair work entry name for repaired ones) and
+    /// the encoding snapshot rides along with the record. Returns null (with a warning) when no
+    /// root profile can be resolved, so the caller skips the marker write and the row persistence.
     /// </summary>
     private IReadOnlyList<PageUpscaleMetadata>? TryBuildMergedPageMetadata(
         RepairContext context,
@@ -618,17 +621,27 @@ public class RepairService(
         var oldByName = new Dictionary<string, PageUpscaleMetadata>(StringComparer.Ordinal);
         for (int index = 0; index < oldPageNames.Count; index++)
         {
+            // A page the old marker carries no record for (a legacy page-less marker or a gap)
+            // degrades with the old archive's own entry name as its best-effort identity; the
+            // encoding snapshot stays unknown.
             oldByName[oldPageNames[index]] = oldPageByIndex.TryGetValue(
                 index,
                 out PageUpscaleJsonDto? markerPage
             )
                 ? PageUpscaleMetadataJsonMapping.FromJson(markerPage)
-                : new PageUpscaleMetadata { PageIndex = index, ScaleFactor = degradedScaleFactor };
+                : UpscaleMetadataArchiveMapper.DegradedPage(
+                    index,
+                    degradedScaleFactor,
+                    oldPageNames[index]
+                );
         }
 
         // The repair work archive's marker records pair with its image entries in archive order.
+        // The entry name behind each repaired page is kept alongside its record: a record that
+        // carries no source entry name falls back to it when the merged page is aligned.
         UpscalerJsonDocumentDto? repairedDocument = null;
         var repairedByName = new Dictionary<string, PageUpscaleMetadata>(StringComparer.Ordinal);
+        var repairedEntryNameByFile = new Dictionary<string, string>(StringComparer.Ordinal);
         if (context.HasMissingPages && File.Exists(context.UpscaledMissingCbz))
         {
             UpscalerMarkerReadResult repairedRead = ReadMarkerSafely(
@@ -639,22 +652,36 @@ public class RepairService(
                 repairedRead.Status == UpscalerMarkerReadStatus.Found
                     ? repairedRead.Document
                     : null;
-            if (repairedDocument is not null)
+            Dictionary<int, PageUpscaleJsonDto> repairedPageByIndex = MarkerPageByIndex(
+                repairedDocument
+            );
+            try
             {
-                Dictionary<int, PageUpscaleJsonDto> repairedPageByIndex = MarkerPageByIndex(
-                    repairedDocument
-                );
                 using ZipArchive repairArchive = ZipFile.OpenRead(context.UpscaledMissingCbz);
                 List<ZipArchiveEntry> repairEntries =
                     ArchivePageEnumerator.SelectOrderedImageEntries(repairArchive);
                 for (int index = 0; index < repairEntries.Count; index++)
                 {
+                    string repairEntryName = repairEntries[index].FullName;
+                    string fileName = Path.GetFileName(repairEntryName);
+                    repairedEntryNameByFile[fileName] = repairEntryName;
                     if (repairedPageByIndex.TryGetValue(index, out PageUpscaleJsonDto? markerPage))
                     {
-                        repairedByName[Path.GetFileName(repairEntries[index].FullName)] =
-                            PageUpscaleMetadataJsonMapping.FromJson(markerPage);
+                        repairedByName[fileName] = PageUpscaleMetadataJsonMapping.FromJson(
+                            markerPage
+                        );
                     }
                 }
+            }
+            catch (Exception ex)
+            {
+                // The work archive's entries cannot be paired without enumerating it; the merge
+                // degrades the repaired pages instead of failing the repair.
+                logger.LogWarning(
+                    ex,
+                    "Could not enumerate the image entries of the repair work archive '{Path}'; its pages degrade in the merged marker.",
+                    context.UpscaledMissingCbz
+                );
             }
         }
 
@@ -689,11 +716,52 @@ public class RepairService(
         for (int index = 0; index < finalPageNames.Count; index++)
         {
             string name = finalPageNames[index];
-            PageUpscaleMetadata page =
-                repairedByName.TryGetValue(name, out PageUpscaleMetadata? repaired) ? repaired
-                : oldByName.TryGetValue(name, out PageUpscaleMetadata? old) ? old
-                : new PageUpscaleMetadata { PageIndex = index, ScaleFactor = ScaleFactor.Unknown };
-            merged.Add(page with { PageIndex = index });
+            PageUpscaleMetadata page;
+            string fallbackSourceEntryName;
+            if (repairedByName.TryGetValue(name, out PageUpscaleMetadata? repaired))
+            {
+                // Repaired page: the repair work record keeps its identity and encoding snapshot;
+                // a record that carries no source name falls back to the repair work entry name.
+                page = repaired;
+                fallbackSourceEntryName = repairedEntryNameByFile[name];
+            }
+            else if (oldByName.TryGetValue(name, out PageUpscaleMetadata? old))
+            {
+                // Untouched old page: the page kept its name, so the old archive's entry name and
+                // the final entry name coincide; the record's own identity and encoding win.
+                page = old;
+                fallbackSourceEntryName = name;
+            }
+            else
+            {
+                // Neither archive carries a record for the page (only possible when the old
+                // archive could not be inspected at all): degrade to Unknown with the best
+                // identity available — the repair work entry name when the page came from there,
+                // else the final entry name.
+                string bestEffortEntryName = repairedEntryNameByFile.TryGetValue(
+                    name,
+                    out string? repairedEntryName
+                )
+                    ? repairedEntryName
+                    : name;
+                page = UpscaleMetadataArchiveMapper.DegradedPage(
+                    index,
+                    ScaleFactor.Unknown,
+                    bestEffortEntryName
+                );
+                fallbackSourceEntryName = name;
+            }
+
+            merged.Add(
+                UpscaleMetadataArchiveMapper.WithFinalEntryName(
+                    page,
+                    name,
+                    fallbackSourceEntryName
+                ) with
+                {
+                    PageIndex = index,
+                }
+            );
         }
 
         return merged;

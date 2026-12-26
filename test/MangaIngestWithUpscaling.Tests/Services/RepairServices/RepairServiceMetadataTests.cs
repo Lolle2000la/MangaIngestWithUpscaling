@@ -157,6 +157,122 @@ public sealed class RepairServiceMetadataTests
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task MergeRepairResults_AlignsMergedPagesWithFinalEntries_KeepsEncodingAndFallsBackForNames()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        RepairMetadataHarness harness = await RepairMetadataHarness.CreateAsync(ct);
+        try
+        {
+            // Old archive: 001/002/003/005. The 001 record carries a full identity and encoding
+            // snapshot; the 002 record carries neither; the 003 record is superseded by the
+            // re-encoded repair; the 005 record is dropped with its page.
+            harness.CreateOldArchive(
+                [
+                    ("001.jpg", [1, 1, 1]),
+                    ("002.jpg", [2, 2, 2]),
+                    ("003.jpg", [3, 3, 3]),
+                    ("005.jpg", [5, 5, 5]),
+                ],
+                pages:
+                [
+                    OldRecord(0, ScaleFactor.TwoX, "001.jpg", "001.jpg", CompressionFormat.Png, 90),
+                    OldRecord(1, ScaleFactor.TwoX),
+                    OldRecord(2, ScaleFactor.ThreeX, null, null, CompressionFormat.Webp, 80),
+                    OldRecord(3, ScaleFactor.TwoX),
+                ]
+            );
+
+            // Repair preparation kept 001/002, re-encoded 003 as .avif (a format conversion, so
+            // the repair work entry name differs from any old name) and found the new 004; the
+            // extra 005 is gone from the final page set.
+            File.WriteAllBytes(Path.Combine(harness.UpscaledDirectory, "001.jpg"), [1, 1, 1]);
+            File.WriteAllBytes(Path.Combine(harness.UpscaledDirectory, "002.jpg"), [2, 2, 2]);
+            File.WriteAllBytes(Path.Combine(harness.UpscaledDirectory, "003.avif"), [9, 9, 9]);
+            File.WriteAllBytes(Path.Combine(harness.UpscaledDirectory, "004.jpg"), [4, 4, 4]);
+            harness.CreateRepairWorkArchive(
+                [("003.avif", [9, 9, 9]), ("004.jpg", [4, 4, 4])],
+                pages:
+                [
+                    new PageUpscaleMetadata
+                    {
+                        PageIndex = 0,
+                        ExecutionSide = UpscaleExecutionSide.Worker,
+                        UpscaledAtUtc = OldUpscaledAtUtc,
+                        ScaleFactor = ScaleFactor.FourX,
+                        // No entry names: the merge must fall back to the repair work entry name.
+                        CompressionFormat = CompressionFormat.Jpg,
+                        Quality = 70,
+                    },
+                    new PageUpscaleMetadata
+                    {
+                        PageIndex = 1,
+                        ExecutionSide = UpscaleExecutionSide.Worker,
+                        UpscaledAtUtc = OldUpscaledAtUtc,
+                        ScaleFactor = ScaleFactor.TwoX,
+                        SourceEntryName = "004.jpg",
+                        OutputEntryName = "004.jpg",
+                        CompressionFormat = CompressionFormat.Webp,
+                        Quality = 60,
+                    },
+                ]
+            );
+
+            harness.Service.MergeRepairResults(
+                harness.Context,
+                harness.Destination,
+                Substitute.For<ILogger>(),
+                harness.Index,
+                ownerChapterId: harness.ChapterId,
+                libraryRoots: harness.Roots,
+                upscalerProfile: harness.Profile
+            );
+
+            using ZipArchive archive = ZipFile.OpenRead(harness.Destination);
+            Assert.Equal([9, 9, 9], ReadEntry(archive, "003.avif"));
+            Assert.Equal([4, 4, 4], ReadEntry(archive, "004.jpg"));
+            Assert.Null(archive.GetEntry("005.jpg"));
+            Assert.Null(archive.GetEntry("003.jpg"));
+
+            // Merged marker: natural order over the final entries, reindexed 0..3. Every page's
+            // output entry name is the final entry it lands under; untouched pages keep their
+            // record's identity (falling back to the old entry name) and encoding snapshot;
+            // repaired pages keep the repair work record's identity (falling back to the repair
+            // work entry name) and encoding snapshot.
+            using JsonDocument marker = JsonDocument.Parse(ReadEntryText(archive, "upscaler.json"));
+            JsonElement markerPages = marker.RootElement.GetProperty("pages");
+            Assert.Equal(4, markerPages.GetArrayLength());
+
+            // Untouched 001: full record preserved verbatim.
+            AssertRecord(markerPages[0], 0, UpscaleExecutionSide.Server, ScaleFactor.TwoX);
+            AssertRecordNames(markerPages[0], "001.jpg", "001.jpg");
+            AssertRecordEncoding(markerPages[0], CompressionFormat.Png, 90);
+
+            // Untouched 002: record carried no names; both fall back to the old (== final) entry
+            // name, and the encoding snapshot stays unknown.
+            AssertRecord(markerPages[1], 1, UpscaleExecutionSide.Server, ScaleFactor.TwoX);
+            AssertRecordNames(markerPages[1], "002.jpg", "002.jpg");
+            AssertRecordEncoding(markerPages[1], null, null);
+
+            // Repaired 003.avif: the repair work record wins over the superseded old 003 record;
+            // its name-less record falls back to the repair work entry name for the source side,
+            // and its encoding snapshot (deliberately different from the old one) rides along.
+            AssertRecord(markerPages[2], 2, UpscaleExecutionSide.Worker, ScaleFactor.FourX);
+            AssertRecordNames(markerPages[2], "003.avif", "003.avif");
+            AssertRecordEncoding(markerPages[2], CompressionFormat.Jpg, 70);
+
+            // New 004: the repair work record's own identity and encoding are kept.
+            AssertRecord(markerPages[3], 3, UpscaleExecutionSide.Worker, ScaleFactor.TwoX);
+            AssertRecordNames(markerPages[3], "004.jpg", "004.jpg");
+            AssertRecordEncoding(markerPages[3], CompressionFormat.Webp, 60);
+        }
+        finally
+        {
+            await harness.DisposeAsync();
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task MergeRepairResults_LegacyOldMarker_DegradesOldPagesToRootScale_AndKeepsRepairedRecords()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -205,6 +321,14 @@ public sealed class RepairServiceMetadataTests
             Assert.Equal(2, markerPages.GetArrayLength());
             AssertRecord(markerPages[0], 0, UpscaleExecutionSide.Unknown, ScaleFactor.ThreeX);
             AssertRecord(markerPages[1], 1, UpscaleExecutionSide.Worker, ScaleFactor.TwoX);
+            // The degraded old page carries the old archive's entry name as its best-effort
+            // identity (source == output, the page kept its name) and an unknown encoding
+            // snapshot; the repaired page's name-less record falls back to the repair work entry
+            // name, with an unknown encoding snapshot too.
+            AssertRecordNames(markerPages[0], "001.jpg", "001.jpg");
+            AssertRecordEncoding(markerPages[0], null, null);
+            AssertRecordNames(markerPages[1], "002.jpg", "002.jpg");
+            AssertRecordEncoding(markerPages[1], null, null);
 
             await using ApplicationDbContext verify = await harness.Database.CreateContextAsync(ct);
             List<ChapterPageUpscale> rows = await verify
@@ -435,7 +559,14 @@ public sealed class RepairServiceMetadataTests
         }
     }
 
-    private static PageUpscaleMetadata OldRecord(int pageIndex, ScaleFactor scale) =>
+    private static PageUpscaleMetadata OldRecord(
+        int pageIndex,
+        ScaleFactor scale,
+        string? sourceEntryName = null,
+        string? outputEntryName = null,
+        CompressionFormat? compressionFormat = null,
+        int? quality = null
+    ) =>
         new()
         {
             PageIndex = pageIndex,
@@ -443,6 +574,10 @@ public sealed class RepairServiceMetadataTests
             ExecutionSide = UpscaleExecutionSide.Server,
             UpscaledAtUtc = OldUpscaledAtUtc,
             ScaleFactor = scale,
+            SourceEntryName = sourceEntryName,
+            OutputEntryName = outputEntryName,
+            CompressionFormat = compressionFormat,
+            Quality = quality,
         };
 
     private static void AssertRecord(
@@ -455,6 +590,61 @@ public sealed class RepairServiceMetadataTests
         Assert.Equal(pageIndex, page.GetProperty("pageIndex").GetInt32());
         Assert.Equal((int)side, page.GetProperty("executionSide").GetInt32());
         Assert.Equal((int)scale, page.GetProperty("scaleFactor").GetInt32());
+    }
+
+    /// <summary>
+    ///     Asserts the merged record's entry names: an unknown name serializes as an explicit
+    ///     null, a known one as its normalized string.
+    /// </summary>
+    private static void AssertRecordNames(
+        JsonElement page,
+        string? sourceEntryName,
+        string? outputEntryName
+    )
+    {
+        Assert.Equal(
+            sourceEntryName,
+            page.GetProperty("sourceEntryName").ValueKind == JsonValueKind.Null
+                ? null
+                : page.GetProperty("sourceEntryName").GetString()
+        );
+        Assert.Equal(
+            outputEntryName,
+            page.GetProperty("outputEntryName").ValueKind == JsonValueKind.Null
+                ? null
+                : page.GetProperty("outputEntryName").GetString()
+        );
+    }
+
+    /// <summary>
+    ///     Asserts the merged record's encoding snapshot: an unknown format/quality serializes as
+    ///     an explicit null, a known one as its number (0 = Avif is a defined value).
+    /// </summary>
+    private static void AssertRecordEncoding(
+        JsonElement page,
+        CompressionFormat? compressionFormat,
+        int? quality
+    )
+    {
+        JsonElement formatElement = page.GetProperty("compressionFormat");
+        Assert.Equal(
+            compressionFormat is null ? JsonValueKind.Null : JsonValueKind.Number,
+            formatElement.ValueKind
+        );
+        if (compressionFormat is CompressionFormat format)
+        {
+            Assert.Equal((int)format, formatElement.GetInt32());
+        }
+
+        JsonElement qualityElement = page.GetProperty("quality");
+        Assert.Equal(
+            quality is null ? JsonValueKind.Null : JsonValueKind.Number,
+            qualityElement.ValueKind
+        );
+        if (quality is int qualityValue)
+        {
+            Assert.Equal(qualityValue, qualityElement.GetInt32());
+        }
     }
 
     private static byte[] ReadEntry(ZipArchive archive, string name)

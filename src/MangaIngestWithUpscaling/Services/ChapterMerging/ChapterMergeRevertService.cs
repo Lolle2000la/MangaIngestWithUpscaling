@@ -12,6 +12,7 @@ using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
 
@@ -2315,11 +2316,34 @@ public class ChapterMergeRevertService(
             )
             {
                 // Full paginated marker: the part's slice of the old merged archive's pages,
-                // reindexed to the part's own 0..n-1 page order.
+                // reindexed to the part's own 0..n-1 page order. Each slice page is aligned with
+                // the restored part archive's image entry at its index (the entries the part was
+                // just restored with): the output entry name becomes that final entry name, the
+                // source entry name keeps the old metadata's identity — falling back to the
+                // restored entry name — and the encoding snapshot rides along. A slice page
+                // beyond the archive's entries keeps the sliced record as-is.
+                IReadOnlyList<string> restoredEntryNames = await ReadImageEntryNamesAsync(
+                    upscaledPartPath,
+                    cancellationToken
+                );
+                var alignedPages = new List<PageUpscaleMetadata>(partPages.Count);
+                for (int i = 0; i < partPages.Count; i++)
+                {
+                    alignedPages.Add(
+                        i < restoredEntryNames.Count
+                            ? UpscaleMetadataArchiveMapper.WithFinalEntryName(
+                                partPages[i],
+                                restoredEntryNames[i],
+                                restoredEntryNames[i]
+                            )
+                            : partPages[i]
+                    );
+                }
+
                 await upscalerJsonHandlingService.WriteUpscalerJsonToChapterAsync(
                     upscaledPartPath,
                     chapter.UpscalerProfile,
-                    partPages,
+                    alignedPages,
                     cancellationToken
                 );
             }
@@ -2379,6 +2403,26 @@ public class ChapterMergeRevertService(
         {
             await WriteJournalRecordAsync(journalPath, journal, cancellationToken);
         }
+    }
+
+    /// <summary>
+    ///     The archive's image entry names in the shared natural page order (the same selection
+    ///     every page mapper uses), so a marker slice can be aligned with the archive's entries by
+    ///     index.
+    /// </summary>
+    private static async Task<IReadOnlyList<string>> ReadImageEntryNamesAsync(
+        string archivePath,
+        CancellationToken cancellationToken
+    )
+    {
+        await using ZipArchive archive = await ZipFile.OpenReadAsync(
+            archivePath,
+            cancellationToken
+        );
+        return ArchivePageEnumerator
+            .SelectOrderedImageEntries(archive)
+            .Select(entry => entry.FullName)
+            .ToList();
     }
 
     private async Task CompleteRevertPostCommitAsync(
