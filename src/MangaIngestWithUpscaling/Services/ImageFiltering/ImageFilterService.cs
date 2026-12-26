@@ -2,9 +2,13 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Constants;
+using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 using Microsoft.Extensions.Localization;
 using NetVips;
 
@@ -17,16 +21,27 @@ public class ImageFilterService : IImageFilterService
     private readonly IStringLocalizer<ImageFilterService> _localizer;
     private readonly IFileSystem _fileSystem;
     private readonly NetVipsPerceptualHash _perceptualHasher;
+    private readonly IUpscalerJsonHandlingService? _markerService;
+    private readonly IChapterUpscaleSyncService? _upscaleSyncService;
+    private readonly IChapterUpscaleMetadataService? _upscaleMetadataService;
 
     public ImageFilterService(
         ILogger<ImageFilterService> logger,
         IStringLocalizer<ImageFilterService> localizer,
-        IFileSystem fileSystem
+        IFileSystem fileSystem,
+        IUpscalerJsonHandlingService? markerService = null,
+        IChapterUpscaleSyncService? upscaleSyncService = null,
+        IChapterUpscaleMetadataService? upscaleMetadataService = null
     )
     {
         _logger = logger;
         _localizer = localizer;
         _fileSystem = fileSystem;
+        // Optional: the marker remap and row sync/clear are skipped entirely without them, so
+        // direct test constructions keep compiling and the filter behaves as before.
+        _markerService = markerService;
+        _upscaleSyncService = upscaleSyncService;
+        _upscaleMetadataService = upscaleMetadataService;
         // Use NetVips-based perceptual hash implementation
         _perceptualHasher = new NetVipsPerceptualHash();
     }
@@ -191,6 +206,15 @@ public class ImageFilterService : IImageFilterService
                     CbzCleanupMutationScope.ForScratchOutsideLibraryRoots(
                         NormalizeContainmentRoots(CollectLibraryMutationRoots(libraryMutationScope))
                     );
+                // The filter removes pages from an archive that may carry an upscaler.json
+                // marker: capture the aligned marker before the rewrite so it can be remapped
+                // onto the survivors afterwards. Scratch mode has no database row to sync.
+                ArchiveUpscaleMetadataReadResult? scratchPreRemoval =
+                    await TryReadUpscaleMarkerBeforeRemovalsAsync(
+                        originalCbzPath,
+                        upscaledCbzPath,
+                        cancellationToken
+                    );
                 await ApplyFilterRemovalsAsync(
                     originalCbzPath,
                     upscaledCbzPath,
@@ -198,6 +222,15 @@ public class ImageFilterService : IImageFilterService
                     cleanupScope,
                     cleanupScope,
                     result
+                );
+                await RemapUpscaleMarkerAfterRemovalsAsync(
+                    originalCbzPath,
+                    upscaledCbzPath,
+                    scratchPreRemoval,
+                    ownerChapterId: 0,
+                    syncDatabase: false,
+                    result,
+                    cancellationToken
                 );
                 return result;
             }
@@ -433,6 +466,18 @@ public class ImageFilterService : IImageFilterService
                     effectiveBatch
                 );
 
+            // Capture the aligned marker while the gates are held and before the removal rewrites
+            // the archive, so the post-removal remap can match old pages by entry name. The
+            // database sync only runs for a retroactive filter over a real chapter row: the
+            // ingest flow (OriginalIsNewlyPlaced) syncs itself after publishing, and scratch mode
+            // has no row at all.
+            ArchiveUpscaleMetadataReadResult? preRemovalMarker =
+                await TryReadUpscaleMarkerBeforeRemovalsAsync(
+                    originalCbzPath,
+                    upscaledCbzPath,
+                    cancellationToken
+                );
+
             await ApplyFilterRemovalsAsync(
                 originalCbzPath,
                 upscaledCbzPath,
@@ -440,6 +485,16 @@ public class ImageFilterService : IImageFilterService
                 originalCleanupScope,
                 upscaledCleanupScope,
                 result
+            );
+
+            await RemapUpscaleMarkerAfterRemovalsAsync(
+                originalCbzPath,
+                upscaledCbzPath,
+                preRemovalMarker,
+                scope.OwnerChapterId,
+                syncDatabase: scope.OwnerChapterId > 0 && !scope.OriginalIsNewlyPlaced,
+                result,
+                cancellationToken
             );
 
             if (useOriginalsWorkspace && ownedSession is not null)
@@ -583,6 +638,304 @@ public class ImageFilterService : IImageFilterService
                     );
                 }
             }
+        }
+    }
+
+    /// <summary>
+    ///     Reads the archive that carries the chapter's <c>upscaler.json</c> marker (the upscaled
+    ///     archive when the filter targets one, otherwise the filtered original — the ingest flow
+    ///     passes the upscaled archive as the original) aligned with its image entries, before
+    ///     the removal rewrites it. Returns null when no marker service is injected or the read
+    ///     failed unexpectedly; every read failure mode the mapper reports comes back as a
+    ///     status, never an exception.
+    /// </summary>
+    private async Task<ArchiveUpscaleMetadataReadResult?> TryReadUpscaleMarkerBeforeRemovalsAsync(
+        string originalCbzPath,
+        string? upscaledCbzPath,
+        CancellationToken cancellationToken
+    )
+    {
+        if (_markerService is null)
+        {
+            return null;
+        }
+
+        string markerPath = ResolveUpscaleMarkerPath(originalCbzPath, upscaledCbzPath);
+        try
+        {
+            return await UpscaleMetadataArchiveMapper.ReadAlignedAsync(
+                _markerService,
+                markerPath,
+                cancellationToken
+            );
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Could not read the upscaler.json marker of {MarkerPath} before the image-filter removal; the marker will be left untouched.",
+                markerPath
+            );
+            return null;
+        }
+    }
+
+    /// <summary>
+    ///     Rewrites the chapter's <c>upscaler.json</c> marker after the image-filter removal so
+    ///     it describes exactly the surviving pages: pages of removed entries are dropped, the
+    ///     survivors keep every marker field, are reindexed to <c>0..n-1</c> and a legacy marker
+    ///     becomes a full paginated one. A missing/unreadable marker is never invented. When
+    ///     <paramref name="syncDatabase" /> is set, the owning chapter's rows are synced from the
+    ///     rewritten marker (or cleared when the rewrite failed, so no stale row survives);
+    ///     otherwise only the marker file is touched.
+    /// </summary>
+    private async Task RemapUpscaleMarkerAfterRemovalsAsync(
+        string originalCbzPath,
+        string? upscaledCbzPath,
+        ArchiveUpscaleMetadataReadResult? preRemoval,
+        int ownerChapterId,
+        bool syncDatabase,
+        ImageFilterResult result,
+        CancellationToken cancellationToken
+    )
+    {
+        if (_markerService is null || preRemoval is null)
+        {
+            return;
+        }
+
+        string markerPath = ResolveUpscaleMarkerPath(originalCbzPath, upscaledCbzPath);
+
+        // No marker or an unreadable one: never invent a marker. The sync (when a row exists)
+        // records the NoMarker/unreadable outcome against the chapter's rows instead.
+        if (preRemoval.MarkerStatus is not UpscalerMarkerReadStatus.Found)
+        {
+            _logger.LogInformation(
+                "The marker of {MarkerPath} is {Status} after the image-filter removal; no marker rewrite was attempted.",
+                markerPath,
+                preRemoval.MarkerStatus
+            );
+            if (syncDatabase)
+            {
+                await TrySyncChapterUpscaleRowsAfterRemovalAsync(
+                    ownerChapterId,
+                    markerPath,
+                    result
+                );
+            }
+            return;
+        }
+
+        // Enumerate the survivors in the same natural page order the aligned read used, so the
+        // index alignment between old pages and survivors holds.
+        List<string> survivorNames;
+        try
+        {
+            await using ZipArchive archive = await ZipFile.OpenReadAsync(
+                markerPath,
+                cancellationToken
+            );
+            survivorNames = ArchivePageEnumerator
+                .SelectOrderedImageEntries(archive)
+                .Select(entry => entry.FullName)
+                .ToList();
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                ex,
+                "Could not enumerate the surviving image entries of {MarkerPath} after the image-filter removal; the marker rewrite was skipped.",
+                markerPath
+            );
+            result.ErrorMessages.Add(
+                $"Error enumerating survivors for the marker remap of {Path.GetFileName(markerPath)}: {ex.Message}"
+            );
+            await TryClearChapterUpscaleRowsAfterRemovalFailureAsync(ownerChapterId, syncDatabase);
+            return;
+        }
+
+        var oldPageByEntryName = new Dictionary<string, PageUpscaleMetadata>(
+            StringComparer.Ordinal
+        );
+        for (int index = 0; index < preRemoval.ImageEntryNames.Count; index++)
+        {
+            oldPageByEntryName[preRemoval.ImageEntryNames[index]] = preRemoval.Pages[index];
+        }
+
+        UpscalerProfile? profile = UpscaleMetadataArchiveMapper.TryBuildProfile(
+            preRemoval.MarkerDocument
+        );
+        if (profile is null)
+        {
+            // A Found marker always carries its root document; treat its absence as a failed
+            // rewrite so stale rows cannot survive.
+            _logger.LogWarning(
+                "The marker of {MarkerPath} carried no readable root document after the image-filter removal; the marker rewrite was skipped.",
+                markerPath
+            );
+            result.ErrorMessages.Add(
+                $"The upscaler.json marker of {Path.GetFileName(markerPath)} could not be rewritten after the image-filter removal."
+            );
+            await TryClearChapterUpscaleRowsAfterRemovalFailureAsync(ownerChapterId, syncDatabase);
+            return;
+        }
+
+        ScaleFactor legacyScaleFactor = preRemoval.MarkerDocument?.ScalingFactor is >= 1 and <= 4
+            ? (ScaleFactor)preRemoval.MarkerDocument.ScalingFactor
+            : ScaleFactor.Unknown;
+
+        var pages = new List<PageUpscaleMetadata>(survivorNames.Count);
+        foreach (string survivorName in survivorNames)
+        {
+            int pageIndex = pages.Count;
+            PageUpscaleMetadata page = oldPageByEntryName.TryGetValue(
+                survivorName,
+                out PageUpscaleMetadata? oldPage
+            )
+                ? UpscaleMetadataArchiveMapper.WithFinalEntryName(
+                    oldPage,
+                    survivorName,
+                    survivorName
+                )
+                : UpscaleMetadataArchiveMapper.DegradedPage(
+                    pageIndex,
+                    legacyScaleFactor,
+                    survivorName
+                );
+            pages.Add(page with { PageIndex = pageIndex });
+        }
+
+        try
+        {
+            await _markerService.WriteUpscalerJsonToChapterAsync(
+                markerPath,
+                profile,
+                pages,
+                cancellationToken
+            );
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                ex,
+                "Failed to rewrite the upscaler.json marker of {MarkerPath} after the image-filter removal.",
+                markerPath
+            );
+            result.ErrorMessages.Add(
+                $"Error rewriting the upscaler.json marker of {Path.GetFileName(markerPath)}: {ex.Message}"
+            );
+            // The archive lost pages but the marker still describes the pre-removal set: clear
+            // the rows so no stale per-page metadata survives.
+            await TryClearChapterUpscaleRowsAfterRemovalFailureAsync(ownerChapterId, syncDatabase);
+            return;
+        }
+
+        _logger.LogInformation(
+            "Remapped the upscaler.json marker of {MarkerPath} onto {PageCount} surviving page(s) after the image-filter removal.",
+            markerPath,
+            pages.Count
+        );
+
+        if (syncDatabase)
+        {
+            await TrySyncChapterUpscaleRowsAfterRemovalAsync(ownerChapterId, markerPath, result);
+        }
+    }
+
+    private static string ResolveUpscaleMarkerPath(
+        string originalCbzPath,
+        string? upscaledCbzPath
+    ) => string.IsNullOrEmpty(upscaledCbzPath) ? originalCbzPath : upscaledCbzPath!;
+
+    /// <summary>
+    ///     Best-effort sync of the chapter's rows from its (just rewritten or never-rewritten)
+    ///     marker after an image-filter removal. A failure is logged and reported on the filter
+    ///     result; the archive and marker remain the source of truth.
+    /// </summary>
+    private async Task TrySyncChapterUpscaleRowsAfterRemovalAsync(
+        int ownerChapterId,
+        string markerPath,
+        ImageFilterResult result
+    )
+    {
+        if (_upscaleSyncService is null)
+        {
+            return;
+        }
+
+        try
+        {
+            ChapterUpscaleSyncResult syncResult = await _upscaleSyncService.SyncChapterAsync(
+                ownerChapterId,
+                markerPath
+            );
+            if (
+                syncResult.Outcome
+                is not (
+                    ChapterUpscaleSyncOutcome.Synced
+                    or ChapterUpscaleSyncOutcome.LegacyMarker
+                    or ChapterUpscaleSyncOutcome.NoMarker
+                )
+            )
+            {
+                _logger.LogWarning(
+                    "Chapter {ChapterId}'s marker sync after the image-filter removal concluded {Outcome}: {Error}",
+                    ownerChapterId,
+                    syncResult.Outcome,
+                    syncResult.ErrorMessage
+                );
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                ex,
+                "Failed to sync chapter {ChapterId}'s per-page rows after the image-filter removal; the archive and marker are intact.",
+                ownerChapterId
+            );
+            result.ErrorMessages.Add(
+                $"Error syncing chapter {ownerChapterId}'s upscale metadata after filtering: {ex.Message}"
+            );
+        }
+    }
+
+    /// <summary>
+    ///     Clears the chapter's rows after a failed marker rewrite, so rows describing removed
+    ///     pages cannot survive. Best effort: a failure is logged only.
+    /// </summary>
+    private async Task TryClearChapterUpscaleRowsAfterRemovalFailureAsync(
+        int ownerChapterId,
+        bool syncDatabase
+    )
+    {
+        if (!syncDatabase || _upscaleMetadataService is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _upscaleMetadataService.ClearChapterPageMetadataAsync(ownerChapterId);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(
+                ex,
+                "Failed to clear chapter {ChapterId}'s per-page rows after a failed image-filter marker rewrite.",
+                ownerChapterId
+            );
         }
     }
 

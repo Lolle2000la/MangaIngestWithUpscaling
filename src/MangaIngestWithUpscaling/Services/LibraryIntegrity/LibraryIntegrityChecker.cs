@@ -14,6 +14,7 @@ using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
@@ -46,7 +47,9 @@ public partial class LibraryIntegrityChecker(
     ISplitProcessingStateManager stateManager,
     IStringLocalizer<LibraryIntegrityChecker> localizer,
     IChapterMergePostCommitRecoveryService? postCommitRecoveryService = null,
-    LibraryArchiveInspector? archiveInspector = null
+    LibraryArchiveInspector? archiveInspector = null,
+    IChapterUpscaleSyncService? upscaleSyncService = null,
+    IChapterUpscaleMetadataService? upscaleMetadataService = null
 ) : ILibraryIntegrityChecker
 {
     // Bound concurrency to avoid overloading disk/CPU and to keep services thread-safe
@@ -5465,6 +5468,8 @@ public partial class LibraryIntegrityChecker(
             );
             chapter.IsUpscaled = false;
             await PersistChapterMutationsAsync(context, chapter, rowGuard, ct);
+            // The chapter is genuinely not upscaled anymore: its per-page rows must not survive.
+            await TryClearChapterUpscaleRowsAsync(chapter.Id, ct);
             return IntegrityCheckResult.Missing;
         }
     }
@@ -6057,6 +6062,14 @@ public partial class LibraryIntegrityChecker(
                 throw;
             }
 
+            // The relocated upscaled archive is canonical now: sync its marker into per-page rows
+            // (best effort; the archive and marker are the source of truth).
+            await TrySyncChapterUpscaleRowsAsync(
+                relocatedChapterId,
+                canonicalPath,
+                cancellationToken
+            );
+
             await PublishChapterOriginalIndexUpdateAsync(
                 context,
                 chapter.Manga.Library,
@@ -6130,6 +6143,11 @@ public partial class LibraryIntegrityChecker(
                     rowGuard,
                     cancellationToken ?? CancellationToken.None
                 );
+                // The chapter is genuinely not upscaled anymore: its per-page rows must not survive.
+                await TryClearChapterUpscaleRowsAsync(
+                    chapter.Id,
+                    cancellationToken ?? CancellationToken.None
+                );
                 return IntegrityCheckResult.Missing;
             }
 
@@ -6148,6 +6166,11 @@ public partial class LibraryIntegrityChecker(
                         context,
                         chapter,
                         rowGuard,
+                        cancellationToken ?? CancellationToken.None
+                    );
+                    // The upscaled archive is gone: its per-page rows must not survive.
+                    await TryClearChapterUpscaleRowsAsync(
+                        chapter.Id,
                         cancellationToken ?? CancellationToken.None
                     );
                     return IntegrityCheckResult.Missing;
@@ -6221,6 +6244,14 @@ public partial class LibraryIntegrityChecker(
                             chapter.Manga?.PrimaryTitle
                         );
                         upscaledExtensionsFixed = true;
+
+                        // The repack renamed image entries inside the archive while preserving
+                        // the marker: refresh the chapter's per-page rows from it (best effort).
+                        await TrySyncChapterUpscaleRowsAsync(
+                            chapter.Id,
+                            chapter.UpscaledFullPath,
+                            cancellationToken ?? CancellationToken.None
+                        );
                     }
                 }
                 catch (OperationCanceledException)
@@ -6335,6 +6366,12 @@ public partial class LibraryIntegrityChecker(
                     context,
                     chapter,
                     rowGuard,
+                    cancellationToken ?? CancellationToken.None
+                );
+                // The chapter is upscaled now: sync its marker into per-page rows (best effort).
+                await TrySyncChapterUpscaleRowsAsync(
+                    chapter.Id,
+                    chapter.UpscaledFullPath,
                     cancellationToken ?? CancellationToken.None
                 );
                 return IntegrityCheckResult.Corrected;
@@ -6513,6 +6550,13 @@ public partial class LibraryIntegrityChecker(
                             rowGuard,
                             cancellationToken ?? CancellationToken.None
                         );
+                        // The chapter is upscaled now: sync its marker into per-page rows
+                        // (best effort; the archive and marker are the source of truth).
+                        await TrySyncChapterUpscaleRowsAsync(
+                            chapter.Id,
+                            chapter.UpscaledFullPath,
+                            cancellationToken ?? CancellationToken.None
+                        );
                         return IntegrityCheckResult.Corrected;
                     }
 
@@ -6610,6 +6654,12 @@ public partial class LibraryIntegrityChecker(
                         context,
                         chapter,
                         rowGuard,
+                        cancellationToken ?? CancellationToken.None
+                    );
+                    // The invalid upscaled archive was removed (or refused): the chapter is not
+                    // upscaled anymore, so its per-page rows must not survive.
+                    await TryClearChapterUpscaleRowsAsync(
+                        chapter.Id,
                         cancellationToken ?? CancellationToken.None
                     );
                 }
@@ -6870,6 +6920,98 @@ public partial class LibraryIntegrityChecker(
         }
 
         rowGuard.Commit(chapter);
+    }
+
+    /// <summary>
+    /// Best-effort clear of a chapter's durable per-page upscale rows after an integrity
+    /// transition made it genuinely not-upscaled (or removed its upscaled archive). The archive
+    /// and marker remain the source of truth: a failure is logged and never aborts the scan.
+    /// </summary>
+    private async Task TryClearChapterUpscaleRowsAsync(
+        int chapterId,
+        CancellationToken cancellationToken
+    )
+    {
+        if (upscaleMetadataService is null || chapterId <= 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await upscaleMetadataService.ClearChapterPageMetadataAsync(
+                chapterId,
+                cancellationToken
+            );
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(
+                ex,
+                "Failed to clear the per-page upscale rows of chapter {ChapterId} after an integrity transition; the rows stay stale until the next sync.",
+                chapterId
+            );
+        }
+    }
+
+    /// <summary>
+    /// Best-effort sync of a chapter's archive marker into its durable per-page rows after an
+    /// integrity transition that established or changed its upscaled archive. A failure is
+    /// logged and never aborts the scan; the marker/backfill re-syncs later.
+    /// </summary>
+    private async Task TrySyncChapterUpscaleRowsAsync(
+        int chapterId,
+        string? archivePath,
+        CancellationToken cancellationToken
+    )
+    {
+        if (upscaleSyncService is null || chapterId <= 0 || string.IsNullOrWhiteSpace(archivePath))
+        {
+            return;
+        }
+
+        try
+        {
+            ChapterUpscaleSyncResult syncResult = await upscaleSyncService.SyncChapterAsync(
+                chapterId,
+                archivePath,
+                cancellationToken
+            );
+            if (
+                syncResult.Outcome
+                is not (
+                    ChapterUpscaleSyncOutcome.Synced
+                    or ChapterUpscaleSyncOutcome.LegacyMarker
+                    or ChapterUpscaleSyncOutcome.NoMarker
+                )
+            )
+            {
+                logger.LogWarning(
+                    "Chapter {ChapterId}'s marker sync after an integrity transition at {ArchivePath} concluded {Outcome}: {Error}",
+                    chapterId,
+                    archivePath,
+                    syncResult.Outcome,
+                    syncResult.ErrorMessage
+                );
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(
+                ex,
+                "Failed to sync the marker of chapter {ChapterId} at {ArchivePath} into per-page rows after an integrity transition; the archive and marker are intact.",
+                chapterId,
+                archivePath
+            );
+        }
     }
 
     /// <summary>

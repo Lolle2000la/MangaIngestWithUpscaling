@@ -379,6 +379,53 @@ public class CbzConverterTests : IDisposable
     }
 
     [Fact]
+    public void FixImageExtensionsInCbz_PreservesUpscalerJsonMarkerVerbatim()
+    {
+        // The extension fix extracts and repacks the archive, so the upscaler.json marker (a
+        // non-image entry) must survive byte-identically: its page names may go stale against
+        // renamed entries, which is why callers re-sync the rows from the marker afterwards.
+        var tempCbzDir = Path.Combine(_tempDir, "TestChapter");
+        Directory.CreateDirectory(tempCbzDir);
+
+        byte[] webpHeader =
+        [
+            0x52,
+            0x49,
+            0x46,
+            0x46,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x57,
+            0x45,
+            0x42,
+            0x50,
+        ];
+        File.WriteAllBytes(Path.Combine(tempCbzDir, "page001.jpg"), webpHeader);
+
+        string markerJson = """
+            {"name":"profile","upscalerMethod":0,"scalingFactor":2,"compressionFormat":0,"quality":90,"schemaVersion":2,"pages":[{"pageIndex":0,"outputEntryName":"page001.jpg"}]}
+            """;
+        File.WriteAllText(Path.Combine(tempCbzDir, "upscaler.json"), markerJson);
+
+        var cbzPath = Path.Combine(_tempDir, "test.cbz");
+        ZipFile.CreateFromDirectory(tempCbzDir, cbzPath);
+
+        bool result = _converter.FixImageExtensionsInCbz(cbzPath);
+
+        Assert.True(result);
+
+        using var archive = ZipFile.OpenRead(cbzPath);
+        var entries = archive.Entries.Select(e => e.FullName).OrderBy(e => e).ToList();
+        Assert.Equal(["page001.webp", "upscaler.json"], entries);
+
+        ZipArchiveEntry marker = archive.GetEntry("upscaler.json")!;
+        using StreamReader reader = new(marker.Open());
+        Assert.Equal(markerJson, reader.ReadToEnd());
+    }
+
+    [Fact]
     public void FixImageExtensionsInCbz_ReplacesTheChapterWithoutLeavingATempSibling()
     {
         var sourceDir = Path.Combine(_tempDir, "source");
