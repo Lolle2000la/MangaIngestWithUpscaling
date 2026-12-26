@@ -118,6 +118,15 @@ public sealed record ChapterJobRequest
 
     /// <summary>Lossy compression quality; null uses the worker's workflow default.</summary>
     public int? Quality { get; init; }
+
+    /// <summary>
+    ///     The grayscale-detection threshold (legacy GUI 0-24 units) the server resolved for this
+    ///     chapter; null lets the engine fall back to the worker's own configuration. The streamed
+    ///     path sets it from the manifest's preprocessing options, because the server hashed those
+    ///     options into the chapter identity: routing pages under the worker's own threshold would
+    ///     upscale them under a setting the server never described.
+    /// </summary>
+    public double? GrayscaleDetectionThreshold { get; init; }
 }
 
 /// <summary>One page of a streamed chapter.</summary>

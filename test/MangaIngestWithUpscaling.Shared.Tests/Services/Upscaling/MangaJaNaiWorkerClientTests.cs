@@ -49,7 +49,8 @@ public class MangaJaNaiWorkerClientTests
                 Arg.Any<int>(),
                 Arg.Any<CompressionFormat>(),
                 Arg.Any<int?>(),
-                Arg.Any<CancellationToken>()
+                Arg.Any<CancellationToken>(),
+                Arg.Any<double?>()
             )
             .Returns(_ => Task.FromException<Task>(failure()));
 
@@ -111,7 +112,8 @@ public class MangaJaNaiWorkerClientTests
                 Arg.Any<int>(),
                 Arg.Any<CompressionFormat>(),
                 Arg.Any<int?>(),
-                Arg.Any<CancellationToken>()
+                Arg.Any<CancellationToken>(),
+                Arg.Any<double?>()
             )
             .Returns(_ =>
                 Task.FromException<Task>(
@@ -179,7 +181,8 @@ public class MangaJaNaiWorkerClientTests
                 Arg.Any<int>(),
                 Arg.Any<CompressionFormat>(),
                 Arg.Any<int?>(),
-                Arg.Any<CancellationToken>()
+                Arg.Any<CancellationToken>(),
+                Arg.Any<double?>()
             )
             .Returns(ci => Task.FromResult(NeverCompletingWrite(ci.Arg<CancellationToken>())));
 
@@ -218,6 +221,82 @@ public class MangaJaNaiWorkerClientTests
 
             Assert.Contains("inactivity", error.Message, StringComparison.Ordinal);
             Assert.Empty(reported);
+        }
+        finally
+        {
+            Directory.Delete(outputDir, true);
+        }
+    }
+
+    [Theory]
+    [InlineData(7.5)]
+    [InlineData(null)]
+    [Trait("Category", "Unit")]
+    public async Task RunChapterAsync_ForwardsTheChapterThresholdToTheEngine(double? threshold)
+    {
+        // The streamed chapter carries the threshold the server resolved for it; the engine call
+        // must receive it verbatim. A client that dropped it or coerced it into its own default
+        // would route the pages under a setting the server never described. A null chapter (an
+        // older server that sends no preprocessing options) must forward null, leaving the engine
+        // to fall back to the worker's own configuration.
+        double? forwarded = null;
+        var engine = Substitute.For<IOnnxUpscaleEngine>();
+        engine
+            .UpscaleFileStagedAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<int>(),
+                Arg.Any<CompressionFormat>(),
+                Arg.Any<int?>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<double?>()
+            )
+            .Returns(ci =>
+            {
+                forwarded = ci.ArgAt<double?>(6);
+                return Task.FromResult(Task.CompletedTask);
+            });
+
+        var client = new MangaJaNaiWorkerClient(
+            engine,
+            Substitute.For<IOnnxSessionFactory>(),
+            NullLogger<MangaJaNaiWorkerClient>.Instance
+        );
+
+        string outputDir = Directory.CreateTempSubdirectory("worker_client_threshold").FullName;
+        try
+        {
+            var request = new ChapterJobRequest
+            {
+                Id = "job",
+                OutputFolder = outputDir,
+                Format = CompressionFormat.Webp,
+                Scale = ScaleFactor.TwoX,
+                TotalPages = 1,
+                GrayscaleDetectionThreshold = threshold,
+            };
+
+            await client.RunChapterAsync(
+                request,
+                OnePage(),
+                progress: null,
+                onPageDone: _ => { },
+                cancellationToken: CancellationToken.None,
+                timeout: null
+            );
+
+            Assert.Equal(threshold, forwarded);
+            await engine
+                .Received(1)
+                .UpscaleFileStagedAsync(
+                    Arg.Any<string>(),
+                    Arg.Any<string>(),
+                    Arg.Any<int>(),
+                    Arg.Any<CompressionFormat>(),
+                    Arg.Any<int?>(),
+                    Arg.Any<CancellationToken>(),
+                    Arg.Any<double?>()
+                );
         }
         finally
         {

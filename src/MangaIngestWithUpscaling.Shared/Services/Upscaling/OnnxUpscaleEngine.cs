@@ -378,7 +378,8 @@ public class OnnxUpscaleEngine(
         int scale,
         CompressionFormat format,
         int? quality,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        double? grayscaleDetectionThreshold = null
     ) =>
         (
             await UpscaleFileStagedWithSessionAsync(
@@ -387,7 +388,8 @@ public class OnnxUpscaleEngine(
                 scale,
                 format,
                 quality,
-                cancellationToken
+                cancellationToken,
+                grayscaleDetectionThreshold ?? config.Value.GrayscaleDetectionThreshold
             )
         ).Write;
 
@@ -404,7 +406,8 @@ public class OnnxUpscaleEngine(
         int scale,
         CompressionFormat format,
         int? quality,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        double grayscaleDetectionThreshold
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -423,7 +426,7 @@ public class OnnxUpscaleEngine(
                     inputPath,
                     access: NetVips.Enums.Access.Random
                 );
-                bool isGrayscale = IsGrayscale(vipsImage, config.Value.GrayscaleDetectionThreshold);
+                bool isGrayscale = IsGrayscale(vipsImage, grayscaleDetectionThreshold);
                 int origWidth = vipsImage.Width;
                 int origHeight = vipsImage.Height;
 
@@ -1148,7 +1151,11 @@ public class OnnxUpscaleEngine(
                                 scale,
                                 format,
                                 quality,
-                                cancellationToken
+                                cancellationToken,
+                                // The whole-CBZ path has no server-resolved preprocessing to
+                                // honour: the archive is upscaled under the worker's own
+                                // configuration, exactly as before the streamed threshold existed.
+                                config.Value.GrayscaleDetectionThreshold
                             );
 
                         try
@@ -1896,7 +1903,10 @@ public class OnnxUpscaleEngine(
     ///     cast to Uchar if still needed and cut to the first three bands. Untagged/Multiband
     ///     images carry no interpretation to honour and stay raw bytes; Srgb images already are
     ///     sRGB bytes. The returned image is always one the caller owns (a transform of the
-    ///     input or a copy of it), never the input itself.
+    ///     input or a copy of it), never the input itself. If a transformation throws halfway,
+    ///     the partially built image is disposed before the exception propagates: the caller
+    ///     receives no image on the failure path, and the intermediate never leaks to the
+    ///     finalizer.
     /// </summary>
     private static NetVips.Image NormalizeForGrayscaleDetection(NetVips.Image image)
     {
@@ -1904,39 +1914,53 @@ public class OnnxUpscaleEngine(
             ? image.ExtractBand(0, image.Bands - 1)
             : image.Copy();
 
-        if (
-            current.Bands >= 3
-            && current.Interpretation
-                is not (NetVips.Enums.Interpretation.Srgb or NetVips.Enums.Interpretation.Multiband)
-        )
+        try
         {
-            // Colourspace is the same conversion the model-input path uses, so the detector and
-            // the model see the same bytes: it rescales Rgb16/Scrgb/Cmyk/Lab to 8-bit sRGB
-            // instead of the saturating or truncating Cast below. The legacy detector's
-            // icc_transform("srgb") would additionally apply an embedded profile, which the
-            // engine does not do anywhere else, so the detector and the model input stay
-            // consistent with each other instead.
-            NetVips.Image srgb = current.Colourspace(NetVips.Enums.Interpretation.Srgb);
-            current.Dispose();
-            current = srgb;
-        }
+            if (
+                current.Bands >= 3
+                && current.Interpretation
+                    is not (
+                        NetVips.Enums.Interpretation.Srgb
+                        or NetVips.Enums.Interpretation.Multiband
+                    )
+            )
+            {
+                // Colourspace is the same conversion the model-input path uses, so the detector and
+                // the model see the same bytes: it rescales Rgb16/Scrgb/Cmyk/Lab to 8-bit sRGB
+                // instead of the saturating or truncating Cast below. The legacy detector's
+                // icc_transform("srgb") would additionally apply an embedded profile, which the
+                // engine does not do anywhere else, so the detector and the model input stay
+                // consistent with each other instead.
+                NetVips.Image srgb = current.Colourspace(NetVips.Enums.Interpretation.Srgb);
+                current.Dispose();
+                current = srgb;
+            }
 
-        if (current.Format != NetVips.Enums.BandFormat.Uchar)
-        {
-            NetVips.Image uchar = current.Cast(NetVips.Enums.BandFormat.Uchar);
-            current.Dispose();
-            current = uchar;
-        }
+            if (current.Format != NetVips.Enums.BandFormat.Uchar)
+            {
+                NetVips.Image uchar = current.Cast(NetVips.Enums.BandFormat.Uchar);
+                current.Dispose();
+                current = uchar;
+            }
 
-        if (current.Bands > 3)
+            if (current.Bands > 3)
+            {
+                // The detector weighs the first three bands only, like the reference's [:, :, :3].
+                // ExtractBand's second argument is the number of bands to take, not an end index,
+                // and this branch guarantees at least four bands, so the result is exactly three —
+                // the stride the pixel loop in IsGrayscale assumes.
+                NetVips.Image firstThree = current.ExtractBand(0, 3);
+                current.Dispose();
+                current = firstThree;
+            }
+        }
+        catch
         {
-            // The detector weighs the first three bands only, like the reference's [:, :, :3].
-            // ExtractBand's second argument is the number of bands to take, not an end index,
-            // and this branch guarantees at least four bands, so the result is exactly three —
-            // the stride the pixel loop in IsGrayscale assumes.
-            NetVips.Image firstThree = current.ExtractBand(0, 3);
+            // Every successful step above disposes the image it replaces and reassigns
+            // <paramref name="current"/>, so the catch only ever sees the most recent
+            // intermediate — disposing it here cannot double-dispose one already freed.
             current.Dispose();
-            current = firstThree;
+            throw;
         }
 
         return current;

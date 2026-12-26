@@ -268,7 +268,10 @@ public class MangaJaNaiWorkerClient(
                         scale,
                         request.Format,
                         request.Quality,
-                        effectiveToken
+                        effectiveToken,
+                        // The chapter carries the threshold the server resolved for it; a null
+                        // (older server) leaves the engine on the worker's own configuration.
+                        request.GrayscaleDetectionThreshold
                     );
 
                     try

@@ -735,6 +735,147 @@ public class OnnxUpscaleEngineTests : IDisposable
     }
 
     [Fact]
+    public void IsGrayscale_SaturatedColourEntirelyAfterTheFirstStrip_IsColour()
+    {
+        // 600 rows: rows 0-511 are uniform gray 128 — the detector's first 512-row strip in its
+        // entirety — and rows 512-599 are saturated pure red. A detector that only ever weighed
+        // the first strip (or any prefix ending at the boundary) sees gray only and calls the
+        // page grayscale; the whole-page ratio is (88 rows x 486) / (3 x 600 rows) ~ 23.8, far
+        // past the 12/12 = 1 limit. Unlike the boundary-straddling test above, nothing in the
+        // first strip hints at the colour, so only a whole-page measurement passes.
+        const int width = 8;
+        const int height = 600;
+        byte[] rgb = new byte[width * height * 3];
+        for (int y = 0; y < height; y++)
+        {
+            for (int x = 0; x < width; x++)
+            {
+                int offset = (y * width + x) * 3;
+                rgb[offset] = y < 512 ? (byte)128 : (byte)255;
+                rgb[offset + 1] = y < 512 ? (byte)128 : (byte)0;
+                rgb[offset + 2] = y < 512 ? (byte)128 : (byte)0;
+            }
+        }
+
+        using var page = Image.NewFromMemory(rgb, width, height, 3, NetVips.Enums.BandFormat.Uchar);
+
+        Assert.False(OnnxUpscaleEngine.IsGrayscale(page));
+
+        // The same page truncated to its first 512 rows is grayscale: the red rows are what flip
+        // the verdict, not the page height or the strip machinery itself.
+        using var firstStrip = page.Crop(0, 0, width, 512);
+        Assert.True(OnnxUpscaleEngine.IsGrayscale(firstStrip));
+    }
+
+    [Fact]
+    public void IsGrayscale_GrayPageWithAlpha_IsGrayscale()
+    {
+        // A 4-band Srgb page with alpha — the shape a real RGBA PNG loads as. The detector drops
+        // the alpha band (keeping the colour stored under it) and measures the RGB.
+        using var srgb = UniformColorPage(128, 128, 128);
+        using var page = srgb.AddAlpha();
+        Assert.Equal(4, page.Bands);
+        Assert.True(page.HasAlpha());
+
+        Assert.True(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_GrayPageWithRedSplashAndAlpha_IsGrayscale()
+    {
+        // The splash page under alpha: 25 saturated pixels out of 10000 still leave the ratio
+        // far below the limit once the alpha band is dropped.
+        using var page = GrayPageWithRedSplash().AddAlpha();
+        Assert.True(page.HasAlpha());
+
+        Assert.True(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_StrongColourPageWithAlpha_IsColour()
+    {
+        // Dropping the alpha band must not wash the colour out: the page stored under it is
+        // saturated, and the verdict matches the same page without alpha.
+        using var srgb = UniformColorPage(200, 100, 100);
+        using var page = srgb.AddAlpha();
+        Assert.True(page.HasAlpha());
+
+        Assert.False(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_ScrgbGrayPage_IsGrayscale()
+    {
+        // Linear-light (Scrgb) float page: colourspace back to sRGB restores the genuine 8-bit
+        // values (128/128/128 round-trips exactly), so the page measures as gray. A bare Cast
+        // would truncate the float to 0 and skip every pixel as pure black.
+        using var srgb = UniformColorPage(128, 128, 128);
+        using var page = srgb.Colourspace(NetVips.Enums.Interpretation.Scrgb);
+        Assert.Equal(3, page.Bands);
+        Assert.Equal(NetVips.Enums.BandFormat.Float, page.Format);
+
+        Assert.True(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_ScrgbColourPage_IsColour()
+    {
+        // The scrgb round trip is exact, so (200, 100, 100) is still (200, 100, 100) when the
+        // detector measures it. Under the truncating Cast every channel would collapse to 0,
+        // every pixel would be skipped as pure black, and the page would count as colourless.
+        using var srgb = UniformColorPage(200, 100, 100);
+        using var page = srgb.Colourspace(NetVips.Enums.Interpretation.Scrgb);
+
+        Assert.False(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_CmykGrayPage_IsGrayscale()
+    {
+        // CMYK is 4 bands; the round trip back to sRGB loses a little (gray 128 returns about
+        // 119-120), well inside the deadband of 12.
+        using var srgb = UniformColorPage(128, 128, 128);
+        using var page = srgb.Colourspace(NetVips.Enums.Interpretation.Cmyk);
+        Assert.Equal(4, page.Bands);
+
+        Assert.True(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_CmykColourPage_IsColour()
+    {
+        // (200, 100, 100) survives the CMYK round trip as about (199, 99, 99): still far past
+        // the limit, so the page is colour.
+        using var srgb = UniformColorPage(200, 100, 100);
+        using var page = srgb.Colourspace(NetVips.Enums.Interpretation.Cmyk);
+
+        Assert.False(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_LabGrayPage_IsGrayscale()
+    {
+        // Lab is 3-band float; the round trip restores 128/128/128 exactly, so the page measures
+        // as gray.
+        using var srgb = UniformColorPage(128, 128, 128);
+        using var page = srgb.Colourspace(NetVips.Enums.Interpretation.Lab);
+        Assert.Equal(3, page.Bands);
+        Assert.Equal(NetVips.Enums.BandFormat.Float, page.Format);
+
+        Assert.True(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_LabColourPage_IsColour()
+    {
+        // The Lab round trip is exact for (200, 100, 100), so the page is still colour.
+        using var srgb = UniformColorPage(200, 100, 100);
+        using var page = srgb.Colourspace(NetVips.Enums.Interpretation.Lab);
+
+        Assert.False(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
     public void IsGrayscale_PastelLowChromaColourPage_ReturnsFalse()
     {
         // (200, 190, 180) is a low-chroma pastel, but the red-blue difference of 20 exceeds
@@ -1023,6 +1164,82 @@ public class OnnxUpscaleEngineTests : IDisposable
         using var outImg = Image.NewFromFile(outputPath);
         Assert.Equal(width * scale, outImg.Width);
         Assert.Equal(height * scale, outImg.Height);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UpscaleFileStagedAsync_TheThresholdOverride_ChoosesTheModelTheThresholdSelects()
+    {
+        // The streamed-chapter path hands the engine the threshold the server resolved for the
+        // chapter. A page of (13, 12, 11) is grayscale under the default 12 — every channel
+        // difference sits inside the deadband — and colour under 0, where the same differences
+        // weigh 4/3 past the limit. The override must therefore decide which of two
+        // differently-named models the page runs on: ignoring it (the pre-override behaviour)
+        // would run both pages on the grayscale model.
+        const int scale = 2;
+        TinyOnnxModel.WriteNearestUpscaler(
+            _tempDir,
+            scale,
+            fileName: "2x_MangaJaNai_1200p_v1.onnx"
+        );
+        TinyOnnxModel.WriteNearestUpscaler(
+            _tempDir,
+            scale,
+            fileName: "2x_IllustrationJaNai_V1_v1.onnx"
+        );
+
+        string inputPath = Path.Combine(_tempDir, "input.png");
+        using (var page = UniformColorPage(13, 12, 11, size: 90))
+        {
+            // PNG, not JPEG: the verdict turns on exact byte values, and JPEG would smear them.
+            page.WriteToFile(inputPath);
+        }
+
+        var config = Options.Create(
+            new UpscalerConfig { ModelsDirectory = _tempDir, UseCPU = true }
+        );
+        using var sessionFactory = new OnnxSessionFactory(
+            config,
+            NullLogger<OnnxSessionFactory>.Instance
+        );
+        var engine = new OnnxUpscaleEngine(
+            sessionFactory,
+            config,
+            Substitute.For<IDeviceMemoryCalibrator>(),
+            NullLogger<OnnxUpscaleEngine>.Instance
+        );
+
+        // 90 rows keep the page in the 1200p bucket the grayscale ladder names first.
+        Task defaultWrite = await engine.UpscaleFileStagedAsync(
+            inputPath,
+            Path.Combine(_tempDir, "default.webp"),
+            scale,
+            CompressionFormat.Webp,
+            quality: 80,
+            CancellationToken.None
+        );
+        await defaultWrite;
+
+        Assert.Equal(
+            "2x_MangaJaNai_1200p_v1.onnx",
+            Path.GetFileName(engine.LastObservedUpscaleSession?.ModelPath)
+        );
+
+        Task overrideWrite = await engine.UpscaleFileStagedAsync(
+            inputPath,
+            Path.Combine(_tempDir, "override.webp"),
+            scale,
+            CompressionFormat.Webp,
+            quality: 80,
+            CancellationToken.None,
+            grayscaleDetectionThreshold: 0
+        );
+        await overrideWrite;
+
+        Assert.Equal(
+            "2x_IllustrationJaNai_V1_v1.onnx",
+            Path.GetFileName(engine.LastObservedUpscaleSession?.ModelPath)
+        );
     }
 
     [Fact]

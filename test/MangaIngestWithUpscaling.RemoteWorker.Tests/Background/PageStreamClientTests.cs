@@ -240,6 +240,54 @@ public class PageStreamClientTests
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task RunAsync_PassesTheServersGrayscaleThresholdToTheChapterRequest()
+    {
+        // The manifest's preprocessing threshold must reach the chapter request the worker drives
+        // the engine with: the server hashed its options into the chapter identity, so the pages
+        // have to be routed under the server's threshold, not the worker's own (here a
+        // distinguishable 20).
+        string directory = Directory
+            .CreateTempSubdirectory("page_stream_grayscale_threshold")
+            .FullName;
+        try
+        {
+            string source = CreateSourceCbz(directory);
+            string destination = Path.Combine(directory, "out.cbz");
+            var server = new FakePageServer(source, destination)
+            {
+                PreprocessingJson = JsonSerializer.Serialize(
+                    new ImagePreprocessingOptions
+                    {
+                        MaxDimension = 1234,
+                        GrayscaleDetectionThreshold = 7.5,
+                    },
+                    SharedJsonContext.Default.ImagePreprocessingOptions
+                ),
+            };
+            var client = server.CreateClient();
+            var worker = new FakeWorkerClient();
+            var sut = CreateClient(
+                worker,
+                CreateScopeFactory(Substitute.For<IImageResizeService>()),
+                new UpscalerConfig
+                {
+                    ImageFormatConversionRules = [],
+                    GrayscaleDetectionThreshold = 20,
+                }
+            );
+
+            await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+            Assert.Equal(7.5, worker.LastRequest?.GrayscaleDetectionThreshold);
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task RunAsync_MalformedPreprocessingJson_FailsInsteadOfUsingWorkerConfig()
     {
         // A non-empty payload that cannot be parsed must not silently fall back to the worker's own
@@ -368,7 +416,8 @@ public class PageStreamClientTests
                     Arg.Any<int>(),
                     Arg.Any<SharedCompressionFormat>(),
                     Arg.Any<int?>(),
-                    Arg.Any<CancellationToken>()
+                    Arg.Any<CancellationToken>(),
+                    Arg.Any<double?>()
                 )
                 .Returns(ci =>
                     Task.FromResult<Task>(
