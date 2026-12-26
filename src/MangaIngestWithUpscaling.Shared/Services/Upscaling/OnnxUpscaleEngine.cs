@@ -554,6 +554,12 @@ public class OnnxUpscaleEngine(
                     MaxDimensionApplied = preprocessing?.MaxDimensionApplied,
                     SmartDownscaleFactor = preprocessing?.SmartDownscaleFactor,
                     IsGrayscale = isGrayscale,
+                    // The encoding snapshot is the run's own: the format/quality parameters are
+                    // exactly what the write below encodes with (quality may itself be null). The
+                    // entry names stay null here — only the whole-CBZ path and the streamed worker
+                    // know the archive/manifest context that fills them.
+                    CompressionFormat = format,
+                    Quality = quality,
                 };
 
                 // Compared against the reading taken before the page, not an absolute threshold: the
@@ -1347,7 +1353,10 @@ public class OnnxUpscaleEngine(
                             tempInPage,
                             tempOutPage,
                             inferred.Write,
-                            inferred.Metadata
+                            // The engine's record carries the run facts; the archive context the
+                            // engine cannot know — which source entry this page came from and which
+                            // output entry it becomes — is stamped here, before the journal commit.
+                            StampPageIdentity(inferred.Metadata, pagePreprocessing, page.Descriptor)
                         );
                         tracker.MarkProcessed(pageIndex);
                         currentObserved = inferred.Session;
@@ -1439,7 +1448,11 @@ public class OnnxUpscaleEngine(
             // order. A page whose journal record carries none (a spool committed before per-page
             // metadata existed, or a duplicate re-commit that kept the old record) gets a degraded
             // entry — page index and this run's scale — rather than being left out, so the caller
-            // can describe every page of the chapter.
+            // can describe every page of the chapter. Adopted records and degraded fallbacks are
+            // additionally completed with the page identity and the encoding snapshot: the
+            // attempt's identity pins the scale/format/quality of this run, so a record predating
+            // those fields is completed from the descriptor's names and this run's format/quality
+            // instead of staying unknown — every returned page carries a name and an encoding.
             return
             [
                 .. descriptors
@@ -1449,13 +1462,17 @@ public class OnnxUpscaleEngine(
                             descriptor.Index,
                             out PageUpscaleMetadata? stored
                         )
-                            ? stored
+                            ? CompleteAdoptedPageMetadata(stored, descriptor, format, quality)
                             : new PageUpscaleMetadata
                             {
                                 PageIndex = descriptor.Index,
                                 ScaleFactor = scale is >= 1 and <= 4
                                     ? (ScaleFactor)scale
                                     : ScaleFactor.Unknown,
+                                SourceEntryName = NormalizeEntryNameOrNull(descriptor.SourceName),
+                                OutputEntryName = NormalizeEntryNameOrNull(descriptor.OutputName),
+                                CompressionFormat = format,
+                                Quality = quality,
                             }
                     ),
             ];
@@ -1559,6 +1576,64 @@ public class OnnxUpscaleEngine(
         ZipArchiveEntry Entry,
         PageSpoolPageDescriptor Descriptor
     );
+
+    /// <summary>
+    ///     Stamps the per-page identity onto the metadata a page's inference captured: the source
+    ///     entry is the preprocessed page's original entry when preprocessing recorded one (a
+    ///     format conversion renames the page, and the original entry is the pairing key), else
+    ///     the descriptor's source name; the output entry is the descriptor's output name. Both
+    ///     normalize to the archive entry form.
+    /// </summary>
+    private static PageUpscaleMetadata StampPageIdentity(
+        PageUpscaleMetadata metadata,
+        PreprocessedPageMetadata? preprocessing,
+        PageSpoolPageDescriptor descriptor
+    ) =>
+        metadata with
+        {
+            SourceEntryName = NormalizeEntryNameOrNull(
+                preprocessing?.OriginalEntryName ?? descriptor.SourceName
+            ),
+            OutputEntryName = NormalizeEntryNameOrNull(descriptor.OutputName),
+        };
+
+    /// <summary>
+    ///     Completes a journal-adopted record with the page identity and the encoding snapshot it
+    ///     lacks. The attempt's identity pins the scale/format/quality of the run that adopted it,
+    ///     so a record predating those fields is completed from the descriptor's names and the
+    ///     current run's format/quality rather than left unknown; fields the record already
+    ///     carries (including a defined 0 = Avif) are kept.
+    /// </summary>
+    private static PageUpscaleMetadata CompleteAdoptedPageMetadata(
+        PageUpscaleMetadata stored,
+        PageSpoolPageDescriptor descriptor,
+        CompressionFormat format,
+        int? quality
+    ) =>
+        stored with
+        {
+            SourceEntryName = stored.SourceEntryName
+                ?? NormalizeEntryNameOrNull(descriptor.SourceName),
+            OutputEntryName = stored.OutputEntryName
+                ?? NormalizeEntryNameOrNull(descriptor.OutputName),
+            CompressionFormat = stored.CompressionFormat ?? format,
+            Quality = stored.Quality ?? quality,
+        };
+
+    /// <summary>
+    ///     Normalizes a relative archive entry name to the canonical form (forward slashes, no
+    ///     leading <c>./</c> or <c>/</c>), or null when empty.
+    /// </summary>
+    private static string? NormalizeEntryNameOrNull(string? entryName)
+    {
+        if (string.IsNullOrWhiteSpace(entryName))
+        {
+            return null;
+        }
+
+        string normalized = PreprocessedPageMetadata.NormalizeEntryName(entryName);
+        return normalized.Length == 0 ? null : normalized;
+    }
 
     /// <summary>
     /// Resolves the source archive's image entries into spool page descriptors using the shared

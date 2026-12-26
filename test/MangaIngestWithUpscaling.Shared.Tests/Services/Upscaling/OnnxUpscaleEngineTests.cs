@@ -1429,6 +1429,13 @@ public class OnnxUpscaleEngineTests : IDisposable
         Assert.False(metadata.IsGrayscale);
         // A standalone page has no chapter position; the streamed caller stamps its manifest index.
         Assert.Equal(0, metadata.PageIndex);
+        // The encoding snapshot is the run's own: the format/quality arguments this call encoded
+        // with. A standalone page has no archive context, so the entry names stay null — only the
+        // whole-CBZ path and the streamed worker fill them.
+        Assert.Equal(CompressionFormat.Webp, metadata.CompressionFormat);
+        Assert.Equal(80, metadata.Quality);
+        Assert.Null(metadata.SourceEntryName);
+        Assert.Null(metadata.OutputEntryName);
 
         Assert.True(File.Exists(outputPath));
         using var outImg = Image.NewFromFile(outputPath);

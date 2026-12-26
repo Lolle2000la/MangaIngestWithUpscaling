@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 
 namespace MangaIngestWithUpscaling.Shared.Services.Upscaling;
 
@@ -87,6 +88,33 @@ public sealed class PageUpscaleJsonDto
     /// <summary>Whether the page was detected as grayscale, null when unknown.</summary>
     [JsonPropertyName("isGrayscale")]
     public bool? IsGrayscale { get; set; }
+
+    /// <summary>
+    ///     Relative archive entry name of the source page, when known; read as-is and normalized
+    ///     by <see cref="PageUpscaleMetadataJsonMapping" /> (forward slashes, no leading <c>./</c>).
+    /// </summary>
+    [JsonPropertyName("sourceEntryName")]
+    public string? SourceEntryName { get; set; }
+
+    /// <summary>
+    ///     Relative archive entry name of the produced upscaled page, when known; normalized like
+    ///     <see cref="SourceEntryName" />.
+    /// </summary>
+    [JsonPropertyName("outputEntryName")]
+    public string? OutputEntryName { get; set; }
+
+    /// <summary>
+    ///     Compression format the page was encoded with; read from a number (the shared numbering,
+    ///     where 0 = Avif is a defined value), a numeric string or an enum/display spelling, and
+    ///     null for anything unrecognized. Written as the number; null when absent.
+    /// </summary>
+    [JsonPropertyName("compressionFormat")]
+    [JsonConverter(typeof(NullableCompressionFormatJsonConverter))]
+    public CompressionFormat? CompressionFormat { get; set; }
+
+    /// <summary>Encoder quality the page was encoded with, null when unknown.</summary>
+    [JsonPropertyName("quality")]
+    public int? Quality { get; set; }
 
     /// <summary>
     ///     Fields this build does not know, preserved verbatim so an older/newer marker survives a
@@ -337,6 +365,93 @@ public sealed class ScaleFactorJsonConverter : JsonConverter<ScaleFactor>
 }
 
 /// <summary>
+///     Tolerant nullable <see cref="CompressionFormat" /> converter for the marker's per-page
+///     encoding snapshot: a JSON number (the shared numbering, where 0 = Avif is a defined value
+///     and must not be confused with "unknown"), a numeric string, an enum member name
+///     (case-insensitive) or a display/extension spelling ("AVIF", "PNG", "WebP", "JPEG", "JPG")
+///     all resolve; anything unrecognized — an unknown token, an out-of-range or non-integral
+///     number — resolves to null instead of throwing, so a legacy or hand-edited marker page never
+///     fails to parse. Writes the numeric value when a defined format is present and null when it
+///     is not (0 is written as 0 for Avif).
+/// </summary>
+public sealed class NullableCompressionFormatJsonConverter : JsonConverter<CompressionFormat?>
+{
+    public override CompressionFormat? Read(
+        ref Utf8JsonReader reader,
+        Type typeToConvert,
+        JsonSerializerOptions options
+    )
+    {
+        switch (reader.TokenType)
+        {
+            case JsonTokenType.Number:
+                return reader.TryGetInt32(out int numeric) ? FromNumeric(numeric) : null;
+            case JsonTokenType.String:
+                return ReadString(reader.GetString());
+            case JsonTokenType.Null:
+                return null;
+            default:
+                return null;
+        }
+    }
+
+    public override void Write(
+        Utf8JsonWriter writer,
+        CompressionFormat? value,
+        JsonSerializerOptions options
+    )
+    {
+        if (value is CompressionFormat format && Enum.IsDefined(format))
+        {
+            writer.WriteNumberValue((int)format);
+        }
+        else
+        {
+            writer.WriteNullValue();
+        }
+    }
+
+    /// <summary>0..3 are the defined members; 0 (Avif) is valid, anything else is unknown.</summary>
+    private static CompressionFormat? FromNumeric(int numeric) =>
+        numeric is >= 0 and <= 3 ? (CompressionFormat)numeric : null;
+
+    private static CompressionFormat? ReadString(string? token)
+    {
+        if (string.IsNullOrWhiteSpace(token))
+        {
+            return null;
+        }
+
+        // Enum member names ("Avif", "Png", "Webp", "Jpg") case-insensitively; TryParse also
+        // accepts numeric strings, which FromNumeric then bounds-checks.
+        if (
+            Enum.TryParse(token, ignoreCase: true, out CompressionFormat named)
+            && Enum.IsDefined(named)
+        )
+        {
+            return named;
+        }
+
+        if (int.TryParse(token, out int numeric))
+        {
+            return FromNumeric(numeric);
+        }
+
+        // The display-name spellings the UI shows and older markers may carry, plus the
+        // extension-ish "jpg"/"jpeg" forms.
+        string lowered = token.Trim().ToLowerInvariant();
+        return lowered switch
+        {
+            "avif" => CompressionFormat.Avif,
+            "png" => CompressionFormat.Png,
+            "webp" => CompressionFormat.Webp,
+            "jpg" or "jpeg" => CompressionFormat.Jpg,
+            _ => null,
+        };
+    }
+}
+
+/// <summary>
 ///     Tolerant enum converter for the marker's root profile fields: a JSON number or a string
 ///     enum spelling (case-insensitive, as the strict validator's <c>JsonStringEnumConverter</c>
 ///     accepts) resolves to the defined member; anything else is an error so the marker reader can
@@ -500,9 +615,10 @@ public sealed class PageUpscaleListJsonConverter : JsonConverter<List<PageUpscal
 
 /// <summary>
 ///     Maps between the shared <see cref="PageUpscaleMetadata" /> DTO and its marker JSON form.
-///     Both directions normalize: undefined enum values collapse to their <c>Unknown</c> member,
-///     <see cref="PageUpscaleMetadata.ModelFileName" /> is reduced to a base name, and timestamps
-///     are carried as UTC.
+///     Both directions normalize: undefined enum values collapse to their <c>Unknown</c> member
+///     (a nullable <see cref="CompressionFormat" />, which has no Unknown member, collapses to
+///     null), <see cref="PageUpscaleMetadata.ModelFileName" /> is reduced to a base name, entry
+///     names are canonicalized to the archive form and timestamps are carried as UTC.
 /// </summary>
 public static class PageUpscaleMetadataJsonMapping
 {
@@ -531,6 +647,10 @@ public static class PageUpscaleMetadataJsonMapping
             MaxDimensionApplied = metadata.MaxDimensionApplied,
             SmartDownscaleFactor = metadata.SmartDownscaleFactor,
             IsGrayscale = metadata.IsGrayscale,
+            SourceEntryName = NormalizeEntryName(metadata.SourceEntryName),
+            OutputEntryName = NormalizeEntryName(metadata.OutputEntryName),
+            CompressionFormat = NormalizeCompressionFormat(metadata.CompressionFormat),
+            Quality = metadata.Quality,
         };
     }
 
@@ -559,6 +679,10 @@ public static class PageUpscaleMetadataJsonMapping
             MaxDimensionApplied = dto.MaxDimensionApplied,
             SmartDownscaleFactor = dto.SmartDownscaleFactor,
             IsGrayscale = dto.IsGrayscale,
+            SourceEntryName = NormalizeEntryName(dto.SourceEntryName),
+            OutputEntryName = NormalizeEntryName(dto.OutputEntryName),
+            CompressionFormat = NormalizeCompressionFormat(dto.CompressionFormat),
+            Quality = dto.Quality,
         };
     }
 
@@ -604,6 +728,31 @@ public static class PageUpscaleMetadataJsonMapping
 
     private static T Normalize<T>(T value)
         where T : struct, Enum => Enum.IsDefined(value) ? value : default;
+
+    /// <summary>
+    ///     Normalizes a relative archive entry name to the canonical marker form: forward slashes,
+    ///     no leading <c>./</c> or <c>/</c> (the same rule <see
+    ///     cref="PreprocessedPageMetadata.NormalizeEntryName" /> applies), or null
+    ///     when empty. Directories are kept — the name is an archive entry name, not a base name.
+    /// </summary>
+    private static string? NormalizeEntryName(string? entryName)
+    {
+        if (string.IsNullOrWhiteSpace(entryName))
+        {
+            return null;
+        }
+
+        string normalized = PreprocessedPageMetadata.NormalizeEntryName(entryName!);
+        return normalized.Length == 0 ? null : normalized;
+    }
+
+    /// <summary>
+    ///     Collapses an undefined <see cref="CompressionFormat" /> value to null. Unlike the
+    ///     non-nullable enums there is no Unknown member: 0 (Avif) is defined and survives, while
+    ///     an undefined number reads as "unknown" everywhere else.
+    /// </summary>
+    private static CompressionFormat? NormalizeCompressionFormat(CompressionFormat? value) =>
+        value is CompressionFormat format && Enum.IsDefined(format) ? format : null;
 
     private static string? NormalizeFileName(string? fileName)
     {

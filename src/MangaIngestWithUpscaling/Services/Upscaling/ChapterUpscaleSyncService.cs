@@ -188,10 +188,22 @@ public sealed class ChapterUpscaleSyncService(
                 {
                     IReadOnlyList<PageUpscaleMetadata> pages =
                         PageUpscaleMetadataJsonMapping.FromJsonList(document.Pages);
+                    // Best-effort identity for pages whose marker record carries no entry names:
+                    // enumerate the archive's image entries once (natural order, no decoding) and
+                    // fill the missing names by PageIndex. Marker names win.
+                    IReadOnlyList<string> entryNames = await TryEnumerateImageEntryNamesAsync(
+                        archivePath,
+                        chapterId,
+                        cancellationToken
+                    );
+                    List<PageUpscaleMetadata> pagesWithNames =
+                    [
+                        .. pages.Select(page => FillMissingEntryNames(page, entryNames)),
+                    ];
                     int written = await ChapterUpscaleMetadataPersistence.ReplaceWithSyncStateAsync(
                         dbContext,
                         chapterId,
-                        pages,
+                        pagesWithNames,
                         ChapterUpscaleSyncStateIntent.Synced,
                         fingerprintLength,
                         fingerprintLastWriteUtc,
@@ -202,17 +214,29 @@ public sealed class ChapterUpscaleSyncService(
 
                 // Legacy marker: one row per image entry in the archive's natural page order, the
                 // same selection/ordering policy PageManifestBuilder uses (no image decoding).
-                int pageCount = await CountImageEntriesAsync(archivePath, cancellationToken);
+                IReadOnlyList<string> legacyEntryNames = await EnumerateImageEntryNamesAsync(
+                    archivePath,
+                    cancellationToken
+                );
                 ScaleFactor scaleFactor = document.ScalingFactor is >= 1 and <= 4
                     ? (ScaleFactor)document.ScalingFactor
                     : ScaleFactor.Unknown;
-                var legacyPages = Enumerable
-                    .Range(0, pageCount)
-                    .Select(index => new PageUpscaleMetadata
-                    {
-                        PageIndex = index,
-                        ScaleFactor = scaleFactor,
-                    })
+                var legacyPages = legacyEntryNames
+                    .Select(
+                        (entryName, index) =>
+                            new PageUpscaleMetadata
+                            {
+                                PageIndex = index,
+                                ScaleFactor = scaleFactor,
+                                // Best-effort identity: a legacy marker records no per-page data, so the
+                                // archive's entry names the page on both sides. The encoding snapshot
+                                // stays null — the legacy root carries the profile, not per-page values.
+                                SourceEntryName =
+                                    ChapterUpscaleMetadataPersistence.NormalizeEntryName(entryName),
+                                OutputEntryName =
+                                    ChapterUpscaleMetadataPersistence.NormalizeEntryName(entryName),
+                            }
+                    )
                     .ToList();
                 int legacyWritten =
                     await ChapterUpscaleMetadataPersistence.ReplaceWithSyncStateAsync(
@@ -283,11 +307,11 @@ public sealed class ChapterUpscaleSyncService(
     }
 
     /// <summary>
-    /// Counts the archive's image entries with the shared page-selection policy (supported image
-    /// extension, safe entry name, first occurrence of a repeated name, natural name order),
-    /// without opening or decoding any image.
+    ///     Enumerates the archive's image entry names with the shared page-selection policy
+    ///     (supported image extension, safe entry name, first occurrence of a repeated name,
+    ///     natural name order), in natural page order, without opening or decoding any image.
     /// </summary>
-    private static async Task<int> CountImageEntriesAsync(
+    private static async Task<IReadOnlyList<string>> EnumerateImageEntryNamesAsync(
         string archivePath,
         CancellationToken cancellationToken
     )
@@ -296,7 +320,71 @@ public sealed class ChapterUpscaleSyncService(
             archivePath,
             cancellationToken
         );
-        return ArchivePageEnumerator.SelectOrderedImageEntries(archive).Count;
+        return ArchivePageEnumerator
+            .SelectOrderedImageEntries(archive)
+            .Select(entry => entry.FullName)
+            .ToList();
+    }
+
+    /// <summary>
+    ///     Best-effort variant of <see cref="EnumerateImageEntryNamesAsync" /> for completing
+    ///     marker pages' missing entry names: an archive that cannot be enumerated yields no names
+    ///     (the marker's own names, or none, stand) instead of failing the whole sync — the rows
+    ///     are still worth writing. Cancellation still propagates.
+    /// </summary>
+    private async Task<IReadOnlyList<string>> TryEnumerateImageEntryNamesAsync(
+        string archivePath,
+        int chapterId,
+        CancellationToken cancellationToken
+    )
+    {
+        try
+        {
+            return await EnumerateImageEntryNamesAsync(archivePath, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "Chapter {ChapterId} archive could not be enumerated for best-effort entry names.",
+                chapterId
+            );
+            return [];
+        }
+    }
+
+    /// <summary>
+    ///     Completes a marker page's missing entry names from the archive's image entry at its
+    ///     <see cref="PageUpscaleMetadata.PageIndex" />: both names fall back to the same entry
+    ///     (best effort — the marker records no source/output distinction for legacy pages). An
+    ///     out-of-range index leaves the page untouched; marker names win.
+    /// </summary>
+    private static PageUpscaleMetadata FillMissingEntryNames(
+        PageUpscaleMetadata page,
+        IReadOnlyList<string> entryNames
+    )
+    {
+        if (page.PageIndex < 0 || page.PageIndex >= entryNames.Count)
+        {
+            return page;
+        }
+
+        string? entryName = ChapterUpscaleMetadataPersistence.NormalizeEntryName(
+            entryNames[page.PageIndex]
+        );
+        return page with
+        {
+            SourceEntryName = string.IsNullOrWhiteSpace(page.SourceEntryName)
+                ? entryName
+                : page.SourceEntryName,
+            OutputEntryName = string.IsNullOrWhiteSpace(page.OutputEntryName)
+                ? entryName
+                : page.OutputEntryName,
+        };
     }
 
     /// <summary>

@@ -353,6 +353,19 @@ public class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options
                             ? (ScaleFactor?)v.Value
                             : null
                 );
+            // CompressionFormat is the one per-page enum without an Unknown member: Avif (0) is a
+            // defined value and MUST round-trip as 0, never as NULL. So unlike the converters
+            // above, 0 is not filtered on write, and a stored 0 reads back as Avif; only NULL and
+            // an undefined number (0..3 are all defined) read as null.
+            entity
+                .Property(e => e.CompressionFormat)
+                .HasConversion(
+                    v => v.HasValue && Enum.IsDefined(v.Value) ? (int?)v.Value : null,
+                    v =>
+                        v.HasValue && Enum.IsDefined((CompressionFormat)v.Value)
+                            ? (CompressionFormat?)v.Value
+                            : null
+                );
         });
 
         builder.Entity<ChapterUpscaleSyncState>(entity =>

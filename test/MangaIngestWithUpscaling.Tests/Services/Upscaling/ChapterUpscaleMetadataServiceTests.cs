@@ -270,6 +270,51 @@ public class ChapterUpscaleMetadataServiceTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task Replace_StoresIdentityAndEncodingWithAvifZeroPreserved()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Chapter chapter = await ChapterUpscaleTestSupport.SeedChapterAsync(_context);
+
+        await _service.ReplaceChapterPageMetadataAsync(
+            chapter.Id,
+            [
+                // Entry names normalize to the archive entry form; Avif's defined 0 stores as 0.
+                new PageUpscaleMetadata
+                {
+                    PageIndex = 0,
+                    SourceEntryName = @".\pages\001.jpg",
+                    OutputEntryName = "/pages/001.avif",
+                    CompressionFormat = CompressionFormat.Avif,
+                    Quality = 90,
+                },
+                // An undefined in-memory format number becomes DB NULL — never 0, which is Avif.
+                new PageUpscaleMetadata
+                {
+                    PageIndex = 1,
+                    CompressionFormat = (CompressionFormat)99,
+                },
+                // Another defined value stores its number.
+                new PageUpscaleMetadata
+                {
+                    PageIndex = 2,
+                    CompressionFormat = CompressionFormat.Webp,
+                },
+            ],
+            cancellationToken: ct
+        );
+
+        Assert.Equal(
+            (0, 90, "pages/001.jpg", "pages/001.avif"),
+            await ReadIdentityEncodingRawAsync(chapter.Id, 0, ct)
+        );
+        Assert.Equal(
+            (null, null, null, null),
+            await ReadIdentityEncodingRawAsync(chapter.Id, 1, ct)
+        );
+        Assert.Equal((2, null, null, null), await ReadIdentityEncodingRawAsync(chapter.Id, 2, ct));
+    }
+
+    [Fact]
     public async Task Replace_RemovesStaleRowsAndLeavesOnlyTheExactSet()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -459,6 +504,31 @@ public class ChapterUpscaleMetadataServiceTests : IAsyncDisposable
             reader.IsDBNull(0) ? null : reader.GetInt32(0),
             reader.IsDBNull(1) ? null : reader.GetInt32(1),
             reader.IsDBNull(2) ? null : reader.GetInt32(2)
+        );
+    }
+
+    private async Task<(
+        int? Format,
+        int? Quality,
+        string? Source,
+        string? Output
+    )> ReadIdentityEncodingRawAsync(int chapterId, int pageIndex, CancellationToken ct)
+    {
+        // The reader owns the command; disposing the reader disposes the command.
+        await using DbDataReader reader = await ExecuteReaderAsync(
+            "SELECT \"CompressionFormat\", \"Quality\", \"SourceEntryName\", \"OutputEntryName\" "
+                + "FROM \"ChapterPageUpscales\" "
+                + "WHERE \"ChapterId\" = @chapterId AND \"PageIndex\" = @pageIndex",
+            ct,
+            ("@chapterId", chapterId),
+            ("@pageIndex", pageIndex)
+        );
+        Assert.True(await reader.ReadAsync(ct), "The page row was not found.");
+        return (
+            reader.IsDBNull(0) ? null : reader.GetInt32(0),
+            reader.IsDBNull(1) ? null : reader.GetInt32(1),
+            reader.IsDBNull(2) ? null : reader.GetString(2),
+            reader.IsDBNull(3) ? null : reader.GetString(3)
         );
     }
 

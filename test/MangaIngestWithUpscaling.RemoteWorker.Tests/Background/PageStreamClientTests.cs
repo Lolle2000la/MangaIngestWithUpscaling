@@ -1955,13 +1955,21 @@ public class PageStreamClientTests
                 )
                 {
                     // The fake engine captured nothing, so the page degrades to the facts this run
-                    // knows: its manifest index, the worker as the producing side, the build version
-                    // and the completion instant.
+                    // knows: its manifest index, the worker as the producing side, the build version,
+                    // the completion instant and the manifest's entry names.
                     Assert.Equal(pageIndex, metadata.PageIndex);
                     Assert.Equal(PageUpscaleExecutionSide.Worker, metadata.ExecutionSide);
                     Assert.NotEmpty(metadata.UpscalerVersion);
                     Assert.True(metadata.HasUpscaledAtUnixMs);
                     Assert.True(metadata.UpscaledAtUnixMs > 0);
+                    Assert.Equal(pageIndex == 0 ? "001.jpg" : "002.jpg", metadata.SourceEntryName);
+                    Assert.Equal(
+                        pageIndex == 0 ? "001.webp" : "002.webp",
+                        metadata.OutputEntryName
+                    );
+                    // Nothing was captured, so the encoding snapshot stays absent on the wire.
+                    Assert.False(metadata.HasCompressionFormat);
+                    Assert.False(metadata.HasQuality);
                 }
             }
             finally
@@ -2050,6 +2058,11 @@ public class PageStreamClientTests
                     MaxDimensionApplied = false,
                     SmartDownscaleFactor = null,
                     IsGrayscale = false,
+                    // The encoding snapshot travels with the engine's record. Avif is the key
+                    // case: its defined value 0 must reach the wire with its presence bit set,
+                    // never be dropped as "unknown".
+                    CompressionFormat = SharedCompressionFormat.Avif,
+                    Quality = 85,
                 };
                 string source = CreateSourceCbz(directory);
                 string destination = Path.Combine(directory, "out.cbz");
@@ -2115,6 +2128,19 @@ public class PageStreamClientTests
                     Assert.False(metadata.HasSmartDownscaleFactor);
                     Assert.True(metadata.HasIsGrayscale);
                     Assert.False(metadata.IsGrayscale);
+                    // The encoding snapshot from the engine's record rides through, Avif's 0 with
+                    // its presence bit set.
+                    Assert.True(metadata.HasCompressionFormat);
+                    Assert.Equal((int)SharedCompressionFormat.Avif, metadata.CompressionFormat);
+                    Assert.True(metadata.HasQuality);
+                    Assert.Equal(85, metadata.Quality);
+                    // The manifest names the page on both sides of the stream; the engine's record
+                    // cannot know the archive context, so the client stamps them here.
+                    Assert.Equal(pageIndex == 0 ? "001.jpg" : "002.jpg", metadata.SourceEntryName);
+                    Assert.Equal(
+                        pageIndex == 0 ? "001.webp" : "002.webp",
+                        metadata.OutputEntryName
+                    );
                 }
             }
             finally

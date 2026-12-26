@@ -280,6 +280,9 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                     b.Property<int>("PageIndex")
                         .HasColumnType("INTEGER");
 
+                    b.Property<int?>("CompressionFormat")
+                        .HasColumnType("INTEGER");
+
                     b.Property<int?>("ExecutionSide")
                         .HasColumnType("INTEGER");
 
@@ -307,10 +310,16 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                     b.Property<int?>("OriginalWidth")
                         .HasColumnType("INTEGER");
 
+                    b.Property<string>("OutputEntryName")
+                        .HasColumnType("TEXT");
+
                     b.Property<int?>("PreprocessedHeight")
                         .HasColumnType("INTEGER");
 
                     b.Property<int?>("PreprocessedWidth")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("Quality")
                         .HasColumnType("INTEGER");
 
                     b.Property<int?>("ScaleFactor")
@@ -318,6 +327,9 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
 
                     b.Property<double?>("SmartDownscaleFactor")
                         .HasColumnType("REAL");
+
+                    b.Property<string>("SourceEntryName")
+                        .HasColumnType("TEXT");
 
                     b.Property<DateTime?>("UpscaledAtUtc")
                         .HasColumnType("TEXT");

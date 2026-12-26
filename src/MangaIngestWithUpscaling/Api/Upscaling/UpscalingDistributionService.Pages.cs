@@ -527,6 +527,10 @@ public partial class UpscalingDistributionService
         // worker is legacy or reported nothing, in which case the commit carries a degraded record.
         SharedPageUpscaleMetadata? pageMetadata = null;
         PageContext? pageContext = null;
+        // The descriptor for the uploaded page, resolved once on the first chunk: the archive's
+        // truth for its source/output entry names, used to complete metadata the worker could not
+        // carry (an old worker reports none at all; a new one may omit fields it never captured).
+        SpoolPageDescriptor? pageDescriptor = null;
         PageStreamSession session = null!;
         string? tempPath = null;
         FileStream? pageFile = null;
@@ -694,6 +698,8 @@ public partial class UpscalingDistributionService
                             };
                         }
 
+                        pageDescriptor = FindPageDescriptor(pageContext, pageIndex);
+
                         PageStreamSession? existing = pageStreamSpool.TryGetSession(taskId);
                         if (existing is null)
                         {
@@ -835,7 +841,11 @@ public partial class UpscalingDistributionService
                         // generated Has* property; presence is the null check itself.
                         if (chunk.PageUpscaleMetadata is { } wirePageMetadata)
                         {
-                            pageMetadata = MapPageUpscaleMetadata(wirePageMetadata, pageIndex);
+                            pageMetadata = MapPageUpscaleMetadata(
+                                wirePageMetadata,
+                                pageIndex,
+                                pageDescriptor
+                            );
                         }
                     }
                 }
@@ -904,6 +914,11 @@ public partial class UpscalingDistributionService
                             PageIndex = pageIndex,
                             ExecutionSide = UpscaleExecutionSide.Worker,
                             UpscaledAtUtc = DateTime.UtcNow,
+                            // An old worker reports no metadata at all: the descriptor still names
+                            // the page's entries, so the degraded record carries them while its
+                            // encoding snapshot stays unknown.
+                            SourceEntryName = NormalizeEntryNameOrNull(pageDescriptor?.SourceName),
+                            OutputEntryName = NormalizeEntryNameOrNull(pageDescriptor?.OutputName),
                         }
                 );
                 if (commitResult == CommitPageResult.OverBudget)
@@ -1094,15 +1109,19 @@ public partial class UpscalingDistributionService
     /// <summary>
     ///     Maps a worker-supplied per-page metadata record onto the shared DTO. Tolerant by design:
     ///     the worker is a peer, not a trusted source, so every field is sanitized rather than
-    ///     validated — an undefined model number, a non-positive dimension or a non-finite factor
-    ///     degrades to "unknown" instead of failing the upload. The page index comes from the chunk
-    ///     itself (the record's own index is advisory) and the side is always the worker: a
-    ///     page-streamed page is by definition produced by the worker, whatever the record claims.
-    ///     A missing timestamp falls back to now, so every committed page carries one.
+    ///     validated — an undefined model number, a non-positive dimension, an out-of-range format
+    ///     number or a non-finite factor degrades to "unknown" instead of failing the upload. The
+    ///     page index comes from the chunk itself (the record's own index is advisory) and the side
+    ///     is always the worker: a page-streamed page is by definition produced by the worker,
+    ///     whatever the record claims. A missing timestamp falls back to now, so every committed
+    ///     page carries one. Entry names the worker did not report (or reported empty) are
+    ///     completed from the page descriptor when one is known; the encoding snapshot is never
+    ///     invented — an absent optional stays null.
     /// </summary>
     private static SharedPageUpscaleMetadata MapPageUpscaleMetadata(
         ProtoPageUpscaleMetadata proto,
-        int pageIndex
+        int pageIndex,
+        SpoolPageDescriptor? descriptor = null
     )
     {
         return new SharedPageUpscaleMetadata
@@ -1136,6 +1155,17 @@ public partial class UpscalingDistributionService
                     ? proto.SmartDownscaleFactor
                     : null,
             IsGrayscale = proto.HasIsGrayscale ? proto.IsGrayscale : null,
+            // The shared CompressionFormat numbering has no Unknown member: 0 (Avif) is a defined
+            // value, so presence is carried by the proto optional and only the 0..3 range validates.
+            CompressionFormat =
+                proto.HasCompressionFormat && proto.CompressionFormat is >= 0 and <= 3
+                    ? (SharedCompressionFormat)proto.CompressionFormat
+                    : null,
+            Quality = proto.HasQuality && proto.Quality >= 0 ? proto.Quality : null,
+            SourceEntryName = NormalizeEntryNameOrNull(proto.SourceEntryName)
+                ?? NormalizeEntryNameOrNull(descriptor?.SourceName),
+            OutputEntryName = NormalizeEntryNameOrNull(proto.OutputEntryName)
+                ?? NormalizeEntryNameOrNull(descriptor?.OutputName),
         };
     }
 
@@ -1165,6 +1195,43 @@ public partial class UpscalingDistributionService
         string normalized = fileName!.Replace('\\', '/');
         normalized = normalized[(normalized.LastIndexOf('/') + 1)..];
         return normalized.Length == 0 ? null : normalized;
+    }
+
+    /// <summary>
+    ///     Normalizes a relative archive entry name to the canonical form (forward slashes, no
+    ///     leading <c>./</c> or <c>/</c>), or null when empty. Directories are kept: the name is an
+    ///     archive entry name, not a base name.
+    /// </summary>
+    private static string? NormalizeEntryNameOrNull(string? entryName)
+    {
+        if (string.IsNullOrWhiteSpace(entryName))
+        {
+            return null;
+        }
+
+        string normalized = PreprocessedPageMetadata.NormalizeEntryName(entryName);
+        return normalized.Length == 0 ? null : normalized;
+    }
+
+    /// <summary>
+    ///     Finds the descriptor for a page index within the context's pages. The builders assign
+    ///     indexes sequentially, so the positional fast path is the common case; the scan keeps a
+    ///     context built differently from looking the wrong page up.
+    /// </summary>
+    private static SpoolPageDescriptor? FindPageDescriptor(PageContext? pageContext, int pageIndex)
+    {
+        List<SpoolPageDescriptor>? pages = pageContext?.Pages;
+        if (pages is null)
+        {
+            return null;
+        }
+
+        if (pageIndex >= 0 && pageIndex < pages.Count && pages[pageIndex].Index == pageIndex)
+        {
+            return pages[pageIndex];
+        }
+
+        return pages.FirstOrDefault(page => page.Index == pageIndex);
     }
 
     /// <summary>
@@ -1921,7 +1988,10 @@ public partial class UpscalingDistributionService
             // Collect the per-page execution metadata for the full marker: every page is committed
             // by the time assembly runs, and the marker is the archive's source of truth for the
             // rows persisted after publish. A page the worker reported no metadata for gets a
-            // degraded record (index, worker side, now) so the marker describes every page.
+            // degraded record (index, worker side, now) so the marker describes every page. A
+            // record from an old journal or an old worker may lack the entry names; the descriptor
+            // is the archive's truth for them, so the names are completed there (the encoding
+            // snapshot stays unknown when it was never recorded).
             IReadOnlyDictionary<int, SharedPageUpscaleMetadata> spooledPageMetadata =
                 pageStreamSpool.GetPageMetadata(session);
             List<SharedPageUpscaleMetadata> pageMetadataList = pageContext
@@ -1934,12 +2004,18 @@ public partial class UpscalingDistributionService
                         {
                             PageIndex = descriptor.Index,
                             ExecutionSide = UpscaleExecutionSide.Worker,
+                            SourceEntryName = stored.SourceEntryName
+                                ?? NormalizeEntryNameOrNull(descriptor.SourceName),
+                            OutputEntryName = stored.OutputEntryName
+                                ?? NormalizeEntryNameOrNull(descriptor.OutputName),
                         }
                         : new SharedPageUpscaleMetadata
                         {
                             PageIndex = descriptor.Index,
                             ExecutionSide = UpscaleExecutionSide.Worker,
                             UpscaledAtUtc = DateTime.UtcNow,
+                            SourceEntryName = NormalizeEntryNameOrNull(descriptor.SourceName),
+                            OutputEntryName = NormalizeEntryNameOrNull(descriptor.OutputName),
                         }
                 )
                 .ToList();
@@ -2908,7 +2984,9 @@ public partial class UpscalingDistributionService
         // The repair work archive carries the same full per-page marker a published chapter gets,
         // so the repair merge (a later slice) can read the pages' execution metadata from it. No
         // chapter rows are written here — the merge owns the chapter's rows — and a page the worker
-        // reported no metadata for gets the same degraded record the full assembly uses.
+        // reported no metadata for gets the same degraded record the full assembly uses, including
+        // the descriptor-completed entry names (the encoding snapshot stays unknown when it was
+        // never recorded).
         IReadOnlyDictionary<int, SharedPageUpscaleMetadata> spooledPageMetadata =
             pageStreamSpool.GetPageMetadata(session);
         List<SharedPageUpscaleMetadata> repairPageMetadata = pageContext
@@ -2921,12 +2999,18 @@ public partial class UpscalingDistributionService
                     {
                         PageIndex = descriptor.Index,
                         ExecutionSide = UpscaleExecutionSide.Worker,
+                        SourceEntryName = stored.SourceEntryName
+                            ?? NormalizeEntryNameOrNull(descriptor.SourceName),
+                        OutputEntryName = stored.OutputEntryName
+                            ?? NormalizeEntryNameOrNull(descriptor.OutputName),
                     }
                     : new SharedPageUpscaleMetadata
                     {
                         PageIndex = descriptor.Index,
                         ExecutionSide = UpscaleExecutionSide.Worker,
                         UpscaledAtUtc = DateTime.UtcNow,
+                        SourceEntryName = NormalizeEntryNameOrNull(descriptor.SourceName),
+                        OutputEntryName = NormalizeEntryNameOrNull(descriptor.OutputName),
                     }
             )
             .ToList();

@@ -14,9 +14,11 @@ namespace MangaIngestWithUpscaling.Tests.Data;
 /// <c>(ChapterId, PageIndex)</c> key, the shared <see cref="UpscaleModelFile" /> lookup (unique file
 /// name, reused across pages, restrict-on-delete), the chapter cascade, and the tolerant enum
 /// converters (null/Unknown/undefined collapse to DB <c>NULL</c> on the nullable per-page columns,
-/// while <see cref="ChapterUpscaleSyncStatus" /> is pinned to a non-null int). These run against
-/// whichever backend <c>TEST_DB_PROVIDER</c> selects, so the same assertions hold on SQLite and
-/// PostgreSQL.
+/// while <see cref="ChapterUpscaleSyncStatus" /> is pinned to a non-null int).
+/// <see cref="ChapterPageUpscale.CompressionFormat" /> is the documented exception: it has no
+/// Unknown member, so its defined 0 (Avif) is stored as 0 and only null/undefined read as
+/// <c>NULL</c>. These run against whichever backend <c>TEST_DB_PROVIDER</c> selects, so the same
+/// assertions hold on SQLite and PostgreSQL.
 /// </summary>
 public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
 {
@@ -259,6 +261,144 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task IdentityAndEncodingColumns_RoundTripNamesFormatAndQuality()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Chapter chapter = await SeedChapterAsync(_context, ct);
+
+        // Page 0 carries the full identity + encoding snapshot; page 1 leaves every new column
+        // unset, so the round trip must preserve both the values and the NULLs.
+        _context.ChapterPageUpscales.Add(
+            new ChapterPageUpscale
+            {
+                ChapterId = chapter.Id,
+                PageIndex = 0,
+                SourceEntryName = "volume1/001.jpg",
+                OutputEntryName = "volume1/001.webp",
+                CompressionFormat = CompressionFormat.Webp,
+                Quality = 90,
+            }
+        );
+        _context.ChapterPageUpscales.Add(
+            new ChapterPageUpscale { ChapterId = chapter.Id, PageIndex = 1 }
+        );
+        await _context.SaveChangesAsync(ct);
+
+        await using ApplicationDbContext verifier = _testDb.CreateContext();
+        ChapterPageUpscale[] pages = await verifier
+            .ChapterPageUpscales.AsNoTracking()
+            .Where(p => p.ChapterId == chapter.Id)
+            .OrderBy(p => p.PageIndex)
+            .ToArrayAsync(ct);
+
+        Assert.Equal("volume1/001.jpg", pages[0].SourceEntryName);
+        Assert.Equal("volume1/001.webp", pages[0].OutputEntryName);
+        Assert.Equal(CompressionFormat.Webp, pages[0].CompressionFormat);
+        Assert.Equal(90, pages[0].Quality);
+
+        Assert.Null(pages[1].SourceEntryName);
+        Assert.Null(pages[1].OutputEntryName);
+        Assert.Null(pages[1].CompressionFormat);
+        Assert.Null(pages[1].Quality);
+    }
+
+    [Fact]
+    public async Task CompressionFormatColumn_StoresAvifAsZeroNotNullAndWebpAsTwo()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Chapter chapter = await SeedChapterAsync(_context, ct);
+
+        // Page 0 leaves the format unset; page 1 stores Avif and page 2 Webp. Avif is the defined
+        // value 0: it must be stored as 0, never as the NULL the other nullable per-page enums use
+        // for "unknown".
+        _context.ChapterPageUpscales.Add(
+            new ChapterPageUpscale { ChapterId = chapter.Id, PageIndex = 0 }
+        );
+        _context.ChapterPageUpscales.Add(
+            new ChapterPageUpscale
+            {
+                ChapterId = chapter.Id,
+                PageIndex = 1,
+                CompressionFormat = CompressionFormat.Avif,
+            }
+        );
+        _context.ChapterPageUpscales.Add(
+            new ChapterPageUpscale
+            {
+                ChapterId = chapter.Id,
+                PageIndex = 2,
+                CompressionFormat = CompressionFormat.Webp,
+            }
+        );
+        await _context.SaveChangesAsync(ct);
+
+        (int? Format, int? Quality) nullRow = await ReadEncodingRawAsync(chapter.Id, 0, ct);
+        (int? Format, int? Quality) avifRow = await ReadEncodingRawAsync(chapter.Id, 1, ct);
+        (int? Format, int? Quality) webpRow = await ReadEncodingRawAsync(chapter.Id, 2, ct);
+
+        Assert.Null(nullRow.Format);
+        Assert.Equal(0, avifRow.Format!.Value);
+        Assert.Equal(2, webpRow.Format!.Value);
+        Assert.Null(nullRow.Quality);
+        Assert.Null(avifRow.Quality);
+        Assert.Null(webpRow.Quality);
+    }
+
+    [Fact]
+    public async Task CompressionFormatColumn_TolerantReadOfUndefinedNumberAndStoredZero()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Chapter chapter = await SeedChapterAsync(_context, ct);
+
+        // Two pages with defined formats; page 0 is then corrupted with raw SQL to an undefined
+        // number (99) and page 1 to a stored 0, which must read back as the defined Avif member.
+        _context.ChapterPageUpscales.Add(
+            new ChapterPageUpscale
+            {
+                ChapterId = chapter.Id,
+                PageIndex = 0,
+                CompressionFormat = CompressionFormat.Png,
+            }
+        );
+        _context.ChapterPageUpscales.Add(
+            new ChapterPageUpscale
+            {
+                ChapterId = chapter.Id,
+                PageIndex = 1,
+                CompressionFormat = CompressionFormat.Jpg,
+            }
+        );
+        await _context.SaveChangesAsync(ct);
+
+        await ExecuteRawAsync(
+            "UPDATE \"ChapterPageUpscales\" SET \"CompressionFormat\" = 99 "
+                + "WHERE \"ChapterId\" = @chapterId AND \"PageIndex\" = @pageIndex",
+            ct,
+            ("@chapterId", chapter.Id),
+            ("@pageIndex", 0)
+        );
+        await ExecuteRawAsync(
+            "UPDATE \"ChapterPageUpscales\" SET \"CompressionFormat\" = 0 "
+                + "WHERE \"ChapterId\" = @chapterId AND \"PageIndex\" = @pageIndex",
+            ct,
+            ("@chapterId", chapter.Id),
+            ("@pageIndex", 1)
+        );
+
+        _context.ChangeTracker.Clear();
+        ChapterPageUpscale[] pages = await _context
+            .ChapterPageUpscales.AsNoTracking()
+            .Where(p => p.ChapterId == chapter.Id)
+            .OrderBy(p => p.PageIndex)
+            .ToArrayAsync(ct);
+
+        // The undefined number reads as null without throwing; the stored 0 reads as Avif, not
+        // null — the converter must not apply the other enums' "0 is Unknown" rule here.
+        Assert.Null(pages[0].CompressionFormat);
+        Assert.Equal(CompressionFormat.Avif, pages[1].CompressionFormat);
+    }
+
+    [Fact]
     public async Task SyncStatus_IsStoredAsANonNegativeIntegerForEveryMember()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -383,6 +523,27 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
             reader.IsDBNull(0) ? null : reader.GetInt32(0),
             reader.IsDBNull(1) ? null : reader.GetInt32(1),
             reader.IsDBNull(2) ? null : reader.GetInt32(2)
+        );
+    }
+
+    private async Task<(int? Format, int? Quality)> ReadEncodingRawAsync(
+        int chapterId,
+        int pageIndex,
+        CancellationToken ct
+    )
+    {
+        // The reader owns the command; disposing the reader disposes the command.
+        await using DbDataReader reader = await ExecuteReaderAsync(
+            "SELECT \"CompressionFormat\", \"Quality\" FROM \"ChapterPageUpscales\" "
+                + "WHERE \"ChapterId\" = @chapterId AND \"PageIndex\" = @pageIndex",
+            ct,
+            ("@chapterId", chapterId),
+            ("@pageIndex", pageIndex)
+        );
+        Assert.True(await reader.ReadAsync(ct), "The seeded page row was not found.");
+        return (
+            reader.IsDBNull(0) ? null : reader.GetInt32(0),
+            reader.IsDBNull(1) ? null : reader.GetInt32(1)
         );
     }
 

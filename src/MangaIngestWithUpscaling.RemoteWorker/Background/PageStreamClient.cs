@@ -20,6 +20,7 @@ using Microsoft.Extensions.Options;
 using ProtoPageUpscaleExecutionSide = MangaIngestWithUpscaling.Api.Upscaling.PageUpscaleExecutionSide;
 using ProtoPageUpscaleMetadata = MangaIngestWithUpscaling.Api.Upscaling.PageUpscaleMetadata;
 using ProtoScaleFactor = MangaIngestWithUpscaling.Api.Upscaling.ScaleFactor;
+using SharedCompressionFormat = MangaIngestWithUpscaling.Shared.Data.LibraryManagement.CompressionFormat;
 using SharedPageUpscaleMetadata = MangaIngestWithUpscaling.Shared.Services.Upscaling.PageUpscaleMetadata;
 using UpscalerProfile = MangaIngestWithUpscaling.Shared.Data.LibraryManagement.UpscalerProfile;
 
@@ -198,6 +199,12 @@ public sealed class PageStreamClient(
         Dictionary<int, string> nameByIndex = manifest.Pages.ToDictionary(
             p => p.Index,
             p => p.SourceName
+        );
+        // The manifest's output entry per index: the page's identity on the produced side, which
+        // the upload metadata carries (the worker-temp preprocessing name is not the archive's).
+        Dictionary<int, string> outputNameByIndex = manifest.Pages.ToDictionary(
+            p => p.Index,
+            p => p.OutputName
         );
         var indexByName = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var page in manifest.Pages)
@@ -399,7 +406,14 @@ public sealed class PageStreamClient(
                             doneIndex,
                             file.Output,
                             DeleteAfterUpload: true,
-                            Metadata: BuildPageUpscaleMetadata(doneIndex, file)
+                            // The manifest names the page on both sides of the stream; the engine's
+                            // record cannot know the archive context, so stamp it here.
+                            Metadata: BuildPageUpscaleMetadata(
+                                doneIndex,
+                                file,
+                                nameByIndex.GetValueOrDefault(doneIndex),
+                                outputNameByIndex.GetValueOrDefault(doneIndex)
+                            )
                         )
                     );
                     // The worker has finished this page, so its fetched source copy can go; this
@@ -1422,14 +1436,18 @@ public sealed class PageStreamClient(
 
     /// <summary>
     ///     Builds the per-page execution metadata carried on a page upload: the engine's record when
-    ///     it captured one (model, dimensions, preprocessing decisions), stamped with the facts this
-    ///     run knows and the engine cannot — the page's manifest index, the worker as the producing
-    ///     side, the upscaler build version and the completion time. A page the engine did not
+    ///     it captured one (model, dimensions, encoding snapshot, preprocessing decisions), stamped
+    ///     with the facts this run knows and the engine cannot — the page's manifest index, the
+    ///     worker as the producing side, the manifest's source/output entry names and the upscaler
+    ///     build version. The manifest names override whatever a worker-temp preprocessing original
+    ///     name carried: they are the archive's truth for this page. A page the engine did not
     ///     describe degrades to those facts alone; the server sanitizes whatever arrives.
     /// </summary>
     private static SharedPageUpscaleMetadata BuildPageUpscaleMetadata(
         int pageIndex,
-        UpscaleJobFile file
+        UpscaleJobFile file,
+        string? sourceEntryName = null,
+        string? outputEntryName = null
     )
     {
         SharedPageUpscaleMetadata? engineMetadata = file.Metadata;
@@ -1440,7 +1458,24 @@ public sealed class PageStreamClient(
             UpscalerVersion = engineMetadata?.UpscalerVersion ?? EngineIdentity.BuildVersion(),
             UpscaledAtUtc = engineMetadata?.UpscaledAtUtc ?? DateTime.UtcNow,
             ModelFileName = NormalizeModelFileName(engineMetadata?.ModelFileName),
+            SourceEntryName = NormalizeEntryNameOrNull(sourceEntryName),
+            OutputEntryName = NormalizeEntryNameOrNull(outputEntryName),
         };
+    }
+
+    /// <summary>
+    ///     Normalizes a relative archive entry name to the canonical form (forward slashes, no
+    ///     leading <c>./</c> or <c>/</c>), or null when empty.
+    /// </summary>
+    private static string? NormalizeEntryNameOrNull(string? entryName)
+    {
+        if (string.IsNullOrWhiteSpace(entryName))
+        {
+            return null;
+        }
+
+        string normalized = PreprocessedPageMetadata.NormalizeEntryName(entryName);
+        return normalized.Length == 0 ? null : normalized;
     }
 
     /// <summary>
@@ -1572,6 +1607,33 @@ public sealed class PageStreamClient(
         if (metadata.IsGrayscale is bool isGrayscale)
         {
             proto.IsGrayscale = isGrayscale;
+        }
+
+        // The encoding snapshot and the page identity ride on the wire as optionals/strings: an
+        // unknown value stays absent instead of traveling as a zero/empty placeholder. The
+        // compression format uses the shared numbering where 0 (Avif) is a defined value, so its
+        // presence — not its number — carries "known".
+        if (
+            metadata.CompressionFormat is SharedCompressionFormat compressionFormat
+            && Enum.IsDefined(compressionFormat)
+        )
+        {
+            proto.CompressionFormat = (int)compressionFormat;
+        }
+
+        if (metadata.Quality is int quality)
+        {
+            proto.Quality = quality;
+        }
+
+        if (!string.IsNullOrEmpty(metadata.SourceEntryName))
+        {
+            proto.SourceEntryName = metadata.SourceEntryName;
+        }
+
+        if (!string.IsNullOrEmpty(metadata.OutputEntryName))
+        {
+            proto.OutputEntryName = metadata.OutputEntryName;
         }
 
         return proto;

@@ -207,6 +207,17 @@ message PageUpscaleMetadata {
   optional double smart_downscale_factor = 17;
   // Whether the page was detected as grayscale; absent when unknown.
   optional bool is_grayscale = 18;
+  // Compression format the page was encoded with, using the shared CompressionFormat numbering
+  // (0 = Avif is a defined value — presence is carried by the optional field, not the number);
+  // absent when unknown. An older worker that never sends this field leaves it absent.
+  optional int32 compression_format = 19;
+  // Encoder quality the page was encoded with; absent when unknown.
+  optional int32 quality = 20;
+  // Relative archive entry name of the source page this record describes (paired with
+  // output_entry_name for source-to-upscaled pairing); empty/absent when unknown.
+  string source_entry_name = 21;
+  // Relative archive entry name of the produced upscaled page; empty/absent when unknown.
+  string output_entry_name = 22;
 }
 
 message UploadPageChunk {

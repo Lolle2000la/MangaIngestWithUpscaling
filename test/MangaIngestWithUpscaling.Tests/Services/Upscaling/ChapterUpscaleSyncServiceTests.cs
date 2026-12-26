@@ -103,6 +103,19 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
         Assert.Equal(100, rows[1].OriginalWidth);
         Assert.Equal(800, rows[1].UpscaledHeight);
 
+        // The marker pages carry no entry names, so the archive's image entries complete them by
+        // PageIndex (natural order: 001.jpg, 002.png); the encoding snapshot stays unknown because
+        // the marker never recorded one.
+        Assert.Equal("001.jpg", rows[0].SourceEntryName);
+        Assert.Equal("001.jpg", rows[0].OutputEntryName);
+        Assert.Equal("002.png", rows[1].SourceEntryName);
+        Assert.Equal("002.png", rows[1].OutputEntryName);
+        Assert.All(rows, r =>
+        {
+            Assert.Null(r.CompressionFormat);
+            Assert.Null(r.Quality);
+        });
+
         ChapterUpscaleSyncState state = await _context
             .ChapterUpscaleSyncStates.AsNoTracking()
             .SingleAsync(s => s.ChapterId == chapter.Id, ct);
@@ -111,6 +124,60 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
         Assert.Equal(info.Length, state.ArchiveLength);
         Assert.Equal(0, state.FailureCount);
         Assert.Null(state.LastFailureMessage);
+    }
+
+    [Fact]
+    public async Task Sync_MarkerWithPages_KeepsMarkerNamesAndEncodingSnapshot()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Chapter chapter = await SeedChapterWithArchiveAsync([
+            ("001.jpg", ChapterUpscaleTestSupport.ImageBytes("001")),
+            ("002.png", ChapterUpscaleTestSupport.ImageBytes("002")),
+            (
+                "upscaler.json",
+                System.Text.Encoding.UTF8.GetBytes(
+                    ChapterUpscaleTestSupport.MarkerWithPagesJson(
+                        // Page 0 carries its own identity and encoding snapshot: the marker's names
+                        // win over the archive entries that would otherwise complete them, and the
+                        // encoding values pass through — Avif's stored 0 included. Page 1 carries
+                        // nothing, so the archive entry completes it.
+                        ChapterUpscaleTestSupport.PageJson(
+                            0,
+                            "\"sourceEntryName\":\"pages/001.jpg\",\"outputEntryName\":\"pages/001.avif\",\"compressionFormat\":0,\"quality\":90"
+                        )
+                            + ","
+                            + ChapterUpscaleTestSupport.PageJson(1)
+                    )
+                )
+            ),
+        ]);
+
+        ChapterUpscaleSyncResult result = await _service.SyncChapterAsync(
+            chapter.Id,
+            chapter.UpscaledFullPath!,
+            ct
+        );
+
+        Assert.Equal(ChapterUpscaleSyncOutcome.Synced, result.Outcome);
+
+        List<ChapterPageUpscale> rows = await _context
+            .ChapterPageUpscales.AsNoTracking()
+            .Where(p => p.ChapterId == chapter.Id)
+            .OrderBy(p => p.PageIndex)
+            .ToListAsync(ct);
+        Assert.Equal(2, rows.Count);
+
+        Assert.Equal("pages/001.jpg", rows[0].SourceEntryName);
+        Assert.Equal("pages/001.avif", rows[0].OutputEntryName);
+        // Avif is the defined value 0: it must survive the sync as 0, not collapse to NULL the way
+        // the other nullable per-page enums collapse their Unknown (0).
+        Assert.Equal(CompressionFormat.Avif, rows[0].CompressionFormat);
+        Assert.Equal(90, rows[0].Quality);
+
+        Assert.Equal("002.png", rows[1].SourceEntryName);
+        Assert.Equal("002.png", rows[1].OutputEntryName);
+        Assert.Null(rows[1].CompressionFormat);
+        Assert.Null(rows[1].Quality);
     }
 
     [Fact]
@@ -165,7 +232,19 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
             Assert.Null(r.MaxDimensionApplied);
             Assert.Null(r.SmartDownscaleFactor);
             Assert.Null(r.IsGrayscale);
+            // A legacy marker records no per-page data, so the encoding snapshot stays unknown.
+            Assert.Null(r.CompressionFormat);
+            Assert.Null(r.Quality);
         });
+
+        // Best-effort identity: a legacy marker names no pages, so each row carries the archive's
+        // image entry (natural order: 1.png, 2.jpg, 10.jpg) on both sides.
+        Assert.Equal("1.png", rows[0].SourceEntryName);
+        Assert.Equal("1.png", rows[0].OutputEntryName);
+        Assert.Equal("2.jpg", rows[1].SourceEntryName);
+        Assert.Equal("2.jpg", rows[1].OutputEntryName);
+        Assert.Equal("10.jpg", rows[2].SourceEntryName);
+        Assert.Equal("10.jpg", rows[2].OutputEntryName);
 
         ChapterUpscaleSyncState state = await _context
             .ChapterUpscaleSyncStates.AsNoTracking()

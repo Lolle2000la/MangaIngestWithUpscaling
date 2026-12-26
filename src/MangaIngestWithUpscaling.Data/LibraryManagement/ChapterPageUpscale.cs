@@ -92,4 +92,33 @@ public class ChapterPageUpscale
 
     /// <summary>Whether the page was detected as grayscale, <c>null</c> when unknown.</summary>
     public bool? IsGrayscale { get; set; }
+
+    /// <summary>
+    /// Relative archive entry name of the source page this row describes, or <c>null</c> when
+    /// unknown. Together with <see cref="OutputEntryName" /> it pairs the source page with the
+    /// upscaled page for targeted replacement; <see cref="PageIndex" /> remains the ordering key
+    /// and the names carry format-conversion renames and collision suffixes. No length cap: the
+    /// column is plain text.
+    /// </summary>
+    public string? SourceEntryName { get; set; }
+
+    /// <summary>
+    /// Relative archive entry name of the produced upscaled page, or <c>null</c> when unknown.
+    /// Normalized like <see cref="SourceEntryName" />; no length cap.
+    /// </summary>
+    public string? OutputEntryName { get; set; }
+
+    /// <summary>
+    /// The compression format the page was encoded with, or <c>null</c> when unknown (a legacy
+    /// row or marker that did not record it). Unlike the enum columns above this enum has no
+    /// Unknown member: <see cref="CompressionFormat.Avif" /> (0) is a defined value and is stored
+    /// as 0, never as <c>NULL</c> — see the tolerant converter in <see cref="ApplicationDbContext" />.
+    /// </summary>
+    public CompressionFormat? CompressionFormat { get; set; }
+
+    /// <summary>
+    /// The encoder quality the page was encoded with (the profile's quality actually used), or
+    /// <c>null</c> when unknown or when the format encodes without one.
+    /// </summary>
+    public int? Quality { get; set; }
 }

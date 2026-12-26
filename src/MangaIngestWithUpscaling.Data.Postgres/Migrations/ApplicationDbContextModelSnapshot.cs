@@ -295,6 +295,9 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                     b.Property<int>("PageIndex")
                         .HasColumnType("integer");
 
+                    b.Property<int?>("CompressionFormat")
+                        .HasColumnType("integer");
+
                     b.Property<int?>("ExecutionSide")
                         .HasColumnType("integer");
 
@@ -322,10 +325,16 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                     b.Property<int?>("OriginalWidth")
                         .HasColumnType("integer");
 
+                    b.Property<string>("OutputEntryName")
+                        .HasColumnType("text");
+
                     b.Property<int?>("PreprocessedHeight")
                         .HasColumnType("integer");
 
                     b.Property<int?>("PreprocessedWidth")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("Quality")
                         .HasColumnType("integer");
 
                     b.Property<int?>("ScaleFactor")
@@ -333,6 +342,9 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
 
                     b.Property<double?>("SmartDownscaleFactor")
                         .HasColumnType("double precision");
+
+                    b.Property<string>("SourceEntryName")
+                        .HasColumnType("text");
 
                     b.Property<DateTime?>("UpscaledAtUtc")
                         .HasColumnType("timestamp with time zone");

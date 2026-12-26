@@ -33,6 +33,12 @@ namespace MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 /// <param name="SmartDownscaleFactor">
 ///     The smart-downscale factor applied to this page, null when no smart downscale applied.
 /// </param>
+/// <param name="OriginalEntryName">
+///     Normalized relative path of the page image <em>before</em> any format-conversion rename —
+///     the archive entry the page came from — or null when unknown. Equals <see
+///     cref="EntryName" /> when no conversion renamed the page; together they let a caller pair a
+///     preprocessed page with its source entry.
+/// </param>
 public sealed record PreprocessedPageMetadata(
     string EntryName,
     int Width,
@@ -44,7 +50,8 @@ public sealed record PreprocessedPageMetadata(
     int? MaxDimension = null,
     bool? MaxDimensionSelected = null,
     bool? MaxDimensionApplied = null,
-    double? SmartDownscaleFactor = null
+    double? SmartDownscaleFactor = null,
+    string? OriginalEntryName = null
 )
 {
     /// <summary>Pixel count of the final preprocessed image.</summary>

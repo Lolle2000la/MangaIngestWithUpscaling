@@ -438,7 +438,9 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         // The published archive carries the full per-page marker. This test's worker never
         // negotiates the PageUpscaleMetadata capability, so the server commits degraded records
         // (index, worker side, now) for every page: the marker must still describe every page,
-        // with the unknown enums written as their numeric zero rather than dropped.
+        // with the unknown enums written as their numeric zero rather than dropped. The degraded
+        // record still carries the page identity — the descriptor is the archive's truth for the
+        // entry names — while the encoding snapshot stays unknown.
         string markerJson = ReadEntryText(zip, "upscaler.json");
         using JsonDocument marker = JsonDocument.Parse(markerJson);
         JsonElement markerRoot = marker.RootElement;
@@ -457,10 +459,21 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
             );
             Assert.False(string.IsNullOrEmpty(page.GetProperty("upscaledAt").GetString()));
             Assert.Equal(0, page.GetProperty("scaleFactor").GetInt32());
+            Assert.Equal(
+                pageIndex == 0 ? "001.jpg" : "002.jpg",
+                page.GetProperty("sourceEntryName").GetString()
+            );
+            Assert.Equal(
+                pageIndex == 0 ? "001.webp" : "002.webp",
+                page.GetProperty("outputEntryName").GetString()
+            );
+            Assert.Equal(JsonValueKind.Null, page.GetProperty("compressionFormat").ValueKind);
+            Assert.Equal(JsonValueKind.Null, page.GetProperty("quality").ValueKind);
         }
 
         // The rows persisted after the satisfied mark mirror the marker: one row per page with the
-        // worker side and a timestamp, and the unknown enums stored as NULL rather than 0.
+        // worker side, a timestamp and the descriptor's entry names, and the unknown enums stored
+        // as NULL rather than 0.
         List<ChapterPageUpscale> rows = await context
             .ChapterPageUpscales.AsNoTracking()
             .Where(p => p.ChapterId == _chapterId)
@@ -473,7 +486,13 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
             Assert.NotNull(r.UpscaledAtUtc);
             Assert.Null(r.Model);
             Assert.Null(r.ScaleFactor);
+            Assert.Null(r.CompressionFormat);
+            Assert.Null(r.Quality);
         });
+        Assert.Equal("001.jpg", rows[0].SourceEntryName);
+        Assert.Equal("001.webp", rows[0].OutputEntryName);
+        Assert.Equal("002.jpg", rows[1].SourceEntryName);
+        Assert.Equal("002.webp", rows[1].OutputEntryName);
         ChapterUpscaleSyncState syncState = await context
             .ChapterUpscaleSyncStates.AsNoTracking()
             .SingleAsync(s => s.ChapterId == _chapterId, TestContext.Current.CancellationToken);

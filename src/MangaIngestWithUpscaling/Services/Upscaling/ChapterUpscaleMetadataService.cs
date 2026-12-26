@@ -1,6 +1,7 @@
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -357,6 +358,10 @@ internal static class ChapterUpscaleMetadataPersistence
             MaxDimensionApplied = page.MaxDimensionApplied,
             SmartDownscaleFactor = page.SmartDownscaleFactor,
             IsGrayscale = page.IsGrayscale,
+            SourceEntryName = NormalizeEntryName(page.SourceEntryName),
+            OutputEntryName = NormalizeEntryName(page.OutputEntryName),
+            CompressionFormat = NormalizeCompressionFormat(page.CompressionFormat),
+            Quality = page.Quality,
         };
 
     private static async Task ApplySyncStateAsync(
@@ -454,6 +459,30 @@ internal static class ChapterUpscaleMetadataPersistence
     internal static T? NormalizeEnum<T>(T value)
         where T : struct, Enum =>
         Enum.IsDefined(value) && !EqualityComparer<T>.Default.Equals(value, default) ? value : null;
+
+    /// <summary>
+    /// Maps a nullable <see cref="CompressionFormat" /> to its column form. Unlike
+    /// <see cref="NormalizeEnum{T}" /> this enum has no Unknown member: Avif (0) is a defined
+    /// value and is kept as 0 — only null and an undefined number become NULL.
+    /// </summary>
+    internal static CompressionFormat? NormalizeCompressionFormat(CompressionFormat? value) =>
+        value is CompressionFormat format && Enum.IsDefined(format) ? format : null;
+
+    /// <summary>
+    /// Normalizes a relative archive entry name to the canonical form (forward slashes, no
+    /// leading <c>./</c> or <c>/</c>), or null when empty. The name columns carry no length cap,
+    /// so the normalized name is stored as-is.
+    /// </summary>
+    internal static string? NormalizeEntryName(string? entryName)
+    {
+        if (string.IsNullOrWhiteSpace(entryName))
+        {
+            return null;
+        }
+
+        string normalized = PreprocessedPageMetadata.NormalizeEntryName(entryName);
+        return normalized.Length == 0 ? null : normalized;
+    }
 
     internal static string? TruncateFailureMessage(string? message)
     {

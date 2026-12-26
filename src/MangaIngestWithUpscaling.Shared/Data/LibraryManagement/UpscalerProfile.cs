@@ -62,19 +62,22 @@ public enum ScaleFactor
 }
 
 /// <summary>
-/// Possible compression formats when a chapter is upscaled.
+/// Possible compression formats when a chapter is upscaled. The numeric values are frozen: they
+/// are stored as-is in the database and on the wire (shared <c>PageUpscaleMetadata</c> numbering),
+/// so existing members keep their exact values. There is deliberately no Unknown member —
+/// "unknown" is carried by a null <see cref="CompressionFormat" /> property, not by a member.
 /// </summary>
 public enum CompressionFormat
 {
     [Display(Name = "AVIF")]
-    Avif,
+    Avif = 0,
 
     [Display(Name = "PNG")]
-    Png,
+    Png = 1,
 
     [Display(Name = "WebP")]
-    Webp,
+    Webp = 2,
 
     [Display(Name = "JPEG")]
-    Jpg,
+    Jpg = 3,
 }

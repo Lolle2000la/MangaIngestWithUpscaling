@@ -284,7 +284,22 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
             Assert.Equal(ScaleFactor.TwoX, page.ScaleFactor);
             Assert.False(page.IsGrayscale);
             Assert.NotNull(page.UpscaledAtUtc);
+            // The encoding snapshot is the run's own: the format/quality arguments the chapter
+            // was rewritten with.
+            Assert.Equal(CompressionFormat.Webp, page.CompressionFormat);
+            Assert.Equal(80, page.Quality);
         }
+
+        // The whole-CBZ path knows the archive context the engine's record cannot: each page's
+        // identity is the source entry it came from and the output entry it became (the entry's
+        // stem with the target extension). The preprocessing records here carry no original-entry
+        // name, so the descriptor's source name is the fallback for every page.
+        Assert.Equal("1.png", pages[0].SourceEntryName);
+        Assert.Equal("1.webp", pages[0].OutputEntryName);
+        Assert.Equal("2.png", pages[1].SourceEntryName);
+        Assert.Equal("2.webp", pages[1].OutputEntryName);
+        Assert.Equal("3.png", pages[2].SourceEntryName);
+        Assert.Equal("3.webp", pages[2].OutputEntryName);
 
         // Page 0 carried preprocessing metadata: the engine copied its decisions.
         Assert.Equal(40, pages[0].OriginalWidth);
@@ -402,6 +417,13 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
         // Only pages 1 and 2 ran on the retry: page 0 was adopted from the journal.
         Assert.Equal(2, engine2.TilerCalls);
         Assert.Equal(expected, pages[0]);
+        // The adopted record already carried its identity and encoding snapshot from the run that
+        // journaled it (the stamp happens before the journal commit), so completion keeps them —
+        // the whole-record equality above pins that, these name the fields explicitly.
+        Assert.Equal("1.png", pages[0].SourceEntryName);
+        Assert.Equal("1.webp", pages[0].OutputEntryName);
+        Assert.Equal(CompressionFormat.Webp, pages[0].CompressionFormat);
+        Assert.Equal(80, pages[0].Quality);
         Assert.Equal("tiny-upscaler.onnx", pages[1].ModelFileName);
         Assert.Equal("tiny-upscaler.onnx", pages[2].ModelFileName);
     }
@@ -412,8 +434,9 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
     {
         // A spool committed before per-page metadata existed journals no metadata with its pages.
         // Adopting such an attempt must still describe every page of the chapter: the adopted page
-        // gets a degraded entry (page index and this run's scale) rather than being left out or
-        // described with facts nobody recorded.
+        // gets a degraded entry (page index, this run's scale, the descriptor's entry names and
+        // this run's encoding snapshot) rather than being left out or described with facts nobody
+        // recorded.
         string source = CreateImageCbz(
             "meta-degraded.cbz",
             ("1.png", 20, 30),
@@ -509,6 +532,14 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
         Assert.Null(degraded.MaxDimensionApplied);
         Assert.Null(degraded.SmartDownscaleFactor);
         Assert.Null(degraded.IsGrayscale);
+
+        // The fallback is completed with the facts only this run knows: the descriptor's entry
+        // names and the attempt's encoding snapshot — the run that adopts the page pins the
+        // format/quality it would have encoded with.
+        Assert.Equal("1.png", degraded.SourceEntryName);
+        Assert.Equal("1.webp", degraded.OutputEntryName);
+        Assert.Equal(CompressionFormat.Webp, degraded.CompressionFormat);
+        Assert.Equal(80, degraded.Quality);
 
         // The pages this run actually encoded are described in full.
         Assert.Equal("tiny-upscaler.onnx", pages[1].ModelFileName);

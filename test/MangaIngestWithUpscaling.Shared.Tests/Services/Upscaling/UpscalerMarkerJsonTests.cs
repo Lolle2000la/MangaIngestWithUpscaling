@@ -161,6 +161,65 @@ public class UpscalerMarkerJsonTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task ReadUpscalerMarkerAsync_PageIdentityAndEncoding_AreTolerantOnRead()
+    {
+        CreateChapter();
+        WriteMarker(
+            """
+            {
+              "name": "P",
+              "upscalerMethod": 0,
+              "scalingFactor": 2,
+              "compressionFormat": 1,
+              "quality": 90,
+              "pages": [
+                { "pageIndex": 0, "sourceEntryName": "", "outputEntryName": "   ", "compressionFormat": "totally-unknown" },
+                { "pageIndex": 1, "compressionFormat": 99 },
+                { "pageIndex": 2, "compressionFormat": 2.5 },
+                { "pageIndex": 3, "sourceEntryName": ".\\pages\\001.jpg", "outputEntryName": "/pages/001.avif", "compressionFormat": "avif", "quality": 90 },
+                { "pageIndex": 4, "compressionFormat": "2" },
+                { "pageIndex": 5, "compressionFormat": "WebP" }
+              ]
+            }
+            """
+        );
+
+        UpscalerMarkerReadResult result = await _service.ReadUpscalerMarkerAsync(
+            _chapterPath,
+            TestContext.Current.CancellationToken
+        );
+
+        // An unparseable page entry never fails the marker: every bad field degrades to null.
+        Assert.Equal(UpscalerMarkerReadStatus.Found, result.Status);
+
+        // The consumer's view: the mapping normalizes entry names to the archive form (empty or
+        // whitespace-only becomes null) on top of the converter's tolerant format resolution.
+        IReadOnlyList<PageUpscaleMetadata> pages = PageUpscaleMetadataJsonMapping.FromJsonList(
+            result.Document!.Pages!
+        );
+        Assert.Equal(6, pages.Count);
+
+        // Empty/whitespace entry names normalize to null.
+        Assert.Null(pages[0].SourceEntryName);
+        Assert.Null(pages[0].OutputEntryName);
+        // Unknown tokens, out-of-range numbers and non-integral numbers all read as null.
+        Assert.Null(pages[0].CompressionFormat);
+        Assert.Null(pages[1].CompressionFormat);
+        Assert.Null(pages[2].CompressionFormat);
+
+        // Entry names normalize to the archive form; the display spelling "avif" resolves.
+        Assert.Equal("pages/001.jpg", pages[3].SourceEntryName);
+        Assert.Equal("pages/001.avif", pages[3].OutputEntryName);
+        Assert.Equal(CompressionFormat.Avif, pages[3].CompressionFormat);
+        Assert.Equal(90, pages[3].Quality);
+
+        // Numeric strings and case-insensitive display spellings resolve too.
+        Assert.Equal(CompressionFormat.Webp, pages[4].CompressionFormat);
+        Assert.Equal(CompressionFormat.Webp, pages[5].CompressionFormat);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task ReadUpscalerMarkerAsync_MalformedAndDuplicatePageEntries_AreDroppedKeepingFirst()
     {
         CreateChapter();
@@ -448,6 +507,11 @@ public class UpscalerMarkerJsonTests : IDisposable
                 MaxDimensionApplied = false,
                 SmartDownscaleFactor = null,
                 IsGrayscale = false,
+                SourceEntryName = "pages/001.jpg",
+                OutputEntryName = "pages/001.avif",
+                // Avif is the defined value 0: it must serialize as the number 0, never as null.
+                CompressionFormat = CompressionFormat.Avif,
+                Quality = 90,
             },
             new() { PageIndex = 0 },
         };
@@ -501,6 +565,10 @@ public class UpscalerMarkerJsonTests : IDisposable
                 "maxDimensionApplied",
                 "smartDownscaleFactor",
                 "isGrayscale",
+                "sourceEntryName",
+                "outputEntryName",
+                "compressionFormat",
+                "quality",
             }
         )
         {
@@ -511,6 +579,11 @@ public class UpscalerMarkerJsonTests : IDisposable
         Assert.Equal(JsonValueKind.Null, first.GetProperty("modelFileName").ValueKind);
         Assert.Equal(JsonValueKind.Null, first.GetProperty("upscaledAt").ValueKind);
         Assert.Equal(JsonValueKind.Null, first.GetProperty("smartDownscaleFactor").ValueKind);
+        // The sparse page recorded none of the new fields: they serialize as explicit nulls.
+        Assert.Equal(JsonValueKind.Null, first.GetProperty("sourceEntryName").ValueKind);
+        Assert.Equal(JsonValueKind.Null, first.GetProperty("outputEntryName").ValueKind);
+        Assert.Equal(JsonValueKind.Null, first.GetProperty("compressionFormat").ValueKind);
+        Assert.Equal(JsonValueKind.Null, first.GetProperty("quality").ValueKind);
 
         JsonElement second = pagesElement[1];
         Assert.Equal(1, second.GetProperty("pageIndex").GetInt32());
@@ -533,6 +606,15 @@ public class UpscalerMarkerJsonTests : IDisposable
         Assert.True(second.GetProperty("maxDimensionSelected").GetBoolean());
         Assert.False(second.GetProperty("maxDimensionApplied").GetBoolean());
         Assert.False(second.GetProperty("isGrayscale").GetBoolean());
+        Assert.Equal("pages/001.jpg", second.GetProperty("sourceEntryName").GetString());
+        Assert.Equal("pages/001.avif", second.GetProperty("outputEntryName").GetString());
+        // Avif's defined 0 serializes as the number 0 — distinct from the sparse page's null.
+        Assert.Equal(JsonValueKind.Number, second.GetProperty("compressionFormat").ValueKind);
+        Assert.Equal(
+            (int)CompressionFormat.Avif,
+            second.GetProperty("compressionFormat").GetInt32()
+        );
+        Assert.Equal(90, second.GetProperty("quality").GetInt32());
     }
 
     [Fact]
@@ -852,6 +934,10 @@ public class UpscalerMarkerJsonTests : IDisposable
             MaxDimensionApplied = false,
             SmartDownscaleFactor = 0.75,
             IsGrayscale = true,
+            SourceEntryName = "volume 01/001.jpg",
+            OutputEntryName = "volume 01/001.avif",
+            CompressionFormat = CompressionFormat.Avif,
+            Quality = 90,
         };
 
         PageUpscaleMetadata roundTripped = PageUpscaleMetadataJsonMapping.FromJson(
@@ -876,6 +962,11 @@ public class UpscalerMarkerJsonTests : IDisposable
         Assert.Equal(metadata.MaxDimensionApplied, roundTripped.MaxDimensionApplied);
         Assert.Equal(metadata.SmartDownscaleFactor, roundTripped.SmartDownscaleFactor);
         Assert.Equal(metadata.IsGrayscale, roundTripped.IsGrayscale);
+        Assert.Equal(metadata.SourceEntryName, roundTripped.SourceEntryName);
+        Assert.Equal(metadata.OutputEntryName, roundTripped.OutputEntryName);
+        // Avif's defined 0 survives the round trip as Avif, not as null.
+        Assert.Equal(CompressionFormat.Avif, roundTripped.CompressionFormat);
+        Assert.Equal(metadata.Quality, roundTripped.Quality);
     }
 
     [Fact]

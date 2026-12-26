@@ -82,4 +82,32 @@ public sealed record PageUpscaleMetadata
 
     /// <summary>Whether the page was detected as grayscale, null when unknown.</summary>
     public bool? IsGrayscale { get; init; }
+
+    /// <summary>
+    ///     Relative archive entry name of the source page this record describes (forward slashes,
+    ///     no leading <c>./</c>), null when unknown. Paired with
+    ///     <see cref="OutputEntryName" /> for source-to-upscaled pairing and targeted replacement;
+    ///     <see cref="PageIndex" /> remains the ordering key, the names carry format-conversion
+    ///     renames and collision suffixes.
+    /// </summary>
+    public string? SourceEntryName { get; init; }
+
+    /// <summary>
+    ///     Relative archive entry name of the produced upscaled page (same normalization as
+    ///     <see cref="SourceEntryName" />), null when unknown.
+    /// </summary>
+    public string? OutputEntryName { get; init; }
+
+    /// <summary>
+    ///     Compression format the page was encoded with, null when unknown (a legacy marker or row
+    ///     that did not record it). Note: <see cref="CompressionFormat.Avif" /> is the defined
+    ///     value 0 — it is stored as 0 and never confused with "unknown".
+    /// </summary>
+    public CompressionFormat? CompressionFormat { get; init; }
+
+    /// <summary>
+    ///     Encoder quality the page was encoded with (the profile's quality actually used), null
+    ///     when unknown or when the format encodes without one.
+    /// </summary>
+    public int? Quality { get; init; }
 }

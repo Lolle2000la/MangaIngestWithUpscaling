@@ -371,6 +371,12 @@ public class DbMigratorDataFidelityTests
                 MaxDimensionApplied = false,
                 SmartDownscaleFactor = 0.75,
                 IsGrayscale = false,
+                // Identity + encoding snapshot: Avif stores as 0 (never NULL), so this row also
+                // proves the migrator does not confuse the defined 0 with an unknown value.
+                SourceEntryName = "第１話/001.jpg",
+                OutputEntryName = "第１話/001.avif",
+                CompressionFormat = CompressionFormat.Avif,
+                Quality = 85,
             }
         );
         context.ChapterUpscaleSyncStates.Add(
@@ -452,6 +458,10 @@ public class DbMigratorDataFidelityTests
         Assert.Equal(false, page.MaxDimensionApplied);
         Assert.Equal(0.75, page.SmartDownscaleFactor);
         Assert.Equal(false, page.IsGrayscale);
+        Assert.Equal("第１話/001.jpg", page.SourceEntryName);
+        Assert.Equal("第１話/001.avif", page.OutputEntryName);
+        Assert.Equal(CompressionFormat.Avif, page.CompressionFormat);
+        Assert.Equal(85, page.Quality);
 
         // The sync state keeps its status, archive fingerprint and failure bookkeeping.
         ChapterUpscaleSyncState sync = await context.ChapterUpscaleSyncStates.SingleAsync(ct);

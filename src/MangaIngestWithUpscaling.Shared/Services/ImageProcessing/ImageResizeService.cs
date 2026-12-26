@@ -702,10 +702,13 @@ public class ImageResizeService(
                 image.Width,
                 image.Height
             );
+            // Nothing renames the page, so the entry name before and after preprocessing is the
+            // same; both fields carry it.
+            string entryName = PreprocessedPageMetadata.NormalizeEntryName(
+                Path.GetRelativePath(directory, imagePath)
+            );
             return new PreprocessedPageMetadata(
-                PreprocessedPageMetadata.NormalizeEntryName(
-                    Path.GetRelativePath(directory, imagePath)
-                ),
+                entryName,
                 image.Width,
                 image.Height,
                 OnnxUpscaleEngine.IsGrayscale(image, options.GrayscaleDetectionThreshold),
@@ -715,7 +718,8 @@ public class ImageResizeService(
                 MaxDimension: maxDimension,
                 MaxDimensionSelected: maxDimensionSelected,
                 MaxDimensionApplied: false,
-                SmartDownscaleFactor: null
+                SmartDownscaleFactor: null,
+                OriginalEntryName: entryName
             );
         }
 
@@ -817,6 +821,8 @@ public class ImageResizeService(
             // Metadata is taken from the already-decoded (and possibly resized) image, so the
             // grouping scheduler never has to decode the page a second time. The final installed name
             // is used so a format conversion's new extension is what the archive entry will carry.
+            // OriginalEntryName keeps the pre-conversion entry: a conversion renames the page, and
+            // the caller pairs the result with the source entry through it.
             return new PreprocessedPageMetadata(
                 PreprocessedPageMetadata.NormalizeEntryName(
                     Path.GetRelativePath(directory, finalPath)
@@ -830,7 +836,10 @@ public class ImageResizeService(
                 MaxDimension: maxDimension,
                 MaxDimensionSelected: maxDimensionSelected,
                 MaxDimensionApplied: needsResize,
-                SmartDownscaleFactor: needsSmartDownscale ? smartDownscaleFactor : null
+                SmartDownscaleFactor: needsSmartDownscale ? smartDownscaleFactor : null,
+                OriginalEntryName: PreprocessedPageMetadata.NormalizeEntryName(
+                    Path.GetRelativePath(directory, imagePath)
+                )
             );
         }
         finally
