@@ -2391,12 +2391,15 @@ public class UpscaledChapterHandlingTests : IAsyncDisposable
             Assert.False(File.Exists(mergedChapterPath));
             Assert.False(File.Exists(upscaledMergedChapterPath));
 
-            // Verify upscaler.json was added to restored upscaled parts
+            // Verify upscaler.json was added to restored upscaled parts. The merged marker in
+            // this fixture is invalid, so the per-page slices degrade to unknown records; the
+            // full-set overload still receives both parts' reindexed page lists.
             _ = upscalerJsonService
                 .Received(2)
                 .WriteUpscalerJsonToChapterAsync(
                     Arg.Any<string>(),
                     Arg.Is<UpscalerProfile>(p => p.Name == "Test Profile"),
+                    Arg.Any<IReadOnlyList<PageUpscaleMetadata>>(),
                     Arg.Any<CancellationToken>()
                 );
 

@@ -1,11 +1,15 @@
 using System.IO.Compression;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Constants;
+using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 using Microsoft.Extensions.Logging;
 
 namespace MangaIngestWithUpscaling.Services.ChapterMerging;
@@ -406,7 +410,8 @@ public static class ChapterMergeJournaledWriter
         ChapterMergeWriteRequest request,
         IMetadataHandlingService metadataHandling,
         ILogger logger,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        IUpscalerJsonHandlingService? upscalerJsonHandlingService = null
     )
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -425,7 +430,8 @@ public static class ChapterMergeJournaledWriter
             request,
             metadataHandling,
             logger,
-            cancellationToken
+            cancellationToken,
+            upscalerJsonHandlingService
         );
         return await PublishAsync(
             request,
@@ -449,7 +455,8 @@ public static class ChapterMergeJournaledWriter
         ChapterMergeWriteRequest request,
         IMetadataHandlingService metadataHandling,
         ILogger logger,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        IUpscalerJsonHandlingService? upscalerJsonHandlingService = null
     )
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -802,7 +809,8 @@ public static class ChapterMergeJournaledWriter
                     upscaledStagingTempPath,
                     metadataHandling,
                     logger,
-                    cancellationToken
+                    cancellationToken,
+                    upscalerJsonHandlingService
                 );
                 ValidateStagedUpscaled(
                     upscaledStagingTempPath,
@@ -3144,7 +3152,8 @@ public static class ChapterMergeJournaledWriter
         string stagingTempPath,
         IMetadataHandlingService metadataHandling,
         ILogger logger,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        IUpscalerJsonHandlingService? upscalerJsonHandlingService = null
     )
     {
         if (plan.Action == ChapterMergePlanAction.ExtendExistingMerged && existingMergedTarget)
@@ -3171,6 +3180,20 @@ public static class ChapterMergeJournaledWriter
             );
         }
 
+        if (upscalerJsonHandlingService is not null)
+        {
+            await WriteMergedUpscaleMarkerAsync(
+                plan,
+                descriptors,
+                existingMergedTarget,
+                upscaledTargetFullPath,
+                stagingTempPath,
+                upscalerJsonHandlingService,
+                logger,
+                cancellationToken
+            );
+        }
+
         await WriteAndValidateMetadataAsync(
             stagingTempPath,
             request.TargetMetadata,
@@ -3178,6 +3201,274 @@ public static class ChapterMergeJournaledWriter
             metadataHandling,
             cancellationToken
         );
+    }
+
+    /// <summary>
+    ///     Writes the full paginated <c>upscaler.json</c> marker into the staged merged upscaled
+    ///     archive before its post-hash is computed: one record per final image entry in natural
+    ///     order, mapped from the marker of the archive each page was copied from (the existing
+    ///     merged target for preserved pages, the part's upscaled source for new pages), degraded
+    ///     tolerantly where a source carries no usable marker. The root profile comes from the
+    ///     existing merged target's marker root when readable, else the first readable source
+    ///     upscaled archive marker; when no root is resolvable the write is skipped and the archive
+    ///     keeps its previous marker state (callers must then treat the target's rows as stale).
+    ///     <para>
+    ///     A null <paramref name="upscalerJsonHandlingService" /> (direct-test constructions that do
+    ///     not supply one) leaves the previous behavior: no full marker is written.
+    ///     </para>
+    /// </summary>
+    private static async Task WriteMergedUpscaleMarkerAsync(
+        ChapterMergePlan plan,
+        List<SourceDescriptor> descriptors,
+        bool existingMergedTarget,
+        string upscaledTargetFullPath,
+        string stagingTempPath,
+        IUpscalerJsonHandlingService upscalerJsonHandlingService,
+        ILogger logger,
+        CancellationToken cancellationToken
+    )
+    {
+        // One tolerant read per archive the mapping aligns pages from or takes the root from.
+        var reads = new Dictionary<string, ArchiveUpscaleMetadataReadResult>(
+            StringComparer.Ordinal
+        );
+        async Task<ArchiveUpscaleMetadataReadResult> ReadAsync(string path)
+        {
+            if (!reads.TryGetValue(path, out ArchiveUpscaleMetadataReadResult? read))
+            {
+                read = await UpscaleMetadataArchiveMapper.ReadAlignedAsync(
+                    upscalerJsonHandlingService,
+                    path,
+                    cancellationToken
+                );
+                reads[path] = read;
+            }
+
+            return read;
+        }
+
+        ArchiveUpscaleMetadataReadResult? existingMergedRead = null;
+        if (existingMergedTarget && File.Exists(upscaledTargetFullPath))
+        {
+            existingMergedRead = await ReadAsync(upscaledTargetFullPath);
+            if (existingMergedRead.MarkerStatus == UpscalerMarkerReadStatus.Unreadable)
+            {
+                logger.LogWarning(
+                    "Merged upscaled target '{Path}' carries an unreadable upscaler.json ({Error}); its preserved pages degrade to unknown metadata in the merged marker.",
+                    upscaledTargetFullPath,
+                    existingMergedRead.ErrorMessage
+                );
+            }
+        }
+
+        UpscalerJsonDocumentDto? rootDocument = existingMergedRead?.MarkerDocument;
+        if (rootDocument is null)
+        {
+            foreach (SourceDescriptor descriptor in descriptors)
+            {
+                if (descriptor.IsExistingMergedMember || descriptor.UpscaledSourceFullPath is null)
+                {
+                    continue;
+                }
+
+                ArchiveUpscaleMetadataReadResult sourceRead = await ReadAsync(
+                    descriptor.UpscaledSourceFullPath
+                );
+                if (sourceRead.MarkerDocument is not null)
+                {
+                    rootDocument = sourceRead.MarkerDocument;
+                    break;
+                }
+            }
+        }
+
+        UpscalerProfile? profile = UpscaleMetadataArchiveMapper.TryBuildProfile(rootDocument);
+        if (profile is null)
+        {
+            logger.LogWarning(
+                "Merged upscaled archive for base {BaseNumber}: no readable upscaler.json root profile was found in the existing merged target or any source upscaled part; no full per-page marker was written and the target's database rows must be re-synced from the archive state.",
+                plan.BaseChapterNumber
+            );
+            return;
+        }
+
+        ScaleFactor degradedScaleFactor = rootDocument?.ScalingFactor is >= 1 and <= 4
+            ? (ScaleFactor)rootDocument.ScalingFactor
+            : ScaleFactor.Unknown;
+
+        // Final archive entry name -> the metadata of the page copied into it. Both builder modes
+        // rename deterministically, so the names can be simulated exactly: extend preserves the
+        // existing entries' names and appends generated D4 names after the existing maximum page
+        // number; rebuild/create renames every copied page to a generated D4 name in descriptor
+        // order.
+        var metadataByOutputName = new Dictionary<string, PageUpscaleMetadata>(
+            StringComparer.Ordinal
+        );
+
+        if (plan.Action == ChapterMergePlanAction.ExtendExistingMerged && existingMergedTarget)
+        {
+            if (existingMergedRead is not null)
+            {
+                for (int i = 0; i < existingMergedRead.ImageEntryNames.Count; i++)
+                {
+                    metadataByOutputName[existingMergedRead.ImageEntryNames[i]] =
+                        existingMergedRead.Pages[i];
+                }
+            }
+
+            int maxPageNumber = 0;
+            foreach (string name in existingMergedRead?.ImageEntryNames ?? [])
+            {
+                if (int.TryParse(Path.GetFileNameWithoutExtension(name), out int pageNumber))
+                {
+                    maxPageNumber = Math.Max(maxPageNumber, pageNumber);
+                }
+            }
+
+            int pageCounter = maxPageNumber + 1;
+            foreach (SourceDescriptor descriptor in descriptors)
+            {
+                if (descriptor.IsExistingMergedMember)
+                {
+                    continue;
+                }
+
+                (string SourcePath, IReadOnlyList<PageUpscaleMetadata> SourcePages) =
+                    await ResolveCopySourcePagesAsync(descriptor, ReadAsync);
+                IReadOnlyList<string> partEntryNames = (
+                    await ReadAsync(SourcePath)
+                ).ImageEntryNames;
+                for (int j = 0; j < partEntryNames.Count; j++)
+                {
+                    string outputName = $"{pageCounter:D4}{Path.GetExtension(partEntryNames[j])}";
+                    metadataByOutputName[outputName] =
+                        j < SourcePages.Count
+                            ? SourcePages[j]
+                            : UpscaleMetadataArchiveMapper.DegradedPage(0, degradedScaleFactor);
+                    pageCounter++;
+                }
+            }
+        }
+        else
+        {
+            int pageCounter = 0;
+            foreach (SourceDescriptor descriptor in descriptors)
+            {
+                if (descriptor.IsExistingMergedMember)
+                {
+                    if (existingMergedRead is null)
+                    {
+                        throw new InvalidOperationException(
+                            "Existing merged source archive is unavailable."
+                        );
+                    }
+
+                    if (
+                        descriptor.OldStart < 0
+                        || descriptor.OldEnd >= existingMergedRead.ImageEntryNames.Count
+                    )
+                    {
+                        throw new InvalidOperationException(
+                            $"Existing merged range {descriptor.OldStart}..{descriptor.OldEnd} is outside {existingMergedRead.ImageEntryNames.Count} pages."
+                        );
+                    }
+
+                    for (int p = descriptor.OldStart; p <= descriptor.OldEnd; p++)
+                    {
+                        string outputName =
+                            $"{pageCounter:D4}{Path.GetExtension(existingMergedRead.ImageEntryNames[p])}";
+                        metadataByOutputName[outputName] = existingMergedRead.Pages[p];
+                        pageCounter++;
+                    }
+
+                    continue;
+                }
+
+                (string SourcePath, IReadOnlyList<PageUpscaleMetadata> SourcePages) =
+                    await ResolveCopySourcePagesAsync(descriptor, ReadAsync);
+                IReadOnlyList<string> partEntryNames = (
+                    await ReadAsync(SourcePath)
+                ).ImageEntryNames;
+                for (int j = 0; j < partEntryNames.Count; j++)
+                {
+                    string outputName = $"{pageCounter:D4}{Path.GetExtension(partEntryNames[j])}";
+                    metadataByOutputName[outputName] =
+                        j < SourcePages.Count
+                            ? SourcePages[j]
+                            : UpscaleMetadataArchiveMapper.DegradedPage(0, degradedScaleFactor);
+                    pageCounter++;
+                }
+            }
+        }
+
+        // Enumerate the staged archive in the shared natural page order and reindex every mapped
+        // (or degraded) record to its final position; unexpected/missing names degrade instead of
+        // shifting the list.
+        var finalPages = new List<PageUpscaleMetadata>();
+        await using (
+            ZipArchive staging = await ZipFile.OpenReadAsync(stagingTempPath, cancellationToken)
+        )
+        {
+            int finalIndex = 0;
+            foreach (
+                ZipArchiveEntry entry in ArchivePageEnumerator.SelectOrderedImageEntries(staging)
+            )
+            {
+                PageUpscaleMetadata metadata =
+                    metadataByOutputName.TryGetValue(
+                        entry.FullName,
+                        out PageUpscaleMetadata? mapped
+                    ) && mapped is not null
+                        ? mapped
+                        : UpscaleMetadataArchiveMapper.DegradedPage(
+                            finalIndex,
+                            degradedScaleFactor
+                        );
+                finalPages.Add(metadata with { PageIndex = finalIndex });
+                finalIndex++;
+            }
+        }
+
+        await using ZipArchive stagingUpdate = await ZipFile.OpenAsync(
+            stagingTempPath,
+            ZipArchiveMode.Update,
+            cancellationToken
+        );
+        await upscalerJsonHandlingService.WriteUpscalerJsonAsync(
+            stagingUpdate,
+            profile,
+            finalPages,
+            cancellationToken
+        );
+    }
+
+    /// <summary>
+    ///     Resolves the archive a new part's pages are copied from in an upscaled build, exactly
+    ///     like the builders do (the part's upscaled source when one was resolved, else the
+    ///     member's original source), and returns the per-page metadata aligned with that
+    ///     archive's natural image order. An upscaled build that fell back to the original
+    ///     (non-upscaled) source has no metadata to map: every page degrades.
+    /// </summary>
+    private static async Task<(
+        string SourcePath,
+        IReadOnlyList<PageUpscaleMetadata> SourcePages
+    )> ResolveCopySourcePagesAsync(
+        SourceDescriptor descriptor,
+        Func<string, Task<ArchiveUpscaleMetadataReadResult>> readAsync
+    )
+    {
+        bool usesUpscaledSource = descriptor.UpscaledSourceFullPath is not null;
+        string sourcePath = usesUpscaledSource
+            ? descriptor.UpscaledSourceFullPath!
+            : descriptor.SourceFullPath
+                ?? throw new InvalidOperationException(
+                    $"Merge source for '{descriptor.Member.FileName}' is missing."
+                );
+
+        IReadOnlyList<PageUpscaleMetadata> sourcePages = usesUpscaledSource
+            ? (await readAsync(sourcePath)).Pages
+            : [];
+        return (sourcePath, sourcePages);
     }
 
     private static async Task BuildExtendedArchiveAsync(

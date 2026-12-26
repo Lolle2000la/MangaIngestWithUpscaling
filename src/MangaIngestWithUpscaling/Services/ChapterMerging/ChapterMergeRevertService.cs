@@ -6,6 +6,7 @@ using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.Integrations;
+using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
@@ -25,7 +26,9 @@ public class ChapterMergeRevertService(
     ITaskQueue taskQueue,
     IStringLocalizer<ChapterMergeRevertService> localizer,
     ILogger<ChapterMergeRevertService> logger,
-    IChapterMergePostCommitRecoveryService? postCommitRecoveryService = null
+    IChapterMergePostCommitRecoveryService? postCommitRecoveryService = null,
+    IChapterUpscaleSyncService? chapterUpscaleSyncService = null,
+    IChapterUpscaleMetadataService? pageMetadataService = null
 ) : IChapterMergeRevertService
 {
     private sealed class UpscaledRevertPreparation
@@ -39,6 +42,13 @@ public class ChapterMergeRevertService(
         public List<OriginalChapterPart> AvailableParts { get; init; } = [];
         public List<OriginalChapterPart> MissingParts { get; init; } = [];
         public List<string> ExistingIndividualPartPaths { get; init; } = [];
+
+        /// <summary>
+        ///     The old merged upscaled archive's per-page metadata aligned with its image entries
+        ///     in natural order (degraded tolerantly for a legacy/no-marker/unreadable marker),
+        ///     read once before the parts are restored so each restored part can slice its range.
+        /// </summary>
+        public IReadOnlyList<PageUpscaleMetadata> UpscaledMergedPageMetadata { get; init; } = [];
     }
 
     private sealed class UpscaledRevertOutcome
@@ -54,6 +64,15 @@ public class ChapterMergeRevertService(
         public List<OriginalChapterPart> MissingParts { get; } = [];
         public bool SoftPreserved { get; set; }
         public bool UpscaledMergedDeleted { get; set; }
+
+        /// <summary>
+        ///     Restored upscaled part final path -> the metadata slice taken from the old merged
+        ///     archive's per-page metadata by the part's page range, reindexed to 0..count-1.
+        /// </summary>
+        public Dictionary<
+            string,
+            IReadOnlyList<PageUpscaleMetadata>
+        > RestoredPartMetadata { get; } = new(PathComparer);
     }
 
     public async Task<List<Chapter>> RevertMergedChapterAsync(
@@ -1686,6 +1705,12 @@ public class ChapterMergeRevertService(
             {
                 outcome.UpscaledContentParts.Add(available.FileName);
                 outcome.RestoredUpscaledPartPaths.Add(restoredPath);
+                outcome.RestoredPartMetadata[restoredPath] =
+                    UpscaleMetadataArchiveMapper.SliceForRange(
+                        preparation.UpscaledMergedPageMetadata,
+                        available.StartPageIndex,
+                        available.EndPageIndex
+                    );
             }
             else
             {
@@ -1923,6 +1948,7 @@ public class ChapterMergeRevertService(
         var missing = new List<OriginalChapterPart>();
         var existingIndividualPaths = new List<string>();
         string? upscaledMergedHash = null;
+        IReadOnlyList<PageUpscaleMetadata> upscaledMergedPageMetadata = [];
 
         if (exists)
         {
@@ -1959,6 +1985,26 @@ public class ChapterMergeRevertService(
                 upscaledMergedPath,
                 cancellationToken
             );
+
+            // Read the old merged marker once, before the parts are restored, so each restored
+            // part can slice its page range out of it. Tolerant by construction: a legacy,
+            // missing or unreadable marker degrades every page instead of failing the revert.
+            ArchiveUpscaleMetadataReadResult mergedRead =
+                await UpscaleMetadataArchiveMapper.ReadAlignedAsync(
+                    upscalerJsonHandlingService,
+                    upscaledMergedPath,
+                    cancellationToken
+                );
+            if (mergedRead.MarkerStatus == UpscalerMarkerReadStatus.Unreadable)
+            {
+                logger.LogWarning(
+                    "Upscaled merged chapter archive '{Path}' carries an unreadable upscaler.json ({Error}); the restored parts' per-page metadata degrades to unknown records.",
+                    upscaledMergedPath,
+                    mergedRead.ErrorMessage
+                );
+            }
+
+            upscaledMergedPageMetadata = mergedRead.Pages;
         }
         else
         {
@@ -1991,6 +2037,7 @@ public class ChapterMergeRevertService(
             AvailableParts = available,
             MissingParts = missing,
             ExistingIndividualPartPaths = existingIndividualPaths,
+            UpscaledMergedPageMetadata = upscaledMergedPageMetadata,
         };
     }
 
@@ -2259,11 +2306,33 @@ public class ChapterMergeRevertService(
                 "Restored upscaled chapter part"
             );
             revertSession.MarkMutationStarting();
-            await upscalerJsonHandlingService.WriteUpscalerJsonToChapterAsync(
-                upscaledPartPath,
-                chapter.UpscalerProfile,
-                cancellationToken
-            );
+            if (
+                outcome.RestoredPartMetadata.TryGetValue(
+                    upscaledPartPath,
+                    out IReadOnlyList<PageUpscaleMetadata>? partPages
+                )
+                && partPages.Count > 0
+            )
+            {
+                // Full paginated marker: the part's slice of the old merged archive's pages,
+                // reindexed to the part's own 0..n-1 page order.
+                await upscalerJsonHandlingService.WriteUpscalerJsonToChapterAsync(
+                    upscaledPartPath,
+                    chapter.UpscalerProfile,
+                    partPages,
+                    cancellationToken
+                );
+            }
+            else
+            {
+                // No slice available (legacy/no-marker source or a degenerate range): fall back
+                // to the profile-only write, which preserves any existing marker pages.
+                await upscalerJsonHandlingService.WriteUpscalerJsonToChapterAsync(
+                    upscaledPartPath,
+                    chapter.UpscalerProfile,
+                    cancellationToken
+                );
+            }
             if (File.Exists(upscaledPartPath))
             {
                 updatedPaths.Add(upscaledPartPath);
@@ -2466,6 +2535,70 @@ public class ChapterMergeRevertService(
                     chapter.UpscalerProfile,
                     cancellationToken
                 );
+            }
+
+            // Align each restored chapter's per-page rows with the archive actually on disk:
+            // upscaled restored parts are synced from their re-paginated archives (the merged
+            // marker they were sliced from), non-upscaled restores keep no rows. Restored rows
+            // are fresh, so the clear is an idempotent safety net; the sync is what fixes the
+            // page indices after the renumber. Failures here never fail the committed revert —
+            // the startup backfill re-syncs IsUpscaled chapters and the merged chapter's own
+            // rows were removed by the save's cascade.
+            if (chapterUpscaleSyncService is not null || pageMetadataService is not null)
+            {
+                foreach (Chapter restoredChapter in restoredChapterEntities)
+                {
+                    try
+                    {
+                        if (
+                            restoredChapter.IsUpscaled
+                            && chapterUpscaleSyncService is not null
+                            && library.UpscaledLibraryPath is not null
+                        )
+                        {
+                            string upscaledPartArchive = ChapterArchivePath.In(
+                                restoredChapter,
+                                library.UpscaledLibraryPath
+                            );
+                            ChapterUpscaleSyncResult syncResult =
+                                await chapterUpscaleSyncService.SyncChapterAsync(
+                                    restoredChapter.Id,
+                                    upscaledPartArchive,
+                                    cancellationToken
+                                );
+                            if (
+                                syncResult.Outcome
+                                is not (
+                                    ChapterUpscaleSyncOutcome.Synced
+                                    or ChapterUpscaleSyncOutcome.LegacyMarker
+                                )
+                            )
+                            {
+                                logger.LogWarning(
+                                    "Restored upscaled chapter {ChapterId} did not sync from '{Path}' after the revert commit ({Outcome}).",
+                                    restoredChapter.Id,
+                                    upscaledPartArchive,
+                                    syncResult.Outcome
+                                );
+                            }
+                        }
+                        else if (!restoredChapter.IsUpscaled && pageMetadataService is not null)
+                        {
+                            await pageMetadataService.ClearChapterPageMetadataAsync(
+                                restoredChapter.Id,
+                                cancellationToken
+                            );
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogError(
+                            ex,
+                            "Could not sync per-page upscale metadata for restored chapter {ChapterId} after the revert commit; the startup backfill recovers upscaled chapters and the merged chapter's rows were already removed with the commit.",
+                            restoredChapter.Id
+                        );
+                    }
+                }
             }
 
             if (upscaledOutcome.MissingParts.Count > 0)
