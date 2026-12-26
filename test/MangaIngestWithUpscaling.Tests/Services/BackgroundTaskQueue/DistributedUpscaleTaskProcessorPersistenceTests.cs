@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using System.Reflection;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
@@ -1094,6 +1095,109 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task PrepareRepairTaskForRemote_WithForcedPageStems_PreparedWithForcedStemsAndEffectiveProgress()
+    {
+        // The raw difference is empty (the forced page exists in both archives), but the forced
+        // stem must still drive preparation: it joins the effective missing set, reaches
+        // PrepareRepairContext as the forced-stem list, creates the remote repair state and counts
+        // toward the progress total. The stale old-extension output removal itself happens inside
+        // the real RepairService and is covered by its own tests plus the end-to-end page-stream
+        // test; this harness substitutes IRepairService.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string originalRoot = Directory
+            .CreateTempSubdirectory("dist-prep-forced-original-")
+            .FullName;
+        string upscaledRoot = Directory
+            .CreateTempSubdirectory("dist-prep-forced-upscaled-")
+            .FullName;
+        try
+        {
+            const string relativePath = "Series/Ch1.cbz";
+            string originalPath = Path.Combine(originalRoot, relativePath);
+            string upscaledPath = Path.Combine(upscaledRoot, relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+            // RepairPageSelection reads the real source archive to validate the forced stems, so
+            // it must be a valid CBZ holding the forced stem.
+            CreateZipCbz(originalPath, ("001.jpg", "original 001"), ("002.jpg", "original 002"));
+            CreateZipCbz(upscaledPath, ("001.webp", "upscaled 001"), ("002.webp", "upscaled 002"));
+
+            (_, int chapterId, int profileId) = await SeedChapterForRepairAsync(
+                originalRoot,
+                upscaledRoot,
+                relativePath,
+                ct
+            );
+            int taskId = await SeedRepairTaskForChapterAsync(chapterId, profileId, ct, ["001"]);
+
+            _metadata
+                .AnalyzePageDifferencesAsync(Arg.Any<string?>(), Arg.Any<string?>())
+                .Returns(new PageDifferenceResult([], []));
+
+            string workDirectory = Directory
+                .CreateTempSubdirectory("dist-prep-forced-work-")
+                .FullName;
+            try
+            {
+                string preparedCbz = Path.Combine(workDirectory, "upscaled_missing_pages.cbz");
+                await File.WriteAllTextAsync(preparedCbz, "prepared", ct);
+                _repairService
+                    .PrepareRepairContext(
+                        Arg.Any<PageDifferenceResult>(),
+                        Arg.Any<string>(),
+                        Arg.Any<string>(),
+                        Arg.Any<ILogger>(),
+                        Arg.Any<bool>(),
+                        Arg.Any<IReadOnlyCollection<string>?>()
+                    )
+                    .Returns(_ => new RepairContext
+                    {
+                        WorkDirectory = workDirectory,
+                        UpscaledMissingCbz = preparedCbz,
+                    });
+
+                PersistedTask persistedTask = await GetDetachedTaskAsync(taskId);
+                DistributedUpscaleTaskProcessor.RepairPreparationOutcome outcome =
+                    await InvokePrepareRepairTaskForRemoteAsync(persistedTask);
+
+                Assert.Equal(
+                    DistributedUpscaleTaskProcessor.RepairPreparationOutcome.Prepared,
+                    outcome
+                );
+
+                // The forced stem reached PrepareRepairContext, and the effective difference (the
+                // forced stem joined the empty raw missing set) drove the progress total.
+                _repairService
+                    .Received(1)
+                    .PrepareRepairContext(
+                        // Collection expressions are not allowed inside NSubstitute's expression
+                        // trees, so the expected stems use an explicit array.
+                        Arg.Is<PageDifferenceResult>(d =>
+                            d.MissingPages.SequenceEqual(new[] { "001" })
+                        ),
+                        Arg.Any<string>(),
+                        Arg.Any<string>(),
+                        Arg.Any<ILogger>(),
+                        Arg.Any<bool>(),
+                        Arg.Is<IReadOnlyCollection<string>>(s => s.SequenceEqual(new[] { "001" }))
+                    );
+                Assert.NotNull(_processor.GetRemoteRepairState(taskId));
+                Assert.Equal(1, persistedTask.Data.Progress.Total);
+            }
+            finally
+            {
+                Directory.Delete(workDirectory, recursive: true);
+            }
+        }
+        finally
+        {
+            Directory.Delete(originalRoot, recursive: true);
+            Directory.Delete(upscaledRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task TaskCompleted_WhenRepairMetadataApplicationThrows_PreservesRepairedArchiveAndEnqueuesIntegrityRecovery()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -1488,20 +1592,44 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
     private async Task<int> SeedRepairTaskForChapterAsync(
         int chapterId,
         int profileId,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        IReadOnlyCollection<string>? reupscalePageStems = null
     )
     {
         using IServiceScope scope = _provider.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        var data = new RepairUpscaleTask { ChapterId = chapterId, UpscalerProfileId = profileId };
+        if (reupscalePageStems is not null)
+        {
+            data.ReupscalePageStems.AddRange(reupscalePageStems);
+        }
+
         var task = new PersistedTask
         {
-            Data = new RepairUpscaleTask { ChapterId = chapterId, UpscalerProfileId = profileId },
+            Data = data,
             Status = PersistedTaskStatus.Processing,
             Order = 1,
         };
         db.PersistedTasks.Add(task);
         await db.SaveChangesAsync(cancellationToken);
         return task.Id;
+    }
+
+    private static void CreateZipCbz(string path, params (string Name, string Content)[] entries)
+    {
+        if (File.Exists(path))
+        {
+            File.Delete(path);
+        }
+
+        using FileStream stream = File.Create(path);
+        using var archive = new ZipArchive(stream, ZipArchiveMode.Create);
+        foreach ((string name, string content) in entries)
+        {
+            ZipArchiveEntry entry = archive.CreateEntry(name);
+            using Stream entryStream = entry.Open();
+            entryStream.Write(System.Text.Encoding.UTF8.GetBytes(content));
+        }
     }
 
     private async Task<(int ChapterId, int ProfileId)> SeedUpscaleChapterAsync(
@@ -2037,6 +2165,34 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
     }
 
     /// <summary>
+    /// Invokes repair preparation with a live token and the caller's
+    /// <paramref name="persistedTask" /> instance, so a test can assert on the in-memory progress
+    /// the method writes instead of a freshly loaded copy.
+    /// </summary>
+    private async Task<DistributedUpscaleTaskProcessor.RepairPreparationOutcome> InvokePrepareRepairTaskForRemoteAsync(
+        PersistedTask persistedTask
+    )
+    {
+        using IServiceScope methodScope = _provider.CreateScope();
+        MethodInfo method = typeof(DistributedUpscaleTaskProcessor).GetMethod(
+            "PrepareRepairTaskForRemote",
+            BindingFlags.Instance | BindingFlags.NonPublic
+        )!;
+        var invocation = method.Invoke(
+            _processor,
+            new object[]
+            {
+                (RepairUpscaleTask)persistedTask.Data,
+                persistedTask,
+                methodScope.ServiceProvider,
+                TestContext.Current.CancellationToken,
+            }
+        );
+
+        return await (Task<DistributedUpscaleTaskProcessor.RepairPreparationOutcome>)invocation!;
+    }
+
+    /// <summary>
     /// Invokes repair preparation with a live token (unlike
     /// <see cref="InvokePrepareRepairTaskForRemoteAsync" />, which cancels to drive the disconnect
     /// path) so the method reaches its <c>ReadFailed</c> branch.
@@ -2488,7 +2644,10 @@ public class DistributedUpscaleTaskProcessorPersistenceTests : IAsyncDisposable
                 Arg.Any<string>(),
                 Arg.Any<string>(),
                 Arg.Any<ILogger>(),
-                Arg.Any<bool>()
+                Arg.Any<bool>(),
+                // Production always passes the forced-stem list (empty when none were requested),
+                // so the matcher must cover the sixth parameter or the setup never matches.
+                Arg.Any<IReadOnlyCollection<string>?>()
             )
             .Returns(_ => new RepairContext
             {

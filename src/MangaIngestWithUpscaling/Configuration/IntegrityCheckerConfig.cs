@@ -14,4 +14,13 @@ public class IntegrityCheckerConfig
     ///     Defaults to false.
     /// </summary>
     public bool FixImageExtensions { get; set; } = false;
+
+    /// <summary>
+    ///     Whether upscaled chapters are periodically rechecked for pages misrouted by the
+    ///     pre-restoration grayscale detector. Defaults to true. Setting it to false disables only
+    ///     the periodic scheduling; the manual library action remains available. Changing the
+    ///     detection threshold or the detection algorithm re-arms chapters through the recheck
+    ///     check key regardless of this flag.
+    /// </summary>
+    public bool RecheckGrayscaleRouting { get; set; } = true;
 }

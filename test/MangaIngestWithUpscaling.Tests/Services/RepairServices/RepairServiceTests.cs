@@ -107,6 +107,142 @@ public class RepairServiceTests
 
     [Fact]
     [Trait("Category", "Unit")]
+    public void PrepareRepairContext_WithForcedStems_RemovesOldUpscaledFileAndKeepsUnrelatedPages()
+    {
+        // A forced re-upscaled page may exist in the upscaled archive under an older output
+        // extension; the stale file must be removed from the extracted temp output before merging
+        // so the merged archive cannot carry two entries for the same page. The live archives are
+        // never touched by preparation.
+        string sourceRoot = Directory.CreateTempSubdirectory("repair-forced-source-").FullName;
+        string upscaledRoot = Directory.CreateTempSubdirectory("repair-forced-upscaled-").FullName;
+        try
+        {
+            string originalPath = Path.Combine(sourceRoot, "Chapter 1.cbz");
+            string upscaledPath = Path.Combine(upscaledRoot, "Chapter 1.cbz");
+            CreateCbz(
+                originalPath,
+                ("001.jpg", Encoding.UTF8.GetBytes("original 001")),
+                ("002.jpg", Encoding.UTF8.GetBytes("original 002")),
+                ("003.jpg", Encoding.UTF8.GetBytes("original 003"))
+            );
+            CreateCbz(
+                upscaledPath,
+                ("001.jpg", Encoding.UTF8.GetBytes("stale 001, old extension")),
+                ("002.png", Encoding.UTF8.GetBytes("upscaled 002")),
+                ("003.webp", Encoding.UTF8.GetBytes("upscaled 003"))
+            );
+            byte[] originalBytes = File.ReadAllBytes(originalPath);
+            byte[] upscaledBytes = File.ReadAllBytes(upscaledPath);
+
+            // The effective difference a forced repair passes in: the forced stem joins the
+            // genuinely missing pages.
+            var differences = new PageDifferenceResult(["001", "003"], []);
+            var service = new RepairService(new GenericFileSystem());
+            using RepairContext context = service.PrepareRepairContext(
+                differences,
+                originalPath,
+                upscaledPath,
+                Substitute.For<ILogger>(),
+                prepareMissingPagesCbz: true,
+                forcedReupscaleStems: ["001"]
+            );
+
+            // The stale 001.jpg is gone from the temp upscaled output; unrelated pages remain.
+            Assert.Equal(
+                ["002.png", "003.webp"],
+                Directory
+                    .GetFiles(context.UpscaledDirectory)
+                    .Select(Path.GetFileName)
+                    .OrderBy(name => name, StringComparer.Ordinal)
+            );
+
+            // The forced and missing pages were extracted from the source for upscaling.
+            Assert.Equal(
+                ["001.jpg", "003.jpg"],
+                Directory
+                    .GetFiles(Path.Combine(context.WorkDirectory, "missing"))
+                    .Select(Path.GetFileName)
+                    .OrderBy(name => name, StringComparer.Ordinal)
+            );
+
+            // Neither live archive was touched; the upscaled archive still holds the stale entry.
+            Assert.Equal(originalBytes, File.ReadAllBytes(originalPath));
+            Assert.Equal(upscaledBytes, File.ReadAllBytes(upscaledPath));
+            using (ZipArchive upscaled = ZipFile.OpenRead(upscaledPath))
+            {
+                Assert.Contains(upscaled.Entries, entry => entry.Name == "001.jpg");
+            }
+        }
+        finally
+        {
+            Directory.Delete(sourceRoot, recursive: true);
+            Directory.Delete(upscaledRoot, recursive: true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void PrepareRepairContext_WithForcedStemAbsentFromUpscaled_DoesNotThrowOrRemovePages()
+    {
+        string sourceRoot = Directory
+            .CreateTempSubdirectory("repair-forced-absent-source-")
+            .FullName;
+        string upscaledRoot = Directory
+            .CreateTempSubdirectory("repair-forced-absent-upscaled-")
+            .FullName;
+        try
+        {
+            string originalPath = Path.Combine(sourceRoot, "Chapter 1.cbz");
+            string upscaledPath = Path.Combine(upscaledRoot, "Chapter 1.cbz");
+            CreateCbz(originalPath, ("001.jpg", Encoding.UTF8.GetBytes("original 001")));
+            CreateCbz(upscaledPath, ("002.png", Encoding.UTF8.GetBytes("upscaled 002")));
+
+            var differences = new PageDifferenceResult([], []);
+            var service = new RepairService(new GenericFileSystem());
+            using RepairContext context = service.PrepareRepairContext(
+                differences,
+                originalPath,
+                upscaledPath,
+                Substitute.For<ILogger>(),
+                prepareMissingPagesCbz: true,
+                forcedReupscaleStems: ["007"]
+            );
+
+            // Nothing matched, so the unrelated upscaled page survives and no error is raised.
+            Assert.Equal(
+                ["002.png"],
+                Directory
+                    .GetFiles(context.UpscaledDirectory)
+                    .Select(Path.GetFileName)
+                    .OrderBy(name => name, StringComparer.Ordinal)
+            );
+        }
+        finally
+        {
+            Directory.Delete(sourceRoot, recursive: true);
+            Directory.Delete(upscaledRoot, recursive: true);
+        }
+    }
+
+    private static void CreateCbz(string path, params (string Name, byte[] Content)[] entries)
+    {
+        if (File.Exists(path))
+        {
+            File.Delete(path);
+        }
+
+        using FileStream stream = File.Create(path);
+        using var archive = new ZipArchive(stream, ZipArchiveMode.Create);
+        foreach ((string name, byte[] content) in entries)
+        {
+            ZipArchiveEntry entry = archive.CreateEntry(name);
+            using Stream entryStream = entry.Open();
+            entryStream.Write(content);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task MergeRepairResults_WhileAnotherRewriteHoldsTheChapter_WaitsForTheGate()
     {
         // A copy-rename publish does not lock the chapter, so the merge has to take the chapter gate

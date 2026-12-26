@@ -49,6 +49,8 @@ public static class ServiceRegistration
         services.AddHostedService(sp => sp.GetRequiredService<LibraryIngestWatcher>());
         services.AddSingleton<PeriodicIntegrityChecker>();
         services.AddHostedService(sp => sp.GetRequiredService<PeriodicIntegrityChecker>());
+        services.AddSingleton<PeriodicGrayscaleRoutingRecheck>();
+        services.AddHostedService(sp => sp.GetRequiredService<PeriodicGrayscaleRoutingRecheck>());
         services.AddSingleton<PeriodicTaskReplayer>();
         services.AddHostedService(sp => sp.GetRequiredService<PeriodicTaskReplayer>());
         services.AddSingleton<TaskRegistry>();

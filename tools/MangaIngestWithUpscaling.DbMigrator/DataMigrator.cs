@@ -305,6 +305,11 @@ public static class DataMigrator
         Add("MangaSeries", c => c.MangaSeries, target.MangaSeries);
         Add("MangaAlternativeTitles", c => c.MangaAlternativeTitles, target.MangaAlternativeTitles);
         Add("Chapters", c => c.Chapters, target.Chapters);
+        Add(
+            "ChapterGrayscaleRoutingRechecks",
+            c => c.ChapterGrayscaleRoutingRechecks,
+            target.ChapterGrayscaleRoutingRechecks
+        );
         Add("MergedChapterInfos", c => c.MergedChapterInfos, target.MergedChapterInfos);
         Add("FilteredImages", c => c.FilteredImages, target.FilteredImages);
         Add(

@@ -136,6 +136,9 @@
   <data name="Tooltip_Integrity" xml:space="preserve">
     <value>整合性を確認</value>
   </data>
+  <data name="Tooltip_GrayscaleRoutingRecheck" xml:space="preserve">
+    <value>グレースケールルーティングを再確認し、誤ってルーティングされたページを修復する</value>
+  </data>
   <data name="Tooltip_Filters" xml:space="preserve">
     <value>フィルタリングされた画像</value>
   </data>

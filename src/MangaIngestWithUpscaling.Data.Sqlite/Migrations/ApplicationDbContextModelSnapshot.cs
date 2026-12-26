@@ -16,7 +16,34 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
         protected override void BuildModel(ModelBuilder modelBuilder)
         {
 #pragma warning disable 612, 618
-            modelBuilder.HasAnnotation("ProductVersion", "10.0.15");
+            modelBuilder.HasAnnotation("ProductVersion", "10.0.16");
+
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.Analysis.ChapterGrayscaleRoutingRecheck", b =>
+                {
+                    b.Property<int>("ChapterId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("CheckKey")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime>("CheckedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("Message")
+                        .HasMaxLength(500)
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Outcome")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("ChapterId");
+
+                    b.HasIndex("CheckKey");
+
+                    b.ToTable("ChapterGrayscaleRoutingRechecks");
+                });
 
             modelBuilder.Entity("MangaIngestWithUpscaling.Data.Analysis.ChapterSplitProcessingState", b =>
                 {
@@ -748,6 +775,17 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                     b.HasKey("UserId", "LoginProvider", "Name");
 
                     b.ToTable("AspNetUserTokens", (string)null);
+                });
+
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.Analysis.ChapterGrayscaleRoutingRecheck", b =>
+                {
+                    b.HasOne("MangaIngestWithUpscaling.Data.LibraryManagement.Chapter", "Chapter")
+                        .WithOne()
+                        .HasForeignKey("MangaIngestWithUpscaling.Data.Analysis.ChapterGrayscaleRoutingRecheck", "ChapterId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Chapter");
                 });
 
             modelBuilder.Entity("MangaIngestWithUpscaling.Data.Analysis.ChapterSplitProcessingState", b =>

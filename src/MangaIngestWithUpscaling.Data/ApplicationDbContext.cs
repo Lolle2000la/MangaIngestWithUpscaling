@@ -36,6 +36,7 @@ public class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options
     public DbSet<FilteredImage> FilteredImages { get; set; }
     public DbSet<StripSplitFinding> StripSplitFindings { get; set; }
     public DbSet<ChapterSplitProcessingState> ChapterSplitProcessingStates { get; set; }
+    public DbSet<ChapterGrayscaleRoutingRecheck> ChapterGrayscaleRoutingRechecks { get; set; }
 
     public DbSet<DataProtectionKey> DataProtectionKeys { get; set; } = null!;
 
@@ -280,6 +281,21 @@ public class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options
         builder.Entity<ApiKey>(entity =>
         {
             entity.HasIndex(e => e.Key).IsUnique();
+        });
+
+        builder.Entity<ChapterGrayscaleRoutingRecheck>(entity =>
+        {
+            // ChapterId is the primary key, so the key is never store-generated; the recheck writes
+            // the stamp with the chapter's existing id.
+            entity.Property(e => e.ChapterId).ValueGeneratedNever();
+
+            entity
+                .HasOne(e => e.Chapter)
+                .WithOne()
+                .HasForeignKey<ChapterGrayscaleRoutingRecheck>(e => e.ChapterId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            entity.HasIndex(e => e.CheckKey);
         });
     }
 }

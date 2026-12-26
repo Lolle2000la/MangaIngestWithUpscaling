@@ -96,4 +96,13 @@
     <data name="Progress_UpdatePerceptualHashesTask_Indeterminate" xml:space="preserve">
         <value>{0} 画像をハッシュ化完了</value>
     </data>
+    <data name="Title_GrayscaleRoutingRecheckTask" xml:space="preserve">
+        <value>グレースケールルーティング確認: {0}</value>
+    </data>
+    <data name="Progress_GrayscaleRoutingRecheckTask" xml:space="preserve">
+        <value>{0} / {1} 章を確認しました</value>
+    </data>
+    <data name="Progress_GrayscaleRoutingRecheckTask_Indeterminate" xml:space="preserve">
+        <value>{0} 章を確認しました</value>
+    </data>
 </root>

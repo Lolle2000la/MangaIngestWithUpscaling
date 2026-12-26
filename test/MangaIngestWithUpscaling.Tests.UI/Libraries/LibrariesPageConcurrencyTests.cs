@@ -26,6 +26,10 @@ public class LibrariesPageConcurrencyTests : BunitContext
     private readonly IDialogService _dialog = Substitute.For<IDialogService>();
     private readonly ISnackbar _snackbar = Substitute.For<ISnackbar>();
     private readonly RecordingLogger<LibrariesPage> _logger = new();
+    private readonly TaskQueue _taskQueue = Substitute.For<TaskQueue>(
+        Substitute.For<IServiceScopeFactory>(),
+        Substitute.For<ILogger<TaskQueue>>()
+    );
     private readonly TestDatabase _database;
     private readonly TestDbContextFactory _factory;
 
@@ -41,12 +45,10 @@ public class LibrariesPageConcurrencyTests : BunitContext
         Services.AddSingleton(_dialog);
         Services.AddSingleton(_snackbar);
         Services.AddSingleton<ILogger<LibrariesPage>>(_logger);
-        Services.AddSingleton(
-            Substitute.For<TaskQueue>(
-                Substitute.For<IServiceScopeFactory>(),
-                Substitute.For<ILogger<TaskQueue>>()
-            )
-        );
+        // The page injects ITaskQueue; the concrete registration stays for any collaborator that
+        // still resolves the concrete queue, and both point at the same substitute.
+        Services.AddSingleton(_taskQueue);
+        Services.AddSingleton<ITaskQueue>(_taskQueue);
 
         JSInterop.Mode = JSRuntimeMode.Loose;
         JSInterop.SetupVoid("mudPopover.initialize").SetVoidResult();
