@@ -58,6 +58,26 @@ public static class ServiceRegistration
             ChapterMergeJournalStartupRecovery
         >();
         services.AddHostedService<ChapterMergeJournalStartupRecoveryHostedService>();
+        // Per-page upscale metadata: the concrete class is registered directly because the marker
+        // sync service shares its internal persistence helper with it; later slices inject the
+        // interfaces.
+        services.AddScoped<ChapterUpscaleMetadataService>();
+        services.AddScoped<IChapterUpscaleMetadataService>(sp =>
+            sp.GetRequiredService<ChapterUpscaleMetadataService>()
+        );
+        services.AddScoped<IChapterUpscaleSyncService, ChapterUpscaleSyncService>();
+        services.AddScoped<
+            IChapterUpscaleMetadataBackfillService,
+            ChapterUpscaleMetadataBackfillService
+        >();
+        services
+            .AddOptions<ChapterUpscaleBackfillOptions>()
+            .Validate(
+                o => o.BatchSize > 0,
+                $"{ChapterUpscaleBackfillOptions.Position}:BatchSize must be positive."
+            )
+            .ValidateOnStart();
+        services.AddHostedService<ChapterUpscaleMetadataBackfillHostedService>();
         services.AddSingleton<IPreprocessedInputCache, PreprocessedInputCache>();
         services.AddScoped<ILibraryRenamingService, LibraryRenamingService>();
         services.AddScoped<IRepairService, RepairService>();

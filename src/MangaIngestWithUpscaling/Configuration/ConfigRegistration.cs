@@ -1,3 +1,4 @@
+using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Services.QuietHours;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -24,6 +25,9 @@ public static class ConfigRegistration
         );
         builder.Services.Configure<IntegrityCheckerConfig>(
             builder.Configuration.GetSection(IntegrityCheckerConfig.Position)
+        );
+        builder.Services.Configure<ChapterUpscaleBackfillOptions>(
+            builder.Configuration.GetSection(ChapterUpscaleBackfillOptions.Position)
         );
 
         builder
