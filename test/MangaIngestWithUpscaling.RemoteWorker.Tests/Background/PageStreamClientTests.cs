@@ -186,6 +186,7 @@ public class PageStreamClientTests
                 EnableSmartDownscale = true,
                 SmartDownscaleThreshold = 22.5,
                 SmartDownscaleFactor = 0.5,
+                GrayscaleDetectionThreshold = 7.5,
                 FormatConversionRules =
                 [
                     new ImageFormatConversionRule
@@ -222,6 +223,7 @@ public class PageStreamClientTests
                         && o.EnableSmartDownscale
                         && o.SmartDownscaleThreshold == 22.5
                         && o.SmartDownscaleFactor == 0.5
+                        && o.GrayscaleDetectionThreshold == 7.5
                         && o.FormatConversionRules.Count == 1
                         && o.FormatConversionRules[0].FromFormat == ".png"
                         && o.FormatConversionRules[0].ToFormat == ".webp"

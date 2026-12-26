@@ -1888,11 +1888,15 @@ public class OnnxUpscaleEngine(
     ///     Brings a page to the sRGB-8-bit, three-band form the detector measures: alpha dropped
     ///     (the reference keeps the colour stored under a transparent pixel and simply discards
     ///     the band, as <see cref="UpscaleFileStagedWithSessionAsync"/> does for the model
-    ///     input), converted to sRGB only when the interpretation is a colour space libvips can
-    ///     convert from (Cmyk/Lab) — untagged/Multiband and Rgb images already are sRGB bytes,
-    ///     and an untagged image has no profile to honour — then cast to Uchar and cut to the
-    ///     first three bands. The returned image is always one the caller owns (a transform of
-    ///     the input or a copy of it), never the input itself.
+    ///     input), converted to sRGB whenever the interpretation is neither already sRGB nor
+    ///     untagged — Rgb16, Scrgb, Cmyk and Lab all go through libvips' colourspace, which
+    ///     rescales 16-bit and linear-light values to genuine 8-bit sRGB (a bare Cast would
+    ///     saturate 16-bit channels to 255 or truncate float to 0, every pixel would then be
+    ///     skipped as pure white or black, and a colour page would count as colourless). Then
+    ///     cast to Uchar if still needed and cut to the first three bands. Untagged/Multiband
+    ///     images carry no interpretation to honour and stay raw bytes; Srgb images already are
+    ///     sRGB bytes. The returned image is always one the caller owns (a transform of the
+    ///     input or a copy of it), never the input itself.
     /// </summary>
     private static NetVips.Image NormalizeForGrayscaleDetection(NetVips.Image image)
     {
@@ -1903,11 +1907,12 @@ public class OnnxUpscaleEngine(
         if (
             current.Bands >= 3
             && current.Interpretation
-                is NetVips.Enums.Interpretation.Cmyk
-                    or NetVips.Enums.Interpretation.Lab
+                is not (NetVips.Enums.Interpretation.Srgb or NetVips.Enums.Interpretation.Multiband)
         )
         {
-            // Colourspace is the same conversion the model-input path uses. The legacy detector's
+            // Colourspace is the same conversion the model-input path uses, so the detector and
+            // the model see the same bytes: it rescales Rgb16/Scrgb/Cmyk/Lab to 8-bit sRGB
+            // instead of the saturating or truncating Cast below. The legacy detector's
             // icc_transform("srgb") would additionally apply an embedded profile, which the
             // engine does not do anywhere else, so the detector and the model input stay
             // consistent with each other instead.

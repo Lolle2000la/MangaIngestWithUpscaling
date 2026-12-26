@@ -153,6 +153,74 @@ public class PreprocessedPageMetadataTests : IDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task CreatePreprocessedTempCbzAsync_GrayscaleThresholdFlipsTheNoResizePathMetadata()
+    {
+        // (13, 12, 11) sits inside the default deadband of 12 — every channel difference is
+        // free, so the page is grayscale at the default threshold — but with the threshold at
+        // 0 the same pixels diverge by 1 + 2 + 1, ratio 4/3 > 0, and the page is colour. The
+        // no-preprocessing path collects its metadata without resizing, so this pins that the
+        // configured threshold reaches the detector there instead of the default.
+        string cbz = Path.Combine(_tempDir, "threshold-noresize.cbz");
+        using (ZipArchive archive = ZipFile.Open(cbz, ZipArchiveMode.Create))
+        {
+            AddEntry(archive, "1.png", CreateColourPng(20, 30, 13, 12, 11));
+        }
+
+        using TempResizedCbz strict = await _service.CreatePreprocessedTempCbzAsync(
+            cbz,
+            new ImagePreprocessingOptions
+            {
+                GrayscaleDetectionThreshold = 0,
+                EnableSmartDownscale = false,
+            },
+            TestContext.Current.CancellationToken
+        );
+        Assert.False(Assert.Single(strict.PageMetadata!.Values).IsGrayscale);
+
+        using TempResizedCbz relaxed = await _service.CreatePreprocessedTempCbzAsync(
+            cbz,
+            new ImagePreprocessingOptions { EnableSmartDownscale = false },
+            TestContext.Current.CancellationToken
+        );
+        Assert.True(Assert.Single(relaxed.PageMetadata!.Values).IsGrayscale);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CreatePreprocessedTempCbzAsync_GrayscaleThresholdFlipsTheResizedPathMetadata()
+    {
+        // The same page with MaxDimension set: the resize forces the processed-image path,
+        // which collects its metadata from the resized copy at the other call site. A uniform
+        // page survives the Linear-kernel resize at (13, 12, 11) — or within one unit of it,
+        // which cannot flip either verdict — so the threshold still decides.
+        string cbz = Path.Combine(_tempDir, "threshold-resize.cbz");
+        using (ZipArchive archive = ZipFile.Open(cbz, ZipArchiveMode.Create))
+        {
+            AddEntry(archive, "1.png", CreateColourPng(20, 30, 13, 12, 11));
+        }
+
+        using TempResizedCbz strict = await _service.CreatePreprocessedTempCbzAsync(
+            cbz,
+            new ImagePreprocessingOptions
+            {
+                MaxDimension = 25,
+                GrayscaleDetectionThreshold = 0,
+                EnableSmartDownscale = false,
+            },
+            TestContext.Current.CancellationToken
+        );
+        Assert.False(Assert.Single(strict.PageMetadata!.Values).IsGrayscale);
+
+        using TempResizedCbz relaxed = await _service.CreatePreprocessedTempCbzAsync(
+            cbz,
+            new ImagePreprocessingOptions { MaxDimension = 25, EnableSmartDownscale = false },
+            TestContext.Current.CancellationToken
+        );
+        Assert.True(Assert.Single(relaxed.PageMetadata!.Values).IsGrayscale);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task CreateResizedTempCbzAsync_LegacyPath_DoesNotExposeMetadata()
     {
         string cbz = Path.Combine(_tempDir, "legacy.cbz");

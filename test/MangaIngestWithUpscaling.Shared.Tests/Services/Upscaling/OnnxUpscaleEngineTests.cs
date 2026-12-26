@@ -669,6 +669,96 @@ public class OnnxUpscaleEngineTests : IDisposable
     }
 
     [Fact]
+    public void IsGrayscale_SixteenBitColourPage_IsNotSaturatedAway()
+    {
+        // 60000/30000/30000 is a salmon page. A bare Cast to Uchar saturates every channel to
+        // 255, all pixels are skipped as pure white, counted == 0, and the page is routed to
+        // the grayscale model; colourspace rescales it to 234/117/117, whose divergence (210
+        // per pixel past the deadband) is far beyond the 12/12 = 1 limit.
+        using var page = Rgb16Page(10, 60000, 30000, 30000);
+
+        Assert.False(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_SixteenBitUniformGrayPage_IsGrayscale()
+    {
+        // 32768/32768/32768 is genuine mid-grey: colourspace rescales it to 128/128/128,
+        // uniform across the page, so the ratio stays 0. (The saturating Cast also returned
+        // true here, but only because every pixel was skipped as pure white.)
+        using var page = Rgb16Page(10, 32768, 32768, 32768);
+
+        Assert.True(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_SplashInALaterStrip_StillGrayscale()
+    {
+        // 600 rows are two 512-row strips, and the splash sits entirely in the second one. A
+        // detector that measured only the first strip, or misread a later strip (wrong crop
+        // offset or stride), would miss the splash or invent divergence out of the grey rows.
+        using var page = GrayPageWithRedSplash(size: 600, splashTop: 550);
+
+        Assert.True(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_ColourBandAcrossTheStripBoundary_IsColour()
+    {
+        // The inverse: a colour band straddling the 512-row strip boundary (rows 500-519). A
+        // per-strip bug that only ever measured the first strip — or dropped the boundary
+        // rows — would miss it and call the page grayscale.
+        const int width = 100;
+        const int height = 600;
+        byte[] rgb = new byte[width * height * 3];
+        for (int i = 0; i < rgb.Length; i += 3)
+        {
+            rgb[i] = 128;
+            rgb[i + 1] = 128;
+            rgb[i + 2] = 128;
+        }
+
+        for (int y = 500; y < 520; y++)
+        {
+            for (int x = 0; x < width; x++)
+            {
+                int offset = (y * width + x) * 3;
+                rgb[offset] = 200;
+                rgb[offset + 1] = 50;
+                rgb[offset + 2] = 50;
+            }
+        }
+
+        using var page = Image.NewFromMemory(rgb, width, height, 3, NetVips.Enums.BandFormat.Uchar);
+
+        Assert.False(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Fact]
+    public void IsGrayscale_PastelLowChromaColourPage_ReturnsFalse()
+    {
+        // (200, 190, 180) is a low-chroma pastel, but the red-blue difference of 20 exceeds
+        // the default deadband of 12 and contributes 8 per pixel: the ratio is 8/3 ~ 2.67,
+        // past the 12/12 = 1 limit, so the page is colour.
+        using var page = UniformColorPage(200, 190, 180);
+
+        Assert.False(OnnxUpscaleEngine.IsGrayscale(page));
+    }
+
+    [Theory]
+    [InlineData(138, true)] // diff 9, deadband 8: two pairs contribute 1 each, ratio 2/3 == 8/12
+    [InlineData(139, false)] // diff 10: two pairs contribute 2 each, ratio 4/3 > 8/12
+    public void IsGrayscale_RatioLimitIsInclusive(int red, bool expected)
+    {
+        // Pins the <= in diffSum / (3 * counted) <= threshold / 12: at threshold 8 the limit
+        // is exactly 2/3, and a uniform (red, 129, 129) page lands right on it when the red
+        // difference is 9.
+        using var page = UniformColorPage((byte)red, 129, 129);
+
+        Assert.Equal(expected, OnnxUpscaleEngine.IsGrayscale(page, threshold: 8));
+    }
+
+    [Fact]
     public void ReuseOrPlanTileSplit_KeepsThePlanAcrossABudgetWobble()
     {
         // The measured case: consecutive 1125x1600 pages of one model, the second planned against a
@@ -1594,16 +1684,18 @@ public class OnnxUpscaleEngineTests : IDisposable
     }
 
     /// <summary>
-    /// A 100×100 page of gray 128 carrying a 5×5 saturated red splash — the shape of page that
-    /// the old max-diff heuristic misrouted to the colour model. With <paramref name="bandCount"/>
-    /// above 3 the page is an untagged (Multiband) image whose extra bands are arbitrary filler:
+    /// A <paramref name="size"/>×<paramref name="size"/> page of gray 128 carrying a 5×5
+    /// saturated red splash at <paramref name="splashTop"/> — the shape of page that the old
+    /// max-diff heuristic misrouted to the colour model. With <paramref name="bandCount"/> above
+    /// 3 the page is an untagged (Multiband) image whose extra bands are arbitrary filler:
     /// NewFromMemory gives it no alpha and no colour interpretation, which is the shape that
     /// reaches the detector's >3-band normalisation branch.
     /// </summary>
     private static Image GrayPageWithRedSplash(
         int size = 100,
         int splashSize = 5,
-        int bandCount = 3
+        int bandCount = 3,
+        int splashTop = 10
     )
     {
         byte[] rgb = new byte[size * size * bandCount];
@@ -1615,7 +1707,7 @@ public class OnnxUpscaleEngineTests : IDisposable
             }
         }
 
-        for (int y = 10; y < 10 + splashSize; y++)
+        for (int y = splashTop; y < splashTop + splashSize; y++)
         {
             for (int x = 10; x < 10 + splashSize; x++)
             {
@@ -1627,6 +1719,32 @@ public class OnnxUpscaleEngineTests : IDisposable
         }
 
         return Image.NewFromMemory(rgb, size, size, bandCount, NetVips.Enums.BandFormat.Uchar);
+    }
+
+    /// <summary>
+    /// A page of one uniform 16-bit RGB colour, built the way a real 16-bit file loads: written
+    /// as a 16-bit PNG and read back, so libvips tags it Rgb16/Ushort. That is the shape a bare
+    /// Cast to Uchar saturates — every channel above 255 collapses to 255.
+    /// </summary>
+    private static Image Rgb16Page(int size, ushort red, ushort green, ushort blue)
+    {
+        ushort[] pixels = new ushort[size * size * 3];
+        for (int i = 0; i < pixels.Length; i += 3)
+        {
+            pixels[i] = red;
+            pixels[i + 1] = green;
+            pixels[i + 2] = blue;
+        }
+
+        using Image raw = Image.NewFromMemory(
+            pixels,
+            size,
+            size,
+            3,
+            NetVips.Enums.BandFormat.Ushort
+        );
+        byte[] png = raw.WriteToBuffer(".png");
+        return Image.NewFromBuffer(png);
     }
 
     /// <summary>

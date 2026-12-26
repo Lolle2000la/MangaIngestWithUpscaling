@@ -424,6 +424,9 @@ public class EngineIdentityTests
         changed.EnableSmartDownscale = true;
         changed.SmartDownscaleThreshold = 99.0;
         changed.SmartDownscaleFactor = 0.5;
+        // The grayscale deadband is preprocessing too: the server folds it into the page
+        // fingerprint (the content identity), never into the engine identity.
+        changed.GrayscaleDetectionThreshold = 0;
 
         Assert.Equal(EngineIdentity.ForUpscaler(baseline), EngineIdentity.ForUpscaler(changed));
     }
