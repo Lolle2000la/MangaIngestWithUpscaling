@@ -627,6 +627,13 @@ public class ImageResizeService(
     {
         using var image = Image.NewFromFile(imagePath);
 
+        // Raw decoded size before any resize: the per-page metadata must distinguish "unchanged"
+        // from "resized down to this size", which the final Width/Height alone cannot.
+        int originalWidth = image.Width;
+        int originalHeight = image.Height;
+        int? maxDimension = options.MaxDimension is > 0 ? options.MaxDimension : null;
+        bool maxDimensionSelected = options.MaxDimension is > 0;
+
         var needsResize =
             options.MaxDimension.HasValue
             && options.MaxDimension.Value > 0
@@ -702,7 +709,13 @@ public class ImageResizeService(
                 image.Width,
                 image.Height,
                 OnnxUpscaleEngine.IsGrayscale(image, options.GrayscaleDetectionThreshold),
-                HasConfidence: true
+                HasConfidence: true,
+                OriginalWidth: originalWidth,
+                OriginalHeight: originalHeight,
+                MaxDimension: maxDimension,
+                MaxDimensionSelected: maxDimensionSelected,
+                MaxDimensionApplied: false,
+                SmartDownscaleFactor: null
             );
         }
 
@@ -811,7 +824,13 @@ public class ImageResizeService(
                 processedImage.Width,
                 processedImage.Height,
                 OnnxUpscaleEngine.IsGrayscale(processedImage, options.GrayscaleDetectionThreshold),
-                HasConfidence: true
+                HasConfidence: true,
+                OriginalWidth: originalWidth,
+                OriginalHeight: originalHeight,
+                MaxDimension: maxDimension,
+                MaxDimensionSelected: maxDimensionSelected,
+                MaxDimensionApplied: needsResize,
+                SmartDownscaleFactor: needsSmartDownscale ? smartDownscaleFactor : null
             );
         }
         finally

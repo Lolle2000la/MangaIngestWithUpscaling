@@ -354,7 +354,10 @@ public static class EngineIdentity
         Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(material)));
 
     /// <summary>The build of the converter, so a changed build invalidates a chapter's spool.</summary>
-    private static string BuildVersion() =>
+    /// <remarks>
+    /// Public so per-page metadata can record the same informational version the identity hashes.
+    /// </remarks>
+    public static string BuildVersion() =>
         typeof(EngineIdentity)
             .Assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()
             ?.InformationalVersion

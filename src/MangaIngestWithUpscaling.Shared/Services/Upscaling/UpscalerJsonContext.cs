@@ -9,4 +9,6 @@ namespace MangaIngestWithUpscaling.Shared.Services.Upscaling;
     PropertyNameCaseInsensitive = true
 )]
 [JsonSerializable(typeof(UpscalerProfileJsonDto))]
+[JsonSerializable(typeof(UpscalerJsonDocumentDto))]
+[JsonSerializable(typeof(PageUpscaleJsonDto))]
 internal partial class UpscalerJsonContext : JsonSerializerContext { }

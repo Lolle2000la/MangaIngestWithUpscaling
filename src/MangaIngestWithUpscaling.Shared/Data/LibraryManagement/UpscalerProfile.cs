@@ -45,6 +45,9 @@ public enum UpscalerMethod
 /// </summary>
 public enum ScaleFactor
 {
+    /// <summary>No scale factor identified (undefined numeric or absent value).</summary>
+    Unknown = 0,
+
     [Display(Name = "1x")]
     OneX = 1,
 
