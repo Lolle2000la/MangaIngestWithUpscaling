@@ -34,6 +34,12 @@ public class ImagePreprocessingOptions
     public double SmartDownscaleFactor { get; set; } = 0.75;
 
     /// <summary>
+    /// Deadband the grayscale/colour detector applies to per-pixel channel differences, in the
+    /// legacy GUI's 0-24 units. See <see cref="UpscalerConfig.GrayscaleDetectionThreshold"/>.
+    /// </summary>
+    public double GrayscaleDetectionThreshold { get; set; } = 12.0;
+
+    /// <summary>
     /// True when the configuration requests any per-image preprocessing (resize, format conversion
     /// or smart downscale).
     /// </summary>
@@ -60,5 +66,6 @@ public class ImagePreprocessingOptions
             EnableSmartDownscale = config.EnableSmartDownscale,
             SmartDownscaleThreshold = config.SmartDownscaleThreshold,
             SmartDownscaleFactor = config.SmartDownscaleFactor,
+            GrayscaleDetectionThreshold = config.GrayscaleDetectionThreshold,
         };
 }

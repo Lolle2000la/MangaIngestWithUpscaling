@@ -13,7 +13,7 @@ namespace MangaIngestWithUpscaling.Shared.Tests.Services.ImageProcessing;
 public class ImagePreprocessingJsonTests
 {
     private const string GoldenJson =
-        "{\"MaxDimension\":1600,\"FormatConversionRules\":[{\"FromFormat\":\".png\",\"ToFormat\":\".webp\",\"Quality\":80}],\"EnableSmartDownscale\":true,\"SmartDownscaleThreshold\":22.5,\"SmartDownscaleFactor\":0.5}";
+        "{\"MaxDimension\":1600,\"FormatConversionRules\":[{\"FromFormat\":\".png\",\"ToFormat\":\".webp\",\"Quality\":80}],\"EnableSmartDownscale\":true,\"SmartDownscaleThreshold\":22.5,\"SmartDownscaleFactor\":0.5,\"GrayscaleDetectionThreshold\":8.5}";
 
     [Fact]
     [Trait("Category", "Unit")]
@@ -70,6 +70,7 @@ public class ImagePreprocessingJsonTests
             EnableSmartDownscale = true,
             SmartDownscaleThreshold = 22.5,
             SmartDownscaleFactor = 0.5,
+            GrayscaleDetectionThreshold = 8.5,
         };
 
     private static void AssertOptions(ImagePreprocessingOptions options)
@@ -82,5 +83,6 @@ public class ImagePreprocessingJsonTests
         Assert.True(options.EnableSmartDownscale);
         Assert.Equal(22.5, options.SmartDownscaleThreshold);
         Assert.Equal(0.5, options.SmartDownscaleFactor);
+        Assert.Equal(8.5, options.GrayscaleDetectionThreshold);
     }
 }

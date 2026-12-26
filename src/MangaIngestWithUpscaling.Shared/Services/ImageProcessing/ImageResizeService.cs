@@ -684,7 +684,7 @@ public class ImageResizeService(
                 ),
                 image.Width,
                 image.Height,
-                OnnxUpscaleEngine.IsGrayscale(image),
+                OnnxUpscaleEngine.IsGrayscale(image, options.GrayscaleDetectionThreshold),
                 HasConfidence: true
             );
         }
@@ -793,7 +793,7 @@ public class ImageResizeService(
                 ),
                 processedImage.Width,
                 processedImage.Height,
-                OnnxUpscaleEngine.IsGrayscale(processedImage),
+                OnnxUpscaleEngine.IsGrayscale(processedImage, options.GrayscaleDetectionThreshold),
                 HasConfidence: true
             );
         }

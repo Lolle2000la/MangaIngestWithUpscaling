@@ -211,6 +211,7 @@ one probe per page, not a failure.
 | `EnableSmartDownscale` | `Ingest_Upscaler__EnableSmartDownscale` | `true` | Detect and downscale cheaply-upscaled images before AI upscaling — see [Smart Downscale](SMART_DOWNSCALE.md). |
 | `SmartDownscaleThreshold` | `Ingest_Upscaler__SmartDownscaleThreshold` | `15.0` | Laplacian std-dev below which an image is considered cheaply upscaled. Lower = stricter; higher = more aggressive. |
 | `SmartDownscaleFactor` | `Ingest_Upscaler__SmartDownscaleFactor` | `0.75` | Fallback scale factor (e.g. `0.75` = 75 %) used when the FFT cliff detector finds no clear cutoff frequency. |
+| `GrayscaleDetectionThreshold` | `Ingest_Upscaler__GrayscaleDetectionThreshold` | `12` | Deadband of the grayscale/colour model-routing detector, in the legacy GUI's 0-24 units. A page is routed to the grayscale model when its area-averaged per-pixel channel divergence, after subtracting this deadband, is at most `threshold / 12`. `0` is strict (any coloured pixel counts), `24` is the loosest. Must be 0-24; anything else fails startup. |
 
 ```yaml
     environment:
@@ -288,6 +289,7 @@ to your `appsettings.json`:
     "EnableSmartDownscale": true,
     "SmartDownscaleThreshold": 15.0,
     "SmartDownscaleFactor": 0.75,
+    "GrayscaleDetectionThreshold": 12,
     "ImageFormatConversionRules": [
       { "FromFormat": ".png",  "ToFormat": ".jpg", "Quality": 98 },
       { "FromFormat": ".avif", "ToFormat": ".jpg", "Quality": 98 }

@@ -50,6 +50,16 @@ public static class ImagePreprocessingFingerprint
                 .Append(',');
         }
 
+        // Appended last so the persisted material's existing shape (dimension | smart downscale |
+        // rules) stays a prefix of it: the grayscale threshold changes which model a page is
+        // routed to, so it belongs in the identity, but a reader of an older stored fingerprint
+        // must see the change as one added segment rather than a reshuffle.
+        material
+            .Append("|grayscale=")
+            .Append(
+                options.GrayscaleDetectionThreshold.ToString("R", CultureInfo.InvariantCulture)
+            );
+
         return material.ToString();
     }
 }

@@ -36,6 +36,18 @@ public class UpscalerConfigBindingTests
     }
 
     [Fact]
+    public void GrayscaleDetectionThreshold_BindsFromConfiguration()
+    {
+        // The detector's deadband reaches the engine through the options system, so the value
+        // coming out of the binder must be the configured one and not the field default.
+        Assert.Equal(
+            8.0,
+            BindJson("""{"GrayscaleDetectionThreshold":8}""").GrayscaleDetectionThreshold
+        );
+        Assert.Equal(12.0, BindJson("""{"UseCPU":true}""").GrayscaleDetectionThreshold);
+    }
+
+    [Fact]
     public void ImageFormatConversionRules_EmptyArrayDisablesTheBuiltInDefaults()
     {
         // An explicit [] has to mean "no conversion", not "keep the built-in defaults". The binder
