@@ -161,6 +161,54 @@ message PageChunk {
   string content_identity = 6;
 }
 
+// Which side of a distributed upscale produced a page. Mirrors the shared UpscaleExecutionSide
+// numbering (0 = unknown, 1 = server, 2 = worker); named apart from it so the generated class
+// does not collide with the shared enum in files that use both.
+enum PageUpscaleExecutionSide {
+  PAGE_UPSCALE_EXECUTION_SIDE_UNSPECIFIED = 0;
+  PAGE_UPSCALE_EXECUTION_SIDE_SERVER = 1;
+  PAGE_UPSCALE_EXECUTION_SIDE_WORKER = 2;
+}
+
+// Per-page execution metadata for one upscaled page of a streamed chapter. Additive and
+// capability-gated (UpscalingCapabilities.PageUpscaleMetadata): the worker sends it only on a
+// page's final chunk and only when the server negotiated the capability, so an older server never
+// sees the field. The fields mirror the shared PageUpscaleMetadata record; an absent optional
+// means "unknown" to the receiving side, which sanitizes every value rather than trusting it.
+message PageUpscaleMetadata {
+  int32 page_index = 1;
+  // Numeric identity of the shipped model that produced the page (shared UpscaleModel); 0 or an
+  // undefined number reads as unknown.
+  int32 model = 2;
+  // Base name of the model file that produced the page (e.g. "xxx.onnx"), when known.
+  string model_file_name = 3;
+  // Informational upscaler/engine version string, when known.
+  string upscaler_version = 4;
+  // Which side produced the page.
+  PageUpscaleExecutionSide execution_side = 5;
+  // UTC instant the page was upscaled, in Unix milliseconds; absent when unknown.
+  optional int64 upscaled_at_unix_ms = 6;
+  // Decoded size of the original page before any preprocessing.
+  optional int32 original_width = 7;
+  optional int32 original_height = 8;
+  // Size of the page handed to the engine after preprocessing.
+  optional int32 preprocessed_width = 9;
+  optional int32 preprocessed_height = 10;
+  // Size of the final upscaled page.
+  optional int32 upscaled_width = 11;
+  optional int32 upscaled_height = 12;
+  // The profile's scale factor.
+  ScaleFactor scale_factor = 13;
+  // The configured max dimension when one was selected, plus what the resize actually did.
+  optional int32 max_dimension = 14;
+  optional bool max_dimension_selected = 15;
+  optional bool max_dimension_applied = 16;
+  // The smart-downscale factor applied to this page; absent when none applied.
+  optional double smart_downscale_factor = 17;
+  // Whether the page was detected as grayscale; absent when unknown.
+  optional bool is_grayscale = 18;
+}
+
 message UploadPageChunk {
   int32 task_id = 1;
   int32 page_index = 2;
@@ -175,6 +223,12 @@ message UploadPageChunk {
   // upload is accepted against the server's current attempt; a non-empty value that does not match
   // it is a stale attempt and is rejected non-terminally.
   string attempt_id = 8;
+  // Per-page execution metadata (PageUpscaleMetadata). Capability-gated
+  // (UpscalingCapabilities.PageUpscaleMetadata): the worker sends it only on the final chunk, so a
+  // truncated upload never commits metadata for bytes the server never received, and a legacy
+  // server (capability not negotiated) keeps the previous wire shape. Absent when the worker has
+  // nothing to report.
+  optional PageUpscaleMetadata page_upscale_metadata = 9;
 }
 
 message UploadPageResponse {

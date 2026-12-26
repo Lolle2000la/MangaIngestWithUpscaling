@@ -58,6 +58,9 @@ using RemoteUploadPageDetectionRequest = remote::MangaIngestWithUpscaling.Api.Up
 using RemoteUploadPageResponse = remote::MangaIngestWithUpscaling.Api.Upscaling.UploadPageResponse;
 using RemoteUpscalingServiceClient = remote::MangaIngestWithUpscaling.Api.Upscaling.UpscalingService.UpscalingServiceClient;
 using SharedCompressionFormat = MangaIngestWithUpscaling.Shared.Data.LibraryManagement.CompressionFormat;
+// Both the main app's generated proto types and the shared DTOs are imported above; the proto
+// PageUpscaleMetadata and the shared record share a name, so the shared side is qualified.
+using SharedPageUpscaleMetadata = MangaIngestWithUpscaling.Shared.Services.Upscaling.PageUpscaleMetadata;
 using SharedScaleFactor = MangaIngestWithUpscaling.Shared.Data.LibraryManagement.ScaleFactor;
 using SharedUpscalerProfile = MangaIngestWithUpscaling.Shared.Data.LibraryManagement.UpscalerProfile;
 
@@ -197,6 +200,16 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         builder.Services.AddSingleton<PageStreamSpool>();
         builder.Services.AddSingleton<IPageSpoolStore>(sp => new HookedPageSpoolStore(
             sp.GetRequiredService<PageStreamSpool>()
+        ));
+        // The distribution service persists per-page metadata after a streamed chapter is published;
+        // the real services write against the test database so the rows are asserted for real.
+        builder.Services.AddScoped<IChapterUpscaleMetadataService>(
+            sp => new ChapterUpscaleMetadataService(sp.GetRequiredService<ApplicationDbContext>())
+        );
+        builder.Services.AddScoped<IChapterUpscaleSyncService>(sp => new ChapterUpscaleSyncService(
+            sp.GetRequiredService<ApplicationDbContext>(),
+            sp.GetRequiredService<IUpscalerJsonHandlingService>(),
+            Substitute.For<ILogger<ChapterUpscaleSyncService>>()
         ));
         builder.Services.AddSingleton<PageContextCache>();
         _fileSystem = new MutableFileSystem();
@@ -421,6 +434,50 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
             TestContext.Current.CancellationToken
         );
         Assert.Equal(PersistedTaskStatus.Completed, task.Status);
+
+        // The published archive carries the full per-page marker. This test's worker never
+        // negotiates the PageUpscaleMetadata capability, so the server commits degraded records
+        // (index, worker side, now) for every page: the marker must still describe every page,
+        // with the unknown enums written as their numeric zero rather than dropped.
+        string markerJson = ReadEntryText(zip, "upscaler.json");
+        using JsonDocument marker = JsonDocument.Parse(markerJson);
+        JsonElement markerRoot = marker.RootElement;
+        Assert.Equal(2, markerRoot.GetProperty("schemaVersion").GetInt32());
+        JsonElement markerPages = markerRoot.GetProperty("pages");
+        Assert.Equal(JsonValueKind.Array, markerPages.ValueKind);
+        Assert.Equal(2, markerPages.GetArrayLength());
+        for (int pageIndex = 0; pageIndex < markerPages.GetArrayLength(); pageIndex++)
+        {
+            JsonElement page = markerPages[pageIndex];
+            Assert.Equal(pageIndex, page.GetProperty("pageIndex").GetInt32());
+            Assert.Equal(0, page.GetProperty("model").GetInt32());
+            Assert.Equal(
+                (int)UpscaleExecutionSide.Worker,
+                page.GetProperty("executionSide").GetInt32()
+            );
+            Assert.False(string.IsNullOrEmpty(page.GetProperty("upscaledAt").GetString()));
+            Assert.Equal(0, page.GetProperty("scaleFactor").GetInt32());
+        }
+
+        // The rows persisted after the satisfied mark mirror the marker: one row per page with the
+        // worker side and a timestamp, and the unknown enums stored as NULL rather than 0.
+        List<ChapterPageUpscale> rows = await context
+            .ChapterPageUpscales.AsNoTracking()
+            .Where(p => p.ChapterId == _chapterId)
+            .OrderBy(p => p.PageIndex)
+            .ToListAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(new[] { 0, 1 }, rows.Select(r => r.PageIndex).ToArray());
+        Assert.All(rows, r =>
+        {
+            Assert.Equal(UpscaleExecutionSide.Worker, r.ExecutionSide);
+            Assert.NotNull(r.UpscaledAtUtc);
+            Assert.Null(r.Model);
+            Assert.Null(r.ScaleFactor);
+        });
+        ChapterUpscaleSyncState syncState = await context
+            .ChapterUpscaleSyncStates.AsNoTracking()
+            .SingleAsync(s => s.ChapterId == _chapterId, TestContext.Current.CancellationToken);
+        Assert.Equal(ChapterUpscaleSyncStatus.Synced, syncState.Status);
     }
 
     [Fact]
@@ -1645,6 +1702,7 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
             UpscalingCapabilities.DurableSpool
             | UpscalingCapabilities.AttemptBoundUploads
             | UpscalingCapabilities.SessionMetrics
+            | UpscalingCapabilities.PageUpscaleMetadata
         );
 
         // A legacy worker advertises capabilities 0; the handshake still succeeds and the server
@@ -1663,6 +1721,7 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         Assert.True((legacy.Capabilities & (int)UpscalingCapabilities.DurableSpool) != 0);
         Assert.True((legacy.Capabilities & (int)UpscalingCapabilities.AttemptBoundUploads) != 0);
         Assert.True((legacy.Capabilities & (int)UpscalingCapabilities.SessionMetrics) != 0);
+        Assert.True((legacy.Capabilities & (int)UpscalingCapabilities.PageUpscaleMetadata) != 0);
 
         // A worker advertising the same set gets the same response.
         RemoteCheckConnectionResponse modern = await client.CheckConnectionAsync(
@@ -3585,6 +3644,9 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         return buffer.ToArray();
     }
 
+    private static string ReadEntryText(ZipArchive zip, string name) =>
+        Encoding.UTF8.GetString(ReadEntry(zip, name));
+
     private static async Task<RemoteUploadPageResponse> UploadPageAsync(
         RemoteUpscalingServiceClient client,
         int taskId,
@@ -3724,7 +3786,8 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
             string expectedEngineIdentity,
             int pageIndex,
             string tempPath,
-            long size = 0
+            long size = 0,
+            SharedPageUpscaleMetadata? pageMetadata = null
         )
         {
             CommitPageResult result = inner.TryCommitPage(
@@ -3733,7 +3796,8 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
                 expectedEngineIdentity,
                 pageIndex,
                 tempPath,
-                size
+                size,
+                pageMetadata
             );
             if (result == CommitPageResult.Committed)
             {
@@ -3742,6 +3806,10 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
 
             return result;
         }
+
+        public IReadOnlyDictionary<int, SharedPageUpscaleMetadata> GetPageMetadata(
+            PageStreamSession session
+        ) => inner.GetPageMetadata(session);
 
         public ReserveInFlightResult TryReserveInFlight(
             PageStreamSession session,

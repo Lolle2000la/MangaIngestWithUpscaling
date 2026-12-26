@@ -19,7 +19,11 @@ using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using NSubstitute;
 using Xunit;
+// Both the generated proto types and the shared DTOs are imported above; the proto
+// PageUpscaleMetadata and the shared record share a name, so the wire side is qualified.
+using ProtoPageUpscaleMetadata = MangaIngestWithUpscaling.Api.Upscaling.PageUpscaleMetadata;
 using SharedCompressionFormat = MangaIngestWithUpscaling.Shared.Data.LibraryManagement.CompressionFormat;
+using SharedPageUpscaleMetadata = MangaIngestWithUpscaling.Shared.Services.Upscaling.PageUpscaleMetadata;
 using SharedScaleFactor = MangaIngestWithUpscaling.Shared.Data.LibraryManagement.ScaleFactor;
 using UpscalerProfile = MangaIngestWithUpscaling.Shared.Data.LibraryManagement.UpscalerProfile;
 
@@ -1920,6 +1924,212 @@ public class PageStreamClientTests
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task RunAsync_WithPageUpscaleMetadataCapability_SendsMetadataOnTheFinalChunkOnly()
+    {
+        string directory = Directory.CreateTempSubdirectory("page_stream_page_metadata").FullName;
+        try
+        {
+            ServerCapabilities.Reset();
+            try
+            {
+                ServerCapabilities.Negotiate((int)UpscalingCapabilities.PageUpscaleMetadata);
+
+                string source = CreateSourceCbz(directory);
+                string destination = Path.Combine(directory, "out.cbz");
+                var server = new FakePageServer(source, destination);
+                var client = server.CreateClient();
+                var sut = CreateClient(new FakeWorkerClient());
+
+                await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+                // Exactly one chunk per page carries metadata: the final one. A data chunk carrying
+                // it would commit metadata for bytes the server has not fully received yet.
+                Assert.Equal(2, server.Uploaded.Count);
+                Assert.Equal(2, server.ChunksCarryingMetadata);
+                Assert.Equal(2, server.UploadMetadataByPage.Count);
+                foreach (
+                    (
+                        int pageIndex,
+                        ProtoPageUpscaleMetadata metadata
+                    ) in server.UploadMetadataByPage
+                )
+                {
+                    // The fake engine captured nothing, so the page degrades to the facts this run
+                    // knows: its manifest index, the worker as the producing side, the build version
+                    // and the completion instant.
+                    Assert.Equal(pageIndex, metadata.PageIndex);
+                    Assert.Equal(PageUpscaleExecutionSide.Worker, metadata.ExecutionSide);
+                    Assert.NotEmpty(metadata.UpscalerVersion);
+                    Assert.True(metadata.HasUpscaledAtUnixMs);
+                    Assert.True(metadata.UpscaledAtUnixMs > 0);
+                }
+            }
+            finally
+            {
+                ServerCapabilities.Reset();
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WithoutPageUpscaleMetadataCapability_OmitsMetadataEntirely()
+    {
+        string directory = Directory
+            .CreateTempSubdirectory("page_stream_page_metadata_legacy")
+            .FullName;
+        try
+        {
+            // An old server negotiates nothing (0): the wire shape must stay exactly as before —
+            // no chunk carries the metadata field, even though the client built one.
+            ServerCapabilities.Reset();
+            try
+            {
+                string source = CreateSourceCbz(directory);
+                string destination = Path.Combine(directory, "out.cbz");
+                var server = new FakePageServer(source, destination);
+                var client = server.CreateClient();
+                var sut = CreateClient(new FakeWorkerClient());
+
+                await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+                Assert.Equal(2, server.Uploaded.Count);
+                Assert.Equal(0, server.ChunksCarryingMetadata);
+                Assert.Empty(server.UploadMetadataByPage);
+            }
+            finally
+            {
+                ServerCapabilities.Reset();
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WithPageUpscaleMetadataCapability_PreservesEngineMetadata()
+    {
+        string directory = Directory
+            .CreateTempSubdirectory("page_stream_page_metadata_engine")
+            .FullName;
+        try
+        {
+            ServerCapabilities.Reset();
+            try
+            {
+                ServerCapabilities.Negotiate((int)UpscalingCapabilities.PageUpscaleMetadata);
+
+                // The engine's record carries everything but the facts only this run knows: a wrong
+                // page index, an unknown side and no timestamp. The client must stamp the manifest
+                // index, force the worker side and fall back to now, keep the engine's fields and
+                // reduce the model file name (a path here) to its base name.
+                SharedPageUpscaleMetadata engineMetadata = new()
+                {
+                    PageIndex = 99,
+                    Model = UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
+                    ModelFileName = @"models\sub\MangaJaNai2x1200pV1Esrgan70k.onnx",
+                    UpscalerVersion = "9.9.9-test",
+                    ExecutionSide = UpscaleExecutionSide.Unknown,
+                    UpscaledAtUtc = null,
+                    OriginalWidth = 1000,
+                    OriginalHeight = 1500,
+                    PreprocessedWidth = 1000,
+                    PreprocessedHeight = 1500,
+                    UpscaledWidth = 2000,
+                    UpscaledHeight = 3000,
+                    ScaleFactor = SharedScaleFactor.TwoX,
+                    MaxDimension = 4000,
+                    MaxDimensionSelected = true,
+                    MaxDimensionApplied = false,
+                    SmartDownscaleFactor = null,
+                    IsGrayscale = false,
+                };
+                string source = CreateSourceCbz(directory);
+                string destination = Path.Combine(directory, "out.cbz");
+                var server = new FakePageServer(source, destination);
+                var client = server.CreateClient();
+
+                var engine = Substitute.For<IOnnxUpscaleEngine>();
+                engine
+                    .UpscaleFileStagedWithMetadataAsync(
+                        Arg.Any<string>(),
+                        Arg.Any<string>(),
+                        Arg.Any<int>(),
+                        Arg.Any<SharedCompressionFormat>(),
+                        Arg.Any<int?>(),
+                        Arg.Any<CancellationToken>(),
+                        Arg.Any<double?>(),
+                        Arg.Any<PreprocessedPageMetadata?>()
+                    )
+                    .Returns(ci =>
+                        Task.FromResult(
+                            new StagedUpscaleResult(
+                                ReverseIntoAsync(ci.ArgAt<string>(0), ci.ArgAt<string>(1)),
+                                engineMetadata
+                            )
+                        )
+                    );
+                var worker = new MangaJaNaiWorkerClient(
+                    engine,
+                    Substitute.For<IOnnxSessionFactory>(),
+                    NullLogger<MangaJaNaiWorkerClient>.Instance
+                );
+                var sut = CreateClient(worker);
+
+                await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+                Assert.Equal(2, server.UploadMetadataByPage.Count);
+                foreach (
+                    (
+                        int pageIndex,
+                        ProtoPageUpscaleMetadata metadata
+                    ) in server.UploadMetadataByPage
+                )
+                {
+                    Assert.Equal(pageIndex, metadata.PageIndex);
+                    Assert.Equal((int)UpscaleModel.MangaJaNai2x1200pV1Esrgan70k, metadata.Model);
+                    Assert.Equal("MangaJaNai2x1200pV1Esrgan70k.onnx", metadata.ModelFileName);
+                    Assert.Equal("9.9.9-test", metadata.UpscalerVersion);
+                    Assert.Equal(PageUpscaleExecutionSide.Worker, metadata.ExecutionSide);
+                    Assert.True(metadata.HasUpscaledAtUnixMs);
+                    Assert.True(metadata.UpscaledAtUnixMs > 0);
+                    Assert.Equal(1000, metadata.OriginalWidth);
+                    Assert.Equal(1500, metadata.OriginalHeight);
+                    Assert.Equal(1000, metadata.PreprocessedWidth);
+                    Assert.Equal(1500, metadata.PreprocessedHeight);
+                    Assert.Equal(2000, metadata.UpscaledWidth);
+                    Assert.Equal(3000, metadata.UpscaledHeight);
+                    Assert.Equal(ScaleFactor.TwoX, metadata.ScaleFactor);
+                    Assert.Equal(4000, metadata.MaxDimension);
+                    Assert.True(metadata.HasMaxDimensionSelected);
+                    Assert.True(metadata.MaxDimensionSelected);
+                    Assert.True(metadata.HasMaxDimensionApplied);
+                    Assert.False(metadata.MaxDimensionApplied);
+                    Assert.False(metadata.HasSmartDownscaleFactor);
+                    Assert.True(metadata.HasIsGrayscale);
+                    Assert.False(metadata.IsGrayscale);
+                }
+            }
+            finally
+            {
+                ServerCapabilities.Reset();
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task RunAsync_WithSessionMetrics_WhenBudgetAlreadyExhausted_FailsTerminallyBeforeFetching()
     {
         string directory = Directory
@@ -2914,6 +3124,19 @@ public class PageStreamClientTests
         /// <summary>The attempt id carried by every <c>UploadPageChunk</c> the client sent, in order.</summary>
         public List<string> UploadChunkAttemptIds { get; } = new();
 
+        /// <summary>
+        /// The per-page execution metadata each upload's final chunk carried, keyed by page index.
+        /// A page is absent when its final chunk carried none (a legacy negotiation or a worker
+        /// with nothing to report).
+        /// </summary>
+        public Dictionary<int, ProtoPageUpscaleMetadata> UploadMetadataByPage { get; } = new();
+
+        /// <summary>
+        /// How many upload chunks across all uploads carried per-page metadata. The final chunk is
+        /// the only legitimate carrier, so a chapter of N pages with metadata sent must report N.
+        /// </summary>
+        public int ChunksCarryingMetadata { get; private set; }
+
         /// <summary>The attempt id carried by every detection upload the client sent, in order.</summary>
         public List<string> DetectionAttemptIds { get; } = new();
 
@@ -3243,6 +3466,17 @@ public class PageStreamClientTests
                 int pageIndex = chunks[0].PageIndex;
                 UploadEngineIdentities.Add(chunks[0].EngineIdentity);
                 UploadChunkAttemptIds.AddRange(chunks.Select(c => c.AttemptId));
+                // Capture the per-page metadata: the final chunk is the only legitimate carrier.
+                ProtoPageUpscaleMetadata? finalMetadata = chunks[
+                    chunks.Count - 1
+                ].PageUpscaleMetadata;
+                if (finalMetadata is not null)
+                {
+                    UploadMetadataByPage[pageIndex] = finalMetadata;
+                }
+
+                // A message field has no generated Has* property; presence is the null check.
+                ChunksCarryingMetadata += chunks.Count(c => c.PageUpscaleMetadata is not null);
                 OnUploadPage?.Invoke(pageIndex);
                 if (ExpectedUploadAttemptId is string expected && chunks[0].AttemptId != expected)
                 {
