@@ -305,6 +305,15 @@ public static class DataMigrator
         Add("MangaSeries", c => c.MangaSeries, target.MangaSeries);
         Add("MangaAlternativeTitles", c => c.MangaAlternativeTitles, target.MangaAlternativeTitles);
         Add("Chapters", c => c.Chapters, target.Chapters);
+        // UpscaleModelFiles is a shared lookup that ChapterPageUpscales references, so it must be
+        // copied before the pages that point at it (and cleared after them under --force).
+        Add("UpscaleModelFiles", c => c.UpscaleModelFiles, target.UpscaleModelFiles);
+        Add("ChapterPageUpscales", c => c.ChapterPageUpscales, target.ChapterPageUpscales);
+        Add(
+            "ChapterUpscaleSyncStates",
+            c => c.ChapterUpscaleSyncStates,
+            target.ChapterUpscaleSyncStates
+        );
         Add("MergedChapterInfos", c => c.MergedChapterInfos, target.MergedChapterInfos);
         Add("FilteredImages", c => c.FilteredImages, target.FilteredImages);
         Add(
@@ -730,6 +739,7 @@ public static class DataMigrator
         "MergedChapterInfos",
         "PersistedTasks",
         "StripSplitFindings",
+        "UpscaleModelFiles",
         "UpscalerProfiles",
     };
 

@@ -1,0 +1,483 @@
+using System.Data;
+using System.Data.Common;
+using MangaIngestWithUpscaling.Data;
+using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Tests.Infrastructure;
+using Microsoft.EntityFrameworkCore;
+
+namespace MangaIngestWithUpscaling.Tests.Data;
+
+/// <summary>
+/// Storage-level contract for the durable per-page upscale metadata: the composite
+/// <c>(ChapterId, PageIndex)</c> key, the shared <see cref="UpscaleModelFile" /> lookup (unique file
+/// name, reused across pages, restrict-on-delete), the chapter cascade, and the tolerant enum
+/// converters (null/Unknown/undefined collapse to DB <c>NULL</c> on the nullable per-page columns,
+/// while <see cref="ChapterUpscaleSyncStatus" /> is pinned to a non-null int). These run against
+/// whichever backend <c>TEST_DB_PROVIDER</c> selects, so the same assertions hold on SQLite and
+/// PostgreSQL.
+/// </summary>
+public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
+{
+    private readonly TestDatabaseHelper.TestDbContext _testDb;
+    private readonly ApplicationDbContext _context;
+
+    public ChapterPageUpscaleMetadataTests()
+    {
+        _testDb = TestDatabaseHelper.CreateDatabase();
+        _context = _testDb.Context;
+    }
+
+    public async ValueTask DisposeAsync() => await _testDb.DisposeAsync();
+
+    [Fact]
+    public async Task CompositeKey_IsChapterIdPlusPageIndex()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Chapter chapter = await SeedChapterAsync(_context, ct);
+
+        // Two pages of the same chapter coexist only because PageIndex is part of the key.
+        _context.ChapterPageUpscales.Add(
+            new ChapterPageUpscale { ChapterId = chapter.Id, PageIndex = 0 }
+        );
+        _context.ChapterPageUpscales.Add(
+            new ChapterPageUpscale { ChapterId = chapter.Id, PageIndex = 1 }
+        );
+        await _context.SaveChangesAsync(ct);
+        Assert.Equal(
+            2,
+            await _context.ChapterPageUpscales.CountAsync(p => p.ChapterId == chapter.Id, ct)
+        );
+
+        // A second row repeating the full key is rejected by the database. A fresh context avoids
+        // the change tracker's client-side duplicate detection, so this proves the DB constraint.
+        await using ApplicationDbContext other = _testDb.CreateContext();
+        other.ChapterPageUpscales.Add(
+            new ChapterPageUpscale { ChapterId = chapter.Id, PageIndex = 0 }
+        );
+        await Assert.ThrowsAsync<DbUpdateException>(() => other.SaveChangesAsync(ct));
+    }
+
+    [Fact]
+    public async Task ModelFile_FileNameIsUnique()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        _context.UpscaleModelFiles.Add(new UpscaleModelFile { FileName = "model.onnx" });
+        await _context.SaveChangesAsync(ct);
+
+        // FileName is not the primary key, so EF does not detect this client-side; the unique index
+        // must reject the duplicate.
+        _context.UpscaleModelFiles.Add(new UpscaleModelFile { FileName = "model.onnx" });
+        await Assert.ThrowsAsync<DbUpdateException>(() => _context.SaveChangesAsync(ct));
+    }
+
+    [Fact]
+    public async Task ModelFile_IsSharedAcrossPagesAndResolvesThroughTheForeignKey()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Chapter chapter = await SeedChapterAsync(_context, ct);
+        UpscaleModelFile modelFile = new() { FileName = "shared.onnx" };
+        _context.UpscaleModelFiles.Add(modelFile);
+        await _context.SaveChangesAsync(ct);
+
+        _context.ChapterPageUpscales.Add(
+            new ChapterPageUpscale
+            {
+                ChapterId = chapter.Id,
+                PageIndex = 0,
+                ModelFileId = modelFile.Id,
+            }
+        );
+        _context.ChapterPageUpscales.Add(
+            new ChapterPageUpscale
+            {
+                ChapterId = chapter.Id,
+                PageIndex = 1,
+                ModelFileId = modelFile.Id,
+            }
+        );
+        await _context.SaveChangesAsync(ct);
+
+        // One lookup row serves both pages, and each page resolves back to it.
+        Assert.Equal(1, await _context.UpscaleModelFiles.CountAsync(ct));
+        ChapterPageUpscale[] pages = await _context
+            .ChapterPageUpscales.Include(p => p.ModelFile)
+            .Where(p => p.ChapterId == chapter.Id)
+            .OrderBy(p => p.PageIndex)
+            .ToArrayAsync(ct);
+        Assert.Equal(2, pages.Length);
+        Assert.All(pages, p => Assert.Equal("shared.onnx", p.ModelFile!.FileName));
+    }
+
+    [Fact]
+    public async Task DeleteChapter_CascadesPageUpscalesAndSyncState()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Chapter chapter = await SeedChapterAsync(_context, ct);
+        _context.ChapterPageUpscales.Add(
+            new ChapterPageUpscale { ChapterId = chapter.Id, PageIndex = 0 }
+        );
+        _context.ChapterUpscaleSyncStates.Add(
+            new ChapterUpscaleSyncState
+            {
+                ChapterId = chapter.Id,
+                Status = ChapterUpscaleSyncStatus.Synced,
+            }
+        );
+        await _context.SaveChangesAsync(ct);
+
+        // Delete through a context that does not track the dependents, so the database cascade —
+        // not EF client-side cascade — is what removes them.
+        await using ApplicationDbContext deleter = _testDb.CreateContext();
+        Chapter tracked = await deleter.Chapters.SingleAsync(c => c.Id == chapter.Id, ct);
+        deleter.Chapters.Remove(tracked);
+        await deleter.SaveChangesAsync(ct);
+
+        await using ApplicationDbContext verifier = _testDb.CreateContext();
+        Assert.Equal(
+            0,
+            await verifier.ChapterPageUpscales.CountAsync(p => p.ChapterId == chapter.Id, ct)
+        );
+        Assert.Equal(
+            0,
+            await verifier.ChapterUpscaleSyncStates.CountAsync(s => s.ChapterId == chapter.Id, ct)
+        );
+    }
+
+    [Fact]
+    public async Task DeleteReferencedModelFile_IsRestricted()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Chapter chapter = await SeedChapterAsync(_context, ct);
+        UpscaleModelFile modelFile = new() { FileName = "referenced.onnx" };
+        _context.UpscaleModelFiles.Add(modelFile);
+        await _context.SaveChangesAsync(ct);
+        _context.ChapterPageUpscales.Add(
+            new ChapterPageUpscale
+            {
+                ChapterId = chapter.Id,
+                PageIndex = 0,
+                ModelFileId = modelFile.Id,
+            }
+        );
+        await _context.SaveChangesAsync(ct);
+
+        // The lookup outlives chapters: deleting a still-referenced file must fail (Restrict), not
+        // cascade or set null. A fresh context keeps EF from tracking the referencing page.
+        await using ApplicationDbContext deleter = _testDb.CreateContext();
+        UpscaleModelFile tracked = await deleter.UpscaleModelFiles.SingleAsync(
+            m => m.Id == modelFile.Id,
+            ct
+        );
+        deleter.UpscaleModelFiles.Remove(tracked);
+        await Assert.ThrowsAsync<DbUpdateException>(() => deleter.SaveChangesAsync(ct));
+
+        await using ApplicationDbContext verifier = _testDb.CreateContext();
+        Assert.Equal(1, await verifier.UpscaleModelFiles.CountAsync(m => m.Id == modelFile.Id, ct));
+    }
+
+    [Fact]
+    public async Task NullableEnumColumns_StoreNullForNullAndUnknown()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Chapter chapter = await SeedChapterAsync(_context, ct);
+
+        // Page 0 leaves all three nullable enums unset (null); page 1 sets each to Unknown (0).
+        _context.ChapterPageUpscales.Add(
+            new ChapterPageUpscale { ChapterId = chapter.Id, PageIndex = 0 }
+        );
+        _context.ChapterPageUpscales.Add(
+            new ChapterPageUpscale
+            {
+                ChapterId = chapter.Id,
+                PageIndex = 1,
+                Model = UpscaleModel.Unknown,
+                ExecutionSide = UpscaleExecutionSide.Unknown,
+                ScaleFactor = ScaleFactor.Unknown,
+            }
+        );
+        await _context.SaveChangesAsync(ct);
+
+        // Both rows must store DB NULL — never the number 0 — for all three columns.
+        (int? Model, int? ExecutionSide, int? ScaleFactor) nullRow = await ReadEnumRawAsync(
+            chapter.Id,
+            0,
+            ct
+        );
+        (int? Model, int? ExecutionSide, int? ScaleFactor) unknownRow = await ReadEnumRawAsync(
+            chapter.Id,
+            1,
+            ct
+        );
+
+        Assert.Null(nullRow.Model);
+        Assert.Null(nullRow.ExecutionSide);
+        Assert.Null(nullRow.ScaleFactor);
+        Assert.Null(unknownRow.Model);
+        Assert.Null(unknownRow.ExecutionSide);
+        Assert.Null(unknownRow.ScaleFactor);
+    }
+
+    [Fact]
+    public async Task NullableEnumColumns_TolerantReadOfUndefinedZeroAndNull()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Chapter chapter = await SeedChapterAsync(_context, ct);
+
+        // Two identical pages with defined enum values; page 0 is then corrupted with raw SQL.
+        _context.ChapterPageUpscales.Add(NewDefinedPage(chapter.Id, 0));
+        _context.ChapterPageUpscales.Add(NewDefinedPage(chapter.Id, 1));
+        await _context.SaveChangesAsync(ct);
+
+        await ExecuteRawAsync(
+            "UPDATE \"ChapterPageUpscales\" "
+                + "SET \"Model\" = 999, \"ExecutionSide\" = 0, \"ScaleFactor\" = NULL "
+                + "WHERE \"ChapterId\" = @chapterId AND \"PageIndex\" = @pageIndex",
+            ct,
+            ("@chapterId", chapter.Id),
+            ("@pageIndex", 0)
+        );
+
+        _context.ChangeTracker.Clear();
+        ChapterPageUpscale[] pages = await _context
+            .ChapterPageUpscales.AsNoTracking()
+            .Where(p => p.ChapterId == chapter.Id)
+            .OrderBy(p => p.PageIndex)
+            .ToArrayAsync(ct);
+
+        // The corrupted row reads every undefined/zero/null value back as null without throwing.
+        Assert.Null(pages[0].Model);
+        Assert.Null(pages[0].ExecutionSide);
+        Assert.Null(pages[0].ScaleFactor);
+
+        // The untouched row still round-trips its defined values, so the converter is not simply
+        // returning null for everything.
+        Assert.Equal(UpscaleModel.MangaJaNai2x1200pV1Esrgan70k, pages[1].Model);
+        Assert.Equal(UpscaleExecutionSide.Server, pages[1].ExecutionSide);
+        Assert.Equal(ScaleFactor.TwoX, pages[1].ScaleFactor);
+    }
+
+    [Fact]
+    public async Task SyncStatus_IsStoredAsANonNegativeIntegerForEveryMember()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ChapterUpscaleSyncStatus[] statuses =
+        [
+            ChapterUpscaleSyncStatus.Unknown,
+            ChapterUpscaleSyncStatus.Synced,
+            ChapterUpscaleSyncStatus.LegacyMarker,
+            ChapterUpscaleSyncStatus.NoMarker,
+            ChapterUpscaleSyncStatus.Unreadable,
+        ];
+        int[] expectedRaw = [0, 1, 2, 3, 4];
+
+        var chapterIds = new List<int>();
+        for (int i = 0; i < statuses.Length; i++)
+        {
+            Chapter chapter = await SeedChapterAsync(_context, ct);
+            _context.ChapterUpscaleSyncStates.Add(
+                new ChapterUpscaleSyncState { ChapterId = chapter.Id, Status = statuses[i] }
+            );
+            chapterIds.Add(chapter.Id);
+        }
+        await _context.SaveChangesAsync(ct);
+
+        // Unknown (0) is a meaningful stored status here: every member is pinned to its exact
+        // non-null integer, so none of them is ever stored as NULL.
+        for (int i = 0; i < statuses.Length; i++)
+        {
+            int? stored = await ReadSyncStatusRawAsync(chapterIds[i], ct);
+            Assert.NotNull(stored);
+            Assert.Equal(expectedRaw[i], stored!.Value);
+        }
+    }
+
+    [Fact]
+    public async Task SyncStatus_TolerantReadOfUndefinedNumber()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Chapter chapter = await SeedChapterAsync(_context, ct);
+        _context.ChapterUpscaleSyncStates.Add(
+            new ChapterUpscaleSyncState
+            {
+                ChapterId = chapter.Id,
+                Status = ChapterUpscaleSyncStatus.Synced,
+            }
+        );
+        await _context.SaveChangesAsync(ct);
+
+        await ExecuteRawAsync(
+            "UPDATE \"ChapterUpscaleSyncStates\" SET \"Status\" = 999 WHERE \"ChapterId\" = @chapterId",
+            ct,
+            ("@chapterId", chapter.Id)
+        );
+
+        _context.ChangeTracker.Clear();
+        ChapterUpscaleSyncState state = await _context
+            .ChapterUpscaleSyncStates.AsNoTracking()
+            .SingleAsync(s => s.ChapterId == chapter.Id, ct);
+        Assert.Equal(ChapterUpscaleSyncStatus.Unknown, state.Status);
+    }
+
+    [Fact]
+    public async Task ChapterPageUpscaleSchema_HasNoPerRowModelFileNameColumn()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        List<string> columns = await GetColumnNamesAsync("ChapterPageUpscales", ct);
+
+        // The file name is normalized through UpscaleModelFile, so there is deliberately no
+        // denormalized per-row string column.
+        Assert.DoesNotContain("ModelFileName", columns, StringComparer.Ordinal);
+
+        // Sanity: the columns the design does require are present.
+        Assert.Contains("ModelFileId", columns, StringComparer.Ordinal);
+        Assert.Contains("UpscalerVersion", columns, StringComparer.Ordinal);
+    }
+
+    private static ChapterPageUpscale NewDefinedPage(int chapterId, int pageIndex) =>
+        new()
+        {
+            ChapterId = chapterId,
+            PageIndex = pageIndex,
+            Model = UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
+            ExecutionSide = UpscaleExecutionSide.Server,
+            ScaleFactor = ScaleFactor.TwoX,
+        };
+
+    private static async Task<Chapter> SeedChapterAsync(
+        ApplicationDbContext context,
+        CancellationToken ct
+    )
+    {
+        string unique = Guid.NewGuid().ToString("N");
+        Library library = new() { Name = $"Library {unique}", NotUpscaledLibraryPath = "/regular" };
+        Manga manga = new() { PrimaryTitle = $"Manga {unique}", Library = library };
+        Chapter chapter = new()
+        {
+            FileName = "chapter1.cbz",
+            RelativePath = $"Manga {unique}/chapter1.cbz",
+            Manga = manga,
+        };
+        context.Chapters.Add(chapter);
+        await context.SaveChangesAsync(ct);
+        return chapter;
+    }
+
+    private async Task<(int? Model, int? ExecutionSide, int? ScaleFactor)> ReadEnumRawAsync(
+        int chapterId,
+        int pageIndex,
+        CancellationToken ct
+    )
+    {
+        // The reader owns the command; disposing the reader disposes the command.
+        await using DbDataReader reader = await ExecuteReaderAsync(
+            "SELECT \"Model\", \"ExecutionSide\", \"ScaleFactor\" FROM \"ChapterPageUpscales\" "
+                + "WHERE \"ChapterId\" = @chapterId AND \"PageIndex\" = @pageIndex",
+            ct,
+            ("@chapterId", chapterId),
+            ("@pageIndex", pageIndex)
+        );
+        Assert.True(await reader.ReadAsync(ct), "The seeded page row was not found.");
+        return (
+            reader.IsDBNull(0) ? null : reader.GetInt32(0),
+            reader.IsDBNull(1) ? null : reader.GetInt32(1),
+            reader.IsDBNull(2) ? null : reader.GetInt32(2)
+        );
+    }
+
+    private async Task<int?> ReadSyncStatusRawAsync(int chapterId, CancellationToken ct)
+    {
+        object? result = await ExecuteScalarAsync(
+            "SELECT \"Status\" FROM \"ChapterUpscaleSyncStates\" WHERE \"ChapterId\" = @chapterId",
+            ct,
+            ("@chapterId", chapterId)
+        );
+        return result is null or DBNull ? null : Convert.ToInt32(result);
+    }
+
+    private async Task<List<string>> GetColumnNamesAsync(string table, CancellationToken ct)
+    {
+        bool postgres = IsPostgres();
+        string sql = postgres
+            ? "SELECT column_name FROM information_schema.columns "
+                + "WHERE table_schema = 'public' AND table_name = @table"
+            : $"PRAGMA table_info(\"{table}\")";
+        (string Name, object Value)[] parameters = postgres ? [("@table", table)] : [];
+        await using DbCommand command = await CreateOpenCommandAsync(sql, ct, parameters);
+
+        var names = new List<string>();
+        // PRAGMA table_info reports cid, name, ...; information_schema reports column_name first.
+        int nameIndex = postgres ? 0 : 1;
+        await using DbDataReader reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            names.Add(reader.GetString(nameIndex));
+        }
+        return names;
+    }
+
+    private async Task ExecuteRawAsync(
+        string sql,
+        CancellationToken ct,
+        params (string Name, object Value)[] parameters
+    )
+    {
+        await using DbCommand command = await CreateOpenCommandAsync(sql, ct, parameters);
+        await command.ExecuteNonQueryAsync(ct);
+    }
+
+    private async Task<DbDataReader> ExecuteReaderAsync(
+        string sql,
+        CancellationToken ct,
+        params (string Name, object Value)[] parameters
+    )
+    {
+        DbCommand command = await CreateOpenCommandAsync(sql, ct, parameters);
+        return await command.ExecuteReaderAsync(ct);
+    }
+
+    private async Task<object?> ExecuteScalarAsync(
+        string sql,
+        CancellationToken ct,
+        params (string Name, object Value)[] parameters
+    )
+    {
+        await using DbCommand command = await CreateOpenCommandAsync(sql, ct, parameters);
+        return await command.ExecuteScalarAsync(ct);
+    }
+
+    /// <summary>
+    /// Opens the context's connection if EF has closed it and builds a parameterized command. The
+    /// raw commands here deliberately bypass EF's value converters so the tests can read and write
+    /// the stored representation directly. Double-quoted identifiers and <c>@name</c> parameters are
+    /// understood by both the SQLite and Npgsql providers.
+    /// </summary>
+    private async Task<DbCommand> CreateOpenCommandAsync(
+        string sql,
+        CancellationToken ct,
+        (string Name, object Value)[] parameters
+    )
+    {
+        DbConnection connection = _context.Database.GetDbConnection();
+        if (connection.State != ConnectionState.Open)
+        {
+            await connection.OpenAsync(ct);
+        }
+
+        DbCommand command = connection.CreateCommand();
+        command.CommandText = sql;
+        foreach ((string name, object value) in parameters)
+        {
+            DbParameter parameter = command.CreateParameter();
+            parameter.ParameterName = name;
+            parameter.Value = value;
+            command.Parameters.Add(parameter);
+        }
+        return command;
+    }
+
+    private bool IsPostgres() =>
+        _context.Database.ProviderName?.Contains("Npgsql", StringComparison.OrdinalIgnoreCase)
+        == true;
+}

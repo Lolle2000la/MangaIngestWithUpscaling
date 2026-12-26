@@ -46,6 +46,9 @@ public class DatabaseMigrationTests
                 "PersistedTasks",
                 "ApiKeys",
                 "DataProtectionKeys",
+                "UpscaleModelFiles",
+                "ChapterPageUpscales",
+                "ChapterUpscaleSyncStates",
             }
         )
         {

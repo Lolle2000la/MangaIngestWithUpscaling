@@ -16,7 +16,7 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
         protected override void BuildModel(ModelBuilder modelBuilder)
         {
 #pragma warning disable 612, 618
-            modelBuilder.HasAnnotation("ProductVersion", "10.0.15");
+            modelBuilder.HasAnnotation("ProductVersion", "10.0.16");
 
             modelBuilder.Entity("MangaIngestWithUpscaling.Data.Analysis.ChapterSplitProcessingState", b =>
                 {
@@ -270,6 +270,100 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                         .IsUnique();
 
                     b.ToTable("Chapters");
+                });
+
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPageUpscale", b =>
+                {
+                    b.Property<int>("ChapterId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("PageIndex")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("ExecutionSide")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool?>("IsGrayscale")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("MaxDimension")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool?>("MaxDimensionApplied")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool?>("MaxDimensionSelected")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("Model")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("ModelFileId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("OriginalHeight")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("OriginalWidth")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("PreprocessedHeight")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("PreprocessedWidth")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("ScaleFactor")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<double?>("SmartDownscaleFactor")
+                        .HasColumnType("REAL");
+
+                    b.Property<DateTime?>("UpscaledAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int?>("UpscaledHeight")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("UpscaledWidth")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("UpscalerVersion")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("ChapterId", "PageIndex");
+
+                    b.HasIndex("ModelFileId");
+
+                    b.ToTable("ChapterPageUpscales");
+                });
+
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterUpscaleSyncState", b =>
+                {
+                    b.Property<int>("ChapterId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime?>("ArchiveLastWriteUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<long?>("ArchiveLength")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("FailureCount")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime?>("LastAttemptUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("LastFailureMessage")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Status")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("ChapterId");
+
+                    b.ToTable("ChapterUpscaleSyncStates");
                 });
 
             modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.FilteredImage", b =>
@@ -562,6 +656,25 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                     b.ToTable("MergedChapterInfos");
                 });
 
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.UpscaleModelFile", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("FileName")
+                        .IsRequired()
+                        .HasMaxLength(255)
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("FileName")
+                        .IsUnique();
+
+                    b.ToTable("UpscaleModelFiles");
+                });
+
             modelBuilder.Entity("MangaIngestWithUpscaling.Shared.Data.LibraryManagement.UpscalerProfile", b =>
                 {
                     b.Property<int>("Id")
@@ -798,6 +911,35 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                     b.Navigation("Manga");
 
                     b.Navigation("UpscalerProfile");
+                });
+
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPageUpscale", b =>
+                {
+                    b.HasOne("MangaIngestWithUpscaling.Data.LibraryManagement.Chapter", "Chapter")
+                        .WithMany()
+                        .HasForeignKey("ChapterId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.HasOne("MangaIngestWithUpscaling.Data.LibraryManagement.UpscaleModelFile", "ModelFile")
+                        .WithMany()
+                        .HasForeignKey("ModelFileId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.Navigation("Chapter");
+
+                    b.Navigation("ModelFile");
+                });
+
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterUpscaleSyncState", b =>
+                {
+                    b.HasOne("MangaIngestWithUpscaling.Data.LibraryManagement.Chapter", "Chapter")
+                        .WithOne()
+                        .HasForeignKey("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterUpscaleSyncState", "ChapterId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Chapter");
                 });
 
             modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.FilteredImage", b =>

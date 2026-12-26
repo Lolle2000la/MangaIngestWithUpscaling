@@ -74,6 +74,31 @@ public class DbMigratorRoundTripTests
                 }
             );
             await seed.SaveChangesAsync(ct);
+
+            // Per-page upscale metadata: a shared model-file lookup, one page pointing at it, and
+            // the chapter's backfill sync state. UpscaleModelFiles is an identity table, so this
+            // also exercises its sequence reset on the way to PostgreSQL.
+            UpscaleModelFile modelFile = new() { FileName = "roundtrip-model.onnx" };
+            seed.UpscaleModelFiles.Add(modelFile);
+            await seed.SaveChangesAsync(ct);
+
+            seed.ChapterPageUpscales.Add(
+                new ChapterPageUpscale
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 0,
+                    ModelFileId = modelFile.Id,
+                    UpscalerVersion = "9.9.9",
+                }
+            );
+            seed.ChapterUpscaleSyncStates.Add(
+                new ChapterUpscaleSyncState
+                {
+                    ChapterId = chapter.Id,
+                    Status = ChapterUpscaleSyncStatus.Synced,
+                }
+            );
+            await seed.SaveChangesAsync(ct);
         }
 
         // SQLite -> PostgreSQL
@@ -109,6 +134,11 @@ public class DbMigratorRoundTripTests
             var data = Assert.IsType<DetectSplitCandidatesTask>(task.Data);
             Assert.Equal(chapterId, data.ChapterId);
 
+            // The per-page upscale metadata tables were copied too.
+            Assert.Equal(1, await postgres.UpscaleModelFiles.CountAsync(ct));
+            Assert.Equal(1, await postgres.ChapterPageUpscales.CountAsync(ct));
+            Assert.Equal(1, await postgres.ChapterUpscaleSyncStates.CountAsync(ct));
+
             // If sequences were not reset this would collide with the migrated row (Id = 1).
             postgres.Libraries.Add(
                 new Library
@@ -120,6 +150,14 @@ public class DbMigratorRoundTripTests
             );
             await postgres.SaveChangesAsync(ct);
             Assert.Equal(2, await postgres.Libraries.CountAsync(ct));
+
+            // UpscaleModelFiles is an identity table as well: a row added after migration must not
+            // collide with the migrated one, which proves its sequence was advanced.
+            postgres.UpscaleModelFiles.Add(
+                new UpscaleModelFile { FileName = "added-after-migration.onnx" }
+            );
+            await postgres.SaveChangesAsync(ct);
+            Assert.Equal(2, await postgres.UpscaleModelFiles.CountAsync(ct));
         }
 
         // PostgreSQL -> SQLite
