@@ -1,6 +1,7 @@
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.RepairServices;
 using MangaIngestWithUpscaling.Services.Upscaling.LegacyColorRepair;
@@ -58,7 +59,8 @@ public class LegacyColorRoutingRepairServiceTests : IAsyncDisposable
 
     private LegacyColorRoutingRepairService CreateService(
         ApplicationDbContext? context = null,
-        IUpscaler? upscaler = null
+        IUpscaler? upscaler = null,
+        ITaskQueue? taskQueue = null
     )
     {
         ApplicationDbContext ctx = context ?? _context;
@@ -72,7 +74,7 @@ public class LegacyColorRoutingRepairServiceTests : IAsyncDisposable
             ),
             upscaler ?? Substitute.For<IPreprocessingOverrideUpscaler>(),
             Options.Create(_config),
-            _taskQueue,
+            taskQueue ?? _taskQueue,
             NullLogger<LegacyColorRoutingRepairService>.Instance
         );
     }
@@ -269,6 +271,77 @@ public class LegacyColorRoutingRepairServiceTests : IAsyncDisposable
         // The reconciliation is idempotent: a second run enqueues nothing more.
         await CreateService().RunAsync(pair.Chapter.Id, ct);
         Assert.Single(_taskQueue.Enqueued.OfType<RepairUpscaleTask>());
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RunAsync_ReconciliationEnqueueFailure_RevertsTheClaimEvenUnderACancelledCallerToken()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        LegacyColorRepairTestSupport.SeededChapterPair pair =
+            await LegacyColorRepairTestSupport.SeedChapterPairAsync(
+                _context,
+                _tempRoot,
+                "enqueuefail"
+            );
+        LegacyColorRepairTestSupport.WriteGarbagePair(pair);
+        string fingerprint = pair.CurrentPairFingerprint;
+
+        // Seed the crash state a reconciliation starts from: a persisted inferred analysis
+        // whose queueing never ran.
+        _context.ChapterLegacyColorRepairStates.Add(
+            new ChapterLegacyColorRepairState
+            {
+                ChapterId = pair.Chapter.Id,
+                Status = ChapterLegacyColorRepairStatus.AnalysisComplete,
+                AlgorithmVersion = LegacyColorRepairConstants.AlgorithmVersion,
+                ArchiveFingerprint = fingerprint,
+            }
+        );
+        _context.ChapterLegacyColorRepairPages.Add(
+            new ChapterLegacyColorRepairPage
+            {
+                ChapterId = pair.Chapter.Id,
+                PageIndex = 0,
+                SourceEntryName = "001.png",
+                OutputEntryName = "001.jpg",
+                Outcome = LegacyColorRepairPageOutcome.SuspectSettingsInferred,
+                ScaleFactor = ScaleFactor.TwoX,
+                CompressionFormat = CompressionFormat.Jpg,
+                Quality = 90,
+                QualityProvenance = LegacyColorRepairQualityProvenance.MarkerRoot,
+                MaxDimension = null,
+                EnableSmartDownscale = false,
+                GrayscaleDetectionThreshold = 7.0,
+            }
+        );
+        await _context.SaveChangesAsync(ct);
+
+        // The first pass's enqueue fails — and the caller token dies underneath it (a cancelled
+        // run, a shutting-down host). The claim revert must ride on a fresh token: a revert on
+        // the dead caller token would throw too and leave the state Claimed until the lease
+        // expires, blocking every later reconciliation pass.
+        using CancellationTokenSource caller = new();
+        var queue = new FailFirstEnqueueTaskQueue { OnFirstEnqueue = caller.Cancel };
+        await CreateService(taskQueue: queue).RunAsync(pair.Chapter.Id, caller.Token);
+
+        Assert.Empty(queue.Enqueued);
+        ChapterLegacyColorRepairState state = await ReadStateAsync(pair.Chapter.Id, ct);
+        Assert.Equal(ChapterLegacyColorRepairStatus.AnalysisComplete, state.Status);
+        Assert.Null(state.ClaimToken);
+        Assert.Null(state.ClaimExpiresUtc);
+
+        // A later pass with a healthy token reconciles: the reconstructed repair is enqueued
+        // and the state completes.
+        await CreateService(taskQueue: queue).RunAsync(pair.Chapter.Id, ct);
+        RepairUpscaleTask repair = Assert.Single(queue.Enqueued.OfType<RepairUpscaleTask>());
+        Assert.Equal(pair.Chapter.Id, repair.ChapterId);
+        state = await ReadStateAsync(pair.Chapter.Id, ct);
+        Assert.Equal(ChapterLegacyColorRepairStatus.Completed, state.Status);
+        ChapterLegacyColorRepairPage page = Assert.Single(
+            await ReadPagesAsync(pair.Chapter.Id, ct)
+        );
+        Assert.Equal(LegacyColorRepairPageOutcome.Queued, page.Outcome);
     }
 
     [Fact]

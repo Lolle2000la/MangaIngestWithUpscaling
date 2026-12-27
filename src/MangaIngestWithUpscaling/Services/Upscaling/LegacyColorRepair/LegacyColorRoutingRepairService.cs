@@ -599,14 +599,30 @@ public sealed class LegacyColorRoutingRepairService(
             {
                 // Hand the claim back: the state stays AnalysisComplete (under its own
                 // fingerprint and version) so a later reconciliation pass retries the enqueue.
-                bool reverted = await stateService.RevertReconciliationClaimAsync(
-                    chapter.Id,
-                    reconciliationToken,
-                    cancellationToken
-                );
+                // Best effort on a fresh token, like ReleaseClaimBestEffortAsync: the enqueue
+                // failure may coincide with a cancelled caller token, and a revert riding on it
+                // would throw too and leave the state Claimed until the lease expires.
+                bool reverted = false;
+                try
+                {
+                    reverted = await stateService.RevertReconciliationClaimAsync(
+                        chapter.Id,
+                        reconciliationToken,
+                        CancellationToken.None
+                    );
+                }
+                catch (Exception revertEx)
+                {
+                    logger.LogWarning(
+                        revertEx,
+                        "Could not revert the reconciliation claim for chapter {ChapterId} ({FileName}); the claim expires on its own.",
+                        chapter.Id,
+                        chapter.FileName
+                    );
+                }
                 logger.LogError(
                     ex,
-                    "Could not enqueue the reconstructed repair for chapter {ChapterId} ({FileName}); the reconciliation claim was reverted for a later pass (reverted={Reverted}).",
+                    "Could not enqueue the reconstructed repair for chapter {ChapterId} ({FileName}); the reconciliation claim revert was attempted for a later pass (reverted={Reverted}).",
                     chapter.Id,
                     chapter.FileName,
                     reverted

@@ -5,10 +5,11 @@ namespace MangaIngestWithUpscaling.Shared.Services.Upscaling.LegacyColorRepair;
 
 /// <summary>
 ///     Stable identity of a (source archive, upscaled archive) pair for the one-time legacy
-///     colour-routing repair. The fingerprint covers the normalized full paths, the lengths and
-///     the UTC last-write ticks of both files, so any change to either archive — a re-ingest, a
-///     re-upscale, a replacement — invalidates a previously queued repair instead of letting it
-///     act on stale pages.
+///     colour-routing repair. The fingerprint is a stat identity, not a content hash: it covers
+///     the normalized full paths, the lengths and the UTC last-write ticks of both files, so a
+///     re-ingest, a re-upscale or a replacement that changes any of those invalidates a
+///     previously queued repair instead of letting it act on stale pages. An in-place rewrite
+///     that preserves both the length and the last-write ticks is not detected.
 /// </summary>
 public static class LegacyColorRepairFingerprint
 {

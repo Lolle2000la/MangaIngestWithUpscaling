@@ -94,7 +94,13 @@ internal static class LegacyColorRepairSettingsInference
                     fftFactor
                 );
 
-                if (MatchesOutput(unconstrained, scale, outputWidth, outputHeight))
+                bool unconstrainedMatched = MatchesOutput(
+                    unconstrained,
+                    scale,
+                    outputWidth,
+                    outputHeight
+                );
+                if (unconstrainedMatched)
                 {
                     matched.Add(
                         new MatchedCandidate(
@@ -127,12 +133,16 @@ internal static class LegacyColorRepairSettingsInference
                     }
 
                     // A constrained candidate whose prediction lands within the match tolerance
-                    // of the unconstrained one explains the geometry no differently — the
-                    // unconstrained setting already accounts for it — so it is dropped instead
-                    // of manufacturing a second, spurious explanation (a 1px neighbour of the
-                    // source size cannot make a unique inference ambiguous).
+                    // of the unconstrained one explains the geometry no differently — but only
+                    // while the unconstrained one actually matches the output: then the
+                    // unconstrained setting already accounts for it and the neighbour is dropped
+                    // instead of manufacturing a second, spurious explanation (a 1px neighbour
+                    // of the source size cannot make a unique inference ambiguous). When the
+                    // unconstrained prediction misses the output, the constrained candidate is
+                    // the geometry's only explanation and must be kept.
                     if (
-                        Math.Abs(prediction.Width - unconstrained.Width) <= 1
+                        unconstrainedMatched
+                        && Math.Abs(prediction.Width - unconstrained.Width) <= 1
                         && Math.Abs(prediction.Height - unconstrained.Height) <= 1
                     )
                     {

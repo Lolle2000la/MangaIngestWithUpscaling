@@ -40,12 +40,14 @@ public interface ILegacyColorRepairStateService
     ///     <see cref="LegacyColorRepairPageOutcome.Queued" /> or
     ///     <see cref="LegacyColorRepairPageOutcome.SuspectSettingsInferred" /> becomes
     ///     <see cref="LegacyColorRepairPageOutcome.Failed" /> with
-    ///     <paramref name="failureMessage" />. The chapter state deliberately stays
-    ///     <see cref="ChapterLegacyColorRepairStatus.Completed" />: a failed repair must not
-    ///     re-trigger the inference loop, only an explicit re-scan may retry it. The state row
-    ///     additionally records why the repair failed — <c>LastFailureMessage</c> and a
-    ///     <c>ResultSummary</c> of "Repair failed: …", both truncated — and clears any leftover
-    ///     claim token and expiry.
+    ///     <paramref name="failureMessage" />. The chapter state settles as
+    ///     <see cref="ChapterLegacyColorRepairStatus.Completed" /> — whatever unsettled status
+    ///     the repair ran under (a live claim, an analysis awaiting queueing): a failed repair
+    ///     must not re-trigger the inference loop, only an explicit re-scan may retry it. The
+    ///     state row additionally records why the repair failed — <c>LastFailureMessage</c> and
+    ///     a <c>ResultSummary</c> of "Repair failed: …", both truncated — keeps any existing
+    ///     <c>CompletedAtUtc</c> (setting it when the row never completed) and clears any
+    ///     leftover claim token and expiry.
     /// </summary>
     Task MarkFailedAsync(
         int chapterId,
@@ -145,9 +147,12 @@ public sealed class LegacyColorRepairStateService(ApplicationDbContext dbContext
         string[] names = NormalizeEntryNames(outputEntryNames);
         string? truncated = Truncate(failureMessage, MessageMaxLength);
 
-        // The chapter state stays Completed on purpose: a failed repair must not re-trigger the
-        // inference loop. The matching page rows move to Failed, and the state row records the
-        // failure so the durable decision carries its reason.
+        // The chapter state settles as Completed whatever unsettled status the repair ran
+        // under: a failed repair must not re-trigger the inference loop (a Claimed row would
+        // expire into another analysis cycle, an AnalysisComplete row would be reconciled into
+        // another enqueue attempt), only an explicit re-scan may retry it. The matching page
+        // rows move to Failed, and the state row records the failure so the durable decision
+        // carries its reason.
         await dbContext
             .ChapterLegacyColorRepairPages.Where(p =>
                 p.ChapterId == chapterId
@@ -170,7 +175,9 @@ public sealed class LegacyColorRepairStateService(ApplicationDbContext dbContext
             .ChapterLegacyColorRepairStates.Where(s => s.ChapterId == chapterId)
             .ExecuteUpdateAsync(
                 s =>
-                    s.SetProperty(x => x.LastFailureMessage, truncated)
+                    s.SetProperty(x => x.Status, ChapterLegacyColorRepairStatus.Completed)
+                        .SetProperty(x => x.CompletedAtUtc, x => x.CompletedAtUtc ?? now)
+                        .SetProperty(x => x.LastFailureMessage, truncated)
                         .SetProperty(x => x.ResultSummary, failedSummary)
                         .SetProperty(x => x.ClaimToken, (string?)null)
                         .SetProperty(x => x.ClaimExpiresUtc, (DateTime?)null),

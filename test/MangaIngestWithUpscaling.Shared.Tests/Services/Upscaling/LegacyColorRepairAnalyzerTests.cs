@@ -389,6 +389,38 @@ public class LegacyColorRepairAnalyzerTests : IDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task AnalyzeAsync_ConstrainedNeighbourOfAMissingUnconstrainedPrediction_IsKept()
+    {
+        SetMarkerFound(LegacyMarker(scale: 2, format: CompressionFormat.Jpg, quality: 90));
+
+        // Source 2001x1000, marker scale 2, output 4000x2000: the unconstrained 2x prediction
+        // (2001x1000 → 4002x2000) misses the output by 2px, so it explains nothing. The
+        // constrained candidate M=2000 (2000x1000 → 4000x2000) lands within 1px of the
+        // unconstrained prediction, but the neighbour-drop rule only applies while the
+        // unconstrained prediction matches the output — here the constrained candidate is the
+        // geometry's only explanation and must survive (M=1999 predicts 1999x999 → 3998x1998,
+        // 2px off; M=2001 is no candidate: the source does not exceed it). Dropping the
+        // neighbour regardless would report NoSettingsCandidate instead.
+        string source = CreateCbz("source.cbz", ("001.png", CreateGraySharpPng(2001, 1000)));
+        string output = CreateCbz("output.cbz", ("001.jpg", CreateColorJpeg(4000, 2000)));
+
+        LegacyColorRepairAnalysisResult result = await _analyzer.AnalyzeAsync(
+            source,
+            output,
+            chapterProfile: null,
+            TestContext.Current.CancellationToken
+        );
+
+        LegacyColorPageAnalysis page = Assert.Single(result.Pages);
+        Assert.Equal(LegacyColorRepairPageOutcome.SuspectSettingsInferred, page.Outcome);
+        Assert.Equal(ScaleFactor.TwoX, page.InferredSettings!.ScaleFactor);
+        Assert.Equal(2000, page.InferredSettings.MaxDimension);
+        Assert.Equal(CompressionFormat.Jpg, page.InferredSettings.CompressionFormat);
+        Assert.Equal(90, page.InferredSettings.Quality);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task AnalyzeAsync_MarkerFormatConflict_IsUnknown()
     {
         SetMarkerFound(LegacyMarker(scale: 1, format: CompressionFormat.Png, quality: 80));

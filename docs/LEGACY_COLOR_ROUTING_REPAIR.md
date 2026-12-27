@@ -116,6 +116,16 @@ refuses (`LegacyColorRepairSettingsInference`):
   smart-downscale option) is run through the C# preprocessing math
   (`ImageResizeService`), which predicts the output dimensions; a candidate is accepted only
   when the prediction matches the actual upscaled page within **1 px on both axes**.
+- **1px-neighbour constrained candidates**: a constrained max-dimension candidate whose
+  prediction lands within 1 px of the unconstrained prediction for the same
+  (scale, smart-downscale) pair is dropped only when the unconstrained prediction itself
+  matches the output — then the unconstrained setting already explains the geometry and the
+  neighbour would manufacture a second, spurious explanation (this is what keeps a 1x
+  inference unique: a max dimension one pixel shorter than the source cannot compete with
+  "no constraint"). When the unconstrained prediction misses the output, the neighbour band
+  stays: the constrained candidate is the geometry's only explanation and must be kept
+  (e.g. a 2001 px source at marker scale 2 with a 4000 px output infers max dimension 2000
+  uniquely — the unconstrained 2x prediction is 2 px off).
 - **Smart downscale and max dimension are C# feature candidates, not verified claims about
   the legacy tool**: the candidate sets come from the current configuration (thresholds
   15.0/config/5.0/30.0, factors 0.75/config/0.5, plus disabled) and "no constraint" for the

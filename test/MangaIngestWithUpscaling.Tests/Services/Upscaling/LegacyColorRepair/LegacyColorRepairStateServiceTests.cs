@@ -987,6 +987,96 @@ public class LegacyColorRepairStateServiceTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task MarkFailedAsync_FromALiveClaim_SettlesTheStateCompletedAndDropsTheClaim()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        LegacyColorRepairStateService stateService = CreateStateService();
+        Chapter chapter = await SeedChapterAsync(ct: ct);
+        string? token = await stateService.TryClaimAsync(chapter.Id, Fingerprint, ct);
+        Assert.NotNull(token);
+
+        // The repair failed while the chapter still held a live claim — the claim was never
+        // consumed by an analysis: the page is Queued and the state is Claimed.
+        _context.ChapterLegacyColorRepairPages.Add(
+            BuildPage(chapter.Id, 0, LegacyColorRepairPageOutcome.Queued, "001.png", "001.avif")
+        );
+        await _context.SaveChangesAsync(ct);
+
+        await ((ILegacyColorRepairStateService)stateService).MarkFailedAsync(
+            chapter.Id,
+            ["001.avif"],
+            "analysis exploded",
+            ct
+        );
+
+        // The state cannot stay Claimed: an expired claim would re-trigger the analysis loop,
+        // so the failure settles it as Completed and drops the claim with it.
+        ChapterLegacyColorRepairState state = await ReadStateAsync(chapter.Id, ct);
+        Assert.Equal(ChapterLegacyColorRepairStatus.Completed, state.Status);
+        Assert.NotNull(state.CompletedAtUtc);
+        Assert.Equal("analysis exploded", state.LastFailureMessage);
+        Assert.Equal("Repair failed: analysis exploded", state.ResultSummary);
+        Assert.Null(state.ClaimToken);
+        Assert.Null(state.ClaimExpiresUtc);
+
+        Assert.Equal(
+            LegacyColorRepairPageOutcome.Failed,
+            (await ReadOutcomesAsync(chapter.Id, ct))[0]
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MarkFailedAsync_FromAnalysisComplete_SettlesTheStateCompleted()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        LegacyColorRepairStateService stateService = CreateStateService();
+        Chapter chapter = await SeedChapterAsync(ct: ct);
+        string? token = await stateService.TryClaimAsync(chapter.Id, Fingerprint, ct);
+        Assert.NotNull(token);
+        Assert.True(
+            await stateService.PersistAnalysisAsync(
+                chapter.Id,
+                token!,
+                [
+                    BuildPage(
+                        chapter.Id,
+                        0,
+                        LegacyColorRepairPageOutcome.SuspectSettingsInferred,
+                        "001.png",
+                        "001.avif"
+                    ),
+                ],
+                Fingerprint,
+                ct
+            )
+        );
+
+        // The analysis persisted but the queueing step failed: the state is AnalysisComplete
+        // and a reconciliation pass would otherwise retry the enqueue for ever.
+        await ((ILegacyColorRepairStateService)stateService).MarkFailedAsync(
+            chapter.Id,
+            ["001.avif"],
+            "enqueue exploded",
+            ct
+        );
+
+        ChapterLegacyColorRepairState state = await ReadStateAsync(chapter.Id, ct);
+        Assert.Equal(ChapterLegacyColorRepairStatus.Completed, state.Status);
+        Assert.NotNull(state.CompletedAtUtc);
+        Assert.Equal("enqueue exploded", state.LastFailureMessage);
+        Assert.Equal("Repair failed: enqueue exploded", state.ResultSummary);
+        Assert.Null(state.ClaimToken);
+        Assert.Null(state.ClaimExpiresUtc);
+
+        Assert.Equal(
+            LegacyColorRepairPageOutcome.Failed,
+            (await ReadOutcomesAsync(chapter.Id, ct))[0]
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task MarkFailedAsync_TruncatesOverlongFailureMessages()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

@@ -279,3 +279,81 @@ internal sealed class RecordingTaskQueue : ITaskQueue
         CancellationToken cancellationToken = default
     ) => throw new NotSupportedException("The orchestration tests never move a task.");
 }
+
+/// <summary>
+/// An <see cref="ITaskQueue" /> whose first enqueue throws (and runs an optional hook first —
+/// the orchestration's failed-enqueue revert must survive a caller token that dies underneath
+/// it) and records every later enqueue: the reconciliation's claim revert hands the chapter
+/// back, so a subsequent pass can succeed. Thread-safe like <see cref="RecordingTaskQueue" />.
+/// </summary>
+internal sealed class FailFirstEnqueueTaskQueue : ITaskQueue
+{
+    private readonly object _gate = new();
+    private readonly List<BaseTask> _enqueued = [];
+    private int _enqueueAttempts;
+
+    /// <summary>Runs before the first enqueue throws.</summary>
+    internal Action? OnFirstEnqueue { get; set; }
+
+    /// <summary>A snapshot of the tasks enqueued so far, in enqueue order.</summary>
+    internal IReadOnlyList<BaseTask> Enqueued
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return [.. _enqueued];
+            }
+        }
+    }
+
+    /// <inheritdoc />
+    public Task EnqueueAsync<T>(T taskData)
+        where T : BaseTask
+    {
+        lock (_gate)
+        {
+            if (++_enqueueAttempts == 1)
+            {
+                OnFirstEnqueue?.Invoke();
+                throw new IOException("The queue is shutting down.");
+            }
+
+            _enqueued.Add(taskData);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    public Task RetryAsync(PersistedTask task) =>
+        throw new NotSupportedException("The orchestration tests never retry a persisted task.");
+
+    /// <inheritdoc />
+    public Task ReorderTaskAsync(PersistedTask task, int newOrder) =>
+        throw new NotSupportedException("The orchestration tests never reorder a task.");
+
+    /// <inheritdoc />
+    public Task RemoveTaskAsync(PersistedTask task) =>
+        throw new NotSupportedException("The orchestration tests never remove a task.");
+
+    /// <inheritdoc />
+    public Task RemoveTasksAsync(IEnumerable<PersistedTask> tasks) =>
+        throw new NotSupportedException("The orchestration tests never remove tasks.");
+
+    /// <inheritdoc />
+    public Task ReplayPendingOrFailed(CancellationToken cancellationToken = default) =>
+        throw new NotSupportedException("The orchestration tests never replay the queue.");
+
+    /// <inheritdoc />
+    public IReadOnlyList<PersistedTask> GetStandardSnapshot() => [];
+
+    /// <inheritdoc />
+    public IReadOnlyList<PersistedTask> GetUpscaleSnapshot() => [];
+
+    /// <inheritdoc />
+    public Task MoveToFrontAsync(
+        PersistedTask task,
+        CancellationToken cancellationToken = default
+    ) => throw new NotSupportedException("The orchestration tests never move a task.");
+}

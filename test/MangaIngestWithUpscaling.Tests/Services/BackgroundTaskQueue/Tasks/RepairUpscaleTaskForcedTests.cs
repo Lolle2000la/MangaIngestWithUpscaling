@@ -640,6 +640,96 @@ public class RepairUpscaleTaskForcedTests : IAsyncDisposable
         }
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ProcessAsync_WithCorruptSourceAndForcedPages_RecordsTheFailureBeforeFailing()
+    {
+        // A corrupt source must not strand the queued forced pages Queued behind a terminal
+        // failure: the task records the failure on the pages and the state row first, then
+        // throws — the durable decision carries the reason instead of an endless Queued tail.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string notUpscaledRoot = Directory
+            .CreateTempSubdirectory("repair-forced-corrupt-original-")
+            .FullName;
+        string upscaledRoot = Directory
+            .CreateTempSubdirectory("repair-forced-corrupt-upscaled-")
+            .FullName;
+        try
+        {
+            const string relativePath = "Series/Chapter 1.cbz";
+            string originalPath = Path.Combine(notUpscaledRoot, relativePath);
+            string upscaledPath = Path.Combine(upscaledRoot, relativePath);
+            Directory.CreateDirectory(Path.GetDirectoryName(originalPath)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+            // The source is not a zip at all: the analyzer's zip layer throws and reports the
+            // pair corrupt. The fingerprint is a stat identity, so it still matches the corrupt
+            // pair as it stands and the task reaches the analysis.
+            File.WriteAllBytes(originalPath, "definitely not a zip"u8);
+            CreateCbz(upscaledPath, ("001.webp", Encoding.UTF8.GetBytes("upscaled 001")));
+            byte[] upscaledBytes = await File.ReadAllBytesAsync(upscaledPath, ct);
+
+            string fingerprint = LegacyColorRepairFingerprint.Compute(originalPath, upscaledPath)!;
+            (int chapterId, int profileId) = await SeedChapterAsync(
+                notUpscaledRoot,
+                upscaledRoot,
+                relativePath,
+                ct
+            );
+            await SeedForcedRepairPagesAsync(chapterId, ct);
+            // The state row the analysis left behind: the failure must land on it, too.
+            await using (var scope = _provider.CreateAsyncScope())
+            {
+                var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+                db.ChapterLegacyColorRepairStates.Add(
+                    new ChapterLegacyColorRepairState
+                    {
+                        ChapterId = chapterId,
+                        Status = ChapterLegacyColorRepairStatus.Completed,
+                        AlgorithmVersion = LegacyColorRepairConstants.AlgorithmVersion,
+                        ArchiveFingerprint = fingerprint,
+                    }
+                );
+                await db.SaveChangesAsync(ct);
+            }
+
+            var task = new RepairUpscaleTask
+            {
+                ChapterId = chapterId,
+                UpscalerProfileId = profileId,
+                ForcedSettings = BuildForcedSettings(fingerprint),
+            };
+            task.ForcedPages.Add(
+                new ForcedRepairPage { SourceEntryName = "001.jpg", OutputEntryName = "001.webp" }
+            );
+
+            InvalidDataException exception = await Assert.ThrowsAsync<InvalidDataException>(() =>
+                task.ProcessAsync(_provider, ct)
+            );
+
+            Assert.Contains("is corrupt", exception.Message);
+            Assert.Equal(0, _upscaler.ForcedRuns);
+            Assert.Equal(0, _upscaler.MetadataRuns);
+            Assert.Equal(upscaledBytes, await File.ReadAllBytesAsync(upscaledPath, ct));
+            await AssertQueuedPageFailedAsync(chapterId, "is corrupt", ct);
+
+            // The state row records why the repair failed.
+            await using var assertScope = _provider.CreateAsyncScope();
+            var assertDb = assertScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            ChapterLegacyColorRepairState state = await assertDb
+                .ChapterLegacyColorRepairStates.AsNoTracking()
+                .SingleAsync(s => s.ChapterId == chapterId, ct);
+            Assert.Equal(
+                "Repair failed: The source archive for chapter \"Chapter 1.cbz\" is corrupt.",
+                state.ResultSummary
+            );
+        }
+        finally
+        {
+            Directory.Delete(notUpscaledRoot, recursive: true);
+            Directory.Delete(upscaledRoot, recursive: true);
+        }
+    }
+
     /// <summary>
     ///     The failure paths record the queued forced pages as failed: their outcome moves to
     ///     <see cref="LegacyColorRepairPageOutcome.Failed" /> with the refusal's message.

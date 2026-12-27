@@ -382,6 +382,78 @@ public class MangaJaNaiWorkerClientTests
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task RunJobAsync_CbzSpoolBranch_ForwardsTheJobThresholdAndSpoolContextToTheEngine()
+    {
+        // The spool-aware whole-CBZ branch carries the job's threshold and the spool identity to
+        // the engine verbatim: the forced legacy colour-route repair runs through this branch
+        // with the threshold its analysis persisted and the spool context of its run. A client
+        // that dropped either would route the pages under the worker's own configuration, or
+        // break the spool's resume identity across retries.
+        double? forwarded = null;
+        PageUpscaleSpoolContext? forwardedSpoolContext = null;
+        var engine = Substitute.For<IOnnxUpscaleEngine>();
+        engine
+            .UpscaleCbzWithMetadataAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<int>(),
+                Arg.Any<CompressionFormat>(),
+                Arg.Any<int?>(),
+                Arg.Any<IProgress<UpscaleProgress>?>(),
+                Arg.Any<PageUpscaleSpoolContext?>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<double?>()
+            )
+            .Returns(ci =>
+            {
+                forwarded = ci.ArgAt<double?>(8);
+                forwardedSpoolContext = ci.ArgAt<PageUpscaleSpoolContext?>(6);
+                return Task.FromResult<IReadOnlyList<PageUpscaleMetadata>?>(null);
+            });
+
+        var client = new MangaJaNaiWorkerClient(
+            engine,
+            Substitute.For<IOnnxSessionFactory>(),
+            NullLogger<MangaJaNaiWorkerClient>.Instance
+        );
+
+        string outputDir = Directory
+            .CreateTempSubdirectory("worker_client_cbz_spool_threshold")
+            .FullName;
+        try
+        {
+            PageUpscaleSpoolContext spoolContext = new("repair-job", "source-fingerprint");
+            var request = new UpscaleJobRequest
+            {
+                Id = "job",
+                // The CBZ branch keys off the extension alone; the engine is substituted, so no
+                // archive is ever read or written.
+                InputPath = Path.Combine(outputDir, "chapter.cbz"),
+                OutputFolder = outputDir,
+                Format = CompressionFormat.Webp,
+                Scale = ScaleFactor.TwoX,
+                GrayscaleDetectionThreshold = 7.5,
+                SpoolContext = spoolContext,
+            };
+
+            await client.RunJobAsync(
+                request,
+                progress: null,
+                cancellationToken: CancellationToken.None,
+                timeout: null
+            );
+
+            Assert.Equal(7.5, forwarded);
+            Assert.Equal(spoolContext, forwardedSpoolContext);
+        }
+        finally
+        {
+            Directory.Delete(outputDir, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task RunChapterAsync_CarriesPerPageMetadataAndStampsTheManifestIndex()
     {
         // The engine captured each page's metadata with page index 0 (it does not know the

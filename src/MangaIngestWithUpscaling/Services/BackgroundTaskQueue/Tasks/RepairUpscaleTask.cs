@@ -374,17 +374,38 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
         {
             // A malformed archive reports no missing pages; returning here would mark a corrupt source
             // as successfully repaired. Fail terminally instead.
-            throw new InvalidDataException(
-                $"The source archive for chapter \"{chapter.FileName}\" is corrupt."
-            );
+            string message = $"The source archive for chapter \"{chapter.FileName}\" is corrupt.";
+            if (hasForcedPages)
+            {
+                // The queued forced pages must not stay Queued behind a terminal failure:
+                // record the failure on them and the state row first.
+                await MarkLegacyRepairFailedBestEffortAsync(
+                    services,
+                    logger,
+                    chapter.Id,
+                    ForcedPages,
+                    message
+                );
+            }
+            throw new InvalidDataException(message);
         }
 
         if (differences.ReadFailed)
         {
             // The local path has no requeue signal; fail rather than silently completing the repair.
-            throw new IOException(
-                $"Could not read the source archive for chapter \"{chapter.FileName}\"."
-            );
+            string message =
+                $"Could not read the source archive for chapter \"{chapter.FileName}\".";
+            if (hasForcedPages)
+            {
+                await MarkLegacyRepairFailedBestEffortAsync(
+                    services,
+                    logger,
+                    chapter.Id,
+                    ForcedPages,
+                    message
+                );
+            }
+            throw new IOException(message);
         }
 
         // A forced page can be present in both archives, so the raw difference above may not list
@@ -425,17 +446,31 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
             {
                 // A malformed archive reports no missing pages; returning here would mark a corrupt source
                 // as successfully repaired. Fail terminally instead.
-                throw new InvalidDataException(
-                    $"The source archive for chapter \"{chapter.FileName}\" is corrupt."
+                string message =
+                    $"The source archive for chapter \"{chapter.FileName}\" is corrupt.";
+                await MarkLegacyRepairFailedBestEffortAsync(
+                    services,
+                    logger,
+                    chapter.Id,
+                    ForcedPages,
+                    message
                 );
+                throw new InvalidDataException(message);
             }
 
             if (differences.ReadFailed)
             {
                 // The local path has no requeue signal; fail rather than silently completing the repair.
-                throw new IOException(
-                    $"Could not read the source archive for chapter \"{chapter.FileName}\"."
+                string message =
+                    $"Could not read the source archive for chapter \"{chapter.FileName}\".";
+                await MarkLegacyRepairFailedBestEffortAsync(
+                    services,
+                    logger,
+                    chapter.Id,
+                    ForcedPages,
+                    message
                 );
+                throw new IOException(message);
             }
         }
 

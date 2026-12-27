@@ -1607,6 +1607,18 @@ public class DistributedUpscaleTaskProcessor(
                     "A source archive for repair task {taskId} is corrupt; failing the repair.",
                     persistedTask.Id
                 );
+                if (repairTask.ForcedPages.Count > 0)
+                {
+                    // The queued forced pages must not stay Queued behind a terminal failure:
+                    // record the failure on them and the state row first.
+                    await MarkLegacyRepairFailedBestEffortAsync(
+                        services,
+                        logger,
+                        repairTask.ChapterId,
+                        repairTask.ForcedPages,
+                        $"A source archive for repair task {persistedTask.Id} is corrupt; failing the repair."
+                    );
+                }
                 return RepairCompletionOutcome.Failed;
             }
 
@@ -2458,6 +2470,18 @@ public class DistributedUpscaleTaskProcessor(
                     persistedTask.Id,
                     chapter.FileName
                 );
+                if (hasForcedPages)
+                {
+                    // The queued forced pages must not stay Queued behind a terminal failure:
+                    // record the failure on them and the state row first.
+                    await MarkLegacyRepairFailedBestEffortAsync(
+                        services,
+                        logger,
+                        repairTask.ChapterId,
+                        repairTask.ForcedPages,
+                        $"The source archive for repair task {persistedTask.Id} of chapter \"{chapter.FileName}\" is corrupt."
+                    );
+                }
                 ClearTransientPreparationFailures(persistedTask.Id);
                 await PersistFailedAsync(persistedTask, serviceStoppingToken);
                 return RepairPreparationOutcome.Terminal;
@@ -2480,6 +2504,16 @@ public class DistributedUpscaleTaskProcessor(
                         consecutiveFailures,
                         budget
                     );
+                    if (hasForcedPages)
+                    {
+                        await MarkLegacyRepairFailedBestEffortAsync(
+                            services,
+                            logger,
+                            repairTask.ChapterId,
+                            repairTask.ForcedPages,
+                            $"Could not read the source archive for repair task {persistedTask.Id} of chapter \"{chapter.FileName}\"."
+                        );
+                    }
                     ClearTransientPreparationFailures(persistedTask.Id);
                     CleanupRepairFiles(persistedTask.Id, logger);
                     await PersistFailedAsync(persistedTask, serviceStoppingToken);
@@ -2546,6 +2580,13 @@ public class DistributedUpscaleTaskProcessor(
                         persistedTask.Id,
                         chapter.FileName
                     );
+                    await MarkLegacyRepairFailedBestEffortAsync(
+                        services,
+                        logger,
+                        repairTask.ChapterId,
+                        repairTask.ForcedPages,
+                        $"The source archive for repair task {persistedTask.Id} of chapter \"{chapter.FileName}\" is corrupt after forced-page resolution."
+                    );
                     ClearTransientPreparationFailures(persistedTask.Id);
                     await PersistFailedAsync(persistedTask, serviceStoppingToken);
                     return RepairPreparationOutcome.Terminal;
@@ -2564,6 +2605,13 @@ public class DistributedUpscaleTaskProcessor(
                             persistedTask.Id,
                             consecutiveFailures,
                             budget
+                        );
+                        await MarkLegacyRepairFailedBestEffortAsync(
+                            services,
+                            logger,
+                            repairTask.ChapterId,
+                            repairTask.ForcedPages,
+                            $"Could not read the source archive for repair task {persistedTask.Id} of chapter \"{chapter.FileName}\" after forced-page resolution."
                         );
                         ClearTransientPreparationFailures(persistedTask.Id);
                         CleanupRepairFiles(persistedTask.Id, logger);
