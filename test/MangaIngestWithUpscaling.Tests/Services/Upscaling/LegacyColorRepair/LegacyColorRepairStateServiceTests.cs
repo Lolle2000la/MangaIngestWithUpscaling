@@ -785,7 +785,12 @@ public class LegacyColorRepairStateServiceTests : IAsyncDisposable
         Chapter chapter = await SeedChapterAsync(ct: ct);
         string? token = await stateService.TryClaimAsync(chapter.Id, Fingerprint, ct);
         Assert.NotNull(token);
-        DateTime completedAt = DateTime.UtcNow.AddMinutes(-1);
+        // Truncate to whole microseconds: PostgreSQL's timestamp column stores microsecond
+        // precision, so a pin with sub-microsecond ticks would read back unequal on that provider.
+        DateTime completedAt = new DateTime(
+            DateTime.UtcNow.AddMinutes(-1).Ticks / 10 * 10,
+            DateTimeKind.Utc
+        );
         Assert.True(
             await stateService.CompleteAnalysisAsync(
                 chapter.Id,

@@ -6,10 +6,13 @@ using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.LibraryIntegrity;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Services.RepairServices;
+using MangaIngestWithUpscaling.Services.Upscaling.LegacyColorRepair;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.LegacyColorRepair;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
 
@@ -82,6 +85,47 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
         var metadataHandling = services.GetRequiredService<IMetadataHandlingService>();
         var chapterChangedNotifier = services.GetRequiredService<IChapterChangedNotifier>();
 
+        // A forced legacy colour-route repair validates its payload before anything is read or
+        // written: a corrupted or hand-edited payload must fail terminally without touching the
+        // archives, and the failure is recorded so the chapter's repair state reflects it.
+        bool hasForcedPages = ForcedPages.Count > 0;
+        if (hasForcedPages)
+        {
+            string? forcedPayloadError = null;
+            if (ForcedSettings is null)
+            {
+                forcedPayloadError = "the task carries forced pages but no forced repair settings";
+            }
+            else if (!ForcedSettings.TryValidate(out string? settingsError))
+            {
+                forcedPayloadError = settingsError;
+            }
+            else if (
+                ForcedPages.Any(page =>
+                    string.IsNullOrWhiteSpace(page.SourceEntryName)
+                    || string.IsNullOrWhiteSpace(page.OutputEntryName)
+                )
+            )
+            {
+                forcedPayloadError = "a forced page is missing an archive entry name";
+            }
+
+            if (forcedPayloadError is not null)
+            {
+                string message =
+                    $"Refusing to run the forced legacy colour-route repair for chapter {ChapterId}: {forcedPayloadError}. No files were modified.";
+                logger.LogError(message);
+                await MarkLegacyRepairFailedBestEffortAsync(
+                    services,
+                    logger,
+                    ChapterId,
+                    ForcedPages,
+                    message
+                );
+                throw new InvalidOperationException(message);
+            }
+        }
+
         Chapter? chapter = await dbContext
             .Chapters.Include(c => c.Manga)
                 .ThenInclude(m => m.Library)
@@ -94,7 +138,7 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
                 cancellationToken
             );
 
-        if (chapter == null || upscalerProfile == null)
+        if (chapter == null || (!hasForcedPages && upscalerProfile == null))
         {
             throw new InvalidOperationException(
                 localizer[
@@ -105,6 +149,13 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
                 ]
             );
         }
+
+        // The forced repair runs with the settings it inferred, never with the chapter's stored
+        // profile: the transient profile is detached (Id 0) and is never persisted. An ordinary
+        // repair keeps using the resolved chapter profile.
+        UpscalerProfile effectiveProfile = hasForcedPages
+            ? ForcedSettings!.ToProfile()
+            : upscalerProfile!;
 
         // A rename, merge or library move can commit while the preflight waits for the mutation
         // gate. The preflight reloads the tracked chapter graph on each attempt and recomputes
@@ -260,6 +311,53 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
             );
         }
 
+        // A forced repair acts only against the exact archive pair the analyzer fingerprinted, and
+        // only through an upscaler that can apply the inferred preprocessing settings. Both checks
+        // run before any archive is read for repair, so a stale decision or an unsuitable upscaler
+        // fails without a single byte being written.
+        if (hasForcedPages)
+        {
+            string? currentFingerprint = LegacyColorRepairFingerprint.Compute(
+                currentStoragePath,
+                upscaleTargetPath
+            );
+            if (
+                !string.Equals(
+                    currentFingerprint,
+                    ForcedSettings!.ArchiveFingerprint,
+                    StringComparison.Ordinal
+                )
+            )
+            {
+                string message =
+                    $"Refusing to run the forced legacy colour-route repair for chapter \"{chapter.FileName}\" of {chapter.Manga!.PrimaryTitle}: the archive pair changed since the repair was queued (fingerprint mismatch). No files were modified.";
+                logger.LogError(message);
+                await MarkLegacyRepairFailedBestEffortAsync(
+                    services,
+                    logger,
+                    chapter.Id,
+                    ForcedPages,
+                    message
+                );
+                throw new InvalidDataException(message);
+            }
+
+            if (services.GetRequiredService<IUpscaler>() is not IPreprocessingOverrideUpscaler)
+            {
+                string message =
+                    $"Refusing to run the forced legacy colour-route repair for chapter \"{chapter.FileName}\" of {chapter.Manga!.PrimaryTitle}: the registered upscaler does not support preprocessing overrides. No files were modified.";
+                logger.LogError(message);
+                await MarkLegacyRepairFailedBestEffortAsync(
+                    services,
+                    logger,
+                    chapter.Id,
+                    ForcedPages,
+                    message
+                );
+                throw new InvalidOperationException(message);
+            }
+        }
+
         logger.LogInformation(
             "Starting repair of chapter \"{chapterFileName}\" of {seriesTitle}",
             chapter.FileName,
@@ -287,6 +385,58 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
             throw new IOException(
                 $"Could not read the source archive for chapter \"{chapter.FileName}\"."
             );
+        }
+
+        // A forced page can be present in both archives, so the raw difference above may not list
+        // it. Resolve the forced pages against the archive pair and let the effective difference
+        // drive the repair below.
+        IReadOnlyCollection<string> forcedStems = [];
+        if (hasForcedPages)
+        {
+            RepairPageSelectionResult selection = await RepairPageSelection.ResolveAsync(
+                differences,
+                currentStoragePath,
+                upscaleTargetPath,
+                ForcedPages,
+                cancellationToken
+            );
+
+            if (selection.FailureReason is not null)
+            {
+                string message =
+                    $"Refusing to run the forced legacy colour-route repair for chapter \"{chapter.FileName}\" of {chapter.Manga!.PrimaryTitle}: {selection.FailureReason}. No files were modified.";
+                logger.LogError(message);
+                await MarkLegacyRepairFailedBestEffortAsync(
+                    services,
+                    logger,
+                    chapter.Id,
+                    ForcedPages,
+                    message
+                );
+                throw new InvalidDataException(message);
+            }
+
+            differences = selection.Differences;
+            forcedStems = selection.ForcedStems;
+
+            // Re-check after the forced-page resolution: reading the archives can itself reveal
+            // corruption or a transient read failure that the raw analysis did not see.
+            if (differences.Corrupt)
+            {
+                // A malformed archive reports no missing pages; returning here would mark a corrupt source
+                // as successfully repaired. Fail terminally instead.
+                throw new InvalidDataException(
+                    $"The source archive for chapter \"{chapter.FileName}\" is corrupt."
+                );
+            }
+
+            if (differences.ReadFailed)
+            {
+                // The local path has no requeue signal; fail rather than silently completing the repair.
+                throw new IOException(
+                    $"Could not read the source archive for chapter \"{chapter.FileName}\"."
+                );
+            }
         }
 
         if (differences.AreEqual)
@@ -319,8 +469,10 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
                 repairService,
                 currentStoragePath,
                 upscaleTargetPath,
-                upscalerProfile,
+                effectiveProfile,
                 differences,
+                forcedStems,
+                hasForcedPages ? ForcedSettings!.ToPreprocessingOptions() : null,
                 logger,
                 cancellationToken,
                 protectedOriginals!,
@@ -328,6 +480,19 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
                 libraryRoots,
                 freshOriginalsLoader
             );
+            if (hasForcedPages)
+            {
+                // Record the repair against the pair it produced; the state row is bookkeeping,
+                // so a failure here must not undo the already-committed repair.
+                await MarkLegacyRepairRepairedBestEffortAsync(
+                    services,
+                    logger,
+                    chapter.Id,
+                    ForcedPages,
+                    currentStoragePath,
+                    upscaleTargetPath
+                );
+            }
             _ = chapterChangedNotifier.Notify(chapter, true);
         }
         catch (Exception ex)
@@ -341,6 +506,17 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
                 chapter.FileName,
                 chapter.Manga.PrimaryTitle
             );
+
+            if (hasForcedPages)
+            {
+                await MarkLegacyRepairFailedBestEffortAsync(
+                    services,
+                    logger,
+                    chapter.Id,
+                    ForcedPages,
+                    ex.Message
+                );
+            }
 
             throw;
         }
@@ -403,6 +579,85 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
         ArchiveDecision TargetProtection
     );
 
+    /// <summary>
+    ///     Records a failed forced repair on the chapter's legacy colour-route state. The state
+    ///     row is bookkeeping only: when the service is not registered or the write fails, the
+    ///     failure is logged and swallowed so the repair's own exception still surfaces.
+    /// </summary>
+    private static async Task MarkLegacyRepairFailedBestEffortAsync(
+        IServiceProvider services,
+        ILogger logger,
+        int chapterId,
+        IReadOnlyCollection<ForcedRepairPage> forcedPages,
+        string failureMessage
+    )
+    {
+        try
+        {
+            ILegacyColorRepairStateService? stateService =
+                services.GetService<ILegacyColorRepairStateService>();
+            if (stateService is null)
+            {
+                return;
+            }
+
+            await stateService.MarkFailedAsync(
+                chapterId,
+                forcedPages.Select(page => page.OutputEntryName).ToList(),
+                failureMessage,
+                CancellationToken.None
+            );
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Could not record the failed legacy colour-route repair for chapter {ChapterId}.",
+                chapterId
+            );
+        }
+    }
+
+    /// <summary>
+    ///     Records a completed forced repair on the chapter's legacy colour-route state, re-
+    ///     fingerprinting the pair the repair just produced. Bookkeeping only: a failure is
+    ///     logged and swallowed so the committed repair is not reported as failed.
+    /// </summary>
+    private static async Task MarkLegacyRepairRepairedBestEffortAsync(
+        IServiceProvider services,
+        ILogger logger,
+        int chapterId,
+        IReadOnlyCollection<ForcedRepairPage> forcedPages,
+        string sourceArchivePath,
+        string upscaledArchivePath
+    )
+    {
+        try
+        {
+            ILegacyColorRepairStateService? stateService =
+                services.GetService<ILegacyColorRepairStateService>();
+            if (stateService is null)
+            {
+                return;
+            }
+
+            await stateService.MarkRepairedAsync(
+                chapterId,
+                forcedPages.Select(page => page.OutputEntryName).ToList(),
+                LegacyColorRepairFingerprint.Compute(sourceArchivePath, upscaledArchivePath),
+                CancellationToken.None
+            );
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Could not record the completed legacy colour-route repair for chapter {ChapterId}.",
+                chapterId
+            );
+        }
+    }
+
     private async Task PerformRepair(
         IUpscaler upscaler,
         IRepairService repairService,
@@ -410,6 +665,8 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
         string upscaledPath,
         UpscalerProfile profile,
         PageDifferenceResult differences,
+        IReadOnlyCollection<string> forcedStems,
+        ImagePreprocessingOptions? forcedPreprocessing,
         ILogger logger,
         CancellationToken cancellationToken,
         OriginalArchiveIndex protectedOriginals,
@@ -422,7 +679,8 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
             differences,
             originalPath,
             upscaledPath,
-            logger
+            logger,
+            forcedReupscaleStems: forcedStems
         );
 
         try
@@ -455,6 +713,8 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
                     repairService,
                     repairContext,
                     profile,
+                    forcedStems,
+                    forcedPreprocessing,
                     reporter,
                     logger,
                     cancellationToken
@@ -493,6 +753,8 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
         IRepairService repairService,
         RepairContext repairContext,
         UpscalerProfile profile,
+        IReadOnlyCollection<string> forcedStems,
+        ImagePreprocessingOptions? forcedPreprocessing,
         IProgress<UpscaleProgress> progress,
         ILogger logger,
         CancellationToken cancellationToken
@@ -514,7 +776,42 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
         // Create batch CBZ using the repair service
         if (repairContext.HasMissingPages)
         {
-            if (upscaler is IUpscalerWithMetadata metadataUpscaler)
+            if (forcedStems.Count > 0)
+            {
+                // The forced branch runs exactly the preprocessing settings the repair inferred,
+                // bypassing the shared configuration; ProcessAsync has already verified the
+                // registered upscaler supports the override.
+                IPreprocessingOverrideUpscaler overrideUpscaler =
+                    upscaler as IPreprocessingOverrideUpscaler
+                    ?? throw new InvalidOperationException(
+                        "The registered upscaler does not support preprocessing overrides, which the forced legacy colour-route repair requires."
+                    );
+
+                // The same spool shape as the metadata branch: a fresh run key keeps this
+                // repair's page spool independent, the fingerprint pins the batch's source bytes.
+                string sourceFingerprint = await ContentHash.ComputeSha256HexAsync(
+                    repairContext.MissingPagesCbz,
+                    cancellationToken
+                );
+                await overrideUpscaler.UpscaleWithMetadataAsync(
+                    repairContext.MissingPagesCbz,
+                    repairContext.UpscaledMissingCbz,
+                    profile,
+                    forcedPreprocessing
+                        ?? throw new InvalidOperationException(
+                            "A forced repair requires its inferred preprocessing settings."
+                        ),
+                    progress,
+                    new PageUpscaleSpoolContext(
+                        $"repair-{Guid.NewGuid():N}",
+                        sourceFingerprint,
+                        DestinationIdentity: repairContext.UpscaledMissingCbz,
+                        SourcePath: repairContext.MissingPagesCbz
+                    ),
+                    cancellationToken
+                );
+            }
+            else if (upscaler is IUpscalerWithMetadata metadataUpscaler)
             {
                 // The metadata overload writes the same output archive and additionally stamps
                 // the full per-page marker the repair merge reads back. A fresh spool task key
