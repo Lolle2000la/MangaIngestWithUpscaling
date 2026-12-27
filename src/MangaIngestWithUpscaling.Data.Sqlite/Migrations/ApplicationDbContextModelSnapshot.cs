@@ -272,6 +272,118 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                     b.ToTable("Chapters");
                 });
 
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterLegacyColorRepairPage", b =>
+                {
+                    b.Property<int>("ChapterId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("PageIndex")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("CompressionFormat")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<double?>("EffectiveSmartDownscaleFactor")
+                        .HasColumnType("REAL");
+
+                    b.Property<bool?>("EnableSmartDownscale")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("FailureMessage")
+                        .HasMaxLength(1000)
+                        .HasColumnType("TEXT");
+
+                    b.Property<int?>("MaxDimension")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("Outcome")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("OutputEntryName")
+                        .HasColumnType("TEXT");
+
+                    b.Property<double?>("OutputGrayscaleScore")
+                        .HasColumnType("REAL");
+
+                    b.Property<bool?>("OutputIsGrayscale")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("Quality")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("QualityProvenance")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("ScaleFactor")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<double?>("SmartDownscaleFactor")
+                        .HasColumnType("REAL");
+
+                    b.Property<double?>("SmartDownscaleThreshold")
+                        .HasColumnType("REAL");
+
+                    b.Property<string>("SourceEntryName")
+                        .HasColumnType("TEXT");
+
+                    b.Property<double?>("SourceGrayscaleScore")
+                        .HasColumnType("REAL");
+
+                    b.Property<bool?>("SourceIsGrayscale")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime?>("UpdatedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("ChapterId", "PageIndex");
+
+                    b.ToTable("ChapterLegacyColorRepairPages");
+                });
+
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterLegacyColorRepairState", b =>
+                {
+                    b.Property<int>("ChapterId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("AlgorithmVersion")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("ArchiveFingerprint")
+                        .HasMaxLength(128)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime?>("ClaimExpiresUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ClaimToken")
+                        .HasMaxLength(64)
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime?>("CompletedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("FailureCount")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime?>("LastAttemptUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("LastFailureMessage")
+                        .HasMaxLength(1000)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("ResultSummary")
+                        .HasMaxLength(1000)
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("Status")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("ChapterId");
+
+                    b.ToTable("ChapterLegacyColorRepairStates");
+                });
+
             modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPageUpscale", b =>
                 {
                     b.Property<int>("ChapterId")
@@ -923,6 +1035,28 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                     b.Navigation("Manga");
 
                     b.Navigation("UpscalerProfile");
+                });
+
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterLegacyColorRepairPage", b =>
+                {
+                    b.HasOne("MangaIngestWithUpscaling.Data.LibraryManagement.Chapter", "Chapter")
+                        .WithMany()
+                        .HasForeignKey("ChapterId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Chapter");
+                });
+
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterLegacyColorRepairState", b =>
+                {
+                    b.HasOne("MangaIngestWithUpscaling.Data.LibraryManagement.Chapter", "Chapter")
+                        .WithOne()
+                        .HasForeignKey("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterLegacyColorRepairState", "ChapterId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Chapter");
                 });
 
             modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPageUpscale", b =>

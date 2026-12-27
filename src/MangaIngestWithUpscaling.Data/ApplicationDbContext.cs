@@ -6,6 +6,7 @@ using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Shared.Data.Abstractions;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.LegacyColorRepair;
 using Microsoft.AspNetCore.DataProtection.EntityFrameworkCore;
 using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
@@ -40,6 +41,8 @@ public class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options
     public DbSet<UpscaleModelFile> UpscaleModelFiles { get; set; }
     public DbSet<ChapterPageUpscale> ChapterPageUpscales { get; set; }
     public DbSet<ChapterUpscaleSyncState> ChapterUpscaleSyncStates { get; set; }
+    public DbSet<ChapterLegacyColorRepairState> ChapterLegacyColorRepairStates { get; set; }
+    public DbSet<ChapterLegacyColorRepairPage> ChapterLegacyColorRepairPages { get; set; }
 
     public DbSet<DataProtectionKey> DataProtectionKeys { get; set; } = null!;
 
@@ -389,6 +392,102 @@ public class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options
                         Enum.IsDefined((ChapterUpscaleSyncStatus)v)
                             ? (ChapterUpscaleSyncStatus)v
                             : ChapterUpscaleSyncStatus.Unknown
+                );
+        });
+
+        builder.Entity<ChapterLegacyColorRepairState>(entity =>
+        {
+            // One repair-state row per chapter; the chapter id is both the key and the foreign key.
+            entity.HasKey(e => e.ChapterId);
+
+            entity
+                .HasOne(e => e.Chapter)
+                .WithOne()
+                .HasForeignKey<ChapterLegacyColorRepairState>(e => e.ChapterId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            entity.Property(e => e.ArchiveFingerprint).HasMaxLength(128);
+            entity.Property(e => e.ClaimToken).HasMaxLength(64);
+            entity.Property(e => e.LastFailureMessage).HasMaxLength(1000);
+            entity.Property(e => e.ResultSummary).HasMaxLength(1000);
+
+            // Same tolerant non-null int status storage as ChapterUpscaleSyncStates.Status:
+            // Unknown (0) is a meaningful stored value, and an undefined stored number reads back
+            // as Unknown.
+            entity
+                .Property(e => e.Status)
+                .HasConversion(
+                    v => (int)v,
+                    v =>
+                        Enum.IsDefined((ChapterLegacyColorRepairStatus)v)
+                            ? (ChapterLegacyColorRepairStatus)v
+                            : ChapterLegacyColorRepairStatus.Unknown
+                );
+        });
+
+        builder.Entity<ChapterLegacyColorRepairPage>(entity =>
+        {
+            // Composite key: one row per page position within a chapter. ChapterId leads the key,
+            // so it needs no separate FK index.
+            entity.HasKey(e => new { e.ChapterId, e.PageIndex });
+
+            entity
+                .HasOne(e => e.Chapter)
+                .WithMany()
+                .HasForeignKey(e => e.ChapterId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            entity.Property(e => e.FailureMessage).HasMaxLength(1000);
+
+            // Tolerant enum storage, identical to ChapterPageUpscale: in-memory null, Unknown (0)
+            // or an undefined number is stored as DB NULL (never 0), and DB NULL/0/an undefined
+            // number reads back as null without throwing. DB NULL is the canonical "unknown" for
+            // these per-page columns.
+            entity
+                .Property(e => e.ScaleFactor)
+                .HasConversion(
+                    v =>
+                        v.HasValue && v.Value != ScaleFactor.Unknown && Enum.IsDefined(v.Value)
+                            ? (int?)v.Value
+                            : null,
+                    v =>
+                        v.HasValue && v.Value != 0 && Enum.IsDefined((ScaleFactor)v.Value)
+                            ? (ScaleFactor?)v.Value
+                            : null
+                );
+            // CompressionFormat has no Unknown member: Avif (0) is a defined value and MUST
+            // round-trip as 0, never as NULL. So unlike the converter above, 0 is not filtered on
+            // write, and a stored 0 reads back as Avif; only NULL and an undefined number read as
+            // null.
+            entity
+                .Property(e => e.CompressionFormat)
+                .HasConversion(
+                    v => v.HasValue && Enum.IsDefined(v.Value) ? (int?)v.Value : null,
+                    v =>
+                        v.HasValue && Enum.IsDefined((CompressionFormat)v.Value)
+                            ? (CompressionFormat?)v.Value
+                            : null
+                );
+
+            // Outcome and QualityProvenance are stored as non-null ints (Unknown is a meaningful
+            // stored value), with the same tolerant read as ChapterLegacyColorRepairState.Status.
+            entity
+                .Property(e => e.Outcome)
+                .HasConversion(
+                    v => (int)v,
+                    v =>
+                        Enum.IsDefined((LegacyColorRepairPageOutcome)v)
+                            ? (LegacyColorRepairPageOutcome)v
+                            : LegacyColorRepairPageOutcome.Unknown
+                );
+            entity
+                .Property(e => e.QualityProvenance)
+                .HasConversion(
+                    v => (int)v,
+                    v =>
+                        Enum.IsDefined((LegacyColorRepairQualityProvenance)v)
+                            ? (LegacyColorRepairQualityProvenance)v
+                            : LegacyColorRepairQualityProvenance.Unknown
                 );
         });
     }

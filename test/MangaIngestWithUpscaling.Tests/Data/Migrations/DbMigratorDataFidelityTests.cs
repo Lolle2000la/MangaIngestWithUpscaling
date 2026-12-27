@@ -7,6 +7,7 @@ using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.LegacyColorRepair;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 
@@ -392,6 +393,54 @@ public class DbMigratorDataFidelityTests
             }
         );
 
+        // Legacy color-routing repair state: the chapter's repair decision plus one fully
+        // populated page row and one row leaving every nullable column unset, so the migrator must
+        // preserve both the values and the DB NULLs.
+        context.ChapterLegacyColorRepairStates.Add(
+            new ChapterLegacyColorRepairState
+            {
+                ChapterId = chapter.Id,
+                AlgorithmVersion = 3,
+                ArchiveFingerprint = UnicodeTitle,
+                Status = ChapterLegacyColorRepairStatus.AnalysisComplete,
+                ClaimToken = "claim-token-0001",
+                ClaimExpiresUtc = new DateTime(2024, 7, 8, 9, 10, 11, DateTimeKind.Utc),
+                LastAttemptUtc = new DateTime(2024, 6, 7, 8, 9, 10, DateTimeKind.Utc),
+                CompletedAtUtc = new DateTime(2024, 6, 8, 9, 10, 11, DateTimeKind.Utc),
+                FailureCount = 1,
+                LastFailureMessage = UnicodeTitle,
+                ResultSummary = UnicodeTitle,
+            }
+        );
+        context.ChapterLegacyColorRepairPages.Add(
+            new ChapterLegacyColorRepairPage
+            {
+                ChapterId = chapter.Id,
+                PageIndex = 0,
+                SourceEntryName = "第１話/001.jpg",
+                OutputEntryName = "第１話/001.avif",
+                Outcome = LegacyColorRepairPageOutcome.Unknown,
+                SourceIsGrayscale = true,
+                SourceGrayscaleScore = 0.125,
+                OutputIsGrayscale = false,
+                OutputGrayscaleScore = 0.875,
+                ScaleFactor = ScaleFactor.TwoX,
+                MaxDimension = 2048,
+                EnableSmartDownscale = true,
+                SmartDownscaleThreshold = 0.4,
+                SmartDownscaleFactor = 0.75,
+                EffectiveSmartDownscaleFactor = 0.6,
+                CompressionFormat = CompressionFormat.Avif,
+                Quality = 85,
+                QualityProvenance = LegacyColorRepairQualityProvenance.MarkerRoot,
+                UpdatedAtUtc = new DateTime(2024, 6, 9, 10, 11, 12, DateTimeKind.Utc),
+                FailureMessage = UnicodeTitle,
+            }
+        );
+        context.ChapterLegacyColorRepairPages.Add(
+            new ChapterLegacyColorRepairPage { ChapterId = chapter.Id, PageIndex = 1 }
+        );
+
         await context.SaveChangesAsync(ct);
     }
 
@@ -471,6 +520,74 @@ public class DbMigratorDataFidelityTests
         Assert.Equal(new DateTime(2024, 6, 7, 8, 9, 10, DateTimeKind.Utc), sync.LastAttemptUtc);
         Assert.Equal(2, sync.FailureCount);
         Assert.Equal(UnicodeTitle, sync.LastFailureMessage);
+
+        // The repair state keeps its algorithm version, fingerprint, claim and timestamps.
+        ChapterLegacyColorRepairState repair =
+            await context.ChapterLegacyColorRepairStates.SingleAsync(ct);
+        Assert.Equal(3, repair.AlgorithmVersion);
+        Assert.Equal(UnicodeTitle, repair.ArchiveFingerprint);
+        Assert.Equal(ChapterLegacyColorRepairStatus.AnalysisComplete, repair.Status);
+        Assert.Equal("claim-token-0001", repair.ClaimToken);
+        Assert.Equal(new DateTime(2024, 7, 8, 9, 10, 11, DateTimeKind.Utc), repair.ClaimExpiresUtc);
+        Assert.Equal(new DateTime(2024, 6, 7, 8, 9, 10, DateTimeKind.Utc), repair.LastAttemptUtc);
+        Assert.Equal(new DateTime(2024, 6, 8, 9, 10, 11, DateTimeKind.Utc), repair.CompletedAtUtc);
+        Assert.Equal(1, repair.FailureCount);
+        Assert.Equal(UnicodeTitle, repair.LastFailureMessage);
+        Assert.Equal(UnicodeTitle, repair.ResultSummary);
+
+        // The populated repair page keeps every value-converted and nullable column; Avif stores
+        // as 0 (never NULL) and MarkerRoot as 1, while Outcome stores its defined 0.
+        Chapter repairedChapter = await context.Chapters.SingleAsync(ct);
+        ChapterLegacyColorRepairPage[] repairPages = await context
+            .ChapterLegacyColorRepairPages.AsNoTracking()
+            .Where(p => p.ChapterId == repairedChapter.Id)
+            .OrderBy(p => p.PageIndex)
+            .ToArrayAsync(ct);
+        Assert.Equal(2, repairPages.Length);
+
+        ChapterLegacyColorRepairPage populated = repairPages[0];
+        Assert.Equal("第１話/001.jpg", populated.SourceEntryName);
+        Assert.Equal("第１話/001.avif", populated.OutputEntryName);
+        Assert.Equal(LegacyColorRepairPageOutcome.Unknown, populated.Outcome);
+        Assert.Equal(true, populated.SourceIsGrayscale);
+        Assert.Equal(0.125, populated.SourceGrayscaleScore);
+        Assert.Equal(false, populated.OutputIsGrayscale);
+        Assert.Equal(0.875, populated.OutputGrayscaleScore);
+        Assert.Equal(ScaleFactor.TwoX, populated.ScaleFactor);
+        Assert.Equal(2048, populated.MaxDimension);
+        Assert.Equal(true, populated.EnableSmartDownscale);
+        Assert.Equal(0.4, populated.SmartDownscaleThreshold);
+        Assert.Equal(0.75, populated.SmartDownscaleFactor);
+        Assert.Equal(0.6, populated.EffectiveSmartDownscaleFactor);
+        Assert.Equal(CompressionFormat.Avif, populated.CompressionFormat);
+        Assert.Equal(85, populated.Quality);
+        Assert.Equal(LegacyColorRepairQualityProvenance.MarkerRoot, populated.QualityProvenance);
+        Assert.Equal(
+            new DateTime(2024, 6, 9, 10, 11, 12, DateTimeKind.Utc),
+            populated.UpdatedAtUtc
+        );
+        Assert.Equal(UnicodeTitle, populated.FailureMessage);
+
+        // The unset repair page keeps DB NULLs as NULL and the enums as their stored Unknown.
+        ChapterLegacyColorRepairPage sparse = repairPages[1];
+        Assert.Null(sparse.SourceEntryName);
+        Assert.Null(sparse.OutputEntryName);
+        Assert.Equal(LegacyColorRepairPageOutcome.Unknown, sparse.Outcome);
+        Assert.Null(sparse.SourceIsGrayscale);
+        Assert.Null(sparse.SourceGrayscaleScore);
+        Assert.Null(sparse.OutputIsGrayscale);
+        Assert.Null(sparse.OutputGrayscaleScore);
+        Assert.Null(sparse.ScaleFactor);
+        Assert.Null(sparse.MaxDimension);
+        Assert.Null(sparse.EnableSmartDownscale);
+        Assert.Null(sparse.SmartDownscaleThreshold);
+        Assert.Null(sparse.SmartDownscaleFactor);
+        Assert.Null(sparse.EffectiveSmartDownscaleFactor);
+        Assert.Null(sparse.CompressionFormat);
+        Assert.Null(sparse.Quality);
+        Assert.Equal(LegacyColorRepairQualityProvenance.Unknown, sparse.QualityProvenance);
+        Assert.Null(sparse.UpdatedAtUtc);
+        Assert.Null(sparse.FailureMessage);
     }
 
     private static Task MigrateAsync(

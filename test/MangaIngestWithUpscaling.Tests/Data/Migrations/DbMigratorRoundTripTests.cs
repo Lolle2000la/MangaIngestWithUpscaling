@@ -8,6 +8,7 @@ using MangaIngestWithUpscaling.Data.Sqlite;
 using MangaIngestWithUpscaling.DbMigrator;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.LegacyColorRepair;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -106,6 +107,46 @@ public class DbMigratorRoundTripTests
                     Status = ChapterUpscaleSyncStatus.Synced,
                 }
             );
+
+            // Legacy color-routing repair rows for the same chapter: the page carries Avif (whose
+            // stored value is 0 and must never be confused with NULL) and a defined quality
+            // provenance, both of which must survive both legs.
+            seed.ChapterLegacyColorRepairStates.Add(
+                new ChapterLegacyColorRepairState
+                {
+                    ChapterId = chapter.Id,
+                    AlgorithmVersion = 2,
+                    ArchiveFingerprint = "roundtrip-fingerprint",
+                    Status = ChapterLegacyColorRepairStatus.Claimed,
+                    ClaimToken = "roundtrip-claim-token",
+                    ClaimExpiresUtc = new DateTime(2024, 3, 4, 5, 6, 7, DateTimeKind.Utc),
+                    LastAttemptUtc = new DateTime(2024, 3, 4, 5, 6, 7, DateTimeKind.Utc),
+                }
+            );
+            seed.ChapterLegacyColorRepairPages.Add(
+                new ChapterLegacyColorRepairPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 0,
+                    SourceEntryName = "volume1/001.jpg",
+                    OutputEntryName = "volume1/001.avif",
+                    Outcome = LegacyColorRepairPageOutcome.Unknown,
+                    SourceIsGrayscale = true,
+                    SourceGrayscaleScore = 0.25,
+                    OutputIsGrayscale = false,
+                    OutputGrayscaleScore = 0.75,
+                    ScaleFactor = ScaleFactor.TwoX,
+                    MaxDimension = 1920,
+                    EnableSmartDownscale = true,
+                    SmartDownscaleThreshold = 0.5,
+                    SmartDownscaleFactor = 0.8,
+                    EffectiveSmartDownscaleFactor = 0.7,
+                    CompressionFormat = CompressionFormat.Avif,
+                    Quality = 90,
+                    QualityProvenance = LegacyColorRepairQualityProvenance.FormatDefault,
+                    UpdatedAtUtc = new DateTime(2024, 3, 5, 6, 7, 8, DateTimeKind.Utc),
+                }
+            );
             await seed.SaveChangesAsync(ct);
         }
 
@@ -157,6 +198,29 @@ public class DbMigratorRoundTripTests
             Assert.Equal(CompressionFormat.Avif, migratedPage.CompressionFormat);
             Assert.Equal(90, migratedPage.Quality);
             Assert.Equal("roundtrip-model.onnx", migratedPage.ModelFile!.FileName);
+
+            // The legacy color-routing repair rows were copied too, claim and timestamps included.
+            Assert.Equal(1, await postgres.ChapterLegacyColorRepairStates.CountAsync(ct));
+            Assert.Equal(1, await postgres.ChapterLegacyColorRepairPages.CountAsync(ct));
+
+            ChapterLegacyColorRepairState migratedRepair =
+                await postgres.ChapterLegacyColorRepairStates.SingleAsync(ct);
+            Assert.Equal(ChapterLegacyColorRepairStatus.Claimed, migratedRepair.Status);
+            Assert.Equal("roundtrip-claim-token", migratedRepair.ClaimToken);
+            Assert.Equal(
+                new DateTime(2024, 3, 4, 5, 6, 7, DateTimeKind.Utc),
+                migratedRepair.ClaimExpiresUtc
+            );
+
+            ChapterLegacyColorRepairPage migratedRepairPage =
+                await postgres.ChapterLegacyColorRepairPages.SingleAsync(ct);
+            Assert.Equal("volume1/001.jpg", migratedRepairPage.SourceEntryName);
+            Assert.Equal(CompressionFormat.Avif, migratedRepairPage.CompressionFormat);
+            Assert.Equal(90, migratedRepairPage.Quality);
+            Assert.Equal(
+                LegacyColorRepairQualityProvenance.FormatDefault,
+                migratedRepairPage.QualityProvenance
+            );
 
             // If sequences were not reset this would collide with the migrated row (Id = 1).
             postgres.Libraries.Add(
@@ -217,6 +281,29 @@ public class DbMigratorRoundTripTests
         Assert.Equal("volume1/001.webp", roundTrippedPage.OutputEntryName);
         Assert.Equal(CompressionFormat.Avif, roundTrippedPage.CompressionFormat);
         Assert.Equal(90, roundTrippedPage.Quality);
+
+        // The repair rows survived the return leg with their stored values intact.
+        ChapterLegacyColorRepairState roundTrippedRepair =
+            await roundTripped.ChapterLegacyColorRepairStates.SingleAsync(ct);
+        Assert.Equal(ChapterLegacyColorRepairStatus.Claimed, roundTrippedRepair.Status);
+        Assert.Equal(
+            new DateTime(2024, 3, 4, 5, 6, 7, DateTimeKind.Utc),
+            roundTrippedRepair.ClaimExpiresUtc
+        );
+
+        ChapterLegacyColorRepairPage roundTrippedRepairPage =
+            await roundTripped.ChapterLegacyColorRepairPages.SingleAsync(ct);
+        Assert.Equal("volume1/001.jpg", roundTrippedRepairPage.SourceEntryName);
+        Assert.Equal(CompressionFormat.Avif, roundTrippedRepairPage.CompressionFormat);
+        Assert.Equal(90, roundTrippedRepairPage.Quality);
+        Assert.Equal(
+            LegacyColorRepairQualityProvenance.FormatDefault,
+            roundTrippedRepairPage.QualityProvenance
+        );
+        Assert.Equal(
+            new DateTime(2024, 3, 5, 6, 7, 8, DateTimeKind.Utc),
+            roundTrippedRepairPage.UpdatedAtUtc
+        );
     }
 
     [Fact]

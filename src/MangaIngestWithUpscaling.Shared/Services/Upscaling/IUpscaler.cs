@@ -128,6 +128,34 @@ public interface IUpscalerWithMetadata : IUpscaler
 }
 
 /// <summary>
+///     Marker for an <see cref="IUpscalerWithMetadata" /> that can run the whole-chapter upscale
+///     with an explicit <see cref="ImagePreprocessingOptions" /> set supplied per call instead of
+///     the options resolved from the shared configuration. The one-time legacy colour-routing
+///     repair re-executes a chapter with the settings it inferred, which differ from whatever the
+///     configuration currently holds, so the caller passes them directly; the existing
+///     configuration-driven members are unchanged.
+/// </summary>
+public interface IPreprocessingOverrideUpscaler : IUpscalerWithMetadata
+{
+    /// <summary>
+    ///     Preprocesses and upscales <paramref name="inputPath" /> applying exactly
+    ///     <paramref name="preprocessingOptions" /> (the shared configuration's preprocessing
+    ///     settings are bypassed, not merged), returning the per-page execution metadata of the
+    ///     upscaled chapter. Options that request no preprocessing pass the input through
+    ///     untouched, exactly as the configuration-driven path does.
+    /// </summary>
+    Task<UpscaledChapterResult> UpscaleWithMetadataAsync(
+        string inputPath,
+        string outputPath,
+        UpscalerProfile profile,
+        ImagePreprocessingOptions preprocessingOptions,
+        IProgress<UpscaleProgress>? progress,
+        PageUpscaleSpoolContext? spoolContext,
+        CancellationToken cancellationToken
+    );
+}
+
+/// <summary>
 /// Disposable handle to the archive (temporary preprocessed CBZ, or the original path) that
 /// should be upscaled. Disposing releases the temporary file when one was created.
 /// </summary>

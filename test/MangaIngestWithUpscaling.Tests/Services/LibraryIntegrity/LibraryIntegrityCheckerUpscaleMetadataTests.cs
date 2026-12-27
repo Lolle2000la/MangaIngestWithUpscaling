@@ -7,6 +7,7 @@ using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Services.LibraryIntegrity;
 using MangaIngestWithUpscaling.Services.Upscaling;
+using MangaIngestWithUpscaling.Services.Upscaling.LegacyColorRepair;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Services.CbzConversion;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
@@ -199,10 +200,163 @@ public class LibraryIntegrityCheckerUpscaleMetadataTests : IAsyncDisposable
             .ClearChapterPageMetadataAsync(Arg.Any<int>(), Arg.Any<CancellationToken>());
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_WhenValidUpscaleFound_SchedulesLegacyColorRepair()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        AdoptionFixture fixture = await SeedUpscaledAdoptionAsync("sched", ct);
+        await using ApplicationDbContext ctx = fixture.Ctx;
+
+        IChapterUpscaleMetadataService upscaleMetadata =
+            Substitute.For<IChapterUpscaleMetadataService>();
+        IChapterUpscaleSyncService sync = RecordingSyncService();
+        ILegacyColorRepairScheduler scheduler = Substitute.For<ILegacyColorRepairScheduler>();
+        LibraryIntegrityChecker checker = CreateChecker(ctx, sync, upscaleMetadata, scheduler);
+
+        bool changed = await checker.CheckIntegrity(fixture.Chapter, ct);
+
+        Assert.True(changed);
+        // The adoption succeeded and the marker sync concluded: the chapter is handed to the
+        // legacy colour-repair scheduler, which applies its own eligibility rules.
+        await sync.Received(1)
+            .SyncChapterAsync(
+                fixture.Chapter.Id,
+                Path.Combine(fixture.Library.UpscaledLibraryPath!, fixture.Chapter.RelativePath),
+                Arg.Any<CancellationToken>()
+            );
+        await scheduler
+            .Received(1)
+            .TryScheduleAsync(fixture.Chapter.Id, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_WhenLegacyColorRepairSchedulerThrows_StillCompletesTheTransition()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        AdoptionFixture fixture = await SeedUpscaledAdoptionAsync("throws", ct);
+        await using ApplicationDbContext ctx = fixture.Ctx;
+
+        IChapterUpscaleMetadataService upscaleMetadata =
+            Substitute.For<IChapterUpscaleMetadataService>();
+        IChapterUpscaleSyncService sync = RecordingSyncService();
+        ILegacyColorRepairScheduler scheduler = Substitute.For<ILegacyColorRepairScheduler>();
+        scheduler
+            .TryScheduleAsync(Arg.Any<int>(), Arg.Any<CancellationToken>())
+            .Returns<Task<bool>>(_ =>
+                Task.FromException<bool>(new InvalidOperationException("scheduler exploded"))
+            );
+        LibraryIntegrityChecker checker = CreateChecker(ctx, sync, upscaleMetadata, scheduler);
+
+        bool changed = await checker.CheckIntegrity(fixture.Chapter, ct);
+
+        // The scheduling failure never aborts the integrity transition.
+        Assert.True(changed);
+        await using (ApplicationDbContext verifyCtx = _db.CreateContext())
+        {
+            Chapter reloaded = await verifyCtx
+                .Chapters.AsNoTracking()
+                .FirstAsync(c => c.Id == fixture.Chapter.Id, ct);
+            Assert.True(reloaded.IsUpscaled);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_WhenSyncConcludesUnreadable_DoesNotScheduleLegacyColorRepair()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        AdoptionFixture fixture = await SeedUpscaledAdoptionAsync("unreadable", ct);
+        await using ApplicationDbContext ctx = fixture.Ctx;
+
+        IChapterUpscaleMetadataService upscaleMetadata =
+            Substitute.For<IChapterUpscaleMetadataService>();
+        IChapterUpscaleSyncService sync = Substitute.For<IChapterUpscaleSyncService>();
+        sync.SyncChapterAsync(Arg.Any<int>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(
+                new ChapterUpscaleSyncResult(
+                    ChapterUpscaleSyncOutcome.Unreadable,
+                    0,
+                    "marker malformed"
+                )
+            );
+        ILegacyColorRepairScheduler scheduler = Substitute.For<ILegacyColorRepairScheduler>();
+        LibraryIntegrityChecker checker = CreateChecker(ctx, sync, upscaleMetadata, scheduler);
+
+        bool changed = await checker.CheckIntegrity(fixture.Chapter, ct);
+
+        Assert.True(changed);
+        // An unreadable marker concluded nothing: the marker backfill owns the retry, not the
+        // colour-routing scheduler.
+        await scheduler
+            .DidNotReceive()
+            .TryScheduleAsync(Arg.Any<int>(), Arg.Any<CancellationToken>());
+    }
+
+    private sealed record AdoptionFixture(
+        ApplicationDbContext Ctx,
+        Library Library,
+        Chapter Chapter
+    );
+
+    /// <summary>
+    /// Seeds the "valid upscaled archive found" fixture the adoption tests use: a library with
+    /// both roots, a not-yet-upscaled chapter whose archive exists on both sides, and the
+    /// metadata stubs the checker needs to recognise and adopt it.
+    /// </summary>
+    private async Task<AdoptionFixture> SeedUpscaledAdoptionAsync(string tag, CancellationToken ct)
+    {
+        ApplicationDbContext ctx = _db.CreateContext();
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        var lib = new Library
+        {
+            Name = "Lib",
+            NotUpscaledLibraryPath = Path.Combine(temp, "orig"),
+            UpscaledLibraryPath = Path.Combine(temp, "up"),
+        };
+        Directory.CreateDirectory(lib.NotUpscaledLibraryPath);
+        Directory.CreateDirectory(lib.UpscaledLibraryPath!);
+
+        // The checker derives the canonical series directory from the primary title; archives
+        // seeded under any other directory get relocated instead of recognized as the chapter's
+        // upscale, so the fixture must place them under the escaped title.
+        string seriesTitle = $"Series {tag}";
+        string rel = $"{seriesTitle}/{tag}.cbz";
+        Directory.CreateDirectory(Path.Combine(lib.NotUpscaledLibraryPath, seriesTitle));
+        Directory.CreateDirectory(Path.Combine(lib.UpscaledLibraryPath!, seriesTitle));
+        File.WriteAllText(Path.Combine(lib.NotUpscaledLibraryPath, rel), "orig");
+        File.WriteAllText(Path.Combine(lib.UpscaledLibraryPath!, rel), "up");
+
+        var manga = new Manga { PrimaryTitle = seriesTitle, Library = lib };
+        var chapter = new Chapter
+        {
+            FileName = $"{tag}.cbz",
+            RelativePath = rel,
+            Manga = manga,
+            IsUpscaled = false,
+        };
+        manga.Chapters.Add(chapter);
+        lib.MangaSeries.Add(manga);
+
+        ctx.Libraries.Add(lib);
+        await ctx.SaveChangesAsync(ct);
+
+        _metadata
+            .PagesEqualAsync(Arg.Any<string>(), Arg.Any<string>())
+            .Returns(Task.FromResult(true));
+        _metadata
+            .GetSeriesAndTitleFromComicInfoAsync(Arg.Any<string>())
+            .Returns(new ExtractedMetadata($"Series {tag}", tag, null));
+
+        return new AdoptionFixture(ctx, lib, chapter);
+    }
+
     private LibraryIntegrityChecker CreateChecker(
         ApplicationDbContext ctx,
         IChapterUpscaleSyncService sync,
-        IChapterUpscaleMetadataService upscaleMetadata
+        IChapterUpscaleMetadataService upscaleMetadata,
+        ILegacyColorRepairScheduler? legacyColorRepairScheduler = null
     ) =>
         new(
             ctx,
@@ -229,7 +383,8 @@ public class LibraryIntegrityCheckerUpscaleMetadataTests : IAsyncDisposable
             null,
             null,
             sync,
-            upscaleMetadata
+            upscaleMetadata,
+            legacyColorRepairScheduler
         );
 
     private static IChapterUpscaleSyncService RecordingSyncService()

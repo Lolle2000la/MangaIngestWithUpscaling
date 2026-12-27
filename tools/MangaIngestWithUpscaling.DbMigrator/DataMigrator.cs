@@ -314,6 +314,16 @@ public static class DataMigrator
             c => c.ChapterUpscaleSyncStates,
             target.ChapterUpscaleSyncStates
         );
+        Add(
+            "ChapterLegacyColorRepairStates",
+            c => c.ChapterLegacyColorRepairStates,
+            target.ChapterLegacyColorRepairStates
+        );
+        Add(
+            "ChapterLegacyColorRepairPages",
+            c => c.ChapterLegacyColorRepairPages,
+            target.ChapterLegacyColorRepairPages
+        );
         Add("MergedChapterInfos", c => c.MergedChapterInfos, target.MergedChapterInfos);
         Add("FilteredImages", c => c.FilteredImages, target.FilteredImages);
         Add(

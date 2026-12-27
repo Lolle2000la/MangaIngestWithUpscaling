@@ -49,6 +49,8 @@ public class DatabaseMigrationTests
                 "UpscaleModelFiles",
                 "ChapterPageUpscales",
                 "ChapterUpscaleSyncStates",
+                "ChapterLegacyColorRepairStates",
+                "ChapterLegacyColorRepairPages",
             }
         )
         {

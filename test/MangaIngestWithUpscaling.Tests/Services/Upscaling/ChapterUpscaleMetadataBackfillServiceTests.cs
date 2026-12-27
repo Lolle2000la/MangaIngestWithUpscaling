@@ -3,6 +3,7 @@ using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.Upscaling;
+using MangaIngestWithUpscaling.Services.Upscaling.LegacyColorRepair;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
@@ -472,12 +473,80 @@ public class ChapterUpscaleMetadataBackfillServiceTests : IAsyncDisposable
         await hosted.StopAsync(ct);
     }
 
-    private ChapterUpscaleMetadataBackfillService CreateService(int batchSize = 50) =>
+    [Fact]
+    public async Task Run_SchedulesLegacyColorRepairAfterConcludedSync()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        List<Chapter> chapters = await SeedChaptersAsync(1);
+        ILegacyColorRepairScheduler scheduler = Substitute.For<ILegacyColorRepairScheduler>();
+
+        ChapterUpscaleBackfillSummary summary = await CreateService(
+                legacyColorRepairScheduler: scheduler
+            )
+            .RunAsync(ct);
+
+        // The marker sync decided the per-page rows, not the colour routing: the concluded
+        // chapter is handed to the legacy repair scheduler, which applies its own rules.
+        Assert.Equal(1, summary.ChaptersSynced);
+        await scheduler.Received(1).TryScheduleAsync(chapters[0].Id, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task Run_SchedulesLegacyColorRepairOnTheUnchangedSkipBranch()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        List<Chapter> chapters = await SeedChaptersAsync(1);
+
+        // First pass: sync the chapter and record its archive fingerprint.
+        ChapterUpscaleBackfillSummary first = await CreateService().RunAsync(ct);
+        Assert.Equal(1, first.ChaptersSynced);
+
+        // Second pass: the archive is unchanged, so the marker sync is skipped — but a healthy
+        // marker state says nothing about the colour routing, so the scheduler still runs.
+        ILegacyColorRepairScheduler scheduler = Substitute.For<ILegacyColorRepairScheduler>();
+        ChapterUpscaleBackfillSummary second = await CreateService(
+                legacyColorRepairScheduler: scheduler
+            )
+            .RunAsync(ct);
+
+        Assert.Equal(1, second.ChaptersSkipped);
+        Assert.Equal(0, second.ChaptersSynced);
+        await scheduler.Received(1).TryScheduleAsync(chapters[0].Id, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    public async Task Run_ContinuesWhenTheLegacyColorRepairSchedulerThrows()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await SeedChaptersAsync(2);
+        ILegacyColorRepairScheduler scheduler = Substitute.For<ILegacyColorRepairScheduler>();
+        scheduler
+            .TryScheduleAsync(Arg.Any<int>(), Arg.Any<CancellationToken>())
+            .Returns<Task<bool>>(_ =>
+                Task.FromException<bool>(new InvalidOperationException("scheduler exploded"))
+            );
+
+        ChapterUpscaleBackfillSummary summary = await CreateService(
+                legacyColorRepairScheduler: scheduler
+            )
+            .RunAsync(ct);
+
+        // A scheduling failure never fails the backfill pass.
+        Assert.Equal(2, summary.ChaptersSynced);
+        Assert.Equal(0, summary.ChaptersFailed);
+        await scheduler.Received(2).TryScheduleAsync(Arg.Any<int>(), Arg.Any<CancellationToken>());
+    }
+
+    private ChapterUpscaleMetadataBackfillService CreateService(
+        int batchSize = 50,
+        ILegacyColorRepairScheduler? legacyColorRepairScheduler = null
+    ) =>
         new(
             _context,
             _sync,
             Options.Create(new ChapterUpscaleBackfillOptions { BatchSize = batchSize }),
-            NullLogger<ChapterUpscaleMetadataBackfillService>.Instance
+            NullLogger<ChapterUpscaleMetadataBackfillService>.Instance,
+            legacyColorRepairScheduler
         );
 
     private async Task<List<Chapter>> SeedChaptersAsync(int count, bool isUpscaled = true)

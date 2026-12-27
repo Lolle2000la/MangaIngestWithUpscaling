@@ -44,12 +44,13 @@ public class TaskClassifierContractTests
 
     [Fact]
     [Trait("Category", "Unit")]
-    public void ChapterScopedTaskTypeNames_AreTheUpscaleFamilyPlusApplySplits()
+    public void ChapterScopedTaskTypeNames_AreTheUpscaleFamilyPlusApplySplitsAndRoutingRepair()
     {
         HashSet<string> expected =
         [
             .. TaskClassifier.UpscaleFamilyTaskTypeNames,
             nameof(ApplySplitsTask),
+            nameof(LegacyColorRoutingRepairTask),
         ];
 
         Assert.Equal(expected, TaskClassifier.ChapterScopedTaskTypeNames.ToHashSet());
@@ -72,8 +73,9 @@ public class TaskClassifierContractTests
             Assert.Contains(taskType.Name, TaskClassifier.ChapterScopedTaskTypeNames);
             Assert.True(
                 TaskClassifier.UpscaleFamilyTaskTypeNames.Contains(taskType.Name)
-                    || taskType == typeof(ApplySplitsTask),
-                $"{taskType.Name} is chapter-scoped but is neither in the upscale family nor ApplySplitsTask."
+                    || taskType == typeof(ApplySplitsTask)
+                    || taskType == typeof(LegacyColorRoutingRepairTask),
+                $"{taskType.Name} is chapter-scoped but is neither in the upscale family, ApplySplitsTask nor LegacyColorRoutingRepairTask."
             );
         }
 

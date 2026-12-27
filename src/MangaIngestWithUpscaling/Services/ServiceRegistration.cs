@@ -6,7 +6,9 @@ using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.LibraryFiltering;
 using MangaIngestWithUpscaling.Services.RepairServices;
 using MangaIngestWithUpscaling.Services.Upscaling;
+using MangaIngestWithUpscaling.Services.Upscaling.LegacyColorRepair;
 using MangaIngestWithUpscaling.Shared.Services;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.LegacyColorRepair;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 
 namespace MangaIngestWithUpscaling.Services;
@@ -81,5 +83,12 @@ public static class ServiceRegistration
         services.AddSingleton<IPreprocessedInputCache, PreprocessedInputCache>();
         services.AddScoped<ILibraryRenamingService, LibraryRenamingService>();
         services.AddScoped<IRepairService, RepairService>();
+        services.AddScoped<LegacyColorRepairStateService>();
+        services.AddScoped<ILegacyColorRepairStateService>(sp =>
+            sp.GetRequiredService<LegacyColorRepairStateService>()
+        );
+        services.AddScoped<ILegacyColorRepairScheduler, LegacyColorRepairScheduler>();
+        services.AddScoped<ILegacyColorRoutingRepairService, LegacyColorRoutingRepairService>();
+        services.AddScoped<LegacyColorRepairAnalyzer>();
     }
 }

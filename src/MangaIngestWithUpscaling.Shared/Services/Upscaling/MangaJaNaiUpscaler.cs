@@ -25,7 +25,7 @@ public class MangaJaNaiUpscaler(
     IUpscalerJsonHandlingService upscalerJsonHandlingService,
     IImageResizeService imageResizeService,
     IStringLocalizer<MangaJaNaiUpscaler> localizer
-) : IUpscaler, ISpoolContextUpscaler, IUpscalerWithMetadata
+) : IUpscaler, ISpoolContextUpscaler, IUpscalerWithMetadata, IPreprocessingOverrideUpscaler
 {
     internal record ModelPackage(
         string ZipUrl,
@@ -527,9 +527,47 @@ public class MangaJaNaiUpscaler(
         );
     }
 
-    public async Task<IPreprocessedInput> PreprocessAsync(
+    public Task<IPreprocessedInput> PreprocessAsync(
         string inputPath,
         UpscalerProfile profile,
+        CancellationToken cancellationToken
+    ) =>
+        // The configuration-driven path resolves the options from the shared config; the
+        // override interface below applies caller-supplied options instead.
+        PreprocessWithOptionsAsync(
+            inputPath,
+            ImagePreprocessingOptions.FromConfig(sharedConfig.Value),
+            cancellationToken
+        );
+
+    public async Task<UpscaledChapterResult> UpscaleWithMetadataAsync(
+        string inputPath,
+        string outputPath,
+        UpscalerProfile profile,
+        ImagePreprocessingOptions preprocessingOptions,
+        IProgress<UpscaleProgress>? progress,
+        PageUpscaleSpoolContext? spoolContext,
+        CancellationToken cancellationToken
+    )
+    {
+        using IPreprocessedInput preprocessed = await PreprocessWithOptionsAsync(
+            inputPath,
+            preprocessingOptions,
+            cancellationToken
+        );
+        return await UpscalePreprocessedWithMetadataAsync(
+            preprocessed,
+            outputPath,
+            profile,
+            progress,
+            spoolContext,
+            cancellationToken
+        );
+    }
+
+    private async Task<IPreprocessedInput> PreprocessWithOptionsAsync(
+        string inputPath,
+        ImagePreprocessingOptions preprocessingOptions,
         CancellationToken cancellationToken
     )
     {
@@ -538,14 +576,10 @@ public class MangaJaNaiUpscaler(
             throw new FileNotFoundException(localizer["Error_InputFileNotFound"], inputPath);
         }
 
-        if (!ImagePreprocessingOptions.IsEnabled(sharedConfig.Value))
+        if (!ImagePreprocessingOptions.IsEnabled(preprocessingOptions))
         {
             return new PassThroughPreprocessedInput(inputPath);
         }
-
-        ImagePreprocessingOptions preprocessingOptions = ImagePreprocessingOptions.FromConfig(
-            sharedConfig.Value
-        );
 
         logger.LogInformation(
             "Creating temporary preprocessed CBZ (max dimension: {MaxDimension}, conversion rules: {RuleCount}, smart downscale: {SmartDownscale}) for {InputPath}",

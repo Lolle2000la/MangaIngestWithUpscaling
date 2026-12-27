@@ -15,6 +15,7 @@ using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Services.Upscaling;
+using MangaIngestWithUpscaling.Services.Upscaling.LegacyColorRepair;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
@@ -49,7 +50,8 @@ public partial class LibraryIntegrityChecker(
     IChapterMergePostCommitRecoveryService? postCommitRecoveryService = null,
     LibraryArchiveInspector? archiveInspector = null,
     IChapterUpscaleSyncService? upscaleSyncService = null,
-    IChapterUpscaleMetadataService? upscaleMetadataService = null
+    IChapterUpscaleMetadataService? upscaleMetadataService = null,
+    ILegacyColorRepairScheduler? legacyColorRepairScheduler = null
 ) : ILibraryIntegrityChecker
 {
     // Bound concurrency to avoid overloading disk/CPU and to keep services thread-safe
@@ -6998,6 +7000,12 @@ public partial class LibraryIntegrityChecker(
                     syncResult.ErrorMessage
                 );
             }
+            else
+            {
+                // The marker sync decided the per-page rows, not the colour routing: hand the
+                // chapter to the legacy repair scheduler, which applies its own eligibility rules.
+                await TryScheduleLegacyColorRepairAsync(chapterId, cancellationToken);
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -7010,6 +7018,39 @@ public partial class LibraryIntegrityChecker(
                 "Failed to sync the marker of chapter {ChapterId} at {ArchivePath} into per-page rows after an integrity transition; the archive and marker are intact.",
                 chapterId,
                 archivePath
+            );
+        }
+    }
+
+    /// <summary>
+    ///     Hands one chapter to the legacy colour-repair scheduler. Best effort: the scheduler
+    ///     decides eligibility itself, and a scheduling failure must never fail the integrity
+    ///     transition — only cancellation propagates.
+    /// </summary>
+    private async Task TryScheduleLegacyColorRepairAsync(
+        int chapterId,
+        CancellationToken cancellationToken
+    )
+    {
+        if (legacyColorRepairScheduler is null)
+        {
+            return;
+        }
+
+        try
+        {
+            _ = await legacyColorRepairScheduler.TryScheduleAsync(chapterId, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Legacy colour-route repair scheduling failed for chapter {ChapterId}; the integrity transition continues.",
+                chapterId
             );
         }
     }

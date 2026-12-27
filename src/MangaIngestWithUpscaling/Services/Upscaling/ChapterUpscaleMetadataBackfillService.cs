@@ -3,6 +3,7 @@ using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.Upscaling.LegacyColorRepair;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -53,7 +54,8 @@ public sealed class ChapterUpscaleMetadataBackfillService(
     ApplicationDbContext dbContext,
     IChapterUpscaleSyncService syncService,
     IOptions<ChapterUpscaleBackfillOptions> options,
-    ILogger<ChapterUpscaleMetadataBackfillService> logger
+    ILogger<ChapterUpscaleMetadataBackfillService> logger,
+    ILegacyColorRepairScheduler? legacyColorRepairScheduler = null
 ) : IChapterUpscaleMetadataBackfillService
 {
     /// <inheritdoc />
@@ -150,6 +152,9 @@ public sealed class ChapterUpscaleMetadataBackfillService(
                     if (await ShouldSkipUnchangedAsync(chapter.Id, archivePath, cancellationToken))
                     {
                         skipped++;
+                        // A healthy marker state says nothing about the colour routing: the
+                        // one-time legacy repair may still be owed for this chapter.
+                        await TryScheduleLegacyColorRepairAsync(chapter.Id, cancellationToken);
                         continue;
                     }
 
@@ -175,6 +180,11 @@ public sealed class ChapterUpscaleMetadataBackfillService(
                             skipped++;
                             break;
                     }
+
+                    // The marker sync outcome decides the per-page rows, not the colour routing:
+                    // hand every concluded chapter to the legacy repair scheduler, which applies
+                    // its own eligibility rules.
+                    await TryScheduleLegacyColorRepairAsync(chapter.Id, cancellationToken);
                 }
                 catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                 {
@@ -250,6 +260,39 @@ public sealed class ChapterUpscaleMetadataBackfillService(
         }
 
         return (chapterIds, mangaIds);
+    }
+
+    /// <summary>
+    ///     Hands one chapter to the legacy colour-repair scheduler. Best effort by contract: the
+    ///     scheduler decides eligibility itself, and a scheduling failure must never fail the
+    ///     backfill pass — only cancellation stops it.
+    /// </summary>
+    private async Task TryScheduleLegacyColorRepairAsync(
+        int chapterId,
+        CancellationToken cancellationToken
+    )
+    {
+        if (legacyColorRepairScheduler is null)
+        {
+            return;
+        }
+
+        try
+        {
+            _ = await legacyColorRepairScheduler.TryScheduleAsync(chapterId, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Legacy colour-route repair scheduling failed for chapter {ChapterId}; the backfill continues.",
+                chapterId
+            );
+        }
     }
 
     /// <summary>

@@ -54,6 +54,20 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
 
     public string FriendlyEntryName { get; set; } = string.Empty;
 
+    /// <summary>
+    ///     The pages a forced legacy colour-route repair must re-run, with the settings inferred
+    ///     for them. Empty for an ordinary repair: the payload of a task written before this
+    ///     feature deserializes to an empty list and null settings, which the repair execution
+    ///     treats as "no forced pages".
+    /// </summary>
+    public List<ForcedRepairPage> ForcedPages { get; set; } = [];
+
+    /// <summary>
+    ///     The settings the forced repair runs with, or null when this task is not a forced
+    ///     legacy colour-route repair.
+    /// </summary>
+    public ForcedRepairSettings? ForcedSettings { get; set; }
+
     public override int RetryFor { get; set; } = 3;
 
     public override async Task ProcessAsync(

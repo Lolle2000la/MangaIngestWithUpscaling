@@ -96,4 +96,16 @@
     <data name="Progress_UpdatePerceptualHashesTask_Indeterminate" xml:space="preserve">
         <value>Hashed {0} images</value>
     </data>
+    <data name="Title_LegacyColorRoutingRepairTask" xml:space="preserve">
+        <value>Repairing legacy color routing for {0} of {1}</value>
+    </data>
+    <data name="Title_LegacyColorRoutingRepairTask_Unknown" xml:space="preserve">
+        <value>Repairing Unknown Chapter {0}</value>
+    </data>
+    <data name="Progress_LegacyColorRoutingRepairTask" xml:space="preserve">
+        <value>Repaired {0} of {1} pages</value>
+    </data>
+    <data name="Progress_LegacyColorRoutingRepairTask_Indeterminate" xml:space="preserve">
+        <value>Repaired {0} pages</value>
+    </data>
 </root>

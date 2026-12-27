@@ -12,6 +12,7 @@ using MangaIngestWithUpscaling.Services.ImageFiltering;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.LibraryFiltering;
 using MangaIngestWithUpscaling.Services.Upscaling;
+using MangaIngestWithUpscaling.Services.Upscaling.LegacyColorRepair;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
@@ -135,6 +136,101 @@ public class IngestUpscaledPublishBoundaryTests : IAsyncDisposable
         Assert.True(File.Exists(targetPath));
         await sync.Received(1)
             .SyncChapterAsync(chapterId, targetPath, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenUpscaledIngestMarksExistingChapterRow_SchedulesLegacyColorRepair()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ApplicationDbContext db = _testDb.Context;
+        (Library library, Manga manga, string originalRoot, string upscaledRoot) = await SeedAsync(
+            db,
+            "sched-existing"
+        );
+
+        db.Chapters.Add(
+            new Chapter
+            {
+                FileName = "Chapter 1.cbz",
+                RelativePath = Path.Combine("Series", "Chapter 1.cbz"),
+                Manga = manga,
+            }
+        );
+        await db.SaveChangesAsync(ct);
+        int chapterId = (await db.Chapters.SingleAsync(c => c.FileName == "Chapter 1.cbz", ct)).Id;
+
+        IChapterUpscaleSyncService sync = RecordingUpscaleSyncService();
+        ILegacyColorRepairScheduler scheduler = Substitute.For<ILegacyColorRepairScheduler>();
+        IngestSetup setup = BuildIngestProcessor(db, new GenericFileSystem(), sync, scheduler);
+        FoundChapter chapter = CreateChapter();
+
+        string originalPath = Path.Combine(originalRoot, chapter.RelativePath);
+        string upscaledPath = Path.Combine(upscaledRoot, chapter.RelativePath);
+        CreateArchive(originalPath, 1);
+        CreateArchive(upscaledPath, 2);
+
+        StubDependencies(setup, library, manga, originalRoot, upscaledRoot, upscaledPath, chapter);
+
+        await setup.Processor.ProcessAsync(library, ct);
+
+        // The chapter row was adopted as upscaled and its marker sync concluded: the chapter is
+        // handed to the legacy colour-repair scheduler, which applies its own eligibility rules.
+        Assert.True((await db.Chapters.SingleAsync(c => c.Id == chapterId, ct)).IsUpscaled);
+        await scheduler.Received(1).TryScheduleAsync(chapterId, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenLegacyColorRepairSchedulerThrows_StillPublishesAndMarks()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ApplicationDbContext db = _testDb.Context;
+        (Library library, Manga manga, string originalRoot, string upscaledRoot) = await SeedAsync(
+            db,
+            "sched-throws"
+        );
+
+        db.Chapters.Add(
+            new Chapter
+            {
+                FileName = "Chapter 1.cbz",
+                RelativePath = Path.Combine("Series", "Chapter 1.cbz"),
+                Manga = manga,
+            }
+        );
+        await db.SaveChangesAsync(ct);
+        int chapterId = (await db.Chapters.SingleAsync(c => c.FileName == "Chapter 1.cbz", ct)).Id;
+
+        // A scheduling failure must never fail the ingest: the archive is published and the row
+        // is marked regardless.
+        ILegacyColorRepairScheduler scheduler = Substitute.For<ILegacyColorRepairScheduler>();
+        scheduler
+            .TryScheduleAsync(Arg.Any<int>(), Arg.Any<CancellationToken>())
+            .Returns<Task<bool>>(_ =>
+                Task.FromException<bool>(new InvalidOperationException("scheduler exploded"))
+            );
+        IngestSetup setup = BuildIngestProcessor(
+            db,
+            new GenericFileSystem(),
+            RecordingUpscaleSyncService(),
+            scheduler
+        );
+        FoundChapter chapter = CreateChapter();
+
+        string originalPath = Path.Combine(originalRoot, chapter.RelativePath);
+        string upscaledPath = Path.Combine(upscaledRoot, chapter.RelativePath);
+        CreateArchive(originalPath, 1);
+        CreateArchive(upscaledPath, 2);
+        string targetPath = Path.Combine(library.UpscaledLibraryPath!, "Series", "Chapter 1.cbz");
+
+        StubDependencies(setup, library, manga, originalRoot, upscaledRoot, upscaledPath, chapter);
+
+        await setup.Processor.ProcessAsync(library, ct);
+
+        Assert.True((await db.Chapters.SingleAsync(c => c.Id == chapterId, ct)).IsUpscaled);
+        Assert.True(File.Exists(targetPath));
+        await scheduler.Received(1).TryScheduleAsync(chapterId, Arg.Any<CancellationToken>());
     }
 
     [Fact]
@@ -1175,7 +1271,8 @@ public class IngestUpscaledPublishBoundaryTests : IAsyncDisposable
     private static IngestSetup BuildIngestProcessor(
         ApplicationDbContext db,
         IFileSystem fileSystem,
-        IChapterUpscaleSyncService? upscaleSyncService = null
+        IChapterUpscaleSyncService? upscaleSyncService = null,
+        ILegacyColorRepairScheduler? legacyColorRepairScheduler = null
     )
     {
         var chapterRecognition = Substitute.For<IChapterInIngestRecognitionService>();
@@ -1249,7 +1346,8 @@ public class IngestUpscaledPublishBoundaryTests : IAsyncDisposable
             chapterProcessingService,
             splitCoordinator,
             Substitute.For<IStringLocalizer<IngestProcessor>>(),
-            upscaleSyncService
+            upscaleSyncService,
+            legacyColorRepairScheduler
         );
 
         return new IngestSetup(

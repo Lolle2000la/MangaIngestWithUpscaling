@@ -287,6 +287,118 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                     b.ToTable("Chapters");
                 });
 
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterLegacyColorRepairPage", b =>
+                {
+                    b.Property<int>("ChapterId")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("PageIndex")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("CompressionFormat")
+                        .HasColumnType("integer");
+
+                    b.Property<double?>("EffectiveSmartDownscaleFactor")
+                        .HasColumnType("double precision");
+
+                    b.Property<bool?>("EnableSmartDownscale")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("FailureMessage")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)");
+
+                    b.Property<int?>("MaxDimension")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("Outcome")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("OutputEntryName")
+                        .HasColumnType("text");
+
+                    b.Property<double?>("OutputGrayscaleScore")
+                        .HasColumnType("double precision");
+
+                    b.Property<bool?>("OutputIsGrayscale")
+                        .HasColumnType("boolean");
+
+                    b.Property<int?>("Quality")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("QualityProvenance")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("ScaleFactor")
+                        .HasColumnType("integer");
+
+                    b.Property<double?>("SmartDownscaleFactor")
+                        .HasColumnType("double precision");
+
+                    b.Property<double?>("SmartDownscaleThreshold")
+                        .HasColumnType("double precision");
+
+                    b.Property<string>("SourceEntryName")
+                        .HasColumnType("text");
+
+                    b.Property<double?>("SourceGrayscaleScore")
+                        .HasColumnType("double precision");
+
+                    b.Property<bool?>("SourceIsGrayscale")
+                        .HasColumnType("boolean");
+
+                    b.Property<DateTime?>("UpdatedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("ChapterId", "PageIndex");
+
+                    b.ToTable("ChapterLegacyColorRepairPages");
+                });
+
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterLegacyColorRepairState", b =>
+                {
+                    b.Property<int>("ChapterId")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("AlgorithmVersion")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("ArchiveFingerprint")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<DateTime?>("ClaimExpiresUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("ClaimToken")
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<DateTime?>("CompletedAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int>("FailureCount")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTime?>("LastAttemptUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("LastFailureMessage")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)");
+
+                    b.Property<string>("ResultSummary")
+                        .HasMaxLength(1000)
+                        .HasColumnType("character varying(1000)");
+
+                    b.Property<int>("Status")
+                        .HasColumnType("integer");
+
+                    b.HasKey("ChapterId");
+
+                    b.ToTable("ChapterLegacyColorRepairStates");
+                });
+
             modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPageUpscale", b =>
                 {
                     b.Property<int>("ChapterId")
@@ -962,6 +1074,28 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                     b.Navigation("Manga");
 
                     b.Navigation("UpscalerProfile");
+                });
+
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterLegacyColorRepairPage", b =>
+                {
+                    b.HasOne("MangaIngestWithUpscaling.Data.LibraryManagement.Chapter", "Chapter")
+                        .WithMany()
+                        .HasForeignKey("ChapterId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Chapter");
+                });
+
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterLegacyColorRepairState", b =>
+                {
+                    b.HasOne("MangaIngestWithUpscaling.Data.LibraryManagement.Chapter", "Chapter")
+                        .WithOne()
+                        .HasForeignKey("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterLegacyColorRepairState", "ChapterId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Chapter");
                 });
 
             modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPageUpscale", b =>

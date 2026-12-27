@@ -1164,7 +1164,109 @@ public class ImageResizeService(
     private static Image? DropAlpha(Image image) =>
         image.HasAlpha() ? image.ExtractBand(0, image.Bands - 1) : null;
 
-    private static (int width, int height) CalculateNewDimensions(
+    /// <summary>
+    ///     Exposes the smart-downscale sharpness check (Laplacian standard deviation over the
+    ///     content crop) for callers that need to predict preprocessing geometry without writing
+    ///     files — the legacy colour-repair inference computes it once per source page and passes
+    ///     it to <see cref="PredictPreprocessedDimensions" />. Identical math to what
+    ///     <see cref="ProcessImage" /> runs.
+    /// </summary>
+    internal static double ComputeSharpness(NetVips.Image image) => ComputeLaplacianStdDev(image);
+
+    /// <summary>
+    ///     Exposes the FFT cliff detection for the same prediction-only callers: the scale factor
+    ///     the smart-downscale check would infer for <paramref name="image" />, or null when no
+    ///     clear cliff is found. Identical math to what <see cref="ProcessImage" /> runs.
+    /// </summary>
+    internal static double? ComputeFftFactor(
+        NetVips.Image image,
+        CancellationToken cancellationToken
+    ) => ComputeFftDownscaleFactor(image, cancellationToken);
+
+    /// <summary>
+    ///     Predicts the dimensions <see cref="ProcessImage" /> would hand to the engine for
+    ///     <paramref name="image" /> under <paramref name="options" />, without writing any file:
+    ///     the same max-dimension needs-resize decision, the same scale-factor combination and the
+    ///     same libvips <c>Resize(scaleFactor, kernel: Linear)</c> whose output dimensions are the
+    ///     answer (libvips rounds the scaled size itself; the metadata reads Width/Height off the
+    ///     resized image exactly the same way).
+    ///     <para>
+    ///     <paramref name="sharpness"/> and <paramref name="fftFactor"/> are the values the
+    ///     smart-downscale check would compute for this image — a caller that evaluates several
+    ///     option candidates computes them once and passes them in; a null
+    ///     <paramref name="fftFactor"/> means "no cliff detected", so the configured factor
+    ///     applies. Format-conversion rules change the file name, never the geometry, so they are
+    ///     deliberately not considered here.
+    ///     </para>
+    /// </summary>
+    /// <returns>
+    ///     The predicted width/height, whether the max-dimension resize applied, and the smart
+    ///     downscale factor that applied (null when smart downscale did not trigger).
+    /// </returns>
+    internal static (
+        int Width,
+        int Height,
+        bool MaxDimensionApplied,
+        double? AppliedSmartDownscaleFactor
+    ) PredictPreprocessedDimensions(
+        NetVips.Image image,
+        ImagePreprocessingOptions options,
+        double sharpness,
+        double? fftFactor
+    )
+    {
+        bool needsResize =
+            options.MaxDimension.HasValue
+            && options.MaxDimension.Value > 0
+            && (
+                image.Width > options.MaxDimension.Value
+                || image.Height > options.MaxDimension.Value
+            );
+
+        bool needsSmartDownscale = false;
+        double smartDownscaleFactor = options.SmartDownscaleFactor;
+        if (options.EnableSmartDownscale && sharpness < options.SmartDownscaleThreshold)
+        {
+            if (fftFactor.HasValue)
+            {
+                smartDownscaleFactor = fftFactor.Value;
+            }
+
+            needsSmartDownscale = true;
+        }
+
+        if (!needsResize && !needsSmartDownscale)
+        {
+            return (image.Width, image.Height, false, null);
+        }
+
+        double scaleFactor = 1.0;
+
+        if (needsResize)
+        {
+            var (newWidth, _) = CalculateNewDimensions(
+                image.Width,
+                image.Height,
+                options.MaxDimension!.Value
+            );
+            scaleFactor = (double)newWidth / image.Width;
+        }
+
+        if (needsSmartDownscale)
+            scaleFactor = Math.Min(scaleFactor, smartDownscaleFactor);
+
+        // The real resize is the source of truth for the output dimensions, exactly as in
+        // ProcessImage; the image is lazy, so reading its dimensions does not decode pixels.
+        using NetVips.Image resized = image.Resize(scaleFactor, kernel: Enums.Kernel.Linear);
+        return (
+            resized.Width,
+            resized.Height,
+            needsResize,
+            needsSmartDownscale ? smartDownscaleFactor : null
+        );
+    }
+
+    internal static (int Width, int Height) CalculateNewDimensions(
         int originalWidth,
         int originalHeight,
         int maxDimension

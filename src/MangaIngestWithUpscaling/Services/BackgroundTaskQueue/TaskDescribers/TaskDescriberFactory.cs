@@ -25,6 +25,8 @@ public class TaskDescriberFactory(IServiceProvider services) : ITaskDescriberFac
             DetectSplitCandidatesTask =>
                 services.GetRequiredService<DetectSplitCandidatesTaskDescriber>(),
             ApplySplitsTask => services.GetRequiredService<ApplySplitsTaskDescriber>(),
+            LegacyColorRoutingRepairTask =>
+                services.GetRequiredService<LegacyColorRoutingRepairTaskDescriber>(),
             _ => throw new NotImplementedException(
                 $"No describer for task type {task.GetType().Name}"
             ),

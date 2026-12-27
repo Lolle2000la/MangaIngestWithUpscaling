@@ -18,6 +18,7 @@ using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.LibraryFiltering;
 using MangaIngestWithUpscaling.Services.LibraryIntegrity;
 using MangaIngestWithUpscaling.Services.Upscaling;
+using MangaIngestWithUpscaling.Services.Upscaling.LegacyColorRepair;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
@@ -53,7 +54,8 @@ public partial class IngestProcessor(
     IChapterProcessingService chapterProcessingService,
     ISplitProcessingCoordinator splitProcessingCoordinator,
     IStringLocalizer<IngestProcessor> localizer,
-    IChapterUpscaleSyncService? upscaleSyncService = null
+    IChapterUpscaleSyncService? upscaleSyncService = null,
+    ILegacyColorRepairScheduler? legacyColorRepairScheduler = null
 ) : IIngestProcessor
 {
     public async Task ProcessAsync(Library library, CancellationToken cancellationToken)
@@ -1916,6 +1918,7 @@ public partial class IngestProcessor(
                         pendingChapter.FileName,
                         saveToken
                     );
+                    await TryScheduleLegacyColorRepairAsync(pendingChapter.Id, saveToken);
                 }
             }
 
@@ -2537,6 +2540,39 @@ public partial class IngestProcessor(
                 chapterId,
                 chapterFileName,
                 archivePath
+            );
+        }
+    }
+
+    /// <summary>
+    ///     Hands one ingested upscaled chapter to the legacy colour-repair scheduler. Best
+    ///     effort: the chapter is adopted and its rows are durable by the time this runs, so a
+    ///     scheduling failure must never fail the ingest — only cancellation propagates.
+    /// </summary>
+    private async Task TryScheduleLegacyColorRepairAsync(
+        int chapterId,
+        CancellationToken cancellationToken
+    )
+    {
+        if (legacyColorRepairScheduler is null)
+        {
+            return;
+        }
+
+        try
+        {
+            _ = await legacyColorRepairScheduler.TryScheduleAsync(chapterId, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Legacy colour-route repair scheduling failed for ingested chapter {ChapterId}; the ingest continues.",
+                chapterId
             );
         }
     }
@@ -3283,6 +3319,10 @@ public partial class IngestProcessor(
                         nonUpscaledChapter.Id,
                         upscaleTargetPath,
                         renamedUpscaled.FileName,
+                        cancellationToken
+                    );
+                    await TryScheduleLegacyColorRepairAsync(
+                        nonUpscaledChapter.Id,
                         cancellationToken
                     );
 

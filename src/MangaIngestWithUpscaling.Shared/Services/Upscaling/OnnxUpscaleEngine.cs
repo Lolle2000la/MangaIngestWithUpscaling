@@ -2078,6 +2078,28 @@ public class OnnxUpscaleEngine(
     }
 
     /// <summary>
+    ///     The grayscale/colour verdict for one page plus the score it was computed from, so a
+    ///     caller that needs to judge how close the page sits to the decision boundary (the legacy
+    ///     colour-repair analysis does) can do so without re-measuring.
+    /// </summary>
+    /// <param name="IsGrayscale">Whether the page routes to the grayscale model.</param>
+    /// <param name="Score">
+    ///     The area-averaged channel divergence <c>diffSum / (3 × counted pixels)</c> the verdict
+    ///     compares against <c>threshold / 12</c>. Zero for the early exits (a single-band or
+    ///     explicit Bw/Grey16 page, or a page with fewer than three bands) and for a page with no
+    ///     countable pixel, where the formula has no meaning.
+    /// </param>
+    /// <param name="CountedPixels">
+    ///     The pixels that carried colour signal (pure black and pure white excluded), clamped to
+    ///     <see cref="int.MaxValue"/>.
+    /// </param>
+    public readonly record struct GrayscaleEvaluation(
+        bool IsGrayscale,
+        double Score,
+        int CountedPixels
+    );
+
+    /// <summary>
     ///     Classifies a page as grayscale or colour for model routing, with the legacy Python
     ///     detector's area-averaged channel-divergence rule: over the first three bands of the
     ///     sRGB-8-bit page, each pixel contributes
@@ -2098,7 +2120,14 @@ public class OnnxUpscaleEngine(
     ///     colour model.
     ///     </para>
     /// </summary>
-    public static bool IsGrayscale(NetVips.Image image, double threshold = 12.0)
+    /// <returns>
+    ///     The verdict, the averaged divergence score behind it and the count of pixels it was
+    ///     computed from.
+    /// </returns>
+    public static GrayscaleEvaluation EvaluateGrayscale(
+        NetVips.Image image,
+        double threshold = 12.0
+    )
     {
         if (
             image.Bands == 1
@@ -2107,12 +2136,12 @@ public class OnnxUpscaleEngine(
                     or NetVips.Enums.Interpretation.Grey16
         )
         {
-            return true;
+            return new GrayscaleEvaluation(true, 0.0, 0);
         }
 
         if (image.Bands < 3)
         {
-            return false;
+            return new GrayscaleEvaluation(false, 0.0, 0);
         }
 
         using NetVips.Image normalized = NormalizeForGrayscaleDetection(image);
@@ -2155,9 +2184,23 @@ public class OnnxUpscaleEngine(
             }
         }
 
-        // counted == 0 is the deviation documented above: blank pages have no colour to route on.
-        return counted == 0 || (double)diffSum / (3.0 * counted) <= threshold / 12.0;
+        // counted == 0 is the deviation documented above: blank pages have no colour to route on,
+        // so the verdict is grayscale and the score (which would be 0/0) is reported as zero.
+        double score = counted == 0 ? 0.0 : (double)diffSum / (3.0 * counted);
+        bool isGrayscale = counted == 0 || score <= threshold / 12.0;
+        return new GrayscaleEvaluation(
+            isGrayscale,
+            score,
+            (int)Math.Min(counted, (long)int.MaxValue)
+        );
     }
+
+    /// <summary>
+    ///     Classifies a page as grayscale or colour for model routing. See
+    ///     <see cref="EvaluateGrayscale" /> for the rule; this is its verdict.
+    /// </summary>
+    public static bool IsGrayscale(NetVips.Image image, double threshold = 12.0) =>
+        EvaluateGrayscale(image, threshold).IsGrayscale;
 
     /// <summary>
     ///     Brings a page to the sRGB-8-bit, three-band form the detector measures: alpha dropped

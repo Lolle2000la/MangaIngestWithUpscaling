@@ -24,6 +24,7 @@ public class TaskDiscriminatorContractTests : IAsyncDisposable
         typeof(RenameUpscaledChaptersSeriesTask),
         typeof(DetectSplitCandidatesTask),
         typeof(ApplySplitsTask),
+        typeof(LegacyColorRoutingRepairTask),
     };
 
     private readonly TestDatabaseHelper.TestDbContext _testDb;

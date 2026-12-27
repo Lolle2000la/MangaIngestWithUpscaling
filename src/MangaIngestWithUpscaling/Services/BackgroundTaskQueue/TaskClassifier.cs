@@ -27,9 +27,15 @@ public static class TaskClassifier
     /// <summary>
     ///     The chapter-scoped tasks the merge manager cancels or removes: the upscale family plus
     ///     <see cref="ApplySplitsTask" />, which runs on the standard processor but still touches a
-    ///     chapter a merge is manipulating.
+    ///     chapter a merge is manipulating, and <see cref="LegacyColorRoutingRepairTask" />, whose
+    ///     one-time colour-routing repair must not survive a merge that removes its chapter.
     /// </summary>
-    private static readonly Type[] ChapterScoped = [.. UpscaleFamily, typeof(ApplySplitsTask)];
+    private static readonly Type[] ChapterScoped =
+    [
+        .. UpscaleFamily,
+        typeof(ApplySplitsTask),
+        typeof(LegacyColorRoutingRepairTask),
+    ];
 
     /// <summary>
     ///     The upscale-family task type names. The names are the concrete type names because
