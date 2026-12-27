@@ -33,6 +33,13 @@ For provider configuration and development details, see [Database Providers](./D
 > from an older application version) will apply any pending migrations to it and only then refuse.
 > Migrations alone change the schema, not your rows, but use a fresh database to be safe.
 
+The legacy color-route repair state tables (`ChapterLegacyColorRepairStates` and
+`ChapterLegacyColorRepairPages`, added by the `AddLegacyColorRoutingRepairState` migration on
+both providers) are part of the application model, so step 3 copies them like every other
+table; the migrator's table list is pinned by `MigratorTableCoverageTests`, which fails until a
+new entity is added to it. What the tables record, and when the repair runs, is described in
+[Legacy Color-Route Repair](LEGACY_COLOR_ROUTING_REPAIR.md).
+
 ## Prerequisites
 
 - The **source database must be schema-current**: the tool reads the source through the current

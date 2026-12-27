@@ -313,7 +313,8 @@ public partial class UpscalingDistributionService
             // preprocessed with the operator's intent rather than the worker's own config. A
             // forced legacy colour-route repair streams its inferred override instead.
             PreprocessingJson = JsonSerializer.Serialize(
-                pageContext.PreprocessingOptions ?? ImagePreprocessingOptions.FromConfig(_upscalerConfig),
+                pageContext.PreprocessingOptions
+                    ?? ImagePreprocessingOptions.FromConfig(_upscalerConfig),
                 SharedJsonContext.Default.ImagePreprocessingOptions
             ),
             // The worker echoes the attempt id back on uploads so a page produced against a
@@ -2645,8 +2646,7 @@ public partial class UpscalingDistributionService
                 // as its engine profile, so the page descriptors/identity and the produced output agree.
                 // The chapter's profile is only a fallback if the task's profile was removed. A forced
                 // repair never consults them: it streams the transient inferred profile instead.
-                SharedUpscalerProfile? profile =
-                    forcedProfile
+                SharedUpscalerProfile? profile = forcedProfile
                     ?? (
                         await LoadProfileAsync(repairTask.UpscalerProfileId, ct)
                         ?? chapter.UpscalerProfile
@@ -2656,8 +2656,8 @@ public partial class UpscalingDistributionService
                     return null;
                 }
 
-                ImagePreprocessingOptions preprocessing =
-                    forcedPreprocessing ?? ImagePreprocessingOptions.FromConfig(_upscalerConfig);
+                ImagePreprocessingOptions preprocessing = forcedPreprocessing
+                    ?? ImagePreprocessingOptions.FromConfig(_upscalerConfig);
 
                 string sourcePath = chapter.NotUpscaledFullPath;
                 if (!File.Exists(sourcePath))

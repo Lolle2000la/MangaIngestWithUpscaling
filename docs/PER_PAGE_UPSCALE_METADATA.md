@@ -41,6 +41,16 @@ the next sync pass rebuilds the rows from it.
 `ChapterUpscaleSyncStatus`: `Unknown = 0`, `Synced = 1`, `LegacyMarker = 2`, `NoMarker = 3`,
 `Unreadable = 4`.
 
+## Adjacent state: legacy color-route repair
+
+The one-time legacy color-route repair keeps its own durable state next to these tables —
+`ChapterLegacyColorRepairStates` (one row per chapter) and `ChapterLegacyColorRepairPages`
+(one row per analyzed page, keyed by the page's zero-based position), both cascade-deleted
+with the chapter and added by the `AddLegacyColorRoutingRepairState` migration on both
+providers. They record the analysis/repair outcomes for chapters whose color routing was
+never captured, and the repair's merge consumes the entry names and row machinery documented
+here. See [Legacy Color-Route Repair](LEGACY_COLOR_ROUTING_REPAIR.md).
+
 ## Enum storage and sparsity
 
 Every enum variant carries an explicit numeric value and the numbering is frozen — **never renumber
@@ -210,8 +220,10 @@ after migrations — it yields first so a large library never delays startup or 
 - **Old servers ignore the metadata**; uploads still succeed.
 - New fields/types are marked `Unknown` for data captured before they existed — there is no
   retroactive reconstruction beyond the legacy-marker enumeration above.
-- Repair and inference follow-up work will consume `sourceEntryName`/`outputEntryName` for targeted
-  replacement; until then they are recorded but not yet acted on.
+- The legacy color-route repair consumes `sourceEntryName`/`outputEntryName` for targeted
+  replacement (forced pages are keyed by entry name); see
+  [Legacy Color-Route Repair](LEGACY_COLOR_ROUTING_REPAIR.md). Other repair and inference
+  follow-up work has not yet acted on them.
 - The legacy non-journaled upscaled merge addition path is unchanged, and **file-only merge
   journals are not scanned by the backfill**: the backfill's active-task skip and its chapter
   enumeration come from database tasks and chapter rows only, so merge state that exists solely in
