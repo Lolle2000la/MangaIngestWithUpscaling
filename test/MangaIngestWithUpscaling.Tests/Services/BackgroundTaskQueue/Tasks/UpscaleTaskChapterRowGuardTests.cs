@@ -26,8 +26,10 @@ namespace MangaIngestWithUpscaling.Tests.Services.BackgroundTaskQueue.Tasks;
 /// <summary>
 ///     Covers the deferred chapter-row guard at the end of <see cref="UpscaleTask"/>'s post-compute
 ///     transaction: after files are published/reconciled, a concurrent chapter delete or rename
-///     must not be overwritten/resurrected by a stale tracked save, and must hand the preserved
-///     files to integrity recovery.
+///     must not be overwritten/resurrected by a stale tracked save. When this run created the
+///     published destination itself, the run removes that destination under the still-held gate
+///     and schedules no integrity recovery (the orphan scan would otherwise create a chapter
+///     entity for the orphaned file); a pre-existing destination is never deleted by the run.
 /// </summary>
 public sealed class UpscaleTaskChapterRowGuardTests : IAsyncDisposable
 {
@@ -136,7 +138,7 @@ public sealed class UpscaleTaskChapterRowGuardTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task ProcessAsync_ChapterDeletedBeforeGuardedMark_PreservesPublishedOutputAndEnqueuesRecovery()
+    public async Task ProcessAsync_ChapterDeletedBeforeGuardedMark_DiscardsCreatedDestinationAndEnqueuesNoRecovery()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         (string notUpscaledRoot, string upscaledRoot, string relativePath) = CreateRoots();
@@ -148,7 +150,7 @@ public sealed class UpscaleTaskChapterRowGuardTests : IAsyncDisposable
             ("002.jpg", new byte[] { 4, 5, 6 }),
             ("ComicInfo.xml", ComicInfo("Series"))
         );
-        (int chapterId, int profileId, int libraryId) = await SeedAsync(
+        (int chapterId, int profileId, _) = await SeedAsync(
             notUpscaledRoot,
             upscaledRoot,
             relativePath,
@@ -169,21 +171,28 @@ public sealed class UpscaleTaskChapterRowGuardTests : IAsyncDisposable
         await task.ProcessAsync(_provider, ct);
 
         Assert.Equal(1, _chapterRowUpdate.TriggeredCount);
-        // The published/reconciled output is preserved even though the row was concurrently deleted.
-        Assert.True(File.Exists(destinationPath));
+        // The row was deleted after the publish. This run created the destination itself, so the
+        // run removes it under the still-held gate instead of preserving an artifact for an
+        // intentionally deleted chapter — the integrity orphan scan would otherwise create a
+        // chapter entity for the orphaned file and resurrect the chapter.
+        Assert.False(File.Exists(destinationPath));
+        // No orphaned artifact is left anywhere under the upscaled root: the created destination
+        // is gone and the run's private staging/snapshot files were cleaned up.
+        Assert.Empty(Directory.EnumerateFiles(upscaledRoot, "*", SearchOption.AllDirectories));
+        // Pre-existing data is untouched: the not-upscaled source archive still exists.
+        Assert.True(File.Exists(sourcePath));
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
         Assert.False(await verify.Chapters.AnyAsync(c => c.Id == chapterId, ct));
         Assert.DoesNotContain(taskDb.ChangeTracker.Entries<Chapter>(), entry =>
             entry.State == EntityState.Modified
         );
-        await _taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == libraryId));
+        // No integrity recovery is scheduled for the intentionally deleted chapter.
+        await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
     }
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task ProcessAsync_ChapterRenamedBeforeGuardedMark_PreservesRenameAndPublishedOutputAndEnqueuesRecovery()
+    public async Task ProcessAsync_ChapterRenamedBeforeGuardedMark_PreservesRenameAndDiscardsCreatedDestinationWithoutRecovery()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         (string notUpscaledRoot, string upscaledRoot, string relativePath) = CreateRoots();
@@ -195,7 +204,7 @@ public sealed class UpscaleTaskChapterRowGuardTests : IAsyncDisposable
             ("002.jpg", new byte[] { 4, 5, 6 }),
             ("ComicInfo.xml", ComicInfo("Series"))
         );
-        (int chapterId, int profileId, int libraryId) = await SeedAsync(
+        (int chapterId, int profileId, _) = await SeedAsync(
             notUpscaledRoot,
             upscaledRoot,
             relativePath,
@@ -219,7 +228,14 @@ public sealed class UpscaleTaskChapterRowGuardTests : IAsyncDisposable
         await task.ProcessAsync(_provider, ct);
 
         Assert.Equal(1, _chapterRowUpdate.TriggeredCount);
-        Assert.True(File.Exists(destinationPath));
+        // The row was renamed after the publish: this run's created destination no longer matches
+        // the row's identity, so the run removes it under the still-held gate instead of
+        // preserving an orphan the integrity scan could turn into a duplicate chapter entity.
+        Assert.False(File.Exists(destinationPath));
+        // No orphaned artifact is left anywhere under the upscaled root.
+        Assert.Empty(Directory.EnumerateFiles(upscaledRoot, "*", SearchOption.AllDirectories));
+        // Pre-existing data is untouched: the not-upscaled source archive still exists.
+        Assert.True(File.Exists(sourcePath));
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
         Chapter chapter = await verify.Chapters.SingleAsync(c => c.Id == chapterId, ct);
         Assert.Equal(renamedFileName, chapter.FileName);
@@ -231,9 +247,8 @@ public sealed class UpscaleTaskChapterRowGuardTests : IAsyncDisposable
         Assert.DoesNotContain(taskDb.ChangeTracker.Entries<Chapter>(), entry =>
             entry.State == EntityState.Modified
         );
-        await _taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == libraryId));
+        // No integrity recovery is scheduled: the stale destination is gone, not orphaned.
+        await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
     }
 
     private (string NotUpscaledRoot, string UpscaledRoot, string RelativePath) CreateRoots()

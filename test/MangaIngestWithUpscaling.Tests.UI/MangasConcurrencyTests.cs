@@ -15,6 +15,7 @@ using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using MangaIngestWithUpscaling.Tests.UI.Helpers;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.EntityFrameworkCore;
@@ -49,6 +50,7 @@ public class MangasConcurrencyTests : BunitContext
         Services.AddSingleton(_dbContext);
         Services.AddSingleton(_metadataChanger);
         Services.AddSingleton(_taskQueue);
+        Services.AddSingleton(TaskQueueUiTestSupport.CreateInertTaskRegistry());
         Services.AddSingleton(_dialogService);
         Services.AddSingleton(_snackbar);
         Services.AddSingleton(new CircuitDbContextGate());
@@ -119,55 +121,6 @@ public class MangasConcurrencyTests : BunitContext
             new object?[] { mangas[0] },
             mangas[0]
         );
-    }
-
-    [Fact]
-    public async Task Mangas_PruneDetachedSelection_WaitsForGateAndDropsOnlyDetachedRows()
-    {
-        List<Manga> mangas = await SeedMangasAsync("Tracked", "Detached");
-        IRenderedComponent<Mangas> component = await RenderMangasWithSelectionAsync(mangas);
-        Manga tracked = mangas[0];
-        Manga detached = mangas[1];
-        _dbContext.Entry(detached).State = EntityState.Detached;
-
-        CircuitDbContextGate gate = Services.GetRequiredService<CircuitDbContextGate>();
-        var selected = (HashSet<Manga>)GetPrivateField(component.Instance, "selectedMangas");
-        Assert.Contains(tracked, selected);
-        Assert.Contains(detached, selected);
-
-        var gateHeld = new TaskCompletionSource<bool>(
-            TaskCreationOptions.RunContinuationsAsynchronously
-        );
-        var releaseGate = new TaskCompletionSource<bool>(
-            TaskCreationOptions.RunContinuationsAsynchronously
-        );
-        Task holder = gate.RunAsync(
-            async () =>
-            {
-                gateHeld.TrySetResult(true);
-                await releaseGate.Task;
-            },
-            CancellationToken.None
-        );
-        await gateHeld.Task.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None);
-
-        MethodInfo pruneMethod = typeof(Mangas).GetMethod(
-            "PruneDetachedSelectionAsync",
-            BindingFlags.Instance | BindingFlags.NonPublic
-        )!;
-        Task prune = (Task)pruneMethod.Invoke(component.Instance, null)!;
-
-        // The gate is still held, so prune must not have touched the selection yet.
-        Assert.False(prune.IsCompleted);
-        Assert.Contains(detached, selected);
-        Assert.Contains(tracked, selected);
-
-        releaseGate.TrySetResult(true);
-        await holder.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None);
-        await prune.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None);
-
-        Assert.DoesNotContain(detached, selected);
-        Assert.Contains(tracked, selected);
     }
 
     [Fact]

@@ -33,6 +33,12 @@
     <data name="Title_MergeMangaTask" xml:space="preserve">
         <value>Führe {0} Manga in {1} zusammen</value>
     </data>
+    <data name="Title_RenameMangaTask" xml:space="preserve">
+        <value>Benenne {0} in {1} um</value>
+    </data>
+    <data name="Title_DeleteMangaTask" xml:space="preserve">
+        <value>Lösche {0}</value>
+    </data>
     <data name="Title_ApplyImageFiltersTask" xml:space="preserve">
         <value>Wende Filter auf {0} an</value>
     </data>

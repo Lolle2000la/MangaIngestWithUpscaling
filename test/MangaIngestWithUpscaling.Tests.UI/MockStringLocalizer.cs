@@ -52,6 +52,35 @@ public class MockStringLocalizer<T> : IStringLocalizer<T>
         { "Status_Failed", "Failed" },
         { "Status_Canceled", "Canceled" },
         { "Status_Remote", "Remote" },
+        { "Tooltip_CancelPending", "Cancel pending task" },
+        { "Status_Finalizing", "Finalizing…" },
+        { "Status_Cancelling", "Cancelling…" },
+        { "Status_NotCancellable", "Not cancellable" },
+        // TaskQueues background-task cancel outcomes
+        {
+            "Error_CancelRunning",
+            "The cancel request was not accepted; the task may have finished or entered a non-cancellable phase"
+        },
+        { "Error_CancelPending", "Failed to cancel pending task: {0}" },
+        { "Error_RunNow", "Failed to move task to the front: {0}" },
+        { "CancelPending_Removed", "Pending task cancelled and removed from the queue" },
+        {
+            "CancelPending_NotPending",
+            "The task is no longer pending; it may have started or already finished. The manga stays locked until it completes."
+        },
+        { "CancelPending_NotCancellable", "This task cannot be cancelled while it is pending" },
+        { "CancelPending_NotFound", "The task no longer exists in the queue" },
+        // Manga background-task locks (Mangas, EditManga)
+        { "Tooltip_MangaLocked", "A background task is modifying this manga." },
+        { "Tooltip_CancelQueuedTask", "Cancel the queued task for this manga" },
+        { "Rename_Queued", "Rename to \"{0}\" added to the task queue." },
+        { "Error_QueuingRename", "Error: the rename could not be queued: {0}" },
+        { "Text_MangaLocked", "A background task is modifying this manga." },
+        { "Button_CancelQueuedTask", "Cancel queued task" },
+        {
+            "Warning_TitleQueuedRename",
+            "Saving queues a background task that moves the files and updates the metadata. The title stays unchanged until that task finishes."
+        },
         // EditLibraryFilters
         { "Title", "Edit Ingest Filters" },
         {
@@ -191,6 +220,73 @@ public class MockStringLocalizer<T> : IStringLocalizer<T>
             {
                 if (name == "Title")
                     return new LocalizedString(name, "Currently running tasks");
+                if (name == "CancelPending_NotPending")
+                {
+                    return new LocalizedString(
+                        name,
+                        "The task is no longer pending; it may have started or already finished"
+                    );
+                }
+            }
+            if (typeof(T).Name.Contains("DeleteMangasDialog"))
+            {
+                switch (name)
+                {
+                    case "Title_Single":
+                        return new LocalizedString(name, "Delete manga '{0}'?");
+                    case "Title_Multiple":
+                        return new LocalizedString(name, "Delete {0} mangas?");
+                    case "Option_Original":
+                        return new LocalizedString(name, "Delete original files");
+                    case "Option_Upscaled":
+                        return new LocalizedString(name, "Delete upscaled files");
+                    case "Button_Delete":
+                        return new LocalizedString(name, "Delete");
+                    case "Queued_Single":
+                        return new LocalizedString(
+                            name,
+                            "Added the deletion of manga '{0}' to the task queue."
+                        );
+                    case "Queued_Multiple":
+                        return new LocalizedString(
+                            name,
+                            "Added the deletion of {0} mangas to the task queue."
+                        );
+                    case "Error_Queuing":
+                        return new LocalizedString(
+                            name,
+                            "Error: the deletion could not be queued: {0}"
+                        );
+                }
+            }
+            if (typeof(T).Name.Contains("MergeMangaDialog"))
+            {
+                switch (name)
+                {
+                    case "Title_Single":
+                        return new LocalizedString(name, "Merge manga '{0}'?");
+                    case "Title_Multiple":
+                        return new LocalizedString(name, "Merge {0} mangas?");
+                    case "SelectPrimary":
+                        return new LocalizedString(name, "Select primary manga");
+                    case "Button_Merge":
+                        return new LocalizedString(name, "Merge");
+                    case "Queued_Single":
+                        return new LocalizedString(
+                            name,
+                            "Added the merge into '{0}' to the task queue."
+                        );
+                    case "Queued_Multiple":
+                        return new LocalizedString(
+                            name,
+                            "Added the merge of {0} mangas into '{1}' to the task queue."
+                        );
+                    case "Error_Queuing":
+                        return new LocalizedString(
+                            name,
+                            "Error: the merge could not be queued: {0}"
+                        );
+                }
             }
             if (typeof(T).Name.Contains("EditLibraryRenames"))
             {

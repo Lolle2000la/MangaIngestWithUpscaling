@@ -19,6 +19,13 @@ public interface ITaskQueue
     Task RemoveTaskAsync(PersistedTask task);
 
     /// <summary>
+    ///     Cancels a task that is still Pending, atomically: the conditional delete only affects
+    ///     the row while it is still Pending, so a concurrent claim (or removal) wins the race
+    ///     instead of having its task deleted out from under it. Never touches a Processing task.
+    /// </summary>
+    Task<PendingCancelOutcome> TryCancelPendingAsync(int taskId);
+
+    /// <summary>
     ///     Removes several tasks in a single database round trip and raises a single removal
     ///     notification per task.
     /// </summary>
@@ -33,6 +40,24 @@ public interface ITaskQueue
 
     // Convenience to move a task to the front of its queue safely
     Task MoveToFrontAsync(PersistedTask task, CancellationToken cancellationToken = default);
+}
+
+/// <summary>
+///     Outcome of <see cref="ITaskQueue.TryCancelPendingAsync" />.
+/// </summary>
+public enum PendingCancelOutcome
+{
+    /// <summary>The pending task was cancelled and removed.</summary>
+    Removed,
+
+    /// <summary>The row exists but is no longer Pending (claimed, terminal, or cancelled).</summary>
+    NotPending,
+
+    /// <summary>No row with that id exists.</summary>
+    NotFound,
+
+    /// <summary>The row is Pending but its task type refuses pending cancellation.</summary>
+    NotCancellable,
 }
 
 public class TaskQueue : ITaskQueue, IHostedService
@@ -126,6 +151,18 @@ public class TaskQueue : ITaskQueue, IHostedService
         {
             using IServiceScope scope = _scopeFactory.CreateScope();
             var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+
+            // Resource-lock guard: refuse an enqueue that conflicts with an already-locking task
+            // on one of the task's manga resources, or with an active deletion marker for them,
+            // before any write happens. Resolved with GetService (not GetRequiredService) because
+            // tests construct the queue against a bare ServiceCollection that registers no lock
+            // service; the guard is simply absent there.
+            ITaskLockService? taskLockService =
+                scope.ServiceProvider.GetService<ITaskLockService>();
+            if (taskLockService is not null)
+            {
+                await taskLockService.EnsureCanEnqueueAsync(taskData);
+            }
 
             bool isUpscale = IsUpscaleTask(taskData);
             int? newChapterId = GetChapterId(taskData);
@@ -379,22 +416,44 @@ public class TaskQueue : ITaskQueue, IHostedService
         var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
 
         // Only delete if the row still exists; a concurrent removal or cleanup would otherwise
-        // make SaveChanges throw DbUpdateConcurrencyException.
-        PersistedTask? existing = await dbContext.PersistedTasks.FirstOrDefaultAsync(t =>
-            t.Id == task.Id
-        );
+        // make the delete race. A missing row is success: the desired end state (gone) already
+        // holds.
+        PersistedTask? existing = await dbContext
+            .PersistedTasks.AsNoTracking()
+            .FirstOrDefaultAsync(t => t.Id == task.Id);
         if (existing is not null)
         {
-            dbContext.PersistedTasks.Remove(existing);
-            try
+            // Removal policy, checked against the fresh row (the passed task may be stale):
+            // a Processing task must be cancelled first, a Pending task whose type refuses
+            // pending cancellation must not be deleted out from under its future run, and a
+            // Failed task with retry budget left must stay retryable.
+            if (!TaskLockingPolicy.CanRemove(existing))
             {
-                await dbContext.SaveChangesAsync();
+                throw new InvalidOperationException(DescribeRemovalRefusal(existing));
             }
-            catch (DbUpdateConcurrencyException)
+
+            // Conditional delete: the predicate matches only the status (and, for a
+            // retry-exhausted Failed row, the retry count) the policy check just allowed, so a
+            // concurrent claim to Processing between this read and the delete can never delete
+            // the claimed row.
+            int affected = await DeleteIfPolicyStillMatchesAsync(dbContext, existing);
+            if (affected == 0)
             {
-                // A concurrent remover (another call or QueueCleanup) deleted the row between our
-                // check and our SaveChanges. The desired end state — the row is gone — already
-                // holds, so treat the removal as successful instead of propagating.
+                // Someone changed or removed the row between the read and the delete. If it is
+                // gone the desired end state already holds: treat the removal as successful. If
+                // it survived, the row changed under us (e.g. was claimed): refuse rather than
+                // delete it.
+                bool stillExists = await dbContext
+                    .PersistedTasks.AsNoTracking()
+                    .AnyAsync(t => t.Id == task.Id);
+                if (stillExists)
+                {
+                    throw new InvalidOperationException(
+                        $"Task {task.Id} changed state after the removal check; nothing was "
+                            + "removed. Retry the operation."
+                    );
+                }
+
                 _logger.LogDebug(
                     "Task {TaskId} was already removed by a concurrent operation.",
                     task.Id
@@ -407,6 +466,22 @@ public class TaskQueue : ITaskQueue, IHostedService
         // Notify listeners about the removal
         await RaiseTaskRemovedAsync(task);
     }
+
+    /// <summary>
+    ///     The removal-refusal message for a row <see cref="TaskLockingPolicy.CanRemove" />
+    ///     rejects, per the status that blocked it.
+    /// </summary>
+    private static string DescribeRemovalRefusal(PersistedTask task) =>
+        task.Status switch
+        {
+            PersistedTaskStatus.Processing =>
+                $"Task {task.Id} is processing and cannot be removed; cancel it first.",
+            PersistedTaskStatus.Failed =>
+                $"Task {task.Id} ({task.Data?.GetType().Name}) failed with retry budget left and "
+                    + "cannot be removed; let it exhaust its retries first.",
+            _ => $"Task {task.Id} ({task.Data?.GetType().Name}) cannot be removed while "
+                + "it is pending.",
+        };
 
     public async Task RemoveTasksAsync(IEnumerable<PersistedTask> tasks)
     {
@@ -439,91 +514,261 @@ public class TaskQueue : ITaskQueue, IHostedService
         }
     }
 
+    /// <inheritdoc />
+    /// <remarks>
+    ///     The delete is a conditional <c>DELETE ... WHERE Id = ? AND Status = Pending</c> so a
+    ///     concurrent <see cref="TaskPersistenceService.ClaimTaskAsync" /> (or removal) wins the
+    ///     race instead of having its task deleted out from under it; a Processing row is never
+    ///     touched. Only a successful delete removes the in-memory copy and raises the removal
+    ///     event.
+    /// </remarks>
+    public async Task<PendingCancelOutcome> TryCancelPendingAsync(int taskId)
+    {
+        using IServiceScope scope = _scopeFactory.CreateScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+
+        PersistedTask? row = await dbContext
+            .PersistedTasks.AsNoTracking()
+            .FirstOrDefaultAsync(t => t.Id == taskId);
+
+        if (row is null)
+        {
+            return PendingCancelOutcome.NotFound;
+        }
+
+        if (row.Status != PersistedTaskStatus.Pending)
+        {
+            return PendingCancelOutcome.NotPending;
+        }
+
+        if (!TaskLockingPolicy.CanCancelPending(row))
+        {
+            return PendingCancelOutcome.NotCancellable;
+        }
+
+        int affected;
+        if (dbContext.Database.IsRelational())
+        {
+            affected = await dbContext
+                .PersistedTasks.Where(t =>
+                    t.Id == taskId && t.Status == PersistedTaskStatus.Pending
+                )
+                .ExecuteDeleteAsync();
+        }
+        else
+        {
+            // The in-memory provider (used by some tests) does not implement ExecuteDelete, so
+            // fall back to the equivalent tracked conditional delete used by the Try* helpers.
+            PersistedTask? tracked = await dbContext.PersistedTasks.FirstOrDefaultAsync(t =>
+                t.Id == taskId && t.Status == PersistedTaskStatus.Pending
+            );
+            if (tracked is null)
+            {
+                affected = 0;
+            }
+            else
+            {
+                dbContext.PersistedTasks.Remove(tracked);
+                try
+                {
+                    await dbContext.SaveChangesAsync();
+                    affected = 1;
+                }
+                catch (DbUpdateConcurrencyException)
+                {
+                    dbContext.ChangeTracker.Clear();
+                    affected = 0;
+                }
+            }
+        }
+
+        if (affected == 0)
+        {
+            // Someone claimed, completed or removed the row between the read and the delete.
+            // Report what the row is now so the caller can tell "lost the race" from "gone".
+            bool stillExists = await dbContext
+                .PersistedTasks.AsNoTracking()
+                .AnyAsync(t => t.Id == taskId);
+            return stillExists ? PendingCancelOutcome.NotPending : PendingCancelOutcome.NotFound;
+        }
+
+        RemoveFromInMemoryQueues(taskId);
+        await RaiseTaskRemovedAsync(row);
+        return PendingCancelOutcome.Removed;
+    }
+
     /// <summary>
-    ///     Deletes the rows for <paramref name="ids" /> that still exist. A concurrent remover
-    ///     (another call or <see cref="IQueueCleanup" />) can delete a subset of the batch between
-    ///     the existence check and <c>SaveChanges</c>, which makes EF throw
-    ///     <see cref="DbUpdateConcurrencyException" /> and roll back the whole delete. On a conflict
-    ///     the change tracker is discarded and the still-existing rows are reloaded and retried, so
-    ///     no surviving row is silently skipped.
+    ///     Deletes the rows for <paramref name="ids" /> that the removal policy allows, one
+    ///     conditional delete per row: the predicate matches only the status (and, for a
+    ///     retry-exhausted Failed row, the retry count) that was just checked, so a concurrent
+    ///     claim (or any other status change) between the read and the delete can never delete a
+    ///     row the policy rejected. Rows that are not removable (Processing, non-cancellable
+    ///     pending, retryable Failed) are skipped and reported as not gone so the caller keeps
+    ///     them visible; rows that vanished concurrently are gone (success).
     /// </summary>
     /// <returns>
-    ///     The ids that are confirmed gone. Normally all of <paramref name="ids" />; if the retry
-    ///     budget is exhausted, only the subset that was actually deleted.
+    ///     The ids that are confirmed gone: already absent, or actually deleted by this call.
     /// </returns>
     private async Task<HashSet<int>> DeleteExistingRowsAsync(
         ApplicationDbContext dbContext,
         List<int> ids
     )
     {
-        // Each conflict means at least one requested row was concurrently deleted, so progress is
-        // guaranteed for at most one failed attempt per id (the +1 covers the successful attempt).
-        for (int attempt = 0; attempt <= ids.Count; attempt++)
-        {
-            var existing = new List<PersistedTask>(ids.Count);
-            foreach (int[] chunk in ids.Chunk(500))
-            {
-                existing.AddRange(
-                    await dbContext.PersistedTasks.Where(t => chunk.Contains(t.Id)).ToListAsync()
-                );
-            }
+        HashSet<int> confirmedGone = new();
 
-            if (existing.Count == 0)
-            {
-                return new HashSet<int>(ids);
-            }
-
-            dbContext.PersistedTasks.RemoveRange(existing);
-            try
-            {
-                await dbContext.SaveChangesAsync();
-                return new HashSet<int>(ids);
-            }
-            catch (DbUpdateConcurrencyException ex)
-            {
-                _logger.LogDebug(
-                    ex,
-                    "One or more of the {Count} requested tasks were already removed by a concurrent operation; retrying the remaining rows.",
-                    existing.Count
-                );
-
-                // The transaction rolled back, so the change tracker cannot be trusted. Detach the
-                // tracked tasks and let the next attempt reload the current database state; rows
-                // deleted concurrently are simply not found again.
-                foreach (
-                    var entry in dbContext
-                        .ChangeTracker.Entries<PersistedTask>()
-                        .Where(e =>
-                            e.State != EntityState.Unchanged && e.State != EntityState.Detached
-                        )
-                        .ToList()
-                )
-                {
-                    entry.State = EntityState.Detached;
-                }
-            }
-        }
-
-        _logger.LogError(
-            "Failed to delete {Count} background tasks after repeated concurrency conflicts.",
-            ids.Count
-        );
-
-        // Report only the ids that are actually gone so the caller does not tombstone a row that
-        // survived (which would then reappear on restart).
-        var remaining = new HashSet<int>();
+        // Load the current rows once; ids that are already absent are confirmed gone because the
+        // desired end state (gone) already holds.
+        var existing = new List<PersistedTask>(ids.Count);
         foreach (int[] chunk in ids.Chunk(500))
         {
-            remaining.UnionWith(
-                await dbContext
-                    .PersistedTasks.AsNoTracking()
-                    .Where(t => chunk.Contains(t.Id))
-                    .Select(t => t.Id)
-                    .ToListAsync()
+            existing.AddRange(
+                await dbContext.PersistedTasks.Where(t => chunk.Contains(t.Id)).ToListAsync()
             );
         }
 
-        return ids.Where(id => !remaining.Contains(id)).ToHashSet();
+        HashSet<int> foundIds = existing.Select(t => t.Id).ToHashSet();
+        foreach (int id in ids)
+        {
+            if (!foundIds.Contains(id))
+            {
+                confirmedGone.Add(id);
+            }
+        }
+
+        foreach (PersistedTask row in existing)
+        {
+            // Removal policy (see TaskLockingPolicy.CanRemove): only terminal rows, pending rows
+            // whose task type allows pending cancellation, and retry-exhausted Failed rows may be
+            // deleted here. Everything else is skipped and left in the in-memory queue.
+            if (!TaskLockingPolicy.CanRemove(row))
+            {
+                _logger.LogError(
+                    "Task {TaskId} is {Status} and cannot be removed; leaving it in the in-memory queue.",
+                    row.Id,
+                    row.Status
+                );
+                continue;
+            }
+
+            int affected;
+            try
+            {
+                affected = await DeleteIfPolicyStillMatchesAsync(dbContext, row);
+            }
+            catch (Exception ex)
+            {
+                // A delete that never ran (or failed midway) cannot confirm the row gone: the
+                // caller keeps it visible instead of tombstoning a row that survived.
+                _logger.LogError(
+                    ex,
+                    "Failed to delete task {TaskId}; leaving it in the in-memory queue.",
+                    row.Id
+                );
+                continue;
+            }
+
+            if (affected > 0)
+            {
+                confirmedGone.Add(row.Id);
+                continue;
+            }
+
+            // The row changed or vanished between the read and the conditional delete. Reload to
+            // decide: gone is success; survived means a concurrent change (e.g. a claim) won the
+            // race, so the row stays visible.
+            bool stillExists = await dbContext
+                .PersistedTasks.AsNoTracking()
+                .AnyAsync(t => t.Id == row.Id);
+            if (!stillExists)
+            {
+                confirmedGone.Add(row.Id);
+            }
+            else
+            {
+                _logger.LogWarning(
+                    "Task {TaskId} changed state after the removal check; leaving it in the in-memory queue.",
+                    row.Id
+                );
+            }
+        }
+
+        return confirmedGone;
+    }
+
+    /// <summary>
+    ///     Deletes <paramref name="row" /> only while it still matches the policy decision taken
+    ///     from the freshly read row: the predicate pins the status (and, for a Failed row, the
+    ///     retry count) so a concurrent claim to Processing or a concurrent retry affects zero
+    ///     rows instead of being deleted. Relational providers use a single conditional DELETE;
+    ///     the non-relational fallback re-reads under the same predicate with a tracked delete and
+    ///     treats a concurrency conflict as "someone else won".
+    /// </summary>
+    /// <returns>1 when the row was deleted, 0 when it no longer matches the predicate.</returns>
+    private static async Task<int> DeleteIfPolicyStillMatchesAsync(
+        ApplicationDbContext dbContext,
+        PersistedTask row
+    )
+    {
+        if (dbContext.Database.IsRelational())
+        {
+            return await BuildRemovalQuery(dbContext, row.Id, row.Status, row.RetryCount)
+                .ExecuteDeleteAsync();
+        }
+
+        PersistedTask? tracked = await BuildRemovalQuery(
+                dbContext,
+                row.Id,
+                row.Status,
+                row.RetryCount
+            )
+            .FirstOrDefaultAsync();
+        if (tracked is null)
+        {
+            return 0;
+        }
+
+        dbContext.PersistedTasks.Remove(tracked);
+        try
+        {
+            await dbContext.SaveChangesAsync();
+            return 1;
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            dbContext.ChangeTracker.Clear();
+            return 0;
+        }
+    }
+
+    /// <summary>
+    ///     The conditional-delete query for one removable row: the id plus exactly the status the
+    ///     policy check allowed. A retry-exhausted Failed row also pins its retry count, because a
+    ///     concurrent retry would make the row Pending (and locking) again.
+    /// </summary>
+    private static IQueryable<PersistedTask> BuildRemovalQuery(
+        ApplicationDbContext dbContext,
+        int id,
+        PersistedTaskStatus status,
+        int retryCount
+    )
+    {
+        IQueryable<PersistedTask> query = dbContext.PersistedTasks.Where(t => t.Id == id);
+        switch (status)
+        {
+            case PersistedTaskStatus.Pending:
+                query = query.Where(t => t.Status == PersistedTaskStatus.Pending);
+                break;
+            case PersistedTaskStatus.Failed:
+                query = query.Where(t =>
+                    t.Status == PersistedTaskStatus.Failed && t.RetryCount == retryCount
+                );
+                break;
+            default: // Completed / Canceled
+                query = query.Where(t => t.Status == status);
+                break;
+        }
+
+        return query;
     }
 
     /// <summary>
@@ -573,10 +818,82 @@ public class TaskQueue : ITaskQueue, IHostedService
         }
     }
 
+    /// <summary>
+    ///     Resource-lock guard for resurrecting a task (a retry or a replay): the task must not
+    ///     run into another locking task's resources (or into an active deletion of them), so the
+    ///     resurrection is refused when the lock service rejects the enqueue check. The task's
+    ///     own row is excluded through the ambient execution context, so a retryable row that
+    ///     still holds its lock never locks itself out. With no lock service registered (bare
+    ///     test containers) the resurrection is always allowed.
+    /// </summary>
+    /// <returns>
+    ///     <c>true</c> when the resurrection may proceed; <c>false</c> when a guard refused it —
+    ///     the refusal is logged and the row's status/retry state is left untouched.
+    /// </returns>
+    private async Task<bool> TryEnsureCanResurrectAsync(IServiceScope scope, PersistedTask task)
+    {
+        if (task.Data is null)
+        {
+            // Nothing to arbitrate: a payload-less row fails visibly when the processor picks it
+            // up, so the resurrection guard stays out of the way.
+            return true;
+        }
+
+        ITaskLockService? taskLockService = scope.ServiceProvider.GetService<ITaskLockService>();
+        if (taskLockService is null)
+        {
+            return true;
+        }
+
+        try
+        {
+            using (TaskExecutionContext.Begin(task.Id))
+            {
+                await taskLockService.EnsureCanEnqueueAsync(task.Data);
+            }
+
+            return true;
+        }
+        catch (InvalidOperationException ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Task {TaskId} was not resurrected; a resource-lock guard refused it.",
+                task.Id
+            );
+            return false;
+        }
+    }
+
+    /// <summary>
+    ///     Clears the runtime cancellation gate of a task's payload before it runs again. The task
+    ///     type's static <see cref="BaseTask.CanCancelRunning" /> rule decides the fresh gate; a
+    ///     payload that cannot be read has no gate to reset.
+    /// </summary>
+    private static void ResetRuntimeCancellationState(PersistedTask task)
+    {
+        if (task.Data is not null)
+        {
+            task.Data.Progress.ResetRuntimeState(task.Data.CanCancelRunning);
+        }
+    }
+
     public async Task RetryAsync(PersistedTask task)
     {
         using var scope = _scopeFactory.CreateScope();
         var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+
+        // Resource-lock guard: a retry resurrects the task into the queue, so it must not run
+        // into another locking task's resources (or into an active deletion of its manga). The
+        // task's own row is excluded through the ambient execution context: a retryable Failed
+        // row still holds its lock until the budget is exhausted and must not lock itself out.
+        // Resolved with GetService (not GetRequiredService) because tests construct the queue
+        // against a bare ServiceCollection that registers no lock service. Not taken under the
+        // enqueue semaphore: the guard opens its own scope and context, so no deadlock.
+        if (!await TryEnsureCanResurrectAsync(scope, task))
+        {
+            return;
+        }
 
         // Conditional update instead of tracking the passed entity: a concurrent delete is a no-op
         // rather than a DbUpdateConcurrencyException, and a row that is already Completed must not
@@ -594,6 +911,10 @@ public class TaskQueue : ITaskQueue, IHostedService
         }
 
         task.Status = PersistedTaskStatus.Pending;
+
+        // A retried task must not inherit the previous attempt's cancellation gate state
+        // (requested cancel, finalizing phase, or a closed gate).
+        ResetRuntimeCancellationState(task);
 
         if (IsUpscaleTask(task.Data))
         {
@@ -698,6 +1019,14 @@ public class TaskQueue : ITaskQueue, IHostedService
         {
             cancellationToken.ThrowIfCancellationRequested();
 
+            // Resource-lock guard: the replay re-offers the task to the queue, so it must not
+            // run into another locking task's resources (or an active deletion of them). A
+            // refused task keeps its row status/retry state and is re-checked by a later replay.
+            if (!await TryEnsureCanResurrectAsync(scope, task))
+            {
+                continue;
+            }
+
             bool transitioned = false;
             if (task.Status == PersistedTaskStatus.Failed)
             {
@@ -721,6 +1050,10 @@ public class TaskQueue : ITaskQueue, IHostedService
                 task.Status = PersistedTaskStatus.Pending;
                 transitioned = true;
             }
+
+            // Replayed tasks start from a clean cancellation gate: a stranded attempt's cancel
+            // request or finalizing phase must not suppress the replay.
+            ResetRuntimeCancellationState(task);
 
             EnqueueInMemory(task);
 

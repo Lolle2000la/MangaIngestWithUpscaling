@@ -367,14 +367,13 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
             throw new InvalidOperationException(message);
         }
 
-        ArchiveDecision sourceProtection;
-        ArchiveDecision targetProtection;
-        // The validated pre-flight snapshot outlives the session: disposing a LibraryMutationSession
-        // only releases its gate batch and never invalidates Index. Handing it to Apply lets the
-        // relocation reuse one load per library instead of reloading; Apply re-validates it under the
-        // gate it holds, so a snapshot that went stale in the meantime still fails closed to a fresh
-        // load.
-        OriginalArchiveIndex preflightOriginals;
+        // The library gate is held continuously from the fresh-row revalidation below through the
+        // relocation: Apply shares this session's batch (its held-batch branch never re-acquires the
+        // gate), so a deletion or library move that commits after the checks below cannot interleave
+        // with the file move. The validated snapshot is handed to Apply for reuse instead of a
+        // reload; Apply re-validates it under the held batch, so a snapshot that went stale in the
+        // meantime still fails closed to a fresh load. The session's disposal publishes the batch's
+        // single mutation version bump while the gate is still held.
         await using (LibraryMutationSession preflightSession = acquiredPreflightSession)
         {
             await using ApplicationDbContext freshReadContext = CreateFreshContext(dbContext);
@@ -395,6 +394,27 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
             {
                 string refusal =
                     $"Refusing to rename upscaled chapter {chapter.Id} ({chapter.FileName}) to title '{NewTitle}': the chapter row changed or disappeared while waiting for the library mutation gate. No files were moved or deleted.";
+                logger.LogError(refusal);
+                throw new InvalidOperationException(refusal);
+            }
+
+            // Orphan-free invariant: an active deletion marker owns this chapter's (or its
+            // manga's) files — the deletion flow removes them and only then clears the marker.
+            // Refuse to move/rename them instead of recreating files for a chapter being deleted.
+            // The marker is committed before the deletion acquires this gate, so a marker visible
+            // under the held gate always wins.
+            bool deletionMarked = await freshReadContext
+                .DeletionMarkers.AsNoTracking()
+                .AnyAsync(
+                    m =>
+                        (m.ChapterId != null && m.ChapterId == chapter.Id)
+                        || (m.MangaId != null && m.MangaId == freshChapter.MangaId),
+                    cancellationToken
+                );
+            if (deletionMarked)
+            {
+                string refusal =
+                    $"Refusing to rename upscaled chapter {chapter.Id} ({chapter.FileName}) to title '{NewTitle}': an active deletion marker covers the chapter or its manga. No files were moved or deleted.";
                 logger.LogError(refusal);
                 throw new InvalidOperationException(refusal);
             }
@@ -453,14 +473,14 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
             }
 
             string? chapterUpscaledPath = chapter.UpscaledFullPath;
-            preflightOriginals = preflightSession.Index;
-            sourceProtection = preflightSession.Index.Evaluate(
+            OriginalArchiveIndex preflightOriginals = preflightSession.Index;
+            ArchiveDecision sourceProtection = preflightSession.Index.Evaluate(
                 origChapterPath,
                 chapter.Id,
                 operationTargetsOwnOriginal: false,
                 logger
             );
-            targetProtection =
+            ArchiveDecision targetProtection =
                 sourceProtection.Action == ArchiveMutationDecision.Proceed
                 && !string.IsNullOrWhiteSpace(chapterUpscaledPath)
                     ? preflightSession.Index.Evaluate(
@@ -470,30 +490,31 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
                         logger
                     )
                     : sourceProtection;
-        }
 
-        if (
-            sourceProtection.Action != ArchiveMutationDecision.Proceed
-            || targetProtection.Action != ArchiveMutationDecision.Proceed
-        )
-        {
-            string refusalReason =
+            if (
                 sourceProtection.Action != ArchiveMutationDecision.Proceed
-                    ? sourceProtection.Reason
-                    : targetProtection.Reason;
-            string message =
-                $"Refusing to rename upscaled chapter {chapter.Id} ({chapter.FileName}) to title '{NewTitle}': original archive protection refused the upscaled archive path: {refusalReason}. No files were moved or deleted.";
-            logger.LogError(message);
-            throw new InvalidOperationException(message);
+                || targetProtection.Action != ArchiveMutationDecision.Proceed
+            )
+            {
+                string refusalReason =
+                    sourceProtection.Action != ArchiveMutationDecision.Proceed
+                        ? sourceProtection.Reason
+                        : targetProtection.Reason;
+                string message =
+                    $"Refusing to rename upscaled chapter {chapter.Id} ({chapter.FileName}) to title '{NewTitle}': original archive protection refused the upscaled archive path: {refusalReason}. No files were moved or deleted.";
+                logger.LogError(message);
+                throw new InvalidOperationException(message);
+            }
+
+            var metadataChange = services.GetRequiredService<IMangaMetadataChanger>();
+
+            await metadataChange.ApplyMangaTitleToUpscaledAsync(
+                chapter,
+                NewTitle,
+                origChapterPath,
+                preflightOriginals,
+                heldLibraryBatch: preflightSession.Batch
+            );
         }
-
-        var metadataChange = services.GetRequiredService<IMangaMetadataChanger>();
-
-        await metadataChange.ApplyMangaTitleToUpscaledAsync(
-            chapter,
-            NewTitle,
-            origChapterPath,
-            preflightOriginals
-        );
     }
 }

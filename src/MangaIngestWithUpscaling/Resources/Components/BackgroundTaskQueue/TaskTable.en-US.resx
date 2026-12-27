@@ -100,4 +100,16 @@
   <data name="Status_Remote" xml:space="preserve">
     <value>Remote</value>
   </data>
+  <data name="Tooltip_CancelPending" xml:space="preserve">
+    <value>Cancel pending task</value>
+  </data>
+  <data name="Status_Finalizing" xml:space="preserve">
+    <value>Finalizing…</value>
+  </data>
+  <data name="Status_Cancelling" xml:space="preserve">
+    <value>Cancelling…</value>
+  </data>
+  <data name="Status_NotCancellable" xml:space="preserve">
+    <value>Not cancellable</value>
+  </data>
 </root>

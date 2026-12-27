@@ -19,6 +19,8 @@ public class TaskDescriberFactory(IServiceProvider services) : ITaskDescriberFac
             LibraryIntegrityCheckTask =>
                 services.GetRequiredService<LibraryIntegrityCheckTaskDescriber>(),
             MergeMangaTask => services.GetRequiredService<MergeMangaTaskDescriber>(),
+            RenameMangaTask => services.GetRequiredService<RenameMangaTaskDescriber>(),
+            DeleteMangaTask => services.GetRequiredService<DeleteMangaTaskDescriber>(),
             ApplyImageFiltersTask => services.GetRequiredService<ApplyImageFiltersTaskDescriber>(),
             UpdatePerceptualHashesTask =>
                 services.GetRequiredService<UpdatePerceptualHashesTaskDescriber>(),

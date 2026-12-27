@@ -16,7 +16,7 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
         protected override void BuildModel(ModelBuilder modelBuilder)
         {
 #pragma warning disable 612, 618
-            modelBuilder.HasAnnotation("ProductVersion", "10.0.15");
+            modelBuilder.HasAnnotation("ProductVersion", "10.0.16");
 
             modelBuilder.Entity("MangaIngestWithUpscaling.Data.Analysis.ChapterSplitProcessingState", b =>
                 {
@@ -270,6 +270,44 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                         .IsUnique();
 
                     b.ToTable("Chapters");
+                });
+
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.DeletionMarker", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("ChapterId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("DeleteOriginalFiles")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("DeleteUpscaledFiles")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("LibraryId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("MangaId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("RelativePathsJson")
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ChapterId");
+
+                    b.HasIndex("LibraryId");
+
+                    b.HasIndex("MangaId");
+
+                    b.ToTable("DeletionMarkers");
                 });
 
             modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.FilteredImage", b =>

@@ -10,6 +10,7 @@ using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.MangaManagement;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
@@ -80,7 +81,9 @@ public class RenameUpscaledChaptersSeriesTaskTests : IAsyncDisposable
                 .ApplyMangaTitleToUpscaledAsync(
                     Arg.Any<Chapter>(),
                     Arg.Any<string>(),
-                    Arg.Any<string>()
+                    Arg.Any<string>(),
+                    Arg.Any<OriginalArchiveIndex>(),
+                    Arg.Any<LibraryMutationBatch>()
                 );
         }
         finally
@@ -145,7 +148,9 @@ public class RenameUpscaledChaptersSeriesTaskTests : IAsyncDisposable
                 .ApplyMangaTitleToUpscaledAsync(
                     Arg.Any<Chapter>(),
                     Arg.Any<string>(),
-                    Arg.Any<string>()
+                    Arg.Any<string>(),
+                    Arg.Any<OriginalArchiveIndex>(),
+                    Arg.Any<LibraryMutationBatch>()
                 );
         }
         finally
@@ -199,7 +204,9 @@ public class RenameUpscaledChaptersSeriesTaskTests : IAsyncDisposable
                 .ApplyMangaTitleToUpscaledAsync(
                     Arg.Any<Chapter>(),
                     Arg.Any<string>(),
-                    Arg.Any<string>()
+                    Arg.Any<string>(),
+                    Arg.Any<OriginalArchiveIndex>(),
+                    Arg.Any<LibraryMutationBatch>()
                 );
         }
         finally
@@ -301,7 +308,9 @@ public class RenameUpscaledChaptersSeriesTaskTests : IAsyncDisposable
                 .ApplyMangaTitleToUpscaledAsync(
                     Arg.Any<Chapter>(),
                     Arg.Any<string>(),
-                    Arg.Any<string>()
+                    Arg.Any<string>(),
+                    Arg.Any<OriginalArchiveIndex>(),
+                    Arg.Any<LibraryMutationBatch>()
                 );
         }
         finally
@@ -575,7 +584,9 @@ public class RenameUpscaledChaptersSeriesTaskTests : IAsyncDisposable
                 .ApplyMangaTitleToUpscaledAsync(
                     Arg.Any<Chapter>(),
                     Arg.Any<string>(),
-                    Arg.Any<string>()
+                    Arg.Any<string>(),
+                    Arg.Any<OriginalArchiveIndex>(),
+                    Arg.Any<LibraryMutationBatch>()
                 );
         }
         finally

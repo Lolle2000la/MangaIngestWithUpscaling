@@ -160,4 +160,31 @@
   <data name="Error_Upscaling" xml:space="preserve">
     <value>Fehler beim Hochskalieren des Mangas {0}</value>
   </data>
+  <data name="Rename_Queued" xml:space="preserve">
+    <value>Umbenennung zu "{0}" in die Task-Warteschlange eingestellt.</value>
+  </data>
+  <data name="Rename_Cancelled" xml:space="preserve">
+    <value>Umbenennung abgebrochen</value>
+  </data>
+  <data name="Tooltip_MangaLocked" xml:space="preserve">
+    <value>Eine Hintergrund-Aufgabe ändert diese Manga gerade.</value>
+  </data>
+  <data name="Tooltip_CancelQueuedTask" xml:space="preserve">
+    <value>Die wartende Aufgabe für diese Manga abbrechen</value>
+  </data>
+  <data name="Error_QueuingRename" xml:space="preserve">
+    <value>Fehler: Die Umbenennung konnte nicht eingereiht werden: {0}</value>
+  </data>
+  <data name="CancelPending_Removed" xml:space="preserve">
+    <value>Ausstehende Aufgabe abgebrochen und aus der Warteschlange entfernt</value>
+  </data>
+  <data name="CancelPending_NotPending" xml:space="preserve">
+    <value>Die Aufgabe ist nicht mehr ausstehend; sie hat möglicherweise bereits begonnen oder ist schon beendet. Die Manga bleibt bis zu ihrem Abschluss gesperrt.</value>
+  </data>
+  <data name="CancelPending_NotCancellable" xml:space="preserve">
+    <value>Diese Aufgabe kann im ausstehenden Zustand nicht abgebrochen werden</value>
+  </data>
+  <data name="CancelPending_NotFound" xml:space="preserve">
+    <value>Die Aufgabe existiert nicht mehr in der Warteschlange</value>
+  </data>
 </root>

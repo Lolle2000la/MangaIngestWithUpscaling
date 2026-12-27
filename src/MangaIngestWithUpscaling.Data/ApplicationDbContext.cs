@@ -29,6 +29,7 @@ public class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options
     public DbSet<Manga> MangaSeries { get; set; }
     public DbSet<MangaAlternativeTitle> MangaAlternativeTitles { get; set; }
     public DbSet<Chapter> Chapters { get; set; }
+    public DbSet<DeletionMarker> DeletionMarkers { get; set; }
     public DbSet<UpscalerProfile> UpscalerProfiles { get; set; }
     public DbSet<PersistedTask> PersistedTasks { get; set; }
     public DbSet<ApiKey> ApiKeys { get; set; }
@@ -164,6 +165,16 @@ public class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options
             entity.HasIndex(e => e.IsUpscaled);
             entity.HasIndex(e => e.MangaId);
             entity.HasIndex(e => e.UpscalerProfileId);
+        });
+
+        builder.Entity<DeletionMarker>(entity =>
+        {
+            // Deliberately no foreign keys to Manga/Chapter/Library: a deletion marker must survive
+            // the removal of the rows it references (files outlive their rows during a deletion),
+            // so the ids are plain scalars and the file identity lives in the JSON snapshot.
+            entity.HasIndex(e => e.MangaId);
+            entity.HasIndex(e => e.ChapterId);
+            entity.HasIndex(e => e.LibraryId);
         });
 
         builder.Entity<PersistedTask>(entity =>

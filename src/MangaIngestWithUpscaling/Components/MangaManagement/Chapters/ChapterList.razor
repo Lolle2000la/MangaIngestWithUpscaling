@@ -59,7 +59,7 @@
                 @Loc["Button_DeleteSelected"]
             </MudButton>
             <MudButton StartIcon="@Icons.Material.Filled.ArrowUpward" Color="Color.Primary" Variant="Variant.Text"
-                       Disabled="@(IsInteractionDisabled || selectedChapters.Count == 0 || selectedChapters.All(c => c.Chapter.IsUpscaled))"
+                       Disabled="@(IsUpscaleInteractionDisabled || selectedChapters.Count == 0 || selectedChapters.All(c => c.Chapter.IsUpscaled))"
                        OnClick="@UpscaleSelectedChapters">
                 @Loc["Button_UpscaleSelected"]
             </MudButton>
@@ -141,7 +141,7 @@
             {
                 <MudIconButton Icon="@Icons.Material.Filled.ArrowUpward" Color="Color.Primary" Variant="Variant.Text"
                                OnClick="@(() => UpscaleChapter(context.Chapter))" title="@Loc["Tooltip_Upscale"]"
-                               Disabled="@IsInteractionDisabled"/>
+                               Disabled="@IsUpscaleInteractionDisabled"/>
             }
             else
             {
@@ -207,7 +207,7 @@
             {
                 <MudIconButton Icon="@Icons.Material.Filled.ArrowUpward" Color="Color.Primary" Variant="Variant.Text"
                                OnClick="@(() => UpscaleChapter(context.Chapter))" title="@Loc["Tooltip_Upscale"]"
-                               Disabled="@IsInteractionDisabled"/>
+                               Disabled="@IsUpscaleInteractionDisabled"/>
             }
             else
             {
@@ -239,14 +239,30 @@
     [Parameter] public required Manga Manga { get; set; }
 
     /// <summary>
-    /// When true, inline editing and chapter actions are disabled, e.g. while a parent page runs a
-    /// manga-level operation.
+    /// When true, inline editing and chapter mutation actions are disabled, e.g. while a parent
+    /// page runs a manga-level rename/merge operation. Upscale enqueue stays available under this
+    /// gate; see <see cref="UpscaleDisabled" /> for the knob that disables it.
     /// </summary>
     [Parameter]
     public bool Disabled { get; set; }
 
+    /// <summary>
+    /// When true, the upscale enqueue controls are disabled. Callers set it for a delete lock (or
+    /// their own in-flight save): the task removes or moves the upscaled output, so a newly
+    /// enqueued upscale would be published against a path that is about to disappear. A
+    /// rename/merge lock maps to <see cref="Disabled" /> only and must not disable upscaling.
+    /// </summary>
+    [Parameter]
+    public bool UpscaleDisabled { get; set; }
+
     private bool IsInteractionDisabled =>
         Disabled || _isChapterRenaming || _reloadingTrackedState;
+
+    // The rename/merge lock (Disabled) gates mutations and row editing only: enqueueing an
+    // upscale stays available under it. UpscaleDisabled carries the delete lock (or the caller's
+    // save); the busy states gate both surfaces.
+    private bool IsUpscaleInteractionDisabled =>
+        UpscaleDisabled || _isChapterRenaming || _reloadingTrackedState;
 
     private ReadOnlyObservableCollection<ChapterItem> chapterItems = new([]);
     private SourceList<ChapterItem> chapters = new();
@@ -350,8 +366,16 @@
         });
     }
 
-    private Task UpscaleSelectedChapters() =>
-        _dbGate.RunAsync(async () =>
+    private Task UpscaleSelectedChapters()
+    {
+        // Mirror the toolbar button's disabled gate so a programmatic or rapid click cannot
+        // enqueue an upscale while the delete lock (or a caller save) is active.
+        if (IsUpscaleInteractionDisabled)
+        {
+            return Task.CompletedTask;
+        }
+
+        return _dbGate.RunAsync(async () =>
         {
             if (_disposed)
             {
@@ -360,6 +384,7 @@
 
             await UpscaleSelectedChaptersCore();
         });
+    }
 
     private async Task UpscaleSelectedChaptersCore()
     {
@@ -862,8 +887,16 @@
         selectedChapters.RemoveWhere(ci => ci.Chapter.Id == chapter.Id);
     }
 
-    private Task UpscaleChapter(Chapter chapter) =>
-        _dbGate.RunAsync(async () =>
+    private Task UpscaleChapter(Chapter chapter)
+    {
+        // Mirror the row button's disabled gate so a programmatic or rapid click cannot enqueue
+        // an upscale while the delete lock (or a caller save) is active.
+        if (IsUpscaleInteractionDisabled)
+        {
+            return Task.CompletedTask;
+        }
+
+        return _dbGate.RunAsync(async () =>
         {
             if (_disposed)
             {
@@ -872,6 +905,7 @@
 
             await UpscaleChapterCore(chapter);
         });
+    }
 
     private async Task UpscaleChapterCore(Chapter chapter)
     {

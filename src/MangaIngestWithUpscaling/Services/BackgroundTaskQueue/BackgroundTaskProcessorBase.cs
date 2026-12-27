@@ -102,20 +102,48 @@ public abstract class BackgroundTaskProcessorBase(
     protected virtual void OnProgressChanged(PersistedTask task) { }
 
     /// <summary>
-    /// Cancels the current task if it matches the given task.
+    /// Cancels the current task if it matches the given task and the task accepts cancellation.
     /// The task is necessary to prevent canceling another if the task has already been processed.
     /// Otherwise, consistency issues may arise. Virtual so a test can observe which processor was
     /// asked to cancel a task.
     /// </summary>
     /// <param name="checkAgainst">The task to check against if it is still the current task. Does so by using the Id.</param>
-    public virtual void CancelCurrent(PersistedTask checkAgainst)
+    /// <returns>
+    ///     <c>true</c> when the cancel was requested (the per-task token is cancelled); <c>false</c>
+    ///     when no current task matches, or the task type refuses running cancellation, or the task
+    ///     is in its non-cancellable phase. A row without a payload has no gate to consult and is
+    ///     cancelled directly.
+    /// </returns>
+    public virtual bool CancelCurrent(PersistedTask checkAgainst)
     {
         using (_lock.EnterScope())
         {
-            if (currentTask?.Id == checkAgainst.Id)
+            if (currentTask?.Id != checkAgainst.Id)
             {
-                currentStoppingToken?.Cancel();
+                return false;
             }
+
+            if (currentTask.Data is null)
+            {
+                // Id-only row (no payload): nothing to consult, cancel directly.
+                currentStoppingToken?.Cancel();
+                return true;
+            }
+
+            if (!TaskLockingPolicy.CanCancelRunning(currentTask))
+            {
+                return false;
+            }
+
+            // Record the request on the progress gate first so the task itself can observe it,
+            // then sever the token. A refused request changes nothing.
+            if (!currentTask.Data.Progress.TryRequestCancellation())
+            {
+                return false;
+            }
+
+            currentStoppingToken?.Cancel();
+            return true;
         }
     }
 
@@ -275,6 +303,16 @@ public abstract class BackgroundTaskProcessorBase(
         // resolved.
         ForgetClaimAttempts(task.Id);
 
+        // Every run starts from a clean cancellation gate: a retry or replay must not inherit the
+        // previous attempt's cancel request, finalizing phase or closed gate. A payload that
+        // could not be resolved (unknown discriminator, or a missing payload) has no gate; the
+        // guarded try below lets its ProcessAsync failure surface as a normal task failure
+        // instead of faulting the processor loop with an unguarded dereference.
+        if (task.Data is { } resetData)
+        {
+            resetData.Progress.ResetRuntimeState(resetData.CanCancelRunning);
+        }
+
         // Update the in-memory task status
         task.Status = PersistedTaskStatus.Processing;
         StatusChanged?.Invoke(task);
@@ -303,7 +341,12 @@ public abstract class BackgroundTaskProcessorBase(
                     }
                 });
 
-            await task.Data.ProcessAsync(scope.ServiceProvider, stoppingToken);
+            // Ambient task identity so services reached from ProcessAsync (e.g. the rename
+            // service's lock check) can exclude the running task itself.
+            using (TaskExecutionContext.Begin(task.Id))
+            {
+                await task.Data.ProcessAsync(scope.ServiceProvider, stoppingToken);
+            }
             StatusChanged?.Invoke(task);
 
             int completedRows = await taskPersistenceService.CompleteTaskAsync(task.Id);
@@ -389,10 +432,19 @@ public abstract class BackgroundTaskProcessorBase(
             return;
         }
 
-        if (affected > 0 && task.Status != PersistedTaskStatus.Pending)
+        if (affected > 0)
         {
-            task.Status = PersistedTaskStatus.Pending;
-            StatusChanged?.Invoke(task);
+            // The row is back to Pending; the next run must start from a clean cancellation gate.
+            if (task.Data is { } reconciledData)
+            {
+                reconciledData.Progress.ResetRuntimeState(reconciledData.CanCancelRunning);
+            }
+
+            if (task.Status != PersistedTaskStatus.Pending)
+            {
+                task.Status = PersistedTaskStatus.Pending;
+                StatusChanged?.Invoke(task);
+            }
         }
     }
 

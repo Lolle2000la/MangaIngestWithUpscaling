@@ -425,10 +425,9 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task ChapterRowDeletedBeforeGuardedMark_PreservesPublishedOutputAndEnqueuesIntegrityRecovery()
+    public async Task ChapterRowDeletedBeforeGuardedMark_DiscardsCreatedDestinationAndEnqueuesNoIntegrityRecovery()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        int libraryId = await GetLibraryIdAsync(ct);
 
         _chapterRowUpdate.Arm(async () =>
         {
@@ -445,26 +444,27 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         await sut.RunAsync(client, _taskId, _profile, ct);
 
         Assert.Equal(1, _chapterRowUpdate.TriggeredCount);
-        // The already-published output is preserved; the deleted row is not resurrected or marked.
-        Assert.True(File.Exists(_upscaledPath));
+        // The row was deleted after the publish. This run created the destination itself, so the
+        // run removes it under the still-held mark batch instead of preserving an artifact for an
+        // intentionally deleted chapter — the integrity orphan scan would otherwise create a
+        // chapter entity for the orphaned file and resurrect the chapter.
+        Assert.False(File.Exists(_upscaledPath));
+        // Pre-existing data is untouched: the not-upscaled source archive still exists.
+        Assert.True(File.Exists(_sourcePath));
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
         Assert.False(await verify.Chapters.AnyAsync(c => c.Id == _chapterId, ct));
         PersistedTask task = await verify.PersistedTasks.FirstAsync(t => t.Id == _taskId, ct);
         Assert.Equal(PersistedTaskStatus.Completed, task.Status);
+        // No integrity recovery is scheduled for the intentionally deleted chapter.
         List<PersistedTask> allTasks = await verify.PersistedTasks.AsNoTracking().ToListAsync(ct);
-        Assert.Contains(allTasks, t =>
-            t.Data is LibraryIntegrityCheckTask check
-            && check.LibraryId == libraryId
-            && t.Status == PersistedTaskStatus.Pending
-        );
+        Assert.DoesNotContain(allTasks, t => t.Data is LibraryIntegrityCheckTask);
     }
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task ChapterRowRenamedBeforeGuardedMark_PreservesRenameAndPublishedOutputAndEnqueuesIntegrityRecovery()
+    public async Task ChapterRowRenamedBeforeGuardedMark_PreservesRenameAndDiscardsCreatedDestinationWithoutRecovery()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        int libraryId = await GetLibraryIdAsync(ct);
         const string renamedSeries = "Renamed Series";
         string renamedRelative = Path.Combine(renamedSeries, "Chapter 1-renamed.cbz");
 
@@ -484,7 +484,12 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         await sut.RunAsync(client, _taskId, _profile, ct);
 
         Assert.Equal(1, _chapterRowUpdate.TriggeredCount);
-        Assert.True(File.Exists(_upscaledPath));
+        // The row was renamed after the publish: this run's created destination no longer matches
+        // the row's identity, so the run removes it under the still-held mark batch instead of
+        // preserving an orphan the integrity scan could turn into a duplicate chapter entity.
+        // The rename itself survives and the chapter is left un-upscaled.
+        Assert.False(File.Exists(_upscaledPath));
+        Assert.True(File.Exists(_sourcePath));
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
         Chapter chapter = await verify
             .Chapters.Include(c => c.Manga)
@@ -495,21 +500,9 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         Assert.Null(chapter.UpscalerProfileId);
         PersistedTask task = await verify.PersistedTasks.FirstAsync(t => t.Id == _taskId, ct);
         Assert.Equal(PersistedTaskStatus.Completed, task.Status);
+        // No integrity recovery is scheduled: the stale destination is gone, not orphaned.
         List<PersistedTask> allTasks = await verify.PersistedTasks.AsNoTracking().ToListAsync(ct);
-        Assert.Contains(allTasks, t =>
-            t.Data is LibraryIntegrityCheckTask check
-            && check.LibraryId == libraryId
-            && t.Status == PersistedTaskStatus.Pending
-        );
-    }
-
-    private async Task<int> GetLibraryIdAsync(CancellationToken ct)
-    {
-        await using ApplicationDbContext context = await _database.CreateContextAsync(ct);
-        return await context
-            .Libraries.Where(l => l.MangaSeries.Any(m => m.Chapters.Any(c => c.Id == _chapterId)))
-            .Select(l => l.Id)
-            .FirstAsync(ct);
+        Assert.DoesNotContain(allTasks, t => t.Data is LibraryIntegrityCheckTask);
     }
 
     private sealed class GuardedChapterUpdateInterceptor : DbCommandInterceptor

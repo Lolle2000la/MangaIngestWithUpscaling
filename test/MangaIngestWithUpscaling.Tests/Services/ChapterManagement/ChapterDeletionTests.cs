@@ -3,12 +3,18 @@ using System.Data.Common;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
+using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Helpers;
+using MangaIngestWithUpscaling.Shared.Services.QuietHours;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Options;
 using NSubstitute;
 
 namespace MangaIngestWithUpscaling.Tests.Services.ChapterManagement;
@@ -20,6 +26,10 @@ public class ChapterDeletionTests : IAsyncDisposable
     private readonly TestDbContextFactory _factory;
     private readonly string _tempRoot;
     private readonly ChapterDeletion _deletion;
+    private readonly ServiceProvider _provider;
+    private readonly IServiceScopeFactory _scopeFactory;
+    private readonly TaskQueue _queue;
+    private readonly ChapterTaskCoordinator _coordinator;
 
     public ChapterDeletionTests()
     {
@@ -27,17 +37,63 @@ public class ChapterDeletionTests : IAsyncDisposable
         _dbContext = _database.CreateContext();
         _factory = new TestDbContextFactory(_database);
         _tempRoot = Directory.CreateTempSubdirectory().FullName;
-        _deletion = new ChapterDeletion(_factory, Substitute.For<ILogger<ChapterDeletion>>());
+
+        // The coordinator only coordinates chapter-scoped queue tasks before a deletion; these
+        // tests never enqueue any, so a real queue over the test database plus inert processor
+        // substitutes are enough (same pattern as ChapterTaskCoordinatorTests).
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddDbContext<ApplicationDbContext>(options => _database.Configure(options));
+        _provider = services.BuildServiceProvider();
+        _scopeFactory = _provider.GetRequiredService<IServiceScopeFactory>();
+        _queue = new TaskQueue(_scopeFactory, NullLogger<TaskQueue>.Instance);
+        _coordinator = new ChapterTaskCoordinator(
+            _factory,
+            _queue,
+            Substitute.For<UpscaleTaskProcessor>(
+                _queue,
+                _scopeFactory,
+                Options.Create(new UpscalerConfig()),
+                NullLogger<UpscaleTaskProcessor>.Instance,
+                Substitute.For<ITaskPersistenceService>(),
+                new PreprocessedInputCache(),
+                Substitute.For<IQuietHoursGate>()
+            ),
+            Substitute.For<DistributedUpscaleTaskProcessor>(
+                _queue,
+                _scopeFactory,
+                Options.Create(new UpscalerConfig()),
+                NullLogger<DistributedUpscaleTaskProcessor>.Instance,
+                Substitute.For<ITaskPersistenceService>()
+            ),
+            Substitute.For<StandardTaskProcessor>(
+                _queue,
+                _scopeFactory,
+                NullLogger<StandardTaskProcessor>.Instance,
+                Substitute.For<ITaskPersistenceService>()
+            ),
+            NullLogger<ChapterTaskCoordinator>.Instance
+        );
+        _deletion = new ChapterDeletion(
+            _factory,
+            _coordinator,
+            Substitute.For<ILogger<ChapterDeletion>>()
+        );
     }
 
     public async ValueTask DisposeAsync()
     {
+        _provider.Dispose();
         await _database.DisposeAsync();
         if (Directory.Exists(_tempRoot))
         {
             Directory.Delete(_tempRoot, true);
         }
     }
+
+    private ChapterDeletion CreateDeletion(
+        IDbContextFactory<ApplicationDbContext> dbContextFactory
+    ) => new(dbContextFactory, _coordinator, Substitute.For<ILogger<ChapterDeletion>>());
 
     [Fact]
     [Trait("Category", "Integration")]
@@ -554,9 +610,8 @@ public class ChapterDeletionTests : IAsyncDisposable
         await WriteFileAsync(originalPath, "original-bytes");
         await WriteFileAsync(upscaledPath, "upscaled-bytes");
 
-        var deletion = new ChapterDeletion(
-            new TestDbContextFactory(_database, new YieldingCommandInterceptor()),
-            Substitute.For<ILogger<ChapterDeletion>>()
+        var deletion = CreateDeletion(
+            new TestDbContextFactory(_database, new YieldingCommandInterceptor())
         );
         RunUnderBlockingSynchronizationContext(
             () =>
@@ -607,9 +662,8 @@ public class ChapterDeletionTests : IAsyncDisposable
         await WriteFileAsync(upscaled1, "one-up");
         await WriteFileAsync(original2, "two");
 
-        var deletion = new ChapterDeletion(
-            new TestDbContextFactory(_database, new YieldingCommandInterceptor()),
-            Substitute.For<ILogger<ChapterDeletion>>()
+        var deletion = CreateDeletion(
+            new TestDbContextFactory(_database, new YieldingCommandInterceptor())
         );
         RunUnderBlockingSynchronizationContext(
             () =>
@@ -697,6 +751,128 @@ public class ChapterDeletionTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task DeleteMangaAsync_WhenLibraryGateIsHeld_ReloadsFreshUnderGateAndDeletesConcurrentlyRenamedChapterFile()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library library = CreateLibrary("gate-fresh", upscaledAliasOfNotUpscaled: false);
+        const string mangaTitle = "Test Manga";
+        var manga = new Manga
+        {
+            PrimaryTitle = mangaTitle,
+            Library = library,
+            OtherTitles = [],
+            Chapters = [],
+        };
+        var chapter1 = new Chapter
+        {
+            FileName = "chapter1.cbz",
+            RelativePath = Path.Combine(mangaTitle, "chapter1.cbz"),
+            Manga = manga,
+            IsUpscaled = false,
+        };
+        var chapter2 = new Chapter
+        {
+            FileName = "chapter2.cbz",
+            RelativePath = Path.Combine(mangaTitle, "chapter2.cbz"),
+            Manga = manga,
+            IsUpscaled = false,
+        };
+        manga.Chapters.Add(chapter1);
+        manga.Chapters.Add(chapter2);
+        _dbContext.Libraries.Add(library);
+        _dbContext.MangaSeries.Add(manga);
+        _dbContext.Chapters.AddRange(chapter1, chapter2);
+        await _dbContext.SaveChangesAsync(ct);
+
+        string original1 = Path.Combine(library.NotUpscaledLibraryPath, chapter1.RelativePath);
+        string original2 = Path.Combine(library.NotUpscaledLibraryPath, chapter2.RelativePath);
+        string renamed2 = Path.Combine(
+            library.NotUpscaledLibraryPath,
+            mangaTitle,
+            "chapter2-renamed.cbz"
+        );
+        await WriteFileAsync(original1, "one");
+        await WriteFileAsync(original2, "two");
+        string?[] roots = [library.NotUpscaledLibraryPath, library.UpscaledLibraryPath];
+        long beforeNotUpscaled = MutationGateTestSupport.Version(library.NotUpscaledLibraryPath);
+        long beforeUpscaled = MutationGateTestSupport.Version(library.UpscaledLibraryPath);
+
+        LibraryMutationBatch holder = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
+        Task<MangaDeletionResult> deletionTask;
+        try
+        {
+            deletionTask = _deletion.DeleteMangaAsync(
+                manga,
+                deleteNormal: true,
+                deleteUpscaled: false,
+                ct
+            );
+            // Wait until the deletion blocks on the gate acquisition: its pre-load (the only
+            // read before the gate) has already run, so the rename below lands between the
+            // pre-load and the fresh reload under the gate.
+            await MutationGateTestSupport
+                .WaitForGateWaiterAsync(library.NotUpscaledLibraryPath, expectedReferences: 2, ct)
+                .WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            Assert.False(deletionTask.IsCompleted);
+            // Nothing may be deleted or version-bumped while the gate is held.
+            Assert.True(File.Exists(original1));
+            Assert.True(File.Exists(original2));
+            Assert.Equal(
+                beforeNotUpscaled,
+                MutationGateTestSupport.Version(library.NotUpscaledLibraryPath)
+            );
+            Assert.Equal(
+                beforeUpscaled,
+                MutationGateTestSupport.Version(library.UpscaledLibraryPath)
+            );
+
+            // A concurrent rename commits while the deletion waits for the gate: chapter2 moves
+            // to a new relative path and its file moves with it.
+            await using (ApplicationDbContext renameDb = await _database.CreateContextAsync(ct))
+            {
+                Chapter chapter2Row = await renameDb.Chapters.SingleAsync(
+                    c => c.Id == chapter2.Id,
+                    ct
+                );
+                chapter2Row.RelativePath = Path.Combine(mangaTitle, "chapter2-renamed.cbz");
+                await renameDb.SaveChangesAsync(ct);
+            }
+
+            File.Move(original2, renamed2);
+        }
+        finally
+        {
+            holder.Dispose();
+        }
+
+        MangaDeletionResult result = await deletionTask.WaitAsync(TimeSpan.FromSeconds(30), ct);
+
+        Assert.True(result.RowRemoved);
+        Assert.True(result.Succeeded);
+        Assert.Equal(2, result.Chapters.Count);
+        // chapter1's path never changed: deleted.
+        Assert.False(File.Exists(original1));
+        // chapter2 must be deleted at the path the fresh under-gate reload saw (the renamed
+        // path): a flow that kept using the pre-gate snapshot would target the stale original
+        // path and leave the renamed file behind.
+        Assert.False(File.Exists(renamed2));
+        Assert.False(await _dbContext.Chapters.AnyAsync(c => c.MangaId == manga.Id, ct));
+        Assert.False(await _dbContext.MangaSeries.AnyAsync(m => m.Id == manga.Id, ct));
+        Assert.Equal(
+            beforeNotUpscaled + 1,
+            MutationGateTestSupport.Version(library.NotUpscaledLibraryPath)
+        );
+        Assert.Equal(
+            beforeUpscaled + 1,
+            MutationGateTestSupport.Version(library.UpscaledLibraryPath)
+        );
+        Assert.False(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(library.UpscaledLibraryPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task DeleteChapter_WhenFreshSnapshotIsStale_RefusesBeforeWriteAndLeavesDirectoryIntact()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -732,10 +908,7 @@ public class ChapterDeletionTests : IAsyncDisposable
         // land inside the versioned index load under the library gate (not on the fresh row query
         // that runs before the gate is acquired). The snapshot loader queries
         // MangaAlternativeTitles, which the fresh chapter load does not.
-        var deletion = new ChapterDeletion(
-            new TestDbContextFactory(_database, interceptor),
-            Substitute.For<ILogger<ChapterDeletion>>()
-        );
+        var deletion = CreateDeletion(new TestDbContextFactory(_database, interceptor));
         interceptor.Enabled = true;
         ChapterDeletionResult result = await deletion.DeleteChapterAsync(
             chapter,
@@ -1239,9 +1412,8 @@ public class ChapterDeletionTests : IAsyncDisposable
         );
         string originalPath = Path.Combine(library.NotUpscaledLibraryPath, chapter.RelativePath);
         await WriteFileAsync(originalPath, "original-bytes");
-        var deletion = new ChapterDeletion(
-            new TestDbContextFactory(_database, new YieldingCommandInterceptor()),
-            Substitute.For<ILogger<ChapterDeletion>>()
+        var deletion = CreateDeletion(
+            new TestDbContextFactory(_database, new YieldingCommandInterceptor())
         );
 
         RunUnderBlockingSynchronizationContext(
@@ -1735,10 +1907,7 @@ public class ChapterDeletionTests : IAsyncDisposable
 
         var interceptor = new DeleteBeforeSaveInterceptor { Enabled = true };
         interceptor.ChapterIdsToDelete.Add(chapter.Id);
-        var deletion = new ChapterDeletion(
-            new TestDbContextFactory(_database, interceptor),
-            Substitute.For<ILogger<ChapterDeletion>>()
-        );
+        var deletion = CreateDeletion(new TestDbContextFactory(_database, interceptor));
 
         ChapterDeletionResult result = await deletion.DeleteChapterAsync(
             chapter,
@@ -1806,10 +1975,7 @@ public class ChapterDeletionTests : IAsyncDisposable
 
         var interceptor = new DeleteBeforeSaveInterceptor { Enabled = true };
         interceptor.ChapterIdsToDelete.Add(chapter2.Id);
-        var deletion = new ChapterDeletion(
-            new TestDbContextFactory(_database, interceptor),
-            Substitute.For<ILogger<ChapterDeletion>>()
-        );
+        var deletion = CreateDeletion(new TestDbContextFactory(_database, interceptor));
 
         MangaDeletionResult result = await deletion.DeleteMangaAsync(
             manga,
@@ -1867,10 +2033,7 @@ public class ChapterDeletionTests : IAsyncDisposable
             Enabled = true,
             ThrowConcurrency = true,
         };
-        var deletion = new ChapterDeletion(
-            new TestDbContextFactory(_database, interceptor),
-            Substitute.For<ILogger<ChapterDeletion>>()
-        );
+        var deletion = CreateDeletion(new TestDbContextFactory(_database, interceptor));
 
         ChapterDeletionResult result = await deletion.DeleteChapterAsync(
             chapter,
@@ -1923,10 +2086,7 @@ public class ChapterDeletionTests : IAsyncDisposable
             Enabled = true,
             ThrowConcurrency = true,
         };
-        var deletion = new ChapterDeletion(
-            new TestDbContextFactory(_database, interceptor),
-            Substitute.For<ILogger<ChapterDeletion>>()
-        );
+        var deletion = CreateDeletion(new TestDbContextFactory(_database, interceptor));
 
         MangaDeletionResult result = await deletion.DeleteMangaAsync(
             manga,
@@ -1969,10 +2129,7 @@ public class ChapterDeletionTests : IAsyncDisposable
             Enabled = true,
             ThrowConcurrency = true,
         };
-        var deletion = new ChapterDeletion(
-            new TestDbContextFactory(_database, interceptor),
-            Substitute.For<ILogger<ChapterDeletion>>()
-        );
+        var deletion = CreateDeletion(new TestDbContextFactory(_database, interceptor));
 
         MangaDeletionResult result = await deletion.DeleteMangaAsync(
             manga,
@@ -2015,10 +2172,7 @@ public class ChapterDeletionTests : IAsyncDisposable
             Enabled = true,
             ThrowConcurrency = true,
         };
-        var deletion = new ChapterDeletion(
-            new TestDbContextFactory(_database, interceptor),
-            Substitute.For<ILogger<ChapterDeletion>>()
-        );
+        var deletion = CreateDeletion(new TestDbContextFactory(_database, interceptor));
 
         UpscaledFileDeletionResult result = await deletion.DeleteUpscaledFileAsync(chapter, ct);
 
@@ -2053,10 +2207,7 @@ public class ChapterDeletionTests : IAsyncDisposable
         long beforeUpscaled = MutationGateTestSupport.Version(library.UpscaledLibraryPath);
         var interceptor = new DeleteBeforeSaveInterceptor { Enabled = true };
         interceptor.ChapterIdsToDelete.Add(chapter.Id);
-        var deletion = new ChapterDeletion(
-            new TestDbContextFactory(_database, interceptor),
-            Substitute.For<ILogger<ChapterDeletion>>()
-        );
+        var deletion = CreateDeletion(new TestDbContextFactory(_database, interceptor));
 
         UpscaledFileDeletionResult result = await deletion.DeleteUpscaledFileAsync(chapter, ct);
 
@@ -2113,10 +2264,7 @@ public class ChapterDeletionTests : IAsyncDisposable
         long beforeNotUpscaled = MutationGateTestSupport.Version(library.NotUpscaledLibraryPath);
         long beforeUpscaled = MutationGateTestSupport.Version(library.UpscaledLibraryPath);
         var observer = new LibrarySaveGapObserver(_database, () => library);
-        var deletion = new ChapterDeletion(
-            new TestDbContextFactory(_database, observer),
-            Substitute.For<ILogger<ChapterDeletion>>()
-        );
+        var deletion = CreateDeletion(new TestDbContextFactory(_database, observer));
 
         ChapterDeletionResult result = await deletion.DeleteChapterAsync(
             chapterToDelete,

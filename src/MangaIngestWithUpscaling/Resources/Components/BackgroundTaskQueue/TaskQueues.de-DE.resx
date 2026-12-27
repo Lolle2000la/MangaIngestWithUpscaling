@@ -76,6 +76,9 @@
   <data name="Error_ClearFailed" xml:space="preserve">
     <value>Fehler beim Löschen fehlgeschlagener Aufgaben: {0}</value>
   </data>
+  <data name="ClearFailed_SkippedRetryable" xml:space="preserve">
+    <value>{0} fehlgeschlagene Aufgabe(n) haben noch Wiederholungsaufgebot und wurden in der Warteschlange behalten; sie werden erneut ausgeführt.</value>
+  </data>
   <data name="Error_RunNow" xml:space="preserve">
     <value>Fehler beim Verschieben der Aufgabe nach vorne: {0}</value>
   </data>
@@ -84,5 +87,23 @@
   </data>
   <data name="QuietHours_Paused_NoEnd" xml:space="preserve">
     <value>Ruhezeiten — pausiert</value>
+  </data>
+  <data name="Error_CancelRunning" xml:space="preserve">
+    <value>Die Abbruchanforderung wurde nicht angenommen; die Aufgabe ist möglicherweise bereits beendet oder in einer nicht abbrechbaren Phase</value>
+  </data>
+  <data name="Error_CancelPending" xml:space="preserve">
+    <value>Fehler beim Abbrechen der ausstehenden Aufgabe: {0}</value>
+  </data>
+  <data name="CancelPending_Removed" xml:space="preserve">
+    <value>Ausstehende Aufgabe abgebrochen und aus der Warteschlange entfernt</value>
+  </data>
+  <data name="CancelPending_NotPending" xml:space="preserve">
+    <value>Die Aufgabe ist nicht mehr ausstehend; sie hat möglicherweise bereits begonnen oder ist schon beendet</value>
+  </data>
+  <data name="CancelPending_NotFound" xml:space="preserve">
+    <value>Die Aufgabe existiert nicht mehr in der Warteschlange</value>
+  </data>
+  <data name="CancelPending_NotCancellable" xml:space="preserve">
+    <value>Diese Aufgabe kann im ausstehenden Zustand nicht abgebrochen werden</value>
   </data>
 </root>

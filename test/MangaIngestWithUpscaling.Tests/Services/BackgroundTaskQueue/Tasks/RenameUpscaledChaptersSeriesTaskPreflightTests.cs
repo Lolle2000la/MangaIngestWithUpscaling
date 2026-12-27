@@ -83,11 +83,17 @@ public class RenameUpscaledChaptersSeriesTaskPreflightTests : IAsyncDisposable
                 // answers null.
                 Arg.Is<OriginalArchiveIndex>(i =>
                     i.GetMutationStaleReason() == null && i.IsComplete
-                )
+                ),
+                // The relocation shares the pre-flight session's gate batch instead of acquiring
+                // its own, so no deletion/mutation can interleave with the move. Pin coverage of
+                // the library roots rather than liveness: IsDisposed is already true by the time
+                // this verification runs (ProcessAsync returned and the session disposed the
+                // batch), while root coverage survives disposal.
+                Arg.Is<LibraryMutationBatch>(b => b != null && b.CoversAll(roots))
             );
         Assert.False(
             LibraryArchiveMutationGate.IsTracked(_notUpscaledRoot),
-            "the pre-flight session must release the library gate before Apply"
+            "the task must release the library gate once the relocation completes (no leak)"
         );
     }
 
@@ -119,7 +125,8 @@ public class RenameUpscaledChaptersSeriesTaskPreflightTests : IAsyncDisposable
                 Arg.Any<Chapter>(),
                 Arg.Any<string>(),
                 Arg.Any<string>(),
-                Arg.Any<OriginalArchiveIndex>()
+                Arg.Any<OriginalArchiveIndex>(),
+                Arg.Any<LibraryMutationBatch>()
             );
         Assert.False(LibraryArchiveMutationGate.IsTracked(_notUpscaledRoot));
     }
@@ -164,7 +171,8 @@ public class RenameUpscaledChaptersSeriesTaskPreflightTests : IAsyncDisposable
                 Arg.Any<Chapter>(),
                 Arg.Any<string>(),
                 Arg.Any<string>(),
-                Arg.Any<OriginalArchiveIndex>()
+                Arg.Any<OriginalArchiveIndex>(),
+                Arg.Any<LibraryMutationBatch>()
             );
         Assert.False(LibraryArchiveMutationGate.IsTracked(_notUpscaledRoot));
         Assert.False(LibraryArchiveMutationGate.IsTracked(_upscaledRoot));
@@ -214,7 +222,8 @@ public class RenameUpscaledChaptersSeriesTaskPreflightTests : IAsyncDisposable
                 Arg.Any<Chapter>(),
                 Arg.Any<string>(),
                 Arg.Any<string>(),
-                Arg.Any<OriginalArchiveIndex>()
+                Arg.Any<OriginalArchiveIndex>(),
+                Arg.Any<LibraryMutationBatch>()
             );
     }
 

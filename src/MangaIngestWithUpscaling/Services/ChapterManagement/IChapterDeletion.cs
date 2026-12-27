@@ -11,6 +11,15 @@ public interface IChapterDeletion
     ///     disposal. A refused or failed file deletion preserves the file but the row is still
     ///     removed; the result reports each file outcome and whether the row was removed.
     ///     <para>
+    ///         A durable <c>DeletionMarker</c> is committed before any file deletion or row removal
+    ///         starts (and removed only after every requested file is verified absent and the row
+    ///         is gone, while the gate is still held), so a concurrent publish discards its output
+    ///         for an intentionally deleted chapter. When the fresh chapter row is already absent
+    ///         but a marker for it is active, the flagged files are deleted from the marker
+    ///         snapshot under the marker library's roots (marker-recovery mode) instead of being
+    ///         preserved; with no marker the existing preserve behaviour stands.
+    ///     </para>
+    ///     <para>
     ///         The chapter is reloaded by <see cref="Chapter.Id" /> in a short-lived context owned by
     ///         this call (never the caller's context or tracked graph), and the fresh row's
     ///         <see cref="Chapter.IsUpscaled" />, <see cref="Chapter.RelativePath" />,
@@ -62,6 +71,15 @@ public interface IChapterDeletion
     ///     Deletes a manga and its chapters through one validated library mutation session, removing
     ///     the chapter rows and the manga row, and saving the graph change versioned while the
     ///     library gate is held.
+    ///     <para>
+    ///         A durable manga-scoped <c>DeletionMarker</c> (snapshot of all fresh chapters) is
+    ///         committed before any file deletion or row removal starts and removed only after
+    ///         every requested file is verified absent and the rows are gone. When the manga row is
+    ///         already absent but a marker for it is active, the flagged files are deleted from the
+    ///         marker snapshots under the marker library's roots and surviving chapter rows are
+    ///         removed (marker-recovery mode); with no marker the existing preserve-the-files
+    ///         behaviour stands.
+    ///     </para>
     ///     <para>
     ///         The manga, its library and its chapters are reloaded by <see cref="Manga.Id" /> in a
     ///         short-lived context owned by this call (never the caller's context or tracked graph);

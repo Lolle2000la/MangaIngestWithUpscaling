@@ -1,10 +1,8 @@
 ﻿@using MangaIngestWithUpscaling.Data.LibraryManagement
-@using MangaIngestWithUpscaling.Helpers
-@using MangaIngestWithUpscaling.Shared.Data.LibraryManagement
-@using MangaIngestWithUpscaling.Services.MangaManagement
+@using MangaIngestWithUpscaling.Services.BackgroundTaskQueue
+@using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks
 @using Microsoft.Extensions.Localization
-@inject IMangaMerger MangaMerger
-@inject CircuitDbContextGate _dbGate
+@inject ITaskQueue TaskQueue
 @inject IStringLocalizer<MergeMangaDialog> Loc
 @inject ISnackbar Snackbar
 @inject ILogger<MergeMangaDialog> Logger
@@ -46,17 +44,28 @@
         _isSubmitting = true;
         try
         {
-            // Render the disabled buttons before awaiting the merge so a double-click cannot start
+            // Render the disabled buttons before awaiting the enqueue so a double-click cannot start
             // a second merge of the same mangas.
             await InvokeAsync(StateHasChanged);
+
+            // The merge runs as a background task: the dialog closes immediately and the task
+            // queue owns the merge (it locks every touched manga, so concurrent renames and
+            // deletes of them are refused until it finishes).
             var toBeMerged = Mangas.Where(m => m != primary).ToList();
-            await _dbGate.RunAsync(() => MangaMerger.MergeAsync(primary!, toBeMerged));
+            await TaskQueue.EnqueueAsync(new MergeMangaTask(primary!, toBeMerged));
+
+            Snackbar.Add(
+                Mangas.Count > 1
+                    ? string.Format(Loc["Queued_Multiple"], Mangas.Count, primary.PrimaryTitle)
+                    : string.Format(Loc["Queued_Single"], primary.PrimaryTitle),
+                Severity.Info
+            );
             MudDialog.Close(DialogResult.Ok(true));
         }
         catch (Exception e)
         {
-            Logger.LogError(e, "Failed to merge mangas into {PrimaryMangaId}", primary.Id);
-            Snackbar.Add(string.Format(Loc["Error_Merging"], e.Message), Severity.Error);
+            Logger.LogError(e, "Failed to queue merge into {PrimaryMangaId}", primary.Id);
+            Snackbar.Add(string.Format(Loc["Error_Queuing"], e.Message), Severity.Error);
             MudDialog.Close(DialogResult.Ok(false));
         }
         finally

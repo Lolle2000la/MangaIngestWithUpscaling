@@ -1,9 +1,11 @@
 ﻿using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.Background;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.LibraryFiltering;
+using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Services.RepairServices;
 using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Services;
@@ -28,6 +30,18 @@ public static class ServiceRegistration
         );
 
         services.RegisterIntegrations();
+
+        // Resource-lock coordination for background tasks (enqueue/execute conflict checks and
+        // active-deletion lookups). Singleton on purpose: the locks describe process-wide queue
+        // state, and TaskQueue resolves it from its own scopes.
+        services.AddSingleton<ITaskLockService, TaskLockService>();
+
+        // Startup recovery must complete before the queue and processors start replaying tasks:
+        // rename-journal recovery reconciles stranded rename tasks against the journals, and
+        // deletion-marker recovery finishes deletions whose rows are already gone. Both are
+        // registered before the TaskQueue/processor hosted services so they run first.
+        services.AddHostedService<MangaRenameStartupRecoveryHostedService>();
+        services.AddHostedService<DeletionMarkerStartupRecoveryHostedService>();
 
         services.AddSingleton<TaskQueue>();
         services.AddSingleton<ITaskQueue>(sp => sp.GetRequiredService<TaskQueue>());

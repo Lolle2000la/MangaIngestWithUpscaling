@@ -160,4 +160,31 @@
   <data name="Error_Upscaling" xml:space="preserve">
     <value>マンガ {0} のアップスケールエラー</value>
   </data>
+  <data name="Rename_Queued" xml:space="preserve">
+    <value>「{0}」への名前変更をタスクキューに追加しました。</value>
+  </data>
+  <data name="Rename_Cancelled" xml:space="preserve">
+    <value>名前の変更をキャンセルしました</value>
+  </data>
+  <data name="Tooltip_MangaLocked" xml:space="preserve">
+    <value>バックグラウンドタスクがこのマンガを変更中です。</value>
+  </data>
+  <data name="Tooltip_CancelQueuedTask" xml:space="preserve">
+    <value>このマンガのキュー内のタスクをキャンセル</value>
+  </data>
+  <data name="Error_QueuingRename" xml:space="preserve">
+    <value>エラー: 名前変更をキューに追加できませんでした: {0}</value>
+  </data>
+  <data name="CancelPending_Removed" xml:space="preserve">
+    <value>保留中のタスクをキャンセルし、キューから削除しました</value>
+  </data>
+  <data name="CancelPending_NotPending" xml:space="preserve">
+    <value>タスクはもはや保留中ではありません。すでに開始しているか、完了している可能性があります。タスクの完了までマンガはロックされたままです。</value>
+  </data>
+  <data name="CancelPending_NotCancellable" xml:space="preserve">
+    <value>このタスクは保留中はキャンセルできません</value>
+  </data>
+  <data name="CancelPending_NotFound" xml:space="preserve">
+    <value>タスクはキューに存在しません</value>
+  </data>
 </root>

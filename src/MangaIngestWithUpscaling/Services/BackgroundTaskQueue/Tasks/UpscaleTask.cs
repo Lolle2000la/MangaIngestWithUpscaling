@@ -856,6 +856,13 @@ public class UpscaleTask : BaseTask, IChapterTask
         Completed,
         Retry,
         EnqueueRecovery,
+
+        /// <summary>
+        ///     The chapter was deleted or marked for deletion (or its published destination was
+        ///     undone for that reason): this run's own artifacts were discarded and no integrity
+        ///     recovery is scheduled for an intentionally deleted chapter.
+        /// </summary>
+        DiscardedDueToDeletion,
     }
 
     /// <summary>
@@ -895,6 +902,12 @@ public class UpscaleTask : BaseTask, IChapterTask
     {
         const int maxAttempts = 4;
         string currentRunStagingPath = runStagingPath;
+        // The identity this run's output was computed for: the publish guard below compares the
+        // fresh row against these so a rename/merge re-resolves the destination while a deletion
+        // (marker or absent row) discards the output instead of publishing it.
+        int plannedMangaId = chapter.MangaId;
+        string plannedRelativePath = chapter.RelativePath;
+        string plannedFileName = chapter.FileName;
         for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -957,6 +970,49 @@ public class UpscaleTask : BaseTask, IChapterTask
                     chapter,
                     cancellationToken
                 );
+
+                // Orphan-free publish invariant: under the held gate and before any publish/move,
+                // validate against fresh rows and active deletion markers. A deletion commits its
+                // marker before acquiring this gate, so a marker seen here wins: discard only this
+                // run's private staging artifacts (the caller's cleanup owns them) without
+                // publishing and without integrity recovery for an intentionally deleted chapter.
+                ChapterPublishGuardResult publishGuard =
+                    await ChapterPublishGuard.TryValidateChapterPublishAsync(
+                        dbContext,
+                        chapter.Id,
+                        plannedMangaId,
+                        plannedRelativePath,
+                        plannedFileName,
+                        cancellationToken
+                    );
+                if (
+                    publishGuard.Outcome
+                    is ChapterPublishValidationOutcome.ChapterMissing
+                        or ChapterPublishValidationOutcome.MangaMissing
+                        or ChapterPublishValidationOutcome.DeletionMarked
+                )
+                {
+                    logger.LogWarning(
+                        "Upscaled chapter {ChapterId} was deleted or is marked for deletion while its output was computed ({Outcome}: {Reason}); discarding this run's private staging artifacts without publishing and without scheduling integrity recovery.",
+                        chapter.Id,
+                        publishGuard.Outcome,
+                        publishGuard.Reason
+                    );
+                    return;
+                }
+
+                if (publishGuard.Outcome == ChapterPublishValidationOutcome.ChapterChanged)
+                {
+                    // A rename/merge moved the chapter: the row was reloaded under the gate above,
+                    // so the destination re-resolved below is the fresh current path — never the
+                    // old one.
+                    logger.LogInformation(
+                        "Chapter {ChapterId} changed while its upscaled output was computed ({Reason}); re-resolving the publish destination from the row reloaded under the gate.",
+                        chapter.Id,
+                        publishGuard.Reason
+                    );
+                }
+
                 Library publishLibrary = chapter.Manga?.Library ?? currentLibrary;
                 publishTarget = chapter.UpscaledFullPath;
                 string[] requiredRoots = BuildLibraryRoots(
@@ -1050,6 +1106,10 @@ public class UpscaleTask : BaseTask, IChapterTask
                 await TryEnqueueIntegrityRecoveryAsync(services, chapter, logger);
             }
 
+            // PostComputeOutcome.DiscardedDueToDeletion intentionally falls through here: the run's
+            // own destination/staging was already discarded and an intentionally deleted chapter
+            // must not be handed to integrity recovery. The caller's private-artifact cleanup
+            // removes this run's staging/snapshot files.
             return;
         }
 
@@ -1181,6 +1241,10 @@ public class UpscaleTask : BaseTask, IChapterTask
         }
 
         UpscaledFileReconciliationResult publishResult;
+        // Pre-existence signal for the mark-conflict cleanup below: only a destination this run
+        // created (no pre-existing/ambiguous target) may be deleted when the chapter row turns out
+        // to be deleted/changed after publishing. Never delete pre-existing data.
+        bool destinationExistedBeforePublish = File.Exists(publishTarget);
         // Snapshot the durable safety artifacts around the publish so only artifacts this publish
         // produced are attributed to this run (ResolveOwnDurableSafetyArtifact diffs before/after).
         DurableArtifactScan artifactsBeforePublish = ScanDurableSafetyArtifacts(
@@ -1437,6 +1501,80 @@ public class UpscaleTask : BaseTask, IChapterTask
             if (markOutcome == ChapterMarkUpscaledOutcome.Updated)
             {
                 return PostComputeOutcome.Completed;
+            }
+
+            // The destination file was created by this run itself (it did not exist before the
+            // publish and the boundary committed to exactly this path) and no pre-existing or
+            // ambiguous target was involved: when the row was deleted/changed concurrently, remove
+            // only that destination under the still-held gate and discard this run's staging
+            // (private-artifact cleanup) instead of preserving files for an intentionally deleted
+            // chapter or scheduling integrity recovery for it. Pre-existing/ambiguous destinations
+            // always fall through to preserve + recovery.
+            bool destinationCreatedThisRun =
+                !destinationExistedBeforePublish
+                && string.Equals(committedPath, publishTarget, StringComparison.Ordinal);
+            if (destinationCreatedThisRun)
+            {
+                try
+                {
+                    ArchiveDecision deleteDecision = await session.DeleteFileWithHeldGateAsync(
+                        committedPath,
+                        publishLibrary.UpscaledLibraryPath!,
+                        logger,
+                        chapter.Id,
+                        operationTargetsOwnOriginal: false,
+                        cancellationToken: cancellationToken,
+                        invalidateProtectedOriginals: false
+                    );
+                    if (deleteDecision.Action == ArchiveMutationDecision.Proceed)
+                    {
+                        string? cleanupDirectory = Path.GetDirectoryName(committedPath);
+                        if (cleanupDirectory is not null)
+                        {
+                            EmptyDirectoryCleanup.DeleteIfEmpty(
+                                cleanupDirectory,
+                                logger,
+                                BuildLibraryRoots(
+                                    publishLibrary.NotUpscaledLibraryPath,
+                                    publishLibrary.UpscaledLibraryPath
+                                ),
+                                session.MarkMutationStarting
+                            );
+                        }
+
+                        logger.LogWarning(
+                            "Chapter {ChapterId} was {Outcome} concurrently after its upscaled output was published; deleted this run's created destination {CommittedPath} under the held gate and discarded this run's staging. No integrity recovery was scheduled for the intentionally deleted chapter.",
+                            chapter.Id,
+                            markOutcome == ChapterMarkUpscaledOutcome.Deleted
+                                ? "deleted"
+                                : "changed",
+                            committedPath
+                        );
+                        return PostComputeOutcome.DiscardedDueToDeletion;
+                    }
+
+                    logger.LogWarning(
+                        "Chapter {ChapterId} was {Outcome} concurrently after its upscaled output was published, but this run's created destination {CommittedPath} could not be deleted: {Reason}. It was preserved and integrity recovery was scheduled.",
+                        chapter.Id,
+                        markOutcome == ChapterMarkUpscaledOutcome.Deleted ? "deleted" : "changed",
+                        committedPath,
+                        deleteDecision.Reason ?? "the delete boundary refused without a reason"
+                    );
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(
+                        ex,
+                        "Chapter {ChapterId} was {Outcome} concurrently after its upscaled output was published, but deleting this run's created destination {CommittedPath} failed. It was preserved and integrity recovery was scheduled.",
+                        chapter.Id,
+                        markOutcome == ChapterMarkUpscaledOutcome.Deleted ? "deleted" : "changed",
+                        committedPath
+                    );
+                }
             }
 
             logger.LogWarning(

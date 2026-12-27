@@ -193,4 +193,34 @@
   <data name="Error_RenameStateRefresh" xml:space="preserve">
     <value>The rename was cancelled, but the manga could not be reloaded. Reload the page before saving.</value>
   </data>
+  <data name="Rename_Queued" xml:space="preserve">
+    <value>Rename to "{0}" added to the task queue.</value>
+  </data>
+  <data name="Rename_Merged" xml:space="preserve">
+    <value>A manga with this title already exists; merge queued</value>
+  </data>
+  <data name="Rename_Cancelled" xml:space="preserve">
+    <value>Rename cancelled</value>
+  </data>
+  <data name="Text_MangaLocked" xml:space="preserve">
+    <value>A background task is modifying this manga.</value>
+  </data>
+  <data name="Button_CancelQueuedTask" xml:space="preserve">
+    <value>Cancel queued task</value>
+  </data>
+  <data name="Warning_TitleQueuedRename" xml:space="preserve">
+    <value>Saving queues a background task that moves the files and updates the metadata. The title stays unchanged until that task finishes.</value>
+  </data>
+  <data name="CancelPending_Removed" xml:space="preserve">
+    <value>Pending task cancelled and removed from the queue</value>
+  </data>
+  <data name="CancelPending_NotPending" xml:space="preserve">
+    <value>The task is no longer pending; it may have started or already finished. The manga stays locked until it completes.</value>
+  </data>
+  <data name="CancelPending_NotCancellable" xml:space="preserve">
+    <value>This task cannot be cancelled while it is pending</value>
+  </data>
+  <data name="CancelPending_NotFound" xml:space="preserve">
+    <value>The task no longer exists in the queue</value>
+  </data>
 </root>

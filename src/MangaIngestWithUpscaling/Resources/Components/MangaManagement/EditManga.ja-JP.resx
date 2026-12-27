@@ -193,4 +193,34 @@
   <data name="Error_RenameStateRefresh" xml:space="preserve">
     <value>名前の変更はキャンセルされましたが、マンガを再読み込みできませんでした。保存する前にページを再読み込みしてください。</value>
   </data>
+  <data name="Rename_Queued" xml:space="preserve">
+    <value>「{0}」への名前変更をタスクキューに追加しました。</value>
+  </data>
+  <data name="Rename_Merged" xml:space="preserve">
+    <value>このタイトルのマンガは既に存在します。結合をキューに入れました</value>
+  </data>
+  <data name="Rename_Cancelled" xml:space="preserve">
+    <value>名前の変更をキャンセルしました</value>
+  </data>
+  <data name="Text_MangaLocked" xml:space="preserve">
+    <value>バックグラウンドタスクがこのマンガを変更中です。</value>
+  </data>
+  <data name="Button_CancelQueuedTask" xml:space="preserve">
+    <value>キュー内のタスクをキャンセル</value>
+  </data>
+  <data name="Warning_TitleQueuedRename" xml:space="preserve">
+    <value>保存すると、ファイルを移動しメタデータを更新するバックグラウンドタスクがキューに入ります。そのタスクが完了するまでタイトルは変更されません。</value>
+  </data>
+  <data name="CancelPending_Removed" xml:space="preserve">
+    <value>保留中のタスクをキャンセルし、キューから削除しました</value>
+  </data>
+  <data name="CancelPending_NotPending" xml:space="preserve">
+    <value>タスクはもはや保留中ではありません。すでに開始しているか、完了している可能性があります。タスクの完了までマンガはロックされたままです。</value>
+  </data>
+  <data name="CancelPending_NotCancellable" xml:space="preserve">
+    <value>このタスクは保留中はキャンセルできません</value>
+  </data>
+  <data name="CancelPending_NotFound" xml:space="preserve">
+    <value>タスクはキューに存在しません</value>
+  </data>
 </root>

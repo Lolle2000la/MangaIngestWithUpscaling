@@ -173,6 +173,29 @@ public partial class LibraryIntegrityChecker
                 return false;
             }
 
+            // An active deletion marker owns files in this library (or in the scoped manga): the
+            // deletion flow removes exactly those files and rows and only then clears the marker.
+            // Fail closed while any marker is active instead of adopting/deleting files it owns;
+            // deletion-marker recovery finishes the deletion and unblocks the next scan.
+            bool deletionMarkersActive = targetManga is not null
+                ? await dbContext
+                    .DeletionMarkers.AsNoTracking()
+                    .AnyAsync(
+                        m => m.LibraryId == library.Id || m.MangaId == targetManga.Id,
+                        cancellationToken
+                    )
+                : await dbContext
+                    .DeletionMarkers.AsNoTracking()
+                    .AnyAsync(m => m.LibraryId == library.Id, cancellationToken);
+            if (deletionMarkersActive)
+            {
+                logger.LogError(
+                    "Refusing to scan for orphaned files in library {LibraryName} because an active deletion marker owns files in it. Preserving all files and rows; deletion-marker recovery will finish the deletion.",
+                    library.Name
+                );
+                return false;
+            }
+
             (bool mergeRecoveryChanged, bool journalNeedsAttention) =
                 await RecoverPendingMergeJournalsForLibraryAsync(
                     library,
