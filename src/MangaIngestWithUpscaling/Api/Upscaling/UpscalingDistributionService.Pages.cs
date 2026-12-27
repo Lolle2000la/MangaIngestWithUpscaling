@@ -9,6 +9,7 @@ using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Services.RepairServices;
 using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Constants;
@@ -17,6 +18,7 @@ using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.LegacyColorRepair;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 using Microsoft.EntityFrameworkCore;
 // The generated proto message and the shared DTO it maps to share a name; qualify both sides so
@@ -308,9 +310,10 @@ public partial class UpscalingDistributionService
                 : ToProtoProfile(pageContext.Profile),
             MaxPagePixels = await GetOrComputeMaxPagePixelsAsync(pageContext),
             // The server owns the preprocessing settings; send them so the streamed chapter is
-            // preprocessed with the operator's intent rather than the worker's own config.
+            // preprocessed with the operator's intent rather than the worker's own config. A
+            // forced legacy colour-route repair streams its inferred override instead.
             PreprocessingJson = JsonSerializer.Serialize(
-                ImagePreprocessingOptions.FromConfig(_upscalerConfig),
+                pageContext.PreprocessingOptions ?? ImagePreprocessingOptions.FromConfig(_upscalerConfig),
                 SharedJsonContext.Default.ImagePreprocessingOptions
             ),
             // The worker echoes the attempt id back on uploads so a page produced against a
@@ -2592,22 +2595,100 @@ public partial class UpscalingDistributionService
                     return null;
                 }
 
+                // A forced legacy colour-route repair streams with the settings it inferred — a
+                // transient profile never stored in the DB — plus its own preprocessing override;
+                // the profile row may legitimately be missing. An ordinary repair keeps the
+                // stored profile and the operator's preprocessing configuration.
+                bool hasForcedPages = repairTask.ForcedPages.Count > 0;
+                SharedUpscalerProfile? forcedProfile = null;
+                ImagePreprocessingOptions? forcedPreprocessing = null;
+                if (hasForcedPages)
+                {
+                    string? forcedPayloadError = null;
+                    if (repairTask.ForcedSettings is null)
+                    {
+                        forcedPayloadError =
+                            "the task carries forced pages but no forced repair settings";
+                    }
+                    else if (!repairTask.ForcedSettings.TryValidate(out string? settingsError))
+                    {
+                        forcedPayloadError = settingsError;
+                    }
+                    else if (
+                        repairTask.ForcedPages.Any(page =>
+                            string.IsNullOrWhiteSpace(page.SourceEntryName)
+                            || string.IsNullOrWhiteSpace(page.OutputEntryName)
+                        )
+                    )
+                    {
+                        forcedPayloadError = "a forced page is missing an archive entry name";
+                    }
+
+                    if (forcedPayloadError is not null)
+                    {
+                        // The streamed pages must match what the repair was told to re-run; a
+                        // payload that cannot be acted on is terminal data loss, never a retry.
+                        _logger.LogError(
+                            "Forced legacy colour-route repair task {TaskId} carries an invalid payload: {Error}. Refusing to stream its pages.",
+                            taskId,
+                            forcedPayloadError
+                        );
+                        resolution.Corrupt = true;
+                        return null;
+                    }
+
+                    forcedProfile = repairTask.ForcedSettings!.ToProfile();
+                    forcedPreprocessing = repairTask.ForcedSettings!.ToPreprocessingOptions();
+                }
+
                 // Prefer the task's profile, which is also what the delegation response hands the worker
                 // as its engine profile, so the page descriptors/identity and the produced output agree.
-                // The chapter's profile is only a fallback if the task's profile was removed.
-                SharedUpscalerProfile? profile = await LoadProfileAsync(
-                    repairTask.UpscalerProfileId,
-                    ct
-                ) ?? chapter.UpscalerProfile;
+                // The chapter's profile is only a fallback if the task's profile was removed. A forced
+                // repair never consults them: it streams the transient inferred profile instead.
+                SharedUpscalerProfile? profile =
+                    forcedProfile
+                    ?? (
+                        await LoadProfileAsync(repairTask.UpscalerProfileId, ct)
+                        ?? chapter.UpscalerProfile
+                    );
                 if (profile is null)
                 {
                     return null;
                 }
 
+                ImagePreprocessingOptions preprocessing =
+                    forcedPreprocessing ?? ImagePreprocessingOptions.FromConfig(_upscalerConfig);
+
                 string sourcePath = chapter.NotUpscaledFullPath;
                 if (!File.Exists(sourcePath))
                 {
                     return null;
+                }
+
+                // A forced repair acts only against the exact archive pair the analyzer
+                // fingerprinted: a changed pair means the streamed pages would not match what the
+                // repair was queued against, so refuse terminally instead of streaming them.
+                if (hasForcedPages)
+                {
+                    string? currentFingerprint = LegacyColorRepairFingerprint.Compute(
+                        sourcePath,
+                        chapter.UpscaledFullPath
+                    );
+                    if (
+                        !string.Equals(
+                            currentFingerprint,
+                            repairTask.ForcedSettings!.ArchiveFingerprint,
+                            StringComparison.Ordinal
+                        )
+                    )
+                    {
+                        _logger.LogError(
+                            "The archive pair for forced legacy colour-route repair task {TaskId} changed since the repair was queued (fingerprint mismatch); refusing to stream its pages.",
+                            taskId
+                        );
+                        resolution.Corrupt = true;
+                        return null;
+                    }
                 }
 
                 // The repair identity covers both files' size/mtime, the profile and the missing set, so
@@ -2622,7 +2703,7 @@ public partial class UpscalingDistributionService
                             chapter.UpscaledFullPath,
                             profile,
                             cached.MissingPages,
-                            ImagePreprocessingOptions.FromConfig(_upscalerConfig)
+                            preprocessing
                         ),
                         cached.Identity,
                         StringComparison.Ordinal
@@ -2636,7 +2717,8 @@ public partial class UpscalingDistributionService
                         cached.Pages.ToList(),
                         cached.Identity,
                         sourcePath,
-                        Kind: PageContextKind.Repair
+                        Kind: PageContextKind.Repair,
+                        PreprocessingOptions: preprocessing
                     );
                 }
 
@@ -2668,6 +2750,49 @@ public partial class UpscalingDistributionService
                     return null;
                 }
 
+                // A forced page can be present in both archives, so the raw difference above may not
+                // list it. Resolve the forced pages against the archive pair and let the effective
+                // difference drive the page descriptors, identity and cache below. A resolution that
+                // fails — by reason or exception — is terminal: retrying cannot make the payload's
+                // pages pairable.
+                if (hasForcedPages)
+                {
+                    RepairPageSelectionResult selection;
+                    try
+                    {
+                        selection = await RepairPageSelection.ResolveAsync(
+                            differences,
+                            sourcePath,
+                            chapter.UpscaledFullPath,
+                            repairTask.ForcedPages,
+                            ct
+                        );
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(
+                            ex,
+                            "Forced page resolution for repair task {TaskId} failed; refusing to stream its pages.",
+                            taskId
+                        );
+                        resolution.Corrupt = true;
+                        return null;
+                    }
+
+                    if (selection.FailureReason is not null)
+                    {
+                        _logger.LogError(
+                            "Forced page resolution for repair task {TaskId} failed: {Reason}; refusing to stream its pages.",
+                            taskId,
+                            selection.FailureReason
+                        );
+                        resolution.Corrupt = true;
+                        return null;
+                    }
+
+                    differences = selection.Differences;
+                }
+
                 if (differences.MissingPages.Count == 0)
                 {
                     pageContextCache.Remove(task.Id);
@@ -2689,7 +2814,7 @@ public partial class UpscalingDistributionService
                     chapter.UpscaledFullPath,
                     profile,
                     differences.MissingPages,
-                    ImagePreprocessingOptions.FromConfig(_upscalerConfig)
+                    preprocessing
                 );
                 pageContextCache.Set(
                     task.Id,
@@ -2707,7 +2832,8 @@ public partial class UpscalingDistributionService
                     pages,
                     repairIdentity,
                     sourcePath,
-                    Kind: PageContextKind.Repair
+                    Kind: PageContextKind.Repair,
+                    PreprocessingOptions: preprocessing
                 );
             }
 
@@ -3236,6 +3362,7 @@ public partial class UpscalingDistributionService
         string Identity,
         string SourcePath,
         PageContextKind Kind,
-        int DetectorVersion = 0
+        int DetectorVersion = 0,
+        ImagePreprocessingOptions? PreprocessingOptions = null
     );
 }

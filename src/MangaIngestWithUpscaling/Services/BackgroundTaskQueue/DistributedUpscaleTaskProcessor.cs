@@ -12,6 +12,7 @@ using MangaIngestWithUpscaling.Services.LibraryIntegrity;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Services.RepairServices;
 using MangaIngestWithUpscaling.Services.Upscaling;
+using MangaIngestWithUpscaling.Services.Upscaling.LegacyColorRepair;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
@@ -20,6 +21,7 @@ using MangaIngestWithUpscaling.Shared.Services.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.LegacyColorRepair;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
@@ -1620,6 +1622,85 @@ public class DistributedUpscaleTaskProcessor(
                 return RepairCompletionOutcome.Requeued;
             }
 
+            // A forced page can be present in both archives, so the raw difference above may not
+            // list it. A forced repair acts only against the exact archive pair the analyzer
+            // fingerprinted; resolve the forced pages and let the effective difference drive the
+            // merge below.
+            bool hasForcedPages = repairTask.ForcedPages.Count > 0;
+            if (hasForcedPages)
+            {
+                if (repairTask.ForcedSettings is not { } forcedSettings)
+                {
+                    string message = "the task carries forced pages but no forced repair settings.";
+                    logger.LogError(
+                        "Repair task {taskId} has forced pages but no forced repair settings; failing it.",
+                        persistedTask.Id
+                    );
+                    await MarkLegacyRepairFailedBestEffortAsync(
+                        services,
+                        logger,
+                        repairTask.ChapterId,
+                        repairTask.ForcedPages,
+                        message
+                    );
+                    return RepairCompletionOutcome.Failed;
+                }
+
+                string? currentFingerprint = LegacyColorRepairFingerprint.Compute(
+                    originalPath,
+                    upscaledPath
+                );
+                if (
+                    !string.Equals(
+                        currentFingerprint,
+                        forcedSettings.ArchiveFingerprint,
+                        StringComparison.Ordinal
+                    )
+                )
+                {
+                    string message =
+                        "the archive pair changed since the repair was queued (fingerprint mismatch).";
+                    logger.LogError(
+                        "The archive pair for repair task {taskId} changed since the repair was queued (fingerprint mismatch); failing the forced repair.",
+                        persistedTask.Id
+                    );
+                    await MarkLegacyRepairFailedBestEffortAsync(
+                        services,
+                        logger,
+                        repairTask.ChapterId,
+                        repairTask.ForcedPages,
+                        message
+                    );
+                    return RepairCompletionOutcome.Failed;
+                }
+
+                RepairPageSelectionResult selection = await RepairPageSelection.ResolveAsync(
+                    differences,
+                    originalPath,
+                    upscaledPath,
+                    repairTask.ForcedPages,
+                    CancellationToken.None
+                );
+                if (selection.FailureReason is not null)
+                {
+                    logger.LogError(
+                        "Forced page resolution for repair task {taskId} failed: {Reason}; failing the forced repair.",
+                        persistedTask.Id,
+                        selection.FailureReason
+                    );
+                    await MarkLegacyRepairFailedBestEffortAsync(
+                        services,
+                        logger,
+                        repairTask.ChapterId,
+                        repairTask.ForcedPages,
+                        selection.FailureReason
+                    );
+                    return RepairCompletionOutcome.Failed;
+                }
+
+                differences = selection.Differences;
+            }
+
             if (differences.AreEqual)
             {
                 logger.LogInformation(
@@ -1673,9 +1754,11 @@ public class DistributedUpscaleTaskProcessor(
                     library.UpscaledLibraryPath,
                 ];
                 // The repair task's own profile stamps the merged marker; the chapter's current
-                // profile is the fallback when the task's profile row is gone.
-                UpscalerProfile? mergeProfile =
-                    await dbContext.UpscalerProfiles.FirstOrDefaultAsync(c =>
+                // profile is the fallback when the task's profile row is gone. A forced repair
+                // stamps its transient inferred profile instead (never persisted).
+                UpscalerProfile? mergeProfile = hasForcedPages
+                    ? repairTask.ForcedSettings!.ToProfile()
+                    : await dbContext.UpscalerProfiles.FirstOrDefaultAsync(c =>
                         c.Id == repairTask.UpscalerProfileId
                     ) ?? chapter.UpscalerProfile;
                 repairService.MergeRepairResults(
@@ -1701,6 +1784,20 @@ public class DistributedUpscaleTaskProcessor(
 
                 var chapterChangedNotifier = services.GetRequiredService<IChapterChangedNotifier>();
                 _ = chapterChangedNotifier.Notify(chapter, true);
+
+                if (hasForcedPages)
+                {
+                    // Record the repair against the pair it produced; the state row is
+                    // bookkeeping, so a failure here must not undo the already-committed repair.
+                    await MarkLegacyRepairRepairedBestEffortAsync(
+                        services,
+                        logger,
+                        chapter.Id,
+                        repairTask.ForcedPages,
+                        originalPath,
+                        upscaledPath
+                    );
+                }
 
                 // Apply any title changes that happened in the meantime
                 try
@@ -1760,6 +1857,85 @@ public class DistributedUpscaleTaskProcessor(
         finally
         {
             repairState.EndUse(logger);
+        }
+    }
+
+    /// <summary>
+    ///     Records a failed forced repair on the chapter's legacy colour-route state. The state
+    ///     row is bookkeeping only: when the service is not registered or the write fails, the
+    ///     failure is logged and swallowed so the task's own terminal failure still surfaces.
+    /// </summary>
+    private static async Task MarkLegacyRepairFailedBestEffortAsync(
+        IServiceProvider services,
+        ILogger logger,
+        int chapterId,
+        IReadOnlyCollection<ForcedRepairPage> forcedPages,
+        string failureMessage
+    )
+    {
+        try
+        {
+            ILegacyColorRepairStateService? stateService =
+                services.GetService<ILegacyColorRepairStateService>();
+            if (stateService is null)
+            {
+                return;
+            }
+
+            await stateService.MarkFailedAsync(
+                chapterId,
+                forcedPages.Select(page => page.OutputEntryName).ToList(),
+                failureMessage,
+                CancellationToken.None
+            );
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Could not record the failed legacy colour-route repair for chapter {ChapterId}.",
+                chapterId
+            );
+        }
+    }
+
+    /// <summary>
+    ///     Records a completed forced repair on the chapter's legacy colour-route state, re-
+    ///     fingerprinting the pair the repair just produced. Bookkeeping only: a failure is
+    ///     logged and swallowed so the committed repair is not reported as failed.
+    /// </summary>
+    private static async Task MarkLegacyRepairRepairedBestEffortAsync(
+        IServiceProvider services,
+        ILogger logger,
+        int chapterId,
+        IReadOnlyCollection<ForcedRepairPage> forcedPages,
+        string sourceArchivePath,
+        string upscaledArchivePath
+    )
+    {
+        try
+        {
+            ILegacyColorRepairStateService? stateService =
+                services.GetService<ILegacyColorRepairStateService>();
+            if (stateService is null)
+            {
+                return;
+            }
+
+            await stateService.MarkRepairedAsync(
+                chapterId,
+                forcedPages.Select(page => page.OutputEntryName).ToList(),
+                LegacyColorRepairFingerprint.Compute(sourceArchivePath, upscaledArchivePath),
+                CancellationToken.None
+            );
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Could not record the completed legacy colour-route repair for chapter {ChapterId}.",
+                chapterId
+            );
         }
     }
 
@@ -1963,6 +2139,50 @@ public class DistributedUpscaleTaskProcessor(
 
         try
         {
+            // A forced legacy colour-route repair validates its payload before anything else: a
+            // corrupted or hand-edited payload must fail terminally without touching an archive,
+            // and the failure is recorded so the chapter's repair state reflects it.
+            bool hasForcedPages = repairTask.ForcedPages.Count > 0;
+            if (hasForcedPages)
+            {
+                string? forcedPayloadError = null;
+                if (repairTask.ForcedSettings is null)
+                {
+                    forcedPayloadError =
+                        "the task carries forced pages but no forced repair settings";
+                }
+                else if (!repairTask.ForcedSettings.TryValidate(out string? settingsError))
+                {
+                    forcedPayloadError = settingsError;
+                }
+                else if (
+                    repairTask.ForcedPages.Any(page =>
+                        string.IsNullOrWhiteSpace(page.SourceEntryName)
+                        || string.IsNullOrWhiteSpace(page.OutputEntryName)
+                    )
+                )
+                {
+                    forcedPayloadError = "a forced page is missing an archive entry name";
+                }
+
+                if (forcedPayloadError is not null)
+                {
+                    string message =
+                        $"Refusing to prepare the forced legacy colour-route repair for task {persistedTask.Id} of chapter {repairTask.ChapterId}: {forcedPayloadError}. No files were modified.";
+                    logger.LogError(message);
+                    await MarkLegacyRepairFailedBestEffortAsync(
+                        services,
+                        logger,
+                        repairTask.ChapterId,
+                        repairTask.ForcedPages,
+                        message
+                    );
+                    ClearTransientPreparationFailures(persistedTask.Id);
+                    await PersistFailedAsync(persistedTask, serviceStoppingToken);
+                    return RepairPreparationOutcome.Terminal;
+                }
+            }
+
             // Drop any repair state left over from a previous attempt before preparing a new one:
             // a requeued dead task can carry a stale context whose prepared CBZs would otherwise
             // leak (or be overwritten without disposal below). CleanupRepairFiles respects an
@@ -1983,7 +2203,10 @@ public class DistributedUpscaleTaskProcessor(
                     cancellationToken
                 );
 
-            if (chapter == null || upscalerProfile == null)
+            // A forced repair runs with the settings it inferred (the transient profile below),
+            // so a missing stored profile row must not fail it; an ordinary repair needs the
+            // resolved profile exactly as before.
+            if (chapter == null || (!hasForcedPages && upscalerProfile == null))
             {
                 logger.LogError(
                     "Chapter ({chapterPath}) or upscaler profile ({profileName}, id: {profileId}) not found",
@@ -2179,6 +2402,40 @@ public class DistributedUpscaleTaskProcessor(
                 return RepairPreparationOutcome.Terminal;
             }
 
+            // A forced repair acts only against the exact archive pair the analyzer fingerprinted.
+            // The check runs before any archive is read for repair, so a stale decision fails
+            // without a single byte being written.
+            if (hasForcedPages)
+            {
+                string? currentFingerprint = LegacyColorRepairFingerprint.Compute(
+                    currentStoragePath,
+                    upscaleTargetPath
+                );
+                if (
+                    !string.Equals(
+                        currentFingerprint,
+                        repairTask.ForcedSettings!.ArchiveFingerprint,
+                        StringComparison.Ordinal
+                    )
+                )
+                {
+                    string message =
+                        $"Refusing to prepare the forced legacy colour-route repair for task {persistedTask.Id} of chapter \"{chapter.FileName}\": the archive pair changed since the repair was queued (fingerprint mismatch). No files were modified.";
+                    logger.LogError(message);
+                    await MarkLegacyRepairFailedBestEffortAsync(
+                        services,
+                        logger,
+                        repairTask.ChapterId,
+                        repairTask.ForcedPages,
+                        message
+                    );
+                    ClearTransientPreparationFailures(persistedTask.Id);
+                    CleanupRepairFiles(persistedTask.Id, logger);
+                    await PersistFailedAsync(persistedTask, serviceStoppingToken);
+                    return RepairPreparationOutcome.Terminal;
+                }
+            }
+
             logger.LogInformation(
                 "Preparing remote repair of chapter \"{chapterFileName}\" of {seriesTitle}",
                 chapter.FileName,
@@ -2242,6 +2499,89 @@ public class DistributedUpscaleTaskProcessor(
             // The source was readable this time, so any transient-failure streak is broken.
             ClearTransientPreparationFailures(persistedTask.Id);
 
+            // A forced page can be present in both archives, so the raw difference above may not
+            // list it. Resolve the forced pages against the archive pair and let the effective
+            // difference drive the preparation below. An ordinary repair keeps the interface's
+            // default (no forced stems) rather than an empty collection: PrepareRepairContext's
+            // contract treats the two alike, but callers and test doubles distinguish them.
+            IReadOnlyCollection<string>? forcedStems = null;
+            if (hasForcedPages)
+            {
+                RepairPageSelectionResult selection = await RepairPageSelection.ResolveAsync(
+                    differences,
+                    currentStoragePath,
+                    upscaleTargetPath,
+                    repairTask.ForcedPages,
+                    cancellationToken
+                );
+
+                if (selection.FailureReason is not null)
+                {
+                    string message =
+                        $"Refusing to prepare the forced legacy colour-route repair for task {persistedTask.Id} of chapter \"{chapter.FileName}\": {selection.FailureReason}. No files were modified.";
+                    logger.LogError(message);
+                    await MarkLegacyRepairFailedBestEffortAsync(
+                        services,
+                        logger,
+                        repairTask.ChapterId,
+                        repairTask.ForcedPages,
+                        message
+                    );
+                    ClearTransientPreparationFailures(persistedTask.Id);
+                    CleanupRepairFiles(persistedTask.Id, logger);
+                    await PersistFailedAsync(persistedTask, serviceStoppingToken);
+                    return RepairPreparationOutcome.Terminal;
+                }
+
+                differences = selection.Differences;
+                forcedStems = selection.ForcedStems;
+
+                // Re-check after the forced-page resolution: the selection re-opened both archives,
+                // and a corruption or read failure it surfaced is handled exactly like the raw
+                // analysis above (the selection carries the analysis's read flags over).
+                if (differences.Corrupt)
+                {
+                    logger.LogError(
+                        "The source archive for repair task {TaskId} of chapter \"{chapterFileName}\" is corrupt after forced-page resolution; failing it.",
+                        persistedTask.Id,
+                        chapter.FileName
+                    );
+                    ClearTransientPreparationFailures(persistedTask.Id);
+                    await PersistFailedAsync(persistedTask, serviceStoppingToken);
+                    return RepairPreparationOutcome.Terminal;
+                }
+
+                if (differences.ReadFailed)
+                {
+                    int consecutiveFailures = IncrementTransientPreparationFailures(
+                        persistedTask.Id
+                    );
+                    int budget = Math.Max(1, repairTask.RetryFor);
+                    if (consecutiveFailures >= budget)
+                    {
+                        logger.LogError(
+                            "Source archive for repair task {TaskId} stayed unreadable across {Failures} preparations (budget {Budget}) after forced-page resolution; failing it.",
+                            persistedTask.Id,
+                            consecutiveFailures,
+                            budget
+                        );
+                        ClearTransientPreparationFailures(persistedTask.Id);
+                        CleanupRepairFiles(persistedTask.Id, logger);
+                        await PersistFailedAsync(persistedTask, serviceStoppingToken);
+                        return RepairPreparationOutcome.Terminal;
+                    }
+
+                    logger.LogWarning(
+                        "Could not read a source archive for repair task {TaskId} after forced-page resolution; requeuing ({Failures}/{Budget}).",
+                        persistedTask.Id,
+                        consecutiveFailures,
+                        budget
+                    );
+                    await DeferClaimedTaskAsync(persistedTask, logger);
+                    return RepairPreparationOutcome.Requeued;
+                }
+            }
+
             if (differences.AreEqual)
             {
                 logger.LogInformation(
@@ -2263,7 +2603,8 @@ public class DistributedUpscaleTaskProcessor(
                 currentStoragePath,
                 upscaleTargetPath,
                 logger,
-                prepareMissingPagesCbz: false
+                prepareMissingPagesCbz: false,
+                forcedReupscaleStems: forcedStems
             );
 
             if (differences.MissingPages.Count > 0)
@@ -2309,9 +2650,11 @@ public class DistributedUpscaleTaskProcessor(
                     library.UpscaledLibraryPath,
                 ];
                 // The repair task's own profile stamps the merged marker; the preparation's
-                // resolved profile is the fallback when the task's profile row is gone.
-                UpscalerProfile? mergeProfile =
-                    await dbContext.UpscalerProfiles.FirstOrDefaultAsync(
+                // resolved profile is the fallback when the task's profile row is gone. A forced
+                // repair stamps its transient inferred profile instead (never persisted).
+                UpscalerProfile? mergeProfile = hasForcedPages
+                    ? repairTask.ForcedSettings!.ToProfile()
+                    : await dbContext.UpscalerProfiles.FirstOrDefaultAsync(
                         c => c.Id == repairTask.UpscalerProfileId,
                         cancellationToken
                     ) ?? upscalerProfile;

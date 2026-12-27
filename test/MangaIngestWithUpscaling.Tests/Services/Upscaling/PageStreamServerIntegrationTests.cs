@@ -21,6 +21,7 @@ using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Services.RepairServices;
 using MangaIngestWithUpscaling.Services.Upscaling;
+using MangaIngestWithUpscaling.Services.Upscaling.LegacyColorRepair;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Helpers;
@@ -29,6 +30,7 @@ using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.LegacyColorRepair;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 using MangaIngestWithUpscaling.Testing;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
@@ -45,6 +47,7 @@ using NSubstitute;
 using Xunit;
 using RemoteCheckConnectionRequest = remote::MangaIngestWithUpscaling.Api.Upscaling.CheckConnectionRequest;
 using RemoteCheckConnectionResponse = remote::MangaIngestWithUpscaling.Api.Upscaling.CheckConnectionResponse;
+using RemoteCompressionFormat = remote::MangaIngestWithUpscaling.Api.Upscaling.CompressionFormat;
 using RemoteEngineIdentityProvider = remote::MangaIngestWithUpscaling.RemoteWorker.Background.IEngineIdentityProvider;
 using RemoteGetPagesRequest = remote::MangaIngestWithUpscaling.Api.Upscaling.GetPagesRequest;
 using RemotePageChunk = remote::MangaIngestWithUpscaling.Api.Upscaling.PageChunk;
@@ -52,11 +55,13 @@ using RemotePageManifestRequest = remote::MangaIngestWithUpscaling.Api.Upscaling
 using RemotePageManifestResponse = remote::MangaIngestWithUpscaling.Api.Upscaling.PageManifestResponse;
 using RemotePageStreamClient = remote::MangaIngestWithUpscaling.RemoteWorker.Background.PageStreamClient;
 using RemotePageStreamRestartException = MangaIngestWithUpscaling.Shared.Services.Upscaling.PageStreamRestartException;
+using RemoteScaleFactor = remote::MangaIngestWithUpscaling.Api.Upscaling.ScaleFactor;
 using RemoteServerCapabilities = remote::MangaIngestWithUpscaling.RemoteWorker.Background.ServerCapabilities;
 using RemoteUploadDetectionResultResponse = remote::MangaIngestWithUpscaling.Api.Upscaling.UploadDetectionResultResponse;
 using RemoteUploadPageChunk = remote::MangaIngestWithUpscaling.Api.Upscaling.UploadPageChunk;
 using RemoteUploadPageDetectionRequest = remote::MangaIngestWithUpscaling.Api.Upscaling.UploadPageDetectionRequest;
 using RemoteUploadPageResponse = remote::MangaIngestWithUpscaling.Api.Upscaling.UploadPageResponse;
+using RemoteUpscalerMethod = remote::MangaIngestWithUpscaling.Api.Upscaling.UpscalerMethod;
 using RemoteUpscalingServiceClient = remote::MangaIngestWithUpscaling.Api.Upscaling.UpscalingService.UpscalingServiceClient;
 using SharedCompressionFormat = MangaIngestWithUpscaling.Shared.Data.LibraryManagement.CompressionFormat;
 // Both the main app's generated proto types and the shared DTOs are imported above; the proto
@@ -103,10 +108,16 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
     private static RemoteEngineIdentityProvider StubEngineIdentity() =>
         new StubEngineIdentityProvider(UpscalerEngineIdentity, DetectorEngineIdentity);
 
-    private static RemotePageStreamClient CreatePageStreamClient(FakeWorkerClient worker) =>
+    // The scope factory only matters when the manifest carries preprocessing options: the worker
+    // then resolves IImageResizeService through it, so a forced-repair chapter (whose manifest
+    // always does) must pass the app's factory — the bare substitute cannot resolve the service.
+    private static RemotePageStreamClient CreatePageStreamClient(
+        FakeWorkerClient worker,
+        IServiceScopeFactory? scopeFactory = null
+    ) =>
         new(
             worker,
-            Substitute.For<IServiceScopeFactory>(),
+            scopeFactory ?? Substitute.For<IServiceScopeFactory>(),
             Options.Create(new UpscalerConfig { ImageFormatConversionRules = [] }),
             StubEngineIdentity(),
             Substitute.For<ILogger<RemotePageStreamClient>>()
@@ -212,6 +223,11 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
             sp.GetRequiredService<IUpscalerJsonHandlingService>(),
             Substitute.For<ILogger<ChapterUpscaleSyncService>>()
         ));
+        // The forced legacy colour-route repair records its outcome — a refusal's failed pages or
+        // the completion fingerprint — against the chapter's repair state through the real service.
+        builder.Services.AddScoped<ILegacyColorRepairStateService>(
+            sp => new LegacyColorRepairStateService(sp.GetRequiredService<ApplicationDbContext>())
+        );
         builder.Services.AddSingleton<PageContextCache>();
         _fileSystem = new MutableFileSystem();
         IFileSystem fileSystem = _fileSystem;
@@ -3666,6 +3682,317 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         Assert.NotNull(result.GetEntry("ch1/001.webp"));
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ForcedLegacyColorRepairOverRealGrpc_ReupscalesOnlyTheForcedPageWithTheInferredSettings()
+    {
+        // The forced shape: page 001 exists in both archives (the raw difference is empty) but was
+        // produced with the wrong colour routing under its stale old-extension output, so the repair
+        // must re-run exactly that page with the settings the analysis inferred — never the
+        // chapter's stored profile — over the real gRPC transport.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] sourceBytes = await File.ReadAllBytesAsync(_sourcePath, ct);
+
+        string fingerprint = await SeedForcedRepairArchiveAsync(ct);
+        await SeedLegacyRepairPageAsync(_chapterId, ct);
+        await ApplyForcedRepairPayloadAsync(fingerprint, "001.jpg", ct: ct);
+
+        // Both archives hold every page, so the raw difference is empty; the forced page must join
+        // it through the selection, not the diff.
+        _metadata
+            .AnalyzePageDifferencesAsync(Arg.Any<string?>(), Arg.Any<string?>())
+            .Returns(new PageDifferenceResult([], []));
+
+        var processor = _app.Services.GetRequiredService<DistributedUpscaleTaskProcessor>();
+        using (IServiceScope scope = _app.Services.CreateScope())
+        {
+            PersistedTask repairTask = await LoadTaskAsync(_repairTaskId);
+            Assert.Equal(
+                DistributedUpscaleTaskProcessor.RepairPreparationOutcome.Prepared,
+                await processor.PrepareRepairTaskForRemote(
+                    (RepairUpscaleTask)repairTask.Data,
+                    repairTask,
+                    scope.ServiceProvider,
+                    CancellationToken.None
+                )
+            );
+        }
+
+        // The manifest streams the inferred transient profile and its preprocessing override, not
+        // the chapter's stored profile, and names exactly the forced page.
+        var client = new RemoteUpscalingServiceClient(_channel);
+        RemotePageManifestResponse manifest = await client.GetPageManifestAsync(
+            new RemotePageManifestRequest
+            {
+                TaskId = _repairTaskId,
+                EngineIdentity = UpscalerEngineIdentity,
+            },
+            deadline: DateTime.UtcNow.AddSeconds(30),
+            cancellationToken: ct
+        );
+        Assert.False(manifest.Complete);
+        Assert.Equal("Legacy color-route repair", manifest.UpscalerProfile.Name);
+        Assert.Equal(RemoteUpscalerMethod.MangaJaNai, manifest.UpscalerProfile.UpscalerMethod);
+        Assert.Equal(RemoteScaleFactor.ThreeX, manifest.UpscalerProfile.ScalingFactor);
+        Assert.Equal(RemoteCompressionFormat.Webp, manifest.UpscalerProfile.CompressionFormat);
+        Assert.Equal(85, manifest.UpscalerProfile.Quality);
+        Assert.Single(manifest.Pages);
+        Assert.Equal("001.jpg", manifest.Pages[0].SourceName);
+        Assert.Equal("001.webp", manifest.Pages[0].OutputName);
+        Assert.Equal(
+            JsonSerializer.Serialize(
+                BuildForcedSettings(fingerprint).ToPreprocessingOptions(),
+                SharedJsonContext.Default.ImagePreprocessingOptions
+            ),
+            manifest.PreprocessingJson
+        );
+
+        var worker = new FakeWorkerClient();
+        // The forced manifest carries preprocessing options, so the worker resolves
+        // IImageResizeService through this factory — hand it the app's, which registers the
+        // service (a no-op substitute) the preprocessing path needs.
+        var sut = CreatePageStreamClient(
+            worker,
+            _app.Services.GetRequiredService<IServiceScopeFactory>()
+        );
+        await sut.RunAsync(client, _repairTaskId, _profile, ct);
+        Assert.Equal(1, worker.ProcessedPages);
+
+        // The merged archive replaces the stale old-extension entry exactly once; the untouched
+        // page keeps its bytes and the merged v2 marker rides along.
+        using ZipArchive result = ZipFile.OpenRead(_upscaledPath);
+        Assert.Equal(
+            new[] { "001.webp", "002.webp", "upscaler.json" },
+            result.Entries.Select(e => e.FullName).OrderBy(n => n, StringComparer.Ordinal).ToArray()
+        );
+        Assert.Null(result.GetEntry("001.jpg"));
+        Assert.Equal(new byte[] { 3, 2, 1 }, ReadEntry(result, "001.webp"));
+        Assert.Equal(new byte[] { 6, 5, 4 }, ReadEntry(result, "002.webp"));
+
+        // The marker's root reflects the inferred profile; the repaired page carries the worker's
+        // record and the untouched old page keeps its server-side record.
+        string markerJson = ReadEntryText(result, "upscaler.json");
+        using JsonDocument marker = JsonDocument.Parse(markerJson);
+        JsonElement markerRoot = marker.RootElement;
+        Assert.Equal("Legacy color-route repair", markerRoot.GetProperty("name").GetString());
+        Assert.Equal(2, markerRoot.GetProperty("schemaVersion").GetInt32());
+        Assert.Equal(
+            (int)SharedScaleFactor.ThreeX,
+            markerRoot.GetProperty("scalingFactor").GetInt32()
+        );
+        Assert.Equal(
+            (int)SharedCompressionFormat.Webp,
+            markerRoot.GetProperty("compressionFormat").GetInt32()
+        );
+        Assert.Equal(85, markerRoot.GetProperty("quality").GetInt32());
+        JsonElement markerPages = markerRoot.GetProperty("pages");
+        Assert.Equal(2, markerPages.GetArrayLength());
+        Assert.Equal(0, markerPages[0].GetProperty("pageIndex").GetInt32());
+        Assert.Equal(
+            (int)UpscaleExecutionSide.Worker,
+            markerPages[0].GetProperty("executionSide").GetInt32()
+        );
+        Assert.Equal("001.jpg", markerPages[0].GetProperty("sourceEntryName").GetString());
+        Assert.Equal("001.webp", markerPages[0].GetProperty("outputEntryName").GetString());
+        Assert.Equal(1, markerPages[1].GetProperty("pageIndex").GetInt32());
+        Assert.Equal(
+            (int)UpscaleExecutionSide.Server,
+            markerPages[1].GetProperty("executionSide").GetInt32()
+        );
+        Assert.Equal("002.jpg", markerPages[1].GetProperty("sourceEntryName").GetString());
+        Assert.Equal("002.webp", markerPages[1].GetProperty("outputEntryName").GetString());
+
+        await using ApplicationDbContext context = await _database.CreateContextAsync(ct);
+
+        // The chapter's rows come from the merged set: the stale old-extension row is replaced and
+        // the repaired row carries the worker-side record.
+        List<ChapterPageUpscale> rows = await context
+            .ChapterPageUpscales.AsNoTracking()
+            .Where(p => p.ChapterId == _chapterId)
+            .OrderBy(p => p.PageIndex)
+            .ToListAsync(ct);
+        Assert.Equal(new[] { 0, 1 }, rows.Select(r => r.PageIndex).ToArray());
+        Assert.Equal(
+            new[] { "001.webp", "002.webp" },
+            rows.Select(r => r.OutputEntryName).ToArray()
+        );
+        Assert.Equal(UpscaleExecutionSide.Worker, rows[0].ExecutionSide);
+        Assert.Equal("001.jpg", rows[0].SourceEntryName);
+
+        PersistedTask task = await context.PersistedTasks.FirstAsync(
+            t => t.Id == _repairTaskId,
+            ct
+        );
+        Assert.Equal(PersistedTaskStatus.Completed, task.Status);
+
+        // The legacy repair state completed against the pair the repair produced.
+        ChapterLegacyColorRepairState? state = await context
+            .ChapterLegacyColorRepairStates.AsNoTracking()
+            .FirstOrDefaultAsync(s => s.ChapterId == _chapterId, ct);
+        Assert.NotNull(state);
+        Assert.Equal(ChapterLegacyColorRepairStatus.Completed, state.Status);
+        Assert.Equal(
+            LegacyColorRepairFingerprint.Compute(_sourcePath, _upscaledPath),
+            state.ArchiveFingerprint
+        );
+
+        ChapterLegacyColorRepairPage repairPage = await context
+            .ChapterLegacyColorRepairPages.AsNoTracking()
+            .SingleAsync(p => p.ChapterId == _chapterId && p.PageIndex == 0, ct);
+        Assert.Equal(LegacyColorRepairPageOutcome.Repaired, repairPage.Outcome);
+
+        // The source archive is never a repair target.
+        Assert.Equal(sourceBytes, await File.ReadAllBytesAsync(_sourcePath, ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ForcedLegacyColorRepairWithStaleFingerprint_RefusesWithoutModifyingAnything()
+    {
+        // Same seed as the happy path, but the payload carries a fingerprint the current pair does
+        // not have: the decision is stale, so preparation must refuse terminally without writing a
+        // byte and record the failed page.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await SeedForcedRepairArchiveAsync(ct);
+        await SeedLegacyRepairPageAsync(_chapterId, ct);
+        await ApplyForcedRepairPayloadAsync("stale-fingerprint-0000000000", "001.jpg", ct: ct);
+
+        byte[] sourceBytes = await File.ReadAllBytesAsync(_sourcePath, ct);
+        byte[] upscaledBytes = await File.ReadAllBytesAsync(_upscaledPath, ct);
+
+        var processor = _app.Services.GetRequiredService<DistributedUpscaleTaskProcessor>();
+        using (IServiceScope scope = _app.Services.CreateScope())
+        {
+            PersistedTask repairTask = await LoadTaskAsync(_repairTaskId);
+            Assert.Equal(
+                DistributedUpscaleTaskProcessor.RepairPreparationOutcome.Terminal,
+                await processor.PrepareRepairTaskForRemote(
+                    (RepairUpscaleTask)repairTask.Data,
+                    repairTask,
+                    scope.ServiceProvider,
+                    CancellationToken.None
+                )
+            );
+        }
+
+        await using ApplicationDbContext context = await _database.CreateContextAsync(ct);
+        PersistedTask task = await context.PersistedTasks.FirstAsync(
+            t => t.Id == _repairTaskId,
+            ct
+        );
+        Assert.Equal(PersistedTaskStatus.Failed, task.Status);
+
+        Assert.Equal(sourceBytes, await File.ReadAllBytesAsync(_sourcePath, ct));
+        Assert.Equal(upscaledBytes, await File.ReadAllBytesAsync(_upscaledPath, ct));
+
+        ChapterLegacyColorRepairPage page = await context
+            .ChapterLegacyColorRepairPages.AsNoTracking()
+            .SingleAsync(p => p.ChapterId == _chapterId && p.PageIndex == 0, ct);
+        Assert.Equal(LegacyColorRepairPageOutcome.Failed, page.Outcome);
+        Assert.Contains("fingerprint mismatch", page.FailureMessage!, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ForcedLegacyColorRepairWithInvalidSettings_RefusesWithoutModifyingAnything()
+    {
+        // A hand-edited or corrupted payload (quality outside 1..100) must fail terminally before
+        // any archive is touched, and the failure must be recorded on the queued page.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string fingerprint = await SeedForcedRepairArchiveAsync(ct);
+        await SeedLegacyRepairPageAsync(_chapterId, ct);
+        await ApplyForcedRepairPayloadAsync(
+            fingerprint,
+            "001.jpg",
+            settings => settings.Quality = 0,
+            ct: ct
+        );
+
+        byte[] sourceBytes = await File.ReadAllBytesAsync(_sourcePath, ct);
+        byte[] upscaledBytes = await File.ReadAllBytesAsync(_upscaledPath, ct);
+
+        var processor = _app.Services.GetRequiredService<DistributedUpscaleTaskProcessor>();
+        using (IServiceScope scope = _app.Services.CreateScope())
+        {
+            PersistedTask repairTask = await LoadTaskAsync(_repairTaskId);
+            Assert.Equal(
+                DistributedUpscaleTaskProcessor.RepairPreparationOutcome.Terminal,
+                await processor.PrepareRepairTaskForRemote(
+                    (RepairUpscaleTask)repairTask.Data,
+                    repairTask,
+                    scope.ServiceProvider,
+                    CancellationToken.None
+                )
+            );
+        }
+
+        await using ApplicationDbContext context = await _database.CreateContextAsync(ct);
+        PersistedTask task = await context.PersistedTasks.FirstAsync(
+            t => t.Id == _repairTaskId,
+            ct
+        );
+        Assert.Equal(PersistedTaskStatus.Failed, task.Status);
+
+        Assert.Equal(sourceBytes, await File.ReadAllBytesAsync(_sourcePath, ct));
+        Assert.Equal(upscaledBytes, await File.ReadAllBytesAsync(_upscaledPath, ct));
+
+        ChapterLegacyColorRepairPage page = await context
+            .ChapterLegacyColorRepairPages.AsNoTracking()
+            .SingleAsync(p => p.ChapterId == _chapterId && p.PageIndex == 0, ct);
+        Assert.Equal(LegacyColorRepairPageOutcome.Failed, page.Outcome);
+        Assert.Contains("quality 0", page.FailureMessage!, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ForcedLegacyColorRepairWithBlankSourceEntryName_RefusesWithoutModifyingAnything()
+    {
+        // A valid payload except the forced source entry name: the streamed pages must match what
+        // the repair was told to re-run, so a blank name is terminal data loss, never a retry.
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string fingerprint = await SeedForcedRepairArchiveAsync(ct);
+        await SeedLegacyRepairPageAsync(_chapterId, ct);
+        await ApplyForcedRepairPayloadAsync(fingerprint, " ", ct: ct);
+
+        byte[] sourceBytes = await File.ReadAllBytesAsync(_sourcePath, ct);
+        byte[] upscaledBytes = await File.ReadAllBytesAsync(_upscaledPath, ct);
+
+        var processor = _app.Services.GetRequiredService<DistributedUpscaleTaskProcessor>();
+        using (IServiceScope scope = _app.Services.CreateScope())
+        {
+            PersistedTask repairTask = await LoadTaskAsync(_repairTaskId);
+            Assert.Equal(
+                DistributedUpscaleTaskProcessor.RepairPreparationOutcome.Terminal,
+                await processor.PrepareRepairTaskForRemote(
+                    (RepairUpscaleTask)repairTask.Data,
+                    repairTask,
+                    scope.ServiceProvider,
+                    CancellationToken.None
+                )
+            );
+        }
+
+        await using ApplicationDbContext context = await _database.CreateContextAsync(ct);
+        PersistedTask task = await context.PersistedTasks.FirstAsync(
+            t => t.Id == _repairTaskId,
+            ct
+        );
+        Assert.Equal(PersistedTaskStatus.Failed, task.Status);
+
+        Assert.Equal(sourceBytes, await File.ReadAllBytesAsync(_sourcePath, ct));
+        Assert.Equal(upscaledBytes, await File.ReadAllBytesAsync(_upscaledPath, ct));
+
+        ChapterLegacyColorRepairPage page = await context
+            .ChapterLegacyColorRepairPages.AsNoTracking()
+            .SingleAsync(p => p.ChapterId == _chapterId && p.PageIndex == 0, ct);
+        Assert.Equal(LegacyColorRepairPageOutcome.Failed, page.Outcome);
+        Assert.Contains(
+            "missing an archive entry name",
+            page.FailureMessage!,
+            StringComparison.Ordinal
+        );
+    }
+
     private async Task<int> SeedNestedRepairAsync(string notUpscaledDir, string upscaledDir)
     {
         await using ApplicationDbContext context = await _database.CreateContextAsync();
@@ -3808,6 +4135,129 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         _detectTaskId = detectTask.Id;
         _repairTaskId = repairTask.Id;
     }
+
+    /// <summary>
+    ///     Rewrites the upscaled chapter into the shape a forced legacy colour-route repair acts on:
+    ///     page 001 still under its stale old-extension output (<c>001.jpg</c>) with stale bytes,
+    ///     page 002 already upscaled, and a full v2 marker recording both old server-side pages.
+    ///     Returns the archive-pair fingerprint the forced settings must be inferred for.
+    /// </summary>
+    private async Task<string> SeedForcedRepairArchiveAsync(CancellationToken ct)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(_upscaledPath)!);
+        IUpscalerJsonHandlingService markerWriter =
+            _app.Services.GetRequiredService<IUpscalerJsonHandlingService>();
+        await using (
+            ZipArchive zip = await ZipFile.OpenAsync(_upscaledPath, ZipArchiveMode.Create, ct)
+        )
+        {
+            WriteEntry(zip, "001.jpg", new byte[] { 9, 9, 9 });
+            WriteEntry(zip, "002.webp", new byte[] { 6, 5, 4 });
+            await markerWriter.WriteUpscalerJsonAsync(
+                zip,
+                _profile,
+                [
+                    new SharedPageUpscaleMetadata
+                    {
+                        PageIndex = 0,
+                        ExecutionSide = UpscaleExecutionSide.Server,
+                        UpscaledAtUtc = new DateTime(2025, 11, 2, 3, 4, 5, DateTimeKind.Utc),
+                        ScaleFactor = SharedScaleFactor.ThreeX,
+                        SourceEntryName = "001.jpg",
+                        OutputEntryName = "001.jpg",
+                        CompressionFormat = SharedCompressionFormat.Webp,
+                        Quality = 85,
+                    },
+                    new SharedPageUpscaleMetadata
+                    {
+                        PageIndex = 1,
+                        ExecutionSide = UpscaleExecutionSide.Server,
+                        UpscaledAtUtc = new DateTime(2025, 11, 2, 3, 4, 5, DateTimeKind.Utc),
+                        ScaleFactor = SharedScaleFactor.ThreeX,
+                        SourceEntryName = "002.jpg",
+                        OutputEntryName = "002.webp",
+                        CompressionFormat = SharedCompressionFormat.Webp,
+                        Quality = 85,
+                    },
+                ],
+                ct
+            );
+        }
+
+        return LegacyColorRepairFingerprint.Compute(_sourcePath, _upscaledPath)!;
+    }
+
+    /// <summary>
+    ///     Seeds the legacy repair state the analyzer would have left behind: the forced page queued
+    ///     for repair, plus a stale per-page row under the old output entry name that the repaired
+    ///     publish must replace.
+    /// </summary>
+    private async Task SeedLegacyRepairPageAsync(int chapterId, CancellationToken ct)
+    {
+        await using ApplicationDbContext context = await _database.CreateContextAsync(ct);
+        context.ChapterLegacyColorRepairPages.Add(
+            new ChapterLegacyColorRepairPage
+            {
+                ChapterId = chapterId,
+                PageIndex = 0,
+                SourceEntryName = "001.jpg",
+                OutputEntryName = "001.webp",
+                Outcome = LegacyColorRepairPageOutcome.Queued,
+            }
+        );
+        context.ChapterPageUpscales.Add(
+            new ChapterPageUpscale
+            {
+                ChapterId = chapterId,
+                PageIndex = 0,
+                SourceEntryName = "001.jpg",
+                OutputEntryName = "001.jpg",
+            }
+        );
+        await context.SaveChangesAsync(ct);
+    }
+
+    /// <summary>
+    ///     Persists the forced-repair payload onto the seeded repair task through the same JSON
+    ///     column the dispatch loop reads: the forced page to re-run and the inferred settings
+    ///     (optionally mutated to exercise a refusal).
+    /// </summary>
+    private async Task ApplyForcedRepairPayloadAsync(
+        string archiveFingerprint,
+        string sourceEntryName,
+        Action<ForcedRepairSettings>? mutateSettings = null,
+        CancellationToken ct = default
+    )
+    {
+        PersistedTask repairTask = await LoadTaskAsync(_repairTaskId);
+        RepairUpscaleTask repairData = (RepairUpscaleTask)repairTask.Data;
+        repairData.ForcedPages.Add(
+            new ForcedRepairPage { SourceEntryName = sourceEntryName, OutputEntryName = "001.webp" }
+        );
+        ForcedRepairSettings settings = BuildForcedSettings(archiveFingerprint);
+        mutateSettings?.Invoke(settings);
+        repairData.ForcedSettings = settings;
+
+        await using ApplicationDbContext context = await _database.CreateContextAsync(ct);
+        context.PersistedTasks.Attach(repairTask);
+        context.Entry(repairTask).Property(t => t.Data).IsModified = true;
+        await context.SaveChangesAsync(ct);
+    }
+
+    private static ForcedRepairSettings BuildForcedSettings(string archiveFingerprint) =>
+        new()
+        {
+            ScaleFactor = SharedScaleFactor.ThreeX,
+            CompressionFormat = SharedCompressionFormat.Webp,
+            Quality = 85,
+            MaxDimension = 3840,
+            EnableSmartDownscale = true,
+            SmartDownscaleThreshold = 12.5,
+            SmartDownscaleFactor = 0.6,
+            GrayscaleDetectionThreshold = 8.0,
+            QualityProvenance = LegacyColorRepairQualityProvenance.ChapterProfile,
+            ArchiveFingerprint = archiveFingerprint,
+        };
 
     private static void CreateSourceCbz(string path)
     {

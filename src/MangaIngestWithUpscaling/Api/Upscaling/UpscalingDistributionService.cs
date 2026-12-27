@@ -142,6 +142,23 @@ public partial class UpscalingDistributionService(
         }
         else if (task.Data is RepairUpscaleTask repairTask)
         {
+            // A forced legacy colour-route repair runs with the settings it inferred, not the
+            // chapter's stored profile, and that profile row may legitimately be gone (the repair
+            // never needs it), so hand the worker the transient forced profile without a DB
+            // lookup. An ordinary repair keeps the stored-profile lookup below.
+            if (
+                repairTask.ForcedPages.Count > 0
+                && repairTask.ForcedSettings is { } forcedSettings
+                && forcedSettings.TryValidate(out _)
+            )
+            {
+                return new UpscaleTaskDelegationResponse
+                {
+                    TaskId = task.Id,
+                    UpscalerProfile = ToProtoProfile(forcedSettings.ToProfile()),
+                };
+            }
+
             upscalerProfileId = repairTask.UpscalerProfileId;
         }
         else if (task.Data is DetectSplitCandidatesTask)
