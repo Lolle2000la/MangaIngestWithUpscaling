@@ -301,15 +301,15 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                     b.Property<int?>("CompressionFormat")
                         .HasColumnType("integer");
 
-                    b.Property<double?>("EffectiveSmartDownscaleFactor")
-                        .HasColumnType("double precision");
-
                     b.Property<bool?>("EnableSmartDownscale")
                         .HasColumnType("boolean");
 
                     b.Property<string>("FailureMessage")
                         .HasMaxLength(1000)
                         .HasColumnType("character varying(1000)");
+
+                    b.Property<double?>("GrayscaleDetectionThreshold")
+                        .HasColumnType("double precision");
 
                     b.Property<int?>("MaxDimension")
                         .HasColumnType("integer");

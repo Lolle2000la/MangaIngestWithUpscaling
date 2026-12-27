@@ -313,6 +313,73 @@ public class MangaJaNaiWorkerClientTests
         }
     }
 
+    [Theory]
+    [InlineData(7.5)]
+    [InlineData(null)]
+    [Trait("Category", "Unit")]
+    public async Task RunJobAsync_CbzBranch_ForwardsTheJobThresholdToTheEngine(double? threshold)
+    {
+        // The whole-CBZ branch carries the job's threshold to the engine verbatim: the forced
+        // legacy colour-route repair runs through this branch with the threshold its analysis
+        // persisted, and a client that dropped it would route the pages under the worker's own
+        // configuration instead of the snapshot the repair carries. A job without an override
+        // (null) must forward null, leaving the engine to fall back to the worker's own
+        // configuration.
+        double? forwarded = null;
+        var engine = Substitute.For<IOnnxUpscaleEngine>();
+        engine
+            .UpscaleCbzWithMetadataAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<int>(),
+                Arg.Any<CompressionFormat>(),
+                Arg.Any<int?>(),
+                Arg.Any<IProgress<UpscaleProgress>?>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<double?>()
+            )
+            .Returns(ci =>
+            {
+                forwarded = ci.ArgAt<double?>(7);
+                return Task.FromResult<IReadOnlyList<PageUpscaleMetadata>?>(null);
+            });
+
+        var client = new MangaJaNaiWorkerClient(
+            engine,
+            Substitute.For<IOnnxSessionFactory>(),
+            NullLogger<MangaJaNaiWorkerClient>.Instance
+        );
+
+        string outputDir = Directory.CreateTempSubdirectory("worker_client_cbz_threshold").FullName;
+        try
+        {
+            var request = new UpscaleJobRequest
+            {
+                Id = "job",
+                // The CBZ branch keys off the extension alone; the engine is substituted, so no
+                // archive is ever read or written.
+                InputPath = Path.Combine(outputDir, "chapter.cbz"),
+                OutputFolder = outputDir,
+                Format = CompressionFormat.Webp,
+                Scale = ScaleFactor.TwoX,
+                GrayscaleDetectionThreshold = threshold,
+            };
+
+            await client.RunJobAsync(
+                request,
+                progress: null,
+                cancellationToken: CancellationToken.None,
+                timeout: null
+            );
+
+            Assert.Equal(threshold, forwarded);
+        }
+        finally
+        {
+            Directory.Delete(outputDir, true);
+        }
+    }
+
     [Fact]
     [Trait("Category", "Unit")]
     public async Task RunChapterAsync_CarriesPerPageMetadataAndStampsTheManifestIndex()

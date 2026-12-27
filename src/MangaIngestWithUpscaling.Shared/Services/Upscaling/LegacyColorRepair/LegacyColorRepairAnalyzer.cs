@@ -241,10 +241,14 @@ public sealed class LegacyColorRepairAnalyzer
     }
 
     /// <summary>
-    ///     The per-page verdict. A colour source routes correctly by definition (the output is
-    ///     not even decoded); a grayscale source whose score sits within the margin of the
-    ///     decision boundary is unknown rather than a verdict; a confidently grayscale source
-    ///     whose output carries real chroma is suspect and goes to settings inference.
+    ///     The per-page verdict. Scores inside the margin of the detector's own decision
+    ///     boundary are not trustworthy verdicts in either direction, so a source score within
+    ///     the margin is recorded as unknown rather than a verdict on either side of the
+    ///     boundary: a grayscale source just below it (a zero score is a confident verdict,
+    ///     never a borderline measurement) or a colour source just above it. A confidently
+    ///     colour source routes correctly by definition (the output is not even decoded); a
+    ///     confidently grayscale source whose output carries real chroma is suspect and goes to
+    ///     settings inference.
     /// </summary>
     private LegacyColorPageAnalysis AnalyzePage(
         ZipArchiveEntry sourceEntry,
@@ -267,19 +271,17 @@ public sealed class LegacyColorRepairAnalyzer
         OnnxUpscaleEngine.GrayscaleEvaluation sourceEvaluation =
             OnnxUpscaleEngine.EvaluateGrayscale(source, threshold);
 
-        if (!sourceEvaluation.IsGrayscale)
-        {
-            return BuildPage(
-                pageIndex,
-                sourceEntry,
-                outputEntry,
-                sourceEvaluation,
-                outputEvaluation: null,
-                LegacyColorRepairPageOutcome.Clean
-            );
-        }
+        // The combined borderline rule, one check per side of the decision boundary: a grayscale
+        // source is borderline when its score sits within the margin below the boundary, and a
+        // colour source when its score sits within the margin above it. The zero-score guard on
+        // the grayscale side matters: a zero score is a confident verdict — an early-exit page,
+        // no countable pixel, or no pixel past the deadband — not a borderline measurement, and
+        // at a threshold of zero the boundary sits at zero itself.
+        bool sourceBorderline = sourceEvaluation.IsGrayscale
+            ? sourceEvaluation.Score > 0 && sourceEvaluation.Score > ratio - margin
+            : sourceEvaluation.Score <= ratio + margin;
 
-        if (sourceEvaluation.Score > ratio - margin)
+        if (sourceBorderline)
         {
             return BuildPage(
                 pageIndex,
@@ -289,6 +291,19 @@ public sealed class LegacyColorRepairAnalyzer
                 outputEvaluation: null,
                 LegacyColorRepairPageOutcome.Unknown,
                 LegacyColorRepairDetailCodes.SourceGrayscaleBorderline
+            );
+        }
+
+        if (!sourceEvaluation.IsGrayscale)
+        {
+            // A confidently colour source routes correctly by definition.
+            return BuildPage(
+                pageIndex,
+                sourceEntry,
+                outputEntry,
+                sourceEvaluation,
+                outputEvaluation: null,
+                LegacyColorRepairPageOutcome.Clean
             );
         }
 

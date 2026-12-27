@@ -41,7 +41,7 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                         type: "double precision",
                         nullable: true
                     ),
-                    EffectiveSmartDownscaleFactor = table.Column<double>(
+                    GrayscaleDetectionThreshold = table.Column<double>(
                         type: "double precision",
                         nullable: true
                     ),

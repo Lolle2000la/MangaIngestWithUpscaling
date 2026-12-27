@@ -90,7 +90,11 @@ public class MangaJaNaiWorkerClient(
                         request.Format,
                         request.Quality,
                         resetProgress,
-                        effectiveToken
+                        effectiveToken,
+                        // The job carries the threshold the caller resolved for it (the forced
+                        // legacy colour-route repair's analysis snapshot); null leaves the engine
+                        // on the worker's own configuration.
+                        request.GrayscaleDetectionThreshold
                     );
                 }
                 else
@@ -103,7 +107,8 @@ public class MangaJaNaiWorkerClient(
                         request.Quality,
                         resetProgress,
                         request.SpoolContext,
-                        effectiveToken
+                        effectiveToken,
+                        request.GrayscaleDetectionThreshold
                     );
                 }
 

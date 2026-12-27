@@ -74,48 +74,81 @@ internal static class LegacyColorRepairSettingsInference
         var matched = new List<MatchedCandidate>();
         foreach (int scale in scaleCandidates)
         {
-            foreach (int? maxDimension in MaxDimensionCandidates(sourceImage, outputImage, scale))
+            foreach (
+                (bool smartEnabled, double? threshold, double? factor) in SmartDownscaleCandidates(
+                    config,
+                    sharpness
+                )
+            )
             {
+                // The unconstrained prediction is computed once per (scale, smart) pair: it is a
+                // candidate in its own right and the reference a constrained candidate has to
+                // differ from to be worth keeping.
+                var unconstrained = Predict(
+                    sourceImage,
+                    null,
+                    smartEnabled,
+                    threshold,
+                    factor,
+                    sharpness,
+                    fftFactor
+                );
+
+                if (MatchesOutput(unconstrained, scale, outputWidth, outputHeight))
+                {
+                    matched.Add(
+                        new MatchedCandidate(
+                            scale,
+                            null,
+                            smartEnabled,
+                            threshold,
+                            factor,
+                            unconstrained.AppliedSmartFactor
+                        )
+                    );
+                }
+
                 foreach (
-                    (
-                        bool smartEnabled,
-                        double? threshold,
-                        double? factor
-                    ) in SmartDownscaleCandidates(config, sharpness)
+                    int maxDimension in MaxDimensionCandidates(sourceImage, outputImage, scale)
                 )
                 {
-                    var prediction = ImageResizeService.PredictPreprocessedDimensions(
+                    var prediction = Predict(
                         sourceImage,
-                        new ImagePreprocessingOptions
-                        {
-                            MaxDimension = maxDimension,
-                            EnableSmartDownscale = smartEnabled,
-                            SmartDownscaleThreshold = threshold ?? 0.0,
-                            SmartDownscaleFactor = factor ?? 0.0,
-                        },
+                        maxDimension,
+                        smartEnabled,
+                        threshold,
+                        factor,
                         sharpness,
                         fftFactor
                     );
+                    if (!MatchesOutput(prediction, scale, outputWidth, outputHeight))
+                    {
+                        continue;
+                    }
 
-                    // The legacy output dimensions are the predicted preprocessing geometry
-                    // multiplied by the upscale factor, rounded by the encoder, so a candidate
-                    // matches within one pixel per axis.
+                    // A constrained candidate whose prediction lands within the match tolerance
+                    // of the unconstrained one explains the geometry no differently — the
+                    // unconstrained setting already accounts for it — so it is dropped instead
+                    // of manufacturing a second, spurious explanation (a 1px neighbour of the
+                    // source size cannot make a unique inference ambiguous).
                     if (
-                        Math.Abs(prediction.Width * scale - outputWidth) <= 1
-                        && Math.Abs(prediction.Height * scale - outputHeight) <= 1
+                        Math.Abs(prediction.Width - unconstrained.Width) <= 1
+                        && Math.Abs(prediction.Height - unconstrained.Height) <= 1
                     )
                     {
-                        matched.Add(
-                            new MatchedCandidate(
-                                scale,
-                                maxDimension,
-                                smartEnabled,
-                                threshold,
-                                factor,
-                                prediction.AppliedSmartDownscaleFactor
-                            )
-                        );
+                        continue;
                     }
+
+                    matched.Add(
+                        new MatchedCandidate(
+                            scale,
+                            maxDimension,
+                            smartEnabled,
+                            threshold,
+                            factor,
+                            prediction.AppliedSmartFactor
+                        )
+                    );
                 }
             }
         }
@@ -154,20 +187,16 @@ internal static class LegacyColorRepairSettingsInference
     }
 
     /// <summary>
-    ///     The max-dimension candidates for one scale: no constraint at all (a page that needed
-    ///     no resize is explained by it), plus the integers around the preprocessed longest side
-    ///     the output implies — the legacy constraint must be an integer, and the division that
-    ///     recovers it rounds, so the neighbour band is searched. A constraint is only a candidate
-    ///     when the source actually exceeds it: one the source already satisfies is
-    ///     indistinguishable from no constraint.
+    ///     The constrained max-dimension candidates for one scale: the integers around the
+    ///     preprocessed longest side the output implies — the legacy constraint must be an
+    ///     integer, and the division that recovers it rounds, so the neighbour band is searched.
+    ///     A constraint is only a candidate when the source actually exceeds it: one the source
+    ///     already satisfies is indistinguishable from no constraint. The unconstrained option
+    ///     is not part of this set — the caller predicts it once per (scale, smart) pair.
     /// </summary>
-    private static List<int?> MaxDimensionCandidates(
-        Image sourceImage,
-        Image outputImage,
-        int scale
-    )
+    private static List<int> MaxDimensionCandidates(Image sourceImage, Image outputImage, int scale)
     {
-        var candidates = new List<int?> { null };
+        var candidates = new List<int>();
 
         int sourceLongestSide = Math.Max(sourceImage.Width, sourceImage.Height);
         double preprocessedLongestSide =
@@ -184,6 +213,51 @@ internal static class LegacyColorRepairSettingsInference
 
         return candidates;
     }
+
+    /// <summary>
+    ///     The predicted preprocessing geometry for one candidate option set, through the same
+    ///     <see cref="ImageResizeService.PredictPreprocessedDimensions" /> math the shipped
+    ///     preprocessing runs.
+    /// </summary>
+    private static (int Width, int Height, double? AppliedSmartFactor) Predict(
+        Image sourceImage,
+        int? maxDimension,
+        bool smartEnabled,
+        double? threshold,
+        double? factor,
+        double sharpness,
+        double? fftFactor
+    )
+    {
+        var prediction = ImageResizeService.PredictPreprocessedDimensions(
+            sourceImage,
+            new ImagePreprocessingOptions
+            {
+                MaxDimension = maxDimension,
+                EnableSmartDownscale = smartEnabled,
+                SmartDownscaleThreshold = threshold ?? 0.0,
+                SmartDownscaleFactor = factor ?? 0.0,
+            },
+            sharpness,
+            fftFactor
+        );
+
+        return (prediction.Width, prediction.Height, prediction.AppliedSmartDownscaleFactor);
+    }
+
+    /// <summary>
+    ///     Whether a predicted preprocessing geometry explains the observed output: the legacy
+    ///     output dimensions are the prediction multiplied by the upscale factor, rounded by the
+    ///     encoder, so a candidate matches within one pixel per axis.
+    /// </summary>
+    private static bool MatchesOutput(
+        (int Width, int Height, double? AppliedSmartFactor) prediction,
+        int scale,
+        int outputWidth,
+        int outputHeight
+    ) =>
+        Math.Abs(prediction.Width * scale - outputWidth) <= 1
+        && Math.Abs(prediction.Height * scale - outputHeight) <= 1;
 
     /// <summary>
     ///     The smart-downscale candidates: disabled, plus enabled for every threshold that

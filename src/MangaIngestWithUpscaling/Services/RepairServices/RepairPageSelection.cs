@@ -32,11 +32,12 @@ public sealed record RepairPageSelectionResult(
 ///     Resolves the forced pages of a legacy colour-route repair against the chapter's archive
 ///     pair: every forced source entry must exist in the source archive, every forced output
 ///     entry must exist in the upscaled archive or share its stem with one of its entries (the
-///     stale old-extension output a forced re-upscale replaces), the archives must describe their
-///     pages unambiguously (no nested entry paths, no duplicated stems), and a forced page's
-///     source and output stems must name the same page. The forced pages never modify the
-///     archives — they only redirect the existing repair difference, so a page that both
-///     archives already hold can still be re-upscaled on demand.
+///     differently spelled or cased output — e.g. a legacy <c>001.jpeg</c> or <c>001.JPG</c> when
+///     the repair writes <c>001.jpg</c> — a forced re-upscale replaces), the archives must
+///     describe their pages unambiguously (no nested entry paths, no duplicated stems), and a
+///     forced page's source and output stems must name the same page. The forced pages never
+///     modify the archives — they only redirect the existing repair difference, so a page that
+///     both archives already hold can still be re-upscaled on demand.
 /// </summary>
 public static class RepairPageSelection
 {
@@ -147,9 +148,10 @@ public static class RepairPageSelection
             }
 
             // The output entry may be absent when the upscaled archive still holds the page under
-            // its older output extension (e.g. 001.jpg while the inferred settings write .webp):
-            // the forced repair re-upscales the source page and the merge replaces the stale
-            // entry. Only a page the upscaled archive does not hold at all cannot be paired.
+            // a differently spelled or cased extension (e.g. 001.jpeg or 001.JPG while the repair
+            // writes 001.jpg): the forced repair re-upscales the source page and the merge
+            // replaces the stale entry. Only a page the upscaled archive does not hold at all
+            // cannot be paired.
             if (
                 !upscaledEntryNames.Contains(outputEntryName) && !upscaledStems.Contains(outputStem)
             )

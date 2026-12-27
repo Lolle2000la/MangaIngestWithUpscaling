@@ -85,6 +85,15 @@ public sealed record UpscaleJobRequest
     ///     fingerprint and final destination); null lets the engine derive a path-keyed fallback.
     /// </summary>
     public PageUpscaleSpoolContext? SpoolContext { get; init; }
+
+    /// <summary>
+    ///     The grayscale-detection threshold (legacy GUI 0-24 units) the caller resolved for this
+    ///     job; null lets the engine fall back to its own configuration. The forced legacy
+    ///     color-route repair passes the snapshot its analysis ran with, so the re-upscale routes
+    ///     pages under the setting the analysis described instead of whatever the configuration
+    ///     holds now.
+    /// </summary>
+    public double? GrayscaleDetectionThreshold { get; init; }
 }
 
 /// <summary>

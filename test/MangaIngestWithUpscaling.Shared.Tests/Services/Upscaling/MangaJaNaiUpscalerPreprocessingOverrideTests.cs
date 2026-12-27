@@ -114,6 +114,9 @@ public class MangaJaNaiUpscalerPreprocessingOverrideTests : IDisposable
         {
             MaxDimension = 2000, // the configuration says 1000
             EnableSmartDownscale = false, // the configuration says true
+            // Deliberately different from the configuration's default (12.0): the captured job
+            // request must carry the override's threshold, not the configuration's.
+            GrayscaleDetectionThreshold = 7.5,
             FormatConversionRules = [],
         };
 
@@ -137,6 +140,39 @@ public class MangaJaNaiUpscalerPreprocessingOverrideTests : IDisposable
         UpscaleJobRequest request = Assert.Single(_requests);
         Assert.Equal(CompressionFormat.Webp, request.Format);
         Assert.Equal(ScaleFactor.TwoX, request.Scale);
+        // The override's grayscale threshold reaches the job: the engine must route under it,
+        // not under the worker configuration's value.
+        Assert.Equal(7.5, request.GrayscaleDetectionThreshold);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task UpscaleWithMetadataAsync_ConfigurationDriven_LeavesTheThresholdToTheEngine()
+    {
+        // The configuration-driven overload has no caller-supplied options, so the job carries
+        // no threshold: a non-null value here would mean the upscaler injected its own
+        // configuration's default and overrode the engine's fallback with it.
+        string input = CreateChapterCbz("input.cbz");
+        string output = Path.Combine(_tempDir, "output.cbz");
+        var profile = new UpscalerProfile
+        {
+            Name = "config",
+            ScalingFactor = ScaleFactor.TwoX,
+            CompressionFormat = CompressionFormat.Webp,
+            Quality = 90,
+        };
+
+        await _upscaler.UpscaleWithMetadataAsync(
+            input,
+            output,
+            profile,
+            null,
+            null,
+            TestContext.Current.CancellationToken
+        );
+
+        UpscaleJobRequest request = Assert.Single(_requests);
+        Assert.Null(request.GrayscaleDetectionThreshold);
     }
 
     [Fact]

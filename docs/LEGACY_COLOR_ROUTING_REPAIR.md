@@ -37,13 +37,23 @@ enqueued only when all of the following hold:
 - The durable repair state does not already exclude the chapter (see below).
 
 **One-time per archive pair.** Every decision is keyed by the pair fingerprint
-(`LegacyColorRepairFingerprint`: the normalized paths, lengths and UTC last-write ticks of
-both archives, SHA-256-hashed) and by `AlgorithmVersion` (currently `1`). A `Completed`
-state only excludes the chapter while **both** match; a changed archive (re-ingest,
-re-upscale, replacement) or a new algorithm version makes the chapter eligible again.
+(`LegacyColorRepairFingerprint`) and by `AlgorithmVersion` (currently `1`). The fingerprint is
+**stat-based, not a content hash**: a SHA-256 hash of both archives' normalized paths, lengths
+and UTC last-write ticks. Any change to either file — a re-ingest, a re-upscale, a replacement
+— changes the fingerprint even when the bytes happen to be identical, so it invalidates a
+previously queued repair instead of letting it act on stale pages; an in-place rewrite that
+preserves length and mtime is deliberately not detected. A `Completed` state only excludes the
+chapter while **both** match; a changed fingerprint or a new algorithm version makes the
+chapter eligible again.
 
-**Failures back off.** A `Failed` state for the current pair retries after an exponential
-delay indexed by the consecutive failure count: 1, 2, 4, 8, 16, 30, 60 minutes (capped).
+**Analysis failures back off; repair failures are terminal.** A *failed analysis* (corrupt
+archive, unreadable marker, pairing failure) records a `Failed` state that retries after an
+exponential delay indexed by the consecutive failure count: 1, 2, 4, 8, 16, 30, 60 minutes
+(capped). A *failed repair* is different: it is terminal for this one-time pass. The queued
+pages move to `Failed` with their message, the chapter state stays `Completed` and records why
+(`LastFailureMessage` plus a `ResultSummary` of "Repair failed: …"), and no automatic inference
+loop re-runs the chapter — only an explicit archive change (a new fingerprint), a new
+algorithm version, or a manual re-scan makes it eligible again.
 
 **No periodic checks.** There is no scanning pass; scheduling is hook-driven. Three hooks
 hand chapters to the scheduler, each best-effort:
@@ -77,9 +87,16 @@ Suspect detection re-measures both sides of a pair with the shipped grayscale de
 **decoded pixels** — file names, marker hints and provisional model hints are deliberately
 not trusted. A page is **suspect** when the source page is confidently grayscale (its score
 is clearly past the detection threshold) while the upscaled page carries real chroma.
-Borderline cases are recorded as `Unknown` (`SourceGrayscaleBorderline`), never guessed:
+Borderline cases are recorded as `Unknown` (`SourceGrayscaleBorderline`), never guessed. A
+source score inside the margin of the detector's own threshold is not a trustworthy verdict on
+either side of the boundary:
 
-- a source score inside the borderline margin of the threshold → `Unknown`;
+- a grayscale source score inside the borderline margin below the threshold → `Unknown` — a
+  zero score is a confident verdict (an early-exit page, no countable pixel, or no pixel past
+  the deadband), never a borderline measurement, so at a threshold of zero a zero-score page
+  still proceeds to the output check;
+- a colour source score inside the borderline margin above the threshold → `Unknown`; a colour
+  source beyond the margin routes correctly → `Clean`;
 - an upscaled page that is itself grayscale → `Clean`;
 - an unreadable `upscaler.json` marker in the upscaled archive fails the analysis (the
   marker backfill retries that chapter instead).
@@ -133,12 +150,19 @@ page's zero-based position:
   non-null int.
 - `QualityProvenance` (`Unknown`/`MarkerRoot`/`ChapterProfile`/`FormatDefault`), the
   inferred scale/format and dimensions, and the source/output entry names.
+- `GrayscaleDetectionThreshold`: the grayscale detection threshold (legacy GUI 0-24 units)
+  the analysis ran with — a snapshot persisted with the inferred settings so crash recovery
+  rebuilds the forced payload under the same routing decisions instead of guessing the
+  current configuration's value. DB `NULL` means unknown (a row persisted without inferred
+  settings, e.g. an older algorithm version).
 - `ScaleFactor` and `CompressionFormat` follow the `ChapterPageUpscale` rule: DB `NULL`
   means unknown (see [Enum storage and sparsity](PER_PAGE_UPSCALE_METADATA.md#enum-storage-and-sparsity)).
 
 `AnalysisComplete` is the crash-recovery state: the orchestrator reconciles it by rebuilding
-the forced payload from the persisted page rows (or completing the state when no suspect
-pages remain), so a worker that dies between analysis and enqueueing loses nothing.
+the forced payload from the persisted page rows — including the grayscale threshold snapshot
+above, falling back to the current configuration only when a row carries no snapshot — (or
+completing the state when no suspect pages remain), so a worker that dies between analysis
+and enqueueing loses nothing.
 
 ## Repair execution
 
@@ -159,18 +183,22 @@ pages remain), so a worker that dies between analysis and enqueueing loses nothi
 5. Before merging, the repair re-resolves the forced pages against the real archives
    (`RepairPageSelection`, entry-name pairing) and **revalidates the pair fingerprint** — a
    pair that changed since the repair was queued fails the repair instead of acting on stale
-   pages. Stale forced-extension files in the repair temp workspace are cleaned before the
-   merge.
+   pages. The upscaled archive may hold a forced page under a differently spelled extension —
+   a legacy `001.jpeg` or `001.JPG` where the repair writes `001.jpg` — so stale files for a
+   forced stem are cleaned from the repair temp workspace before the merge (the arbitrary
+   payload unit fixtures stand in with `.webp` bytes; they are not real images).
 6. Merge and publish reuse the existing repair machinery from PR #610: atomic archive
    replacement under the chapter gate, a merged full `upscaler.json` (v2) marker written
    into the staged archive, and the chapter's `ChapterPageUpscales` rows replaced by page
    index after the published archive verifies. A forced repair stamps its transient inferred
    profile on the merged marker.
 7. State transitions: queued pages become `Queued`; on success the repaired pages become
-   `Repaired` and the chapter state `Completed`; on failure the pages become `Failed` and
-   the chapter state `Failed` (feeding the backoff above). These transitions are
-   best-effort bookkeeping — a failure recording them never undoes an already-committed
-   repair.
+   `Repaired` and the chapter state `Completed`. On failure the pages become `Failed` with
+   their message, the chapter state stays `Completed` and records the failure
+   (`LastFailureMessage` plus a `ResultSummary` of "Repair failed: …") — terminal for this
+   one-time pass, with no automatic inference loop (see "Analysis failures back off; repair
+   failures are terminal" above). These transitions are best-effort bookkeeping — a failure
+   recording them never undoes an already-committed repair.
 
 The same path runs locally and on remote workers: the worker streams its pages with the
 forced profile and preprocessing override, and completion records the legacy repair state

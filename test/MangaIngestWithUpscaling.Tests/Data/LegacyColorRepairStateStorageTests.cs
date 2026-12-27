@@ -309,7 +309,7 @@ public class LegacyColorRepairStateStorageTests : IAsyncDisposable
                 EnableSmartDownscale = true,
                 SmartDownscaleThreshold = 0.35,
                 SmartDownscaleFactor = 0.9,
-                EffectiveSmartDownscaleFactor = 0.85,
+                GrayscaleDetectionThreshold = 6.5,
                 CompressionFormat = CompressionFormat.Avif,
                 Quality = 75,
                 QualityProvenance = LegacyColorRepairQualityProvenance.ChapterProfile,
@@ -352,7 +352,7 @@ public class LegacyColorRepairStateStorageTests : IAsyncDisposable
         Assert.Equal(true, page.EnableSmartDownscale);
         Assert.Equal(0.35, page.SmartDownscaleThreshold);
         Assert.Equal(0.9, page.SmartDownscaleFactor);
-        Assert.Equal(0.85, page.EffectiveSmartDownscaleFactor);
+        Assert.Equal(6.5, page.GrayscaleDetectionThreshold);
         Assert.Equal(CompressionFormat.Avif, page.CompressionFormat);
         Assert.Equal(75, page.Quality);
         Assert.Equal(LegacyColorRepairQualityProvenance.ChapterProfile, page.QualityProvenance);

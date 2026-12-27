@@ -29,7 +29,7 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                     EnableSmartDownscale = table.Column<bool>(type: "INTEGER", nullable: true),
                     SmartDownscaleThreshold = table.Column<double>(type: "REAL", nullable: true),
                     SmartDownscaleFactor = table.Column<double>(type: "REAL", nullable: true),
-                    EffectiveSmartDownscaleFactor = table.Column<double>(
+                    GrayscaleDetectionThreshold = table.Column<double>(
                         type: "REAL",
                         nullable: true
                     ),

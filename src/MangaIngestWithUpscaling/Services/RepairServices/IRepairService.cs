@@ -20,9 +20,10 @@ public interface IRepairService
     /// </param>
     /// <param name="forcedReupscaleStems">
     /// Page stems whose existing upscaled files are removed from the extracted temp output before
-    /// merging, so an old output extension (e.g. a stale <c>001.jpg</c> when the profile now writes
-    /// <c>.webp</c>) cannot leave a duplicate archive entry for the same page. Only the temp work
-    /// copy is touched; the live archive is only replaced by the existing atomic merge.
+    /// merging, so the same page held under a differently spelled extension (a legacy
+    /// <c>001.jpeg</c> or <c>001.JPG</c> when the repair writes <c>001.jpg</c>) cannot leave a
+    /// duplicate archive entry for the same page. Only the temp work copy is touched; the live
+    /// archive is only replaced by the existing atomic merge.
     /// </param>
     RepairContext PrepareRepairContext(
         PageDifferenceResult differences,

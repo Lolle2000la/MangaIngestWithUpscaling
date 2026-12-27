@@ -6,8 +6,9 @@ namespace MangaIngestWithUpscaling.Shared.Services.Upscaling.LegacyColorRepair;
 ///     The upscaler settings the one-time legacy colour-routing repair attributed to a chapter or
 ///     page: the scale and encoding the legacy run used, plus the preprocessing geometry that
 ///     could be derived from the deterministic C# math. Record equality is the grouping key —
-///     pages with equal settings belong to one chapter-level repair — so the analyzer canonicalizes
-///     equivalent candidates through <see cref="Canonicalize" /> before comparing.
+///     pages with equal settings belong to one chapter-level repair — so the analyzer
+///     canonicalizes equivalent candidates (see <c>LegacyColorRepairSettingsInference</c>) before
+///     comparing.
 /// </summary>
 public sealed record LegacyColorRepairSettings
 {
@@ -31,13 +32,13 @@ public sealed record LegacyColorRepairSettings
 
     /// <summary>
     ///     The smart-downscale sharpness threshold; null when smart downscale is disabled or was
-    ///     canonicalized away (see <see cref="Canonicalize" />).
+    ///     canonicalized away by the inference.
     /// </summary>
     public double? SmartDownscaleThreshold { get; init; }
 
     /// <summary>
     ///     The smart-downscale factor; null when smart downscale is disabled or was canonicalized
-    ///     away (see <see cref="Canonicalize" />).
+    ///     away by the inference.
     /// </summary>
     public double? SmartDownscaleFactor { get; init; }
 
@@ -49,18 +50,4 @@ public sealed record LegacyColorRepairSettings
 
     /// <summary>Which authoritative source supplied <see cref="Quality" />.</summary>
     public LegacyColorRepairQualityProvenance QualityProvenance { get; init; }
-
-    /// <summary>
-    ///     The canonical form used for grouping: a disabled smart downscale carries no
-    ///     threshold/factor (their values cannot have influenced the geometry), so two candidates
-    ///     that differ only in those fields collapse to one setting.
-    /// </summary>
-    public static LegacyColorRepairSettings Canonicalize(LegacyColorRepairSettings settings) =>
-        settings.EnableSmartDownscale
-            ? settings
-            : settings with
-            {
-                SmartDownscaleThreshold = null,
-                SmartDownscaleFactor = null,
-            };
 }

@@ -118,6 +118,32 @@ public class LegacyColorRepairAnalyzerTests : IDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task AnalyzeAsync_ZeroThresholdZeroScoreSource_IsNotBorderline()
+    {
+        // A zero score is a confident grayscale verdict (no pixel carried divergence past the
+        // deadband, or the page exited early), never a borderline measurement: at a threshold of
+        // zero the boundary sits at zero itself, so a zero-score grayscale page is not borderline
+        // and proceeds to the output check.
+        _config.GrayscaleDetectionThreshold = 0;
+
+        string source = CreateCbz("source.cbz", ("001.png", CreateGrayNoisePng(64, 64, seed: 6)));
+        string output = CreateCbz("output.cbz", ("001.png", CreateGrayNoisePng(64, 64, seed: 7)));
+
+        LegacyColorRepairAnalysisResult result = await _analyzer.AnalyzeAsync(
+            source,
+            output,
+            chapterProfile: null,
+            TestContext.Current.CancellationToken
+        );
+
+        LegacyColorPageAnalysis page = Assert.Single(result.Pages);
+        Assert.Equal(LegacyColorRepairPageOutcome.Clean, page.Outcome);
+        Assert.True(page.SourceIsGrayscale);
+        Assert.True(page.OutputIsGrayscale);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task AnalyzeAsync_WeakOutputChroma_IsUnknown()
     {
         // One coloured pixel in five at +20: score 16/15 ≈ 1.067 — colour, but inside the
@@ -137,6 +163,52 @@ public class LegacyColorRepairAnalyzerTests : IDisposable
         Assert.Equal(LegacyColorRepairDetailCodes.OutputChromaBorderline, page.Detail);
         Assert.False(page.OutputIsGrayscale);
         Assert.NotNull(page.OutputGrayscaleScore);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task AnalyzeAsync_WeakChromaSource_InsideMargin_IsUnknown()
+    {
+        // One coloured pixel in five at +20: score 16/15 ≈ 1.067 — colour, but inside the
+        // boundary margin (ratio + 0.25 = 1.25): no trustworthy verdict on either side.
+        string source = CreateCbz("source.cbz", ("001.png", CreateWeakChromaPng(64, 64)));
+        string output = CreateCbz("output.cbz", ("001.png", CreateColorCheckerboardPng(64, 64)));
+
+        LegacyColorRepairAnalysisResult result = await _analyzer.AnalyzeAsync(
+            source,
+            output,
+            chapterProfile: null,
+            TestContext.Current.CancellationToken
+        );
+
+        LegacyColorPageAnalysis page = Assert.Single(result.Pages);
+        Assert.Equal(LegacyColorRepairPageOutcome.Unknown, page.Outcome);
+        Assert.Equal(LegacyColorRepairDetailCodes.SourceGrayscaleBorderline, page.Detail);
+        Assert.False(page.SourceIsGrayscale);
+        // The source side decides the verdict: the output is never decoded.
+        Assert.Null(page.OutputIsGrayscale);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task AnalyzeAsync_StrongChromaSource_BeyondMargin_IsClean()
+    {
+        // One coloured pixel in four at +20: score 16/12 ≈ 1.333 — colour beyond the boundary
+        // margin (ratio + 0.25 = 1.25): routes correctly by definition.
+        string source = CreateCbz("source.cbz", ("001.png", CreateBeyondMarginChromaPng(64, 64)));
+        string output = CreateCbz("output.cbz", ("001.png", CreateColorCheckerboardPng(64, 64)));
+
+        LegacyColorRepairAnalysisResult result = await _analyzer.AnalyzeAsync(
+            source,
+            output,
+            chapterProfile: null,
+            TestContext.Current.CancellationToken
+        );
+
+        LegacyColorPageAnalysis page = Assert.Single(result.Pages);
+        Assert.Equal(LegacyColorRepairPageOutcome.Clean, page.Outcome);
+        Assert.False(page.SourceIsGrayscale);
+        Assert.Null(page.OutputIsGrayscale);
     }
 
     // -------------------------------------------------------------------------
@@ -182,6 +254,35 @@ public class LegacyColorRepairAnalyzerTests : IDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task AnalyzeAsync_MarkerScaleOne_InfersUniqueSettings()
+    {
+        SetMarkerFound(LegacyMarker(scale: 1, format: CompressionFormat.Jpg, quality: 90));
+
+        // Source 200x100 grayscale-sharp; the legacy output is the source size at 1x. A
+        // max-dimension candidate one pixel off the source (199) predicts within the match
+        // tolerance of the unconstrained prediction — the unconstrained setting already
+        // explains the geometry, so the inference stays unique instead of ambiguous.
+        string source = CreateCbz("source.cbz", ("001.png", CreateGraySharpPng(200, 100)));
+        string output = CreateCbz("output.cbz", ("001.jpg", CreateColorJpeg(200, 100)));
+
+        LegacyColorRepairAnalysisResult result = await _analyzer.AnalyzeAsync(
+            source,
+            output,
+            chapterProfile: null,
+            TestContext.Current.CancellationToken
+        );
+
+        LegacyColorPageAnalysis page = Assert.Single(result.Pages);
+        Assert.Equal(LegacyColorRepairPageOutcome.SuspectSettingsInferred, page.Outcome);
+        Assert.Equal(ScaleFactor.OneX, page.InferredSettings!.ScaleFactor);
+        Assert.Equal(CompressionFormat.Jpg, page.InferredSettings.CompressionFormat);
+        Assert.Equal(90, page.InferredSettings.Quality);
+        Assert.Null(page.InferredSettings.MaxDimension);
+        Assert.False(page.InferredSettings.EnableSmartDownscale);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task AnalyzeAsync_WithoutMarker_InfersTheUniqueIntegerScale()
     {
         // 800x800 grayscale-sharp upscaled to exactly 4x with no preprocessing: only scale 4
@@ -206,6 +307,60 @@ public class LegacyColorRepairAnalyzerTests : IDisposable
             LegacyColorRepairQualityProvenance.FormatDefault,
             page.InferredSettings.QualityProvenance
         );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task AnalyzeAsync_WithoutMarker_OnlyScaleOneExplainsTheGeometry()
+    {
+        // Source 200x71 upscaled to 200x70: only scale 1 explains the geometry — every larger
+        // scale's max-dimension candidate band lands more than a pixel off on some axis, and
+        // the 1x max-dimension candidate (199) is a pixel-neighbour of the unconstrained
+        // prediction, so it does not manufacture a second explanation.
+        string source = CreateCbz("source.cbz", ("001.png", CreateGraySharpPng(200, 71)));
+        string output = CreateCbz("output.cbz", ("001.jpg", CreateColorJpeg(200, 70)));
+
+        LegacyColorRepairAnalysisResult result = await _analyzer.AnalyzeAsync(
+            source,
+            output,
+            chapterProfile: null,
+            TestContext.Current.CancellationToken
+        );
+
+        LegacyColorPageAnalysis page = Assert.Single(result.Pages);
+        Assert.Equal(LegacyColorRepairPageOutcome.SuspectSettingsInferred, page.Outcome);
+        Assert.Equal(ScaleFactor.OneX, page.InferredSettings!.ScaleFactor);
+        Assert.Null(page.InferredSettings.MaxDimension);
+        // No marker, no profile: the format default for JPEG.
+        Assert.Equal(95, page.InferredSettings.Quality);
+        Assert.Equal(
+            LegacyColorRepairQualityProvenance.FormatDefault,
+            page.InferredSettings.QualityProvenance
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task AnalyzeAsync_WithoutMarker_AmbiguousGeometry_StaysUnknown()
+    {
+        // Source 200x100, output 200x100, no marker: 1x with no preprocessing, 2x capped at
+        // 100 and 4x capped at 50 each explain the geometry within tolerance, and none of the
+        // constrained explanations is a pixel-neighbour of its own unconstrained prediction —
+        // genuine ambiguity the analyzer must not resolve by guessing.
+        string source = CreateCbz("source.cbz", ("001.png", CreateGraySharpPng(200, 100)));
+        string output = CreateCbz("output.cbz", ("001.jpg", CreateColorJpeg(200, 100)));
+
+        LegacyColorRepairAnalysisResult result = await _analyzer.AnalyzeAsync(
+            source,
+            output,
+            chapterProfile: null,
+            TestContext.Current.CancellationToken
+        );
+
+        LegacyColorPageAnalysis page = Assert.Single(result.Pages);
+        Assert.Equal(LegacyColorRepairPageOutcome.SuspectSettingsUnknown, page.Outcome);
+        Assert.Equal(LegacyColorRepairDetailCodes.MultipleSettingsCandidates, page.Detail);
+        Assert.Null(page.InferredSettings);
     }
 
     [Fact]
@@ -360,6 +515,35 @@ public class LegacyColorRepairAnalyzerTests : IDisposable
         Assert.Equal(LegacyColorRepairPageOutcome.SuspectSettingsInferred, page.Outcome);
         Assert.Equal(CompressionFormat.Webp, page.InferredSettings!.CompressionFormat);
         Assert.Equal(88, page.InferredSettings.Quality);
+        Assert.Equal(
+            LegacyColorRepairQualityProvenance.MarkerRoot,
+            page.InferredSettings.QualityProvenance
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task AnalyzeAsync_JpegSpelledOutput_InfersJpgFormat()
+    {
+        // The legacy run wrote .jpeg pages; the inferred setting must report the Jpg format
+        // (the spelling a re-run writes back as .jpg) rather than an unknown one.
+        SetMarkerFound(LegacyMarker(scale: 2, format: CompressionFormat.Jpg, quality: 90));
+
+        string source = CreateCbz("source.cbz", ("001.jpeg", CreateGraySharpJpeg(200, 100)));
+        string output = CreateCbz("output.cbz", ("001.jpeg", CreateColorJpeg(400, 200)));
+
+        LegacyColorRepairAnalysisResult result = await _analyzer.AnalyzeAsync(
+            source,
+            output,
+            chapterProfile: null,
+            TestContext.Current.CancellationToken
+        );
+
+        LegacyColorPageAnalysis page = Assert.Single(result.Pages);
+        Assert.Equal(LegacyColorRepairPageOutcome.SuspectSettingsInferred, page.Outcome);
+        Assert.Equal(ScaleFactor.TwoX, page.InferredSettings!.ScaleFactor);
+        Assert.Equal(CompressionFormat.Jpg, page.InferredSettings.CompressionFormat);
+        Assert.Equal(90, page.InferredSettings.Quality);
         Assert.Equal(
             LegacyColorRepairQualityProvenance.MarkerRoot,
             page.InferredSettings.QualityProvenance
@@ -809,6 +993,42 @@ public class LegacyColorRepairAnalyzerTests : IDisposable
                 int i = (y * width + x) * 3;
                 int v = 1 + ((x * 7 + y * 13) % 126);
                 if ((x + y) % 5 == 0)
+                {
+                    pixels[i] = (byte)v;
+                    pixels[i + 1] = (byte)(v + 20);
+                    pixels[i + 2] = (byte)(v + 20);
+                }
+                else
+                {
+                    pixels[i] = (byte)v;
+                    pixels[i + 1] = (byte)v;
+                    pixels[i + 2] = (byte)v;
+                }
+            }
+        }
+
+        using NetVips.Image image = NetVips.Image.NewFromMemory(
+            pixels,
+            width,
+            height,
+            3,
+            NetVips.Enums.BandFormat.Uchar
+        );
+        return image.PngsaveBuffer();
+    }
+
+    private static byte[] CreateBeyondMarginChromaPng(int width, int height)
+    {
+        // One pixel in four carries (v, v+20, v+20): 16 per coloured pixel over a quarter of
+        // the page → score 16/12 ≈ 1.333, colour beyond the boundary margin (ratio + 0.25).
+        byte[] pixels = new byte[width * height * 3];
+        for (int y = 0; y < height; y++)
+        {
+            for (int x = 0; x < width; x++)
+            {
+                int i = (y * width + x) * 3;
+                int v = 1 + ((x * 7 + y * 13) % 126);
+                if ((x + y) % 4 == 0)
                 {
                     pixels[i] = (byte)v;
                     pixels[i + 1] = (byte)(v + 20);

@@ -234,6 +234,9 @@ public class LegacyColorRoutingRepairServiceTests : IAsyncDisposable
                 QualityProvenance = LegacyColorRepairQualityProvenance.MarkerRoot,
                 MaxDimension = null,
                 EnableSmartDownscale = false,
+                // Deliberately different from the configuration's default (12.0): the payload
+                // must carry the analysis' persisted snapshot, not the current configuration.
+                GrayscaleDetectionThreshold = 7.0,
             }
         );
         await _context.SaveChangesAsync(ct);
@@ -251,9 +254,9 @@ public class LegacyColorRoutingRepairServiceTests : IAsyncDisposable
         Assert.Equal(CompressionFormat.Jpg, forced.CompressionFormat);
         Assert.Equal(90, forced.Quality);
         Assert.Equal(LegacyColorRepairQualityProvenance.MarkerRoot, forced.QualityProvenance);
-        // The grayscale threshold has no persisted column: reconciliation takes the current
-        // configuration's value, exactly like a re-analysis would.
-        Assert.Equal(_config.GrayscaleDetectionThreshold, forced.GrayscaleDetectionThreshold);
+        // The grayscale threshold is a persisted snapshot of the analysis: reconciliation must
+        // reproduce it exactly, not fall back to the current configuration's value.
+        Assert.Equal(7.0, forced.GrayscaleDetectionThreshold);
         Assert.Equal(fingerprint, forced.ArchiveFingerprint);
 
         ChapterLegacyColorRepairState state = await ReadStateAsync(pair.Chapter.Id, ct);
@@ -315,6 +318,164 @@ public class LegacyColorRoutingRepairServiceTests : IAsyncDisposable
         // The conflicting repair task must finish first: no second task is enqueued.
         Assert.Empty(_taskQueue.Enqueued);
         Assert.Equal(1, await _context.PersistedTasks.CountAsync(ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RunAsync_StaleAnalysisCompleteVersion_IsDiscardedAndReAnalyzed()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        LegacyColorRepairTestSupport.SeededChapterPair pair =
+            await LegacyColorRepairTestSupport.SeedChapterPairAsync(
+                _context,
+                _tempRoot,
+                "staleversion"
+            );
+        SetMarkerFound(LegacyColorRepairTestSupport.LegacyMarker(2, CompressionFormat.Jpg, 90));
+        LegacyColorRepairTestSupport.WritePair(
+            pair,
+            [("001.png", LegacyColorRepairTestSupport.CreateGraySharpPng(200, 100))],
+            [("001.jpg", LegacyColorRepairTestSupport.CreateColorJpeg(400, 200))]
+        );
+        await SeedStaleAnalysisCompleteAsync(
+            pair,
+            algorithmVersion: LegacyColorRepairConstants.AlgorithmVersion - 1,
+            archiveFingerprint: pair.CurrentPairFingerprint,
+            ct
+        );
+
+        await CreateService().RunAsync(pair.Chapter.Id, ct);
+
+        // The stale analysis was discarded and the chapter re-analysed: the repair carries the
+        // fresh marker-inferred settings, never the stale row's quality or entry names.
+        RepairUpscaleTask repair = Assert.Single(_taskQueue.Enqueued.OfType<RepairUpscaleTask>());
+        ForcedRepairPage forcedPage = Assert.Single(repair.ForcedPages);
+        Assert.Equal("001.png", forcedPage.SourceEntryName);
+        Assert.Equal("001.jpg", forcedPage.OutputEntryName);
+        ForcedRepairSettings? forced = repair.ForcedSettings;
+        Assert.NotNull(forced);
+        Assert.Equal(90, forced.Quality);
+        Assert.Equal(CompressionFormat.Jpg, forced.CompressionFormat);
+
+        ChapterLegacyColorRepairState state = await ReadStateAsync(pair.Chapter.Id, ct);
+        Assert.Equal(ChapterLegacyColorRepairStatus.Completed, state.Status);
+        Assert.Equal(LegacyColorRepairConstants.AlgorithmVersion, state.AlgorithmVersion);
+        Assert.Equal(pair.CurrentPairFingerprint, state.ArchiveFingerprint);
+        ChapterLegacyColorRepairPage page = Assert.Single(
+            await ReadPagesAsync(pair.Chapter.Id, ct)
+        );
+        Assert.Equal(LegacyColorRepairPageOutcome.Queued, page.Outcome);
+        Assert.Equal("001.png", page.SourceEntryName);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RunAsync_StaleAnalysisCompleteFingerprint_IsDiscardedAndReAnalyzed()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        LegacyColorRepairTestSupport.SeededChapterPair pair =
+            await LegacyColorRepairTestSupport.SeedChapterPairAsync(
+                _context,
+                _tempRoot,
+                "stalepair"
+            );
+        SetMarkerFound(LegacyColorRepairTestSupport.LegacyMarker(2, CompressionFormat.Jpg, 90));
+        LegacyColorRepairTestSupport.WritePair(
+            pair,
+            [("001.png", LegacyColorRepairTestSupport.CreateGraySharpPng(200, 100))],
+            [("001.jpg", LegacyColorRepairTestSupport.CreateColorJpeg(400, 200))]
+        );
+        await SeedStaleAnalysisCompleteAsync(
+            pair,
+            algorithmVersion: LegacyColorRepairConstants.AlgorithmVersion,
+            archiveFingerprint: "stale-fingerprint",
+            ct
+        );
+
+        await CreateService().RunAsync(pair.Chapter.Id, ct);
+
+        // The archived pair changed since the analysis: the stale state and its rows are gone,
+        // the repair comes from a fresh analysis of the current pair.
+        RepairUpscaleTask repair = Assert.Single(_taskQueue.Enqueued.OfType<RepairUpscaleTask>());
+        ForcedRepairPage forcedPage = Assert.Single(repair.ForcedPages);
+        Assert.Equal("001.png", forcedPage.SourceEntryName);
+        Assert.Equal("001.jpg", forcedPage.OutputEntryName);
+        ForcedRepairSettings? forced = repair.ForcedSettings;
+        Assert.NotNull(forced);
+        Assert.Equal(90, forced.Quality);
+        Assert.Equal(pair.CurrentPairFingerprint, forced.ArchiveFingerprint);
+
+        ChapterLegacyColorRepairState state = await ReadStateAsync(pair.Chapter.Id, ct);
+        Assert.Equal(ChapterLegacyColorRepairStatus.Completed, state.Status);
+        Assert.Equal(pair.CurrentPairFingerprint, state.ArchiveFingerprint);
+        ChapterLegacyColorRepairPage page = Assert.Single(
+            await ReadPagesAsync(pair.Chapter.Id, ct)
+        );
+        Assert.Equal(LegacyColorRepairPageOutcome.Queued, page.Outcome);
+        Assert.Equal("001.png", page.SourceEntryName);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RunAsync_TwoConcurrentReconciliations_EnqueueASingleRepairTask()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        LegacyColorRepairTestSupport.SeededChapterPair pair =
+            await LegacyColorRepairTestSupport.SeedChapterPairAsync(
+                _context,
+                _tempRoot,
+                "racereco"
+            );
+        LegacyColorRepairTestSupport.WriteGarbagePair(pair);
+        string fingerprint = pair.CurrentPairFingerprint;
+
+        // Seed the crash state a reconciliation starts from: a persisted inferred analysis
+        // whose queueing never ran.
+        _context.ChapterLegacyColorRepairStates.Add(
+            new ChapterLegacyColorRepairState
+            {
+                ChapterId = pair.Chapter.Id,
+                Status = ChapterLegacyColorRepairStatus.AnalysisComplete,
+                AlgorithmVersion = LegacyColorRepairConstants.AlgorithmVersion,
+                ArchiveFingerprint = fingerprint,
+            }
+        );
+        _context.ChapterLegacyColorRepairPages.Add(
+            new ChapterLegacyColorRepairPage
+            {
+                ChapterId = pair.Chapter.Id,
+                PageIndex = 0,
+                SourceEntryName = "001.png",
+                OutputEntryName = "001.jpg",
+                Outcome = LegacyColorRepairPageOutcome.SuspectSettingsInferred,
+                ScaleFactor = ScaleFactor.TwoX,
+                CompressionFormat = CompressionFormat.Jpg,
+                Quality = 90,
+                QualityProvenance = LegacyColorRepairQualityProvenance.MarkerRoot,
+            }
+        );
+        await _context.SaveChangesAsync(ct);
+
+        // Two reconcilers meet on the same AnalysisComplete state at the same time.
+        await using ApplicationDbContext contextA = _testDb.CreateContext();
+        await using ApplicationDbContext contextB = _testDb.CreateContext();
+        await Task.WhenAll(
+            CreateService(contextA).RunAsync(pair.Chapter.Id, ct),
+            CreateService(contextB).RunAsync(pair.Chapter.Id, ct)
+        );
+
+        // The conditional reconciliation claim admits exactly one: one task, one completion,
+        // and the claim cleared with it.
+        RepairUpscaleTask repair = Assert.Single(_taskQueue.Enqueued.OfType<RepairUpscaleTask>());
+        Assert.Equal(pair.Chapter.Id, repair.ChapterId);
+        ChapterLegacyColorRepairState state = await ReadStateAsync(pair.Chapter.Id, ct);
+        Assert.Equal(ChapterLegacyColorRepairStatus.Completed, state.Status);
+        Assert.Null(state.ClaimToken);
+        Assert.Null(state.ClaimExpiresUtc);
+        ChapterLegacyColorRepairPage page = Assert.Single(
+            await ReadPagesAsync(pair.Chapter.Id, ct)
+        );
+        Assert.Equal(LegacyColorRepairPageOutcome.Queued, page.Outcome);
     }
 
     // ------------------------------------------------------------------
@@ -490,6 +651,48 @@ public class LegacyColorRoutingRepairServiceTests : IAsyncDisposable
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
+
+    /// <summary>
+    ///     Seeds the state a crash leaves behind at a given algorithm version and archive
+    ///     fingerprint, plus one inferred page row whose settings must never reach a repair
+    ///     payload: if reconciliation ran against the stale row instead of discarding and
+    ///     re-analysing, the enqueued task would carry quality 42 and the stale entry names.
+    /// </summary>
+    private async Task SeedStaleAnalysisCompleteAsync(
+        LegacyColorRepairTestSupport.SeededChapterPair pair,
+        int algorithmVersion,
+        string? archiveFingerprint,
+        CancellationToken ct
+    )
+    {
+        _context.ChapterLegacyColorRepairStates.Add(
+            new ChapterLegacyColorRepairState
+            {
+                ChapterId = pair.Chapter.Id,
+                Status = ChapterLegacyColorRepairStatus.AnalysisComplete,
+                AlgorithmVersion = algorithmVersion,
+                ArchiveFingerprint = archiveFingerprint,
+            }
+        );
+        _context.ChapterLegacyColorRepairPages.Add(
+            new ChapterLegacyColorRepairPage
+            {
+                ChapterId = pair.Chapter.Id,
+                PageIndex = 0,
+                SourceEntryName = "stale.png",
+                OutputEntryName = "stale.jpg",
+                Outcome = LegacyColorRepairPageOutcome.SuspectSettingsInferred,
+                ScaleFactor = ScaleFactor.TwoX,
+                CompressionFormat = CompressionFormat.Png,
+                Quality = 42,
+                QualityProvenance = LegacyColorRepairQualityProvenance.MarkerRoot,
+            }
+        );
+        await _context.SaveChangesAsync(ct);
+        // The discard path deletes these rows behind the change tracker, and the fresh claim
+        // and analysis then insert new entities under the same keys: nothing may stay tracked.
+        _context.ChangeTracker.Clear();
+    }
 
     private void SetMarkerFound(UpscalerJsonDocumentDto document) =>
         _markerReader

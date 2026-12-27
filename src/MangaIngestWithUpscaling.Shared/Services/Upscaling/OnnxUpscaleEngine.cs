@@ -809,7 +809,8 @@ public class OnnxUpscaleEngine(
         CompressionFormat format,
         int? quality,
         IProgress<UpscaleProgress>? progress,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        double? grayscaleDetectionThreshold = null
     ) =>
         UpscaleCbzWithMetadataAsync(
             inputCbzPath,
@@ -819,7 +820,8 @@ public class OnnxUpscaleEngine(
             quality,
             progress,
             (PageUpscaleSpoolContext?)null,
-            cancellationToken
+            cancellationToken,
+            grayscaleDetectionThreshold
         );
 
     public async Task<IReadOnlyList<PageUpscaleMetadata>?> UpscaleCbzWithMetadataAsync(
@@ -830,7 +832,8 @@ public class OnnxUpscaleEngine(
         int? quality,
         IProgress<UpscaleProgress>? progress,
         PageUpscaleSpoolContext? spoolContext,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        double? grayscaleDetectionThreshold = null
     ) =>
         await RewriteCbzAsync(
             inputCbzPath,
@@ -842,7 +845,8 @@ public class OnnxUpscaleEngine(
             MaxArchiveEntryBytes,
             MaxArchiveBytes,
             spoolContext,
-            cancellationToken
+            cancellationToken,
+            grayscaleDetectionThreshold
         );
 
     private static async Task DiscardPagesAsync(Task<IReadOnlyList<PageUpscaleMetadata>?> rewrite)
@@ -886,6 +890,13 @@ public class OnnxUpscaleEngine(
     /// Completes with the per-page execution metadata of the chapter (see
     /// <see cref="UpscaleCbzWithMetadataAsync" />); callers that only want the archive drop it.
     /// </summary>
+    /// <param name="grayscaleDetectionThreshold">
+    ///     Overrides <see
+    ///     cref="MangaIngestWithUpscaling.Shared.Configuration.UpscalerConfig.GrayscaleDetectionThreshold"/>
+    ///     for the chapter's grayscale/colour routing (legacy GUI 0-24 units); null uses the
+    ///     worker's own configuration. The forced legacy colour-route repair passes the snapshot
+    ///     its analysis ran with.
+    /// </param>
     internal async Task<IReadOnlyList<PageUpscaleMetadata>?> RewriteCbzAsync(
         string inputCbzPath,
         string outputCbzPath,
@@ -896,7 +907,8 @@ public class OnnxUpscaleEngine(
         long maxEntryBytes,
         long maxArchiveBytes,
         PageUpscaleSpoolContext? spoolContext,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        double? grayscaleDetectionThreshold = null
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -1311,10 +1323,12 @@ public class OnnxUpscaleEngine(
                             format,
                             quality,
                             cancellationToken,
-                            // The whole-CBZ path has no server-resolved preprocessing to
-                            // honour: the archive is upscaled under the worker's own
-                            // configuration, exactly as before the streamed threshold existed.
-                            config.Value.GrayscaleDetectionThreshold,
+                            // The caller's threshold when one was supplied (the forced legacy
+                            // colour-route repair carries its analysis snapshot); otherwise the
+                            // whole-CBZ path runs under the worker's own configuration, exactly
+                            // as before the streamed threshold existed.
+                            grayscaleDetectionThreshold
+                                ?? config.Value.GrayscaleDetectionThreshold,
                             pagePreprocessing,
                             page.Descriptor.Index
                         );

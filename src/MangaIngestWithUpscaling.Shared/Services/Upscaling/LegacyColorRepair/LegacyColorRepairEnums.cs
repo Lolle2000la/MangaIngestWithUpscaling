@@ -71,7 +71,11 @@ public enum LegacyColorRepairQualityProvenance
 /// </summary>
 public static class LegacyColorRepairDetailCodes
 {
-    /// <summary>The source page is grayscale but its score sits too close to the decision boundary.</summary>
+    /// <summary>
+    ///     The source page's grayscale score sits too close to the decision boundary — a
+    ///     grayscale score within the margin below it, or a colour score within the margin above
+    ///     it — so neither routing direction is a trustworthy verdict.
+    /// </summary>
     public const string SourceGrayscaleBorderline = "source grayscale borderline";
 
     /// <summary>The upscaled page carries chroma, but too little of it to be confident.</summary>

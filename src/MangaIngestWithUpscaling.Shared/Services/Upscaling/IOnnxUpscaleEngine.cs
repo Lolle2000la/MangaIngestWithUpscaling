@@ -153,6 +153,14 @@ public interface IOnnxUpscaleEngine
     ///     The default implementation runs the plain upscale and reports null metadata, so
     ///     implementations (and test fakes) that do not capture metadata stay valid.
     /// </summary>
+    /// <param name="grayscaleDetectionThreshold">
+    ///     Overrides <see
+    ///     cref="MangaIngestWithUpscaling.Shared.Configuration.UpscalerConfig.GrayscaleDetectionThreshold"/>
+    ///     for the chapter's grayscale/colour routing (legacy GUI 0-24 units). Null uses the
+    ///     worker's own configuration; the forced legacy colour-route repair passes the snapshot
+    ///     its analysis ran with. The default implementation cannot apply it — the plain upscale
+    ///     it forwards to takes no threshold — and reports null metadata anyway.
+    /// </param>
     async Task<IReadOnlyList<PageUpscaleMetadata>?> UpscaleCbzWithMetadataAsync(
         string inputCbzPath,
         string outputCbzPath,
@@ -160,7 +168,8 @@ public interface IOnnxUpscaleEngine
         CompressionFormat format,
         int? quality,
         IProgress<UpscaleProgress>? progress,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        double? grayscaleDetectionThreshold = null
     )
     {
         await UpscaleCbzAsync(
@@ -177,9 +186,13 @@ public interface IOnnxUpscaleEngine
 
     /// <summary>
     ///     Spool-aware variant of <see cref="UpscaleCbzWithMetadataAsync" />; the default
-    ///     implementation forwards to the context-free plain overload so existing implementations
-    ///     (and test fakes) remain valid.
+    ///     implementation forwards to the context-free plain overload (threshold included) so
+    ///     existing implementations (and test fakes) remain valid.
     /// </summary>
+    /// <param name="grayscaleDetectionThreshold">
+    ///     See <see
+    ///     cref="UpscaleCbzWithMetadataAsync(string, string, int, CompressionFormat, int?, IProgress{UpscaleProgress}, CancellationToken, double?)" />.
+    /// </param>
     Task<IReadOnlyList<PageUpscaleMetadata>?> UpscaleCbzWithMetadataAsync(
         string inputCbzPath,
         string outputCbzPath,
@@ -188,7 +201,8 @@ public interface IOnnxUpscaleEngine
         int? quality,
         IProgress<UpscaleProgress>? progress,
         PageUpscaleSpoolContext? spoolContext,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        double? grayscaleDetectionThreshold = null
     ) =>
         UpscaleCbzWithMetadataAsync(
             inputCbzPath,
@@ -197,6 +211,7 @@ public interface IOnnxUpscaleEngine
             format,
             quality,
             progress,
-            cancellationToken
+            cancellationToken,
+            grayscaleDetectionThreshold
         );
 }

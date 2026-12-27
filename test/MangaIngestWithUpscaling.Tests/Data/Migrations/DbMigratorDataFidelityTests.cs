@@ -429,7 +429,7 @@ public class DbMigratorDataFidelityTests
                 EnableSmartDownscale = true,
                 SmartDownscaleThreshold = 0.4,
                 SmartDownscaleFactor = 0.75,
-                EffectiveSmartDownscaleFactor = 0.6,
+                GrayscaleDetectionThreshold = 6.25,
                 CompressionFormat = CompressionFormat.Avif,
                 Quality = 85,
                 QualityProvenance = LegacyColorRepairQualityProvenance.MarkerRoot,
@@ -558,7 +558,7 @@ public class DbMigratorDataFidelityTests
         Assert.Equal(true, populated.EnableSmartDownscale);
         Assert.Equal(0.4, populated.SmartDownscaleThreshold);
         Assert.Equal(0.75, populated.SmartDownscaleFactor);
-        Assert.Equal(0.6, populated.EffectiveSmartDownscaleFactor);
+        Assert.Equal(6.25, populated.GrayscaleDetectionThreshold);
         Assert.Equal(CompressionFormat.Avif, populated.CompressionFormat);
         Assert.Equal(85, populated.Quality);
         Assert.Equal(LegacyColorRepairQualityProvenance.MarkerRoot, populated.QualityProvenance);
@@ -582,7 +582,7 @@ public class DbMigratorDataFidelityTests
         Assert.Null(sparse.EnableSmartDownscale);
         Assert.Null(sparse.SmartDownscaleThreshold);
         Assert.Null(sparse.SmartDownscaleFactor);
-        Assert.Null(sparse.EffectiveSmartDownscaleFactor);
+        Assert.Null(sparse.GrayscaleDetectionThreshold);
         Assert.Null(sparse.CompressionFormat);
         Assert.Null(sparse.Quality);
         Assert.Equal(LegacyColorRepairQualityProvenance.Unknown, sparse.QualityProvenance);

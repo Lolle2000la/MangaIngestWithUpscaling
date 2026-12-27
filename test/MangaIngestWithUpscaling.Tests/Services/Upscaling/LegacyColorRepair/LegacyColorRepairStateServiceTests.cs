@@ -1,3 +1,5 @@
+using System.Data.Common;
+using System.Threading;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.Upscaling.LegacyColorRepair;
@@ -5,6 +7,7 @@ using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling.LegacyColorRepair;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 
 namespace MangaIngestWithUpscaling.Tests.Services.Upscaling.LegacyColorRepair;
 
@@ -386,6 +389,114 @@ public class LegacyColorRepairStateServiceTests : IAsyncDisposable
         Assert.NotNull(await stateService.TryClaimAsync(chapter.Id, Fingerprint, ct));
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task TryClaimAsync_AnalysisCompleteState_IsNotFreshClaimable()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        LegacyColorRepairStateService stateService = CreateStateService();
+        Chapter chapter = await SeedChapterAsync(ct: ct);
+        await SeedRepairStateAsync(
+            chapter.Id,
+            ChapterLegacyColorRepairStatus.AnalysisComplete,
+            ArchiveFingerprint: Fingerprint,
+            ct: ct
+        );
+
+        // AnalysisComplete is the reconciliation state, not a fresh-analysis claim: the claim
+        // must be refused and the state left exactly as the analysis persisted it.
+        Assert.Null(await stateService.TryClaimAsync(chapter.Id, Fingerprint, ct));
+
+        ChapterLegacyColorRepairState state = await ReadStateAsync(chapter.Id, ct);
+        Assert.Equal(ChapterLegacyColorRepairStatus.AnalysisComplete, state.Status);
+        Assert.Null(state.ClaimToken);
+        Assert.Null(state.ClaimExpiresUtc);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task TryClaimAsync_NewerFailureRecordedUnderneathTheReader_IsRejected()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // A database of its own: this test needs a command interceptor that records a newer
+        // failure between TryClaimAsync's observation read and its fenced update — the window
+        // the Failed branch's field fence exists to close.
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        var readerBuilder = new DbContextOptionsBuilder<ApplicationDbContext>();
+        database.Configure(readerBuilder);
+        NewerFailureInterceptor interceptor = new();
+        readerBuilder.AddInterceptors(interceptor);
+        await using ApplicationDbContext readerContext = new(readerBuilder.Options);
+        await readerContext.Database.EnsureCreatedAsync(ct);
+
+        // A separate writer without the interceptor: it stands in for the worker that records
+        // the newer failure while the reader is between its observation and its update.
+        var writerBuilder = new DbContextOptionsBuilder<ApplicationDbContext>();
+        database.Configure(writerBuilder);
+        await using ApplicationDbContext writerContext = new(writerBuilder.Options);
+
+        Library library = new()
+        {
+            Name = $"Library {Guid.NewGuid():N}",
+            NotUpscaledLibraryPath = "/regular",
+            UpscaledLibraryPath = "/upscaled",
+        };
+        Manga manga = new() { PrimaryTitle = $"Manga {Guid.NewGuid():N}", Library = library };
+        Chapter chapter = new()
+        {
+            FileName = "stale-failed.cbz",
+            RelativePath = "Series/stale-failed.cbz",
+            Manga = manga,
+            IsUpscaled = true,
+        };
+        readerContext.Chapters.Add(chapter);
+        await readerContext.SaveChangesAsync(ct);
+        readerContext.ChapterLegacyColorRepairStates.Add(
+            new ChapterLegacyColorRepairState
+            {
+                ChapterId = chapter.Id,
+                Status = ChapterLegacyColorRepairStatus.Failed,
+                AlgorithmVersion = LegacyColorRepairConstants.AlgorithmVersion,
+                ArchiveFingerprint = Fingerprint,
+                FailureCount = 1,
+                // Backoff for count 1 is 2 minutes: an attempt 5 minutes old is retryable, so
+                // the reader's observation passes the eligibility check.
+                LastAttemptUtc = DateTime.UtcNow.AddMinutes(-5),
+            }
+        );
+        await readerContext.SaveChangesAsync(ct);
+
+        // The newer failure the concurrent worker records: a higher count, a later attempt and
+        // a different pair fingerprint — a backoff the stale reader must not overwrite.
+        interceptor.OnBeforeFencedUpdate = async () =>
+        {
+            ChapterLegacyColorRepairState row =
+                await writerContext.ChapterLegacyColorRepairStates.SingleAsync(
+                    s => s.ChapterId == chapter.Id,
+                    ct
+                );
+            row.FailureCount += 1;
+            row.LastAttemptUtc = DateTime.UtcNow;
+            row.ArchiveFingerprint = "newer-fingerprint";
+            await writerContext.SaveChangesAsync(ct);
+        };
+
+        LegacyColorRepairStateService stateService = new(readerContext);
+        Assert.Null(await stateService.TryClaimAsync(chapter.Id, Fingerprint, ct));
+        Assert.Equal(1, interceptor.TriggerCount);
+
+        // The claim never landed and the newer backoff survived untouched.
+        readerContext.ChangeTracker.Clear();
+        ChapterLegacyColorRepairState state = await readerContext
+            .ChapterLegacyColorRepairStates.AsNoTracking()
+            .SingleAsync(s => s.ChapterId == chapter.Id, ct);
+        Assert.Equal(ChapterLegacyColorRepairStatus.Failed, state.Status);
+        Assert.Equal(2, state.FailureCount);
+        Assert.Equal("newer-fingerprint", state.ArchiveFingerprint);
+        Assert.Null(state.ClaimToken);
+    }
+
     // ------------------------------------------------------------------
     // Failure recording and release
     // ------------------------------------------------------------------
@@ -495,7 +606,10 @@ public class LegacyColorRepairStateServiceTests : IAsyncDisposable
         Assert.Equal(Fingerprint, state.ArchiveFingerprint);
         Assert.Equal(2, await CountPagesAsync(chapter.Id, ct));
 
-        // A re-analysis under a fresh claim supersedes the previous page rows entirely.
+        // A re-analysis supersedes the previous page rows entirely. It reaches a fresh claim
+        // only after the orchestrator discarded the AnalysisComplete state (the stale
+        // fingerprint/version path): TryClaimAsync itself never claims AnalysisComplete.
+        Assert.True(await stateService.DiscardStaleAnalysisAsync(chapter.Id, ct));
         string? secondToken = await stateService.TryClaimAsync(chapter.Id, Fingerprint, ct);
         Assert.NotNull(secondToken);
         Assert.True(
@@ -608,7 +722,7 @@ public class LegacyColorRepairStateServiceTests : IAsyncDisposable
             )
         );
 
-        Assert.True(await stateService.MarkQueuedAsync(chapter.Id, ct));
+        Assert.True(await stateService.MarkQueuedAsync(chapter.Id, claimToken: null, ct));
 
         ChapterLegacyColorRepairState state = await ReadStateAsync(chapter.Id, ct);
         Assert.Equal(ChapterLegacyColorRepairStatus.Completed, state.Status);
@@ -623,7 +737,7 @@ public class LegacyColorRepairStateServiceTests : IAsyncDisposable
         Assert.Equal(LegacyColorRepairPageOutcome.Repaired, outcomes[2]);
 
         // The transition is conditional: a second call finds no AnalysisComplete state.
-        Assert.False(await stateService.MarkQueuedAsync(chapter.Id, ct));
+        Assert.False(await stateService.MarkQueuedAsync(chapter.Id, claimToken: null, ct));
     }
 
     [Fact]
@@ -634,7 +748,7 @@ public class LegacyColorRepairStateServiceTests : IAsyncDisposable
         LegacyColorRepairStateService stateService = CreateStateService();
         Chapter chapter = await SeedChapterAsync(ct: ct);
 
-        Assert.False(await stateService.MarkQueuedAsync(chapter.Id, ct));
+        Assert.False(await stateService.MarkQueuedAsync(chapter.Id, claimToken: null, ct));
     }
 
     [Fact]
@@ -823,13 +937,16 @@ public class LegacyColorRepairStateServiceTests : IAsyncDisposable
                 ct
             )
         );
-        // Pin CompletedAtUtc so the test can prove MarkFailed leaves the state untouched.
+        // Pin CompletedAtUtc so the test can prove MarkFailed leaves the settled decision
+        // untouched, and leave a stale claim behind so the test can prove MarkFailed clears it.
         ChapterLegacyColorRepairState pinned =
             await _context.ChapterLegacyColorRepairStates.SingleAsync(
                 s => s.ChapterId == chapter.Id,
                 ct
             );
         pinned.CompletedAtUtc = completedAt;
+        pinned.ClaimToken = "stale-leftover-claim";
+        pinned.ClaimExpiresUtc = DateTime.UtcNow.AddMinutes(5);
         await _context.SaveChangesAsync(ct);
 
         await ((ILegacyColorRepairStateService)stateService).MarkFailedAsync(
@@ -857,10 +974,15 @@ public class LegacyColorRepairStateServiceTests : IAsyncDisposable
         );
 
         // The chapter state deliberately stays Completed: a failed repair must not re-trigger
-        // the inference loop.
+        // the inference loop. The state row records why the repair failed, and any leftover
+        // claim is dropped so a stale repair report cannot resurrect one.
         ChapterLegacyColorRepairState state = await ReadStateAsync(chapter.Id, ct);
         Assert.Equal(ChapterLegacyColorRepairStatus.Completed, state.Status);
         Assert.Equal(completedAt, state.CompletedAtUtc);
+        Assert.Equal("encoder exploded", state.LastFailureMessage);
+        Assert.Equal("Repair failed: encoder exploded", state.ResultSummary);
+        Assert.Null(state.ClaimToken);
+        Assert.Null(state.ClaimExpiresUtc);
     }
 
     [Fact]
@@ -903,6 +1025,15 @@ public class LegacyColorRepairStateServiceTests : IAsyncDisposable
             .SingleAsync(p => p.ChapterId == chapter.Id, ct);
         Assert.NotNull(page.FailureMessage);
         Assert.Equal(1000, page.FailureMessage!.Length);
+
+        // The state row records the same truncated failure, both in LastFailureMessage and in
+        // the "Repair failed: ..." summary (the 15-character prefix leaves 985 message
+        // characters inside the 1000-character cap).
+        ChapterLegacyColorRepairState state = await ReadStateAsync(chapter.Id, ct);
+        Assert.NotNull(state.LastFailureMessage);
+        Assert.Equal(1000, state.LastFailureMessage!.Length);
+        Assert.Equal("Repair failed: " + new string('x', 985), state.ResultSummary);
+        Assert.Equal(1000, state.ResultSummary!.Length);
     }
 
     [Fact]
@@ -1100,5 +1231,50 @@ public class LegacyColorRepairStateServiceTests : IAsyncDisposable
             .Where(p => p.ChapterId == chapterId)
             .ToListAsync(ct);
         return pages.ToDictionary(p => p.PageIndex, p => p.Outcome);
+    }
+
+    /// <summary>
+    ///     Fires once — before the first fenced UPDATE against the repair-state table executes —
+    ///     so a test can record a newer failure in the window between TryClaimAsync's observation
+    ///     read and its conditional update: the race the Failed branch's field fence closes.
+    /// </summary>
+    private sealed class NewerFailureInterceptor : DbCommandInterceptor
+    {
+        private int _fired;
+
+        internal Func<Task>? OnBeforeFencedUpdate { get; set; }
+
+        internal int TriggerCount => Volatile.Read(ref _fired);
+
+        public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            // Only the fenced claim UPDATE fires the handler: the seeding INSERTs into the same
+            // table run before the handler is armed and must not consume the one-shot trigger.
+            if (
+                command
+                    .CommandText.AsSpan()
+                    .TrimStart()
+                    .StartsWith("UPDATE", StringComparison.OrdinalIgnoreCase)
+                && command.CommandText.Contains(
+                    "ChapterLegacyColorRepairStates",
+                    StringComparison.Ordinal
+                )
+                && Interlocked.Exchange(ref _fired, 1) == 0
+            )
+            {
+                Func<Task>? handler = OnBeforeFencedUpdate;
+                if (handler is not null)
+                {
+                    await handler();
+                }
+            }
+
+            return result;
+        }
     }
 }

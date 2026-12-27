@@ -42,7 +42,10 @@ public interface ILegacyColorRepairStateService
     ///     <see cref="LegacyColorRepairPageOutcome.Failed" /> with
     ///     <paramref name="failureMessage" />. The chapter state deliberately stays
     ///     <see cref="ChapterLegacyColorRepairStatus.Completed" />: a failed repair must not
-    ///     re-trigger the inference loop, only an explicit re-scan may retry it.
+    ///     re-trigger the inference loop, only an explicit re-scan may retry it. The state row
+    ///     additionally records why the repair failed — <c>LastFailureMessage</c> and a
+    ///     <c>ResultSummary</c> of "Repair failed: …", both truncated — and clears any leftover
+    ///     claim token and expiry.
     /// </summary>
     Task MarkFailedAsync(
         int chapterId,
@@ -143,7 +146,8 @@ public sealed class LegacyColorRepairStateService(ApplicationDbContext dbContext
         string? truncated = Truncate(failureMessage, MessageMaxLength);
 
         // The chapter state stays Completed on purpose: a failed repair must not re-trigger the
-        // inference loop. Only the matching page rows move to Failed.
+        // inference loop. The matching page rows move to Failed, and the state row records the
+        // failure so the durable decision carries its reason.
         await dbContext
             .ChapterLegacyColorRepairPages.Where(p =>
                 p.ChapterId == chapterId
@@ -158,6 +162,18 @@ public sealed class LegacyColorRepairStateService(ApplicationDbContext dbContext
                     s.SetProperty(p => p.Outcome, LegacyColorRepairPageOutcome.Failed)
                         .SetProperty(p => p.FailureMessage, truncated)
                         .SetProperty(p => p.UpdatedAtUtc, now),
+                cancellationToken
+            );
+
+        string? failedSummary = Truncate("Repair failed: " + failureMessage, MessageMaxLength);
+        await dbContext
+            .ChapterLegacyColorRepairStates.Where(s => s.ChapterId == chapterId)
+            .ExecuteUpdateAsync(
+                s =>
+                    s.SetProperty(x => x.LastFailureMessage, truncated)
+                        .SetProperty(x => x.ResultSummary, failedSummary)
+                        .SetProperty(x => x.ClaimToken, (string?)null)
+                        .SetProperty(x => x.ClaimExpiresUtc, (DateTime?)null),
                 cancellationToken
             );
     }
@@ -216,9 +232,10 @@ public sealed class LegacyColorRepairStateService(ApplicationDbContext dbContext
 
     /// <summary>
     ///     Atomically claims the chapter for analysis. Returns the fresh claim token, or null
-    ///     when the chapter is not claimable (an unexpired claim, a settled Completed state for
-    ///     the current version+fingerprint, or a failure inside its backoff) or when another
-    ///     worker won the race.
+    ///     when the chapter is not claimable — an unexpired claim, a settled Completed state for
+    ///     the current version+fingerprint, a failure inside its backoff, or an
+    ///     <see cref="ChapterLegacyColorRepairStatus.AnalysisComplete" /> state, which
+    ///     reconciliation owns — or when another worker won the race.
     /// </summary>
     public async Task<string?> TryClaimAsync(
         int chapterId,
@@ -285,6 +302,21 @@ public sealed class LegacyColorRepairStateService(ApplicationDbContext dbContext
         {
             fencedStates = fencedStates.Where(s =>
                 s.Status == ChapterLegacyColorRepairStatus.Claimed && s.ClaimToken == observedToken
+            );
+        }
+        else if (observedStatus == ChapterLegacyColorRepairStatus.Failed)
+        {
+            // Fence on the whole observed failure, not just the status: a newer failure recorded
+            // underneath this reader — a longer backoff window, a higher count or a different
+            // fingerprint — must not be overwritten by a claim decided on stale data.
+            string? observedFingerprint = observed.ArchiveFingerprint;
+            DateTime? observedLastAttemptUtc = observed.LastAttemptUtc;
+            int observedFailureCount = observed.FailureCount;
+            fencedStates = fencedStates.Where(s =>
+                s.Status == ChapterLegacyColorRepairStatus.Failed
+                && s.ArchiveFingerprint == observedFingerprint
+                && s.LastAttemptUtc == observedLastAttemptUtc
+                && s.FailureCount == observedFailureCount
             );
         }
         else
@@ -374,6 +406,117 @@ public sealed class LegacyColorRepairStateService(ApplicationDbContext dbContext
     }
 
     /// <summary>
+    ///     Atomically claims an <see cref="ChapterLegacyColorRepairStatus.AnalysisComplete" />
+    ///     state for reconciliation: a single conditional update moves the state to
+    ///     <see cref="ChapterLegacyColorRepairStatus.Claimed" /> with a fresh token — but only
+    ///     while it is still AnalysisComplete for the current algorithm version and the given
+    ///     pair fingerprint, so a stale analysis is never claimed and exactly one of several
+    ///     concurrent reconcilers wins. Returns the new claim token, or null when the state
+    ///     already moved on (another reconciler, a fresh claim or a re-analysis).
+    /// </summary>
+    public async Task<string?> TryClaimReconciliationAsync(
+        int chapterId,
+        string pairFingerprint,
+        CancellationToken cancellationToken
+    )
+    {
+        string token = Guid.NewGuid().ToString("N");
+        DateTime now = DateTime.UtcNow;
+        DateTime expires = now + LegacyColorRepairConstants.ClaimLease;
+
+        int rows = await dbContext
+            .ChapterLegacyColorRepairStates.Where(s =>
+                s.ChapterId == chapterId
+                && s.Status == ChapterLegacyColorRepairStatus.AnalysisComplete
+                && s.AlgorithmVersion == LegacyColorRepairConstants.AlgorithmVersion
+                && s.ArchiveFingerprint == pairFingerprint
+            )
+            .ExecuteUpdateAsync(
+                s =>
+                    s.SetProperty(x => x.Status, ChapterLegacyColorRepairStatus.Claimed)
+                        .SetProperty(x => x.ClaimToken, token)
+                        .SetProperty(x => x.ClaimExpiresUtc, expires)
+                        .SetProperty(x => x.LastAttemptUtc, now),
+                cancellationToken
+            );
+
+        return rows == 1 ? token : null;
+    }
+
+    /// <summary>
+    ///     Returns a reconciliation claim to
+    ///     <see cref="ChapterLegacyColorRepairStatus.AnalysisComplete" /> after a failed enqueue
+    ///     attempt, so a later reconciliation pass retries it: fenced on the Claimed status and
+    ///     this caller's token, the claim and its lease are dropped. Returns false when the claim
+    ///     was already lost (expired, replaced or consumed), in which case nothing was written.
+    /// </summary>
+    public async Task<bool> RevertReconciliationClaimAsync(
+        int chapterId,
+        string claimToken,
+        CancellationToken cancellationToken
+    )
+    {
+        int rows = await dbContext
+            .ChapterLegacyColorRepairStates.Where(s =>
+                s.ChapterId == chapterId
+                && s.Status == ChapterLegacyColorRepairStatus.Claimed
+                && s.ClaimToken == claimToken
+            )
+            .ExecuteUpdateAsync(
+                s =>
+                    s.SetProperty(x => x.Status, ChapterLegacyColorRepairStatus.AnalysisComplete)
+                        .SetProperty(x => x.ClaimToken, (string?)null)
+                        .SetProperty(x => x.ClaimExpiresUtc, (DateTime?)null),
+                cancellationToken
+            );
+
+        return rows == 1;
+    }
+
+    /// <summary>
+    ///     Discards a stale <see cref="ChapterLegacyColorRepairStatus.AnalysisComplete" /> state
+    ///     — one recorded by a different algorithm version or against a different archive pair —
+    ///     together with its page rows, in one transaction, so the chapter is re-analysed from
+    ///     scratch instead of being reconciled against data that no longer describes the current
+    ///     archive. Fenced on the AnalysisComplete status: when the state already moved on, the
+    ///     transaction rolls back and the method returns false without writing.
+    /// </summary>
+    public async Task<bool> DiscardStaleAnalysisAsync(
+        int chapterId,
+        CancellationToken cancellationToken
+    )
+    {
+        await using IDbContextTransaction transaction =
+            await dbContext.Database.BeginTransactionAsync(cancellationToken);
+        try
+        {
+            int rows = await dbContext
+                .ChapterLegacyColorRepairStates.Where(s =>
+                    s.ChapterId == chapterId
+                    && s.Status == ChapterLegacyColorRepairStatus.AnalysisComplete
+                )
+                .ExecuteDeleteAsync(cancellationToken);
+            if (rows != 1)
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                return false;
+            }
+
+            await dbContext
+                .ChapterLegacyColorRepairPages.Where(p => p.ChapterId == chapterId)
+                .ExecuteDeleteAsync(cancellationToken);
+
+            await transaction.CommitAsync(cancellationToken);
+            return true;
+        }
+        catch
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            throw;
+        }
+    }
+
+    /// <summary>
     ///     Persists a finished analysis as <see cref="ChapterLegacyColorRepairStatus.AnalysisComplete" />:
     ///     every existing page row of the chapter is replaced by
     ///     <paramref name="pageRows" />, and the claim is consumed — all in one transaction, and
@@ -428,11 +571,18 @@ public sealed class LegacyColorRepairStateService(ApplicationDbContext dbContext
     ///     Moves the chapter from analysis to queue: every
     ///     <see cref="LegacyColorRepairPageOutcome.SuspectSettingsInferred" /> page becomes
     ///     <see cref="LegacyColorRepairPageOutcome.Queued" /> and the state becomes
-    ///     <see cref="ChapterLegacyColorRepairStatus.Completed" />, in one transaction fenced on
-    ///     the AnalysisComplete state. Returns false (and rolls back) when the state already
+    ///     <see cref="ChapterLegacyColorRepairStatus.Completed" />, in one transaction.
+    ///     <paramref name="claimToken" /> fences the transition: null accepts the plain
+    ///     AnalysisComplete state (the fresh claim/analysis path), a non-null token requires the
+    ///     Claimed status with exactly that token (the reconciliation claim) and clears the claim
+    ///     and its lease on completion. Returns false (and rolls back) when the state already
     ///     moved on, so two reconcilers never double-queue.
     /// </summary>
-    public async Task<bool> MarkQueuedAsync(int chapterId, CancellationToken cancellationToken)
+    public async Task<bool> MarkQueuedAsync(
+        int chapterId,
+        string? claimToken,
+        CancellationToken cancellationToken
+    )
     {
         DateTime now = DateTime.UtcNow;
 
@@ -440,17 +590,29 @@ public sealed class LegacyColorRepairStateService(ApplicationDbContext dbContext
             await dbContext.Database.BeginTransactionAsync(cancellationToken);
         try
         {
-            int rows = await dbContext
-                .ChapterLegacyColorRepairStates.Where(s =>
-                    s.ChapterId == chapterId
-                    && s.Status == ChapterLegacyColorRepairStatus.AnalysisComplete
-                )
-                .ExecuteUpdateAsync(
-                    s =>
-                        s.SetProperty(x => x.Status, ChapterLegacyColorRepairStatus.Completed)
-                            .SetProperty(x => x.CompletedAtUtc, now),
-                    cancellationToken
+            IQueryable<ChapterLegacyColorRepairState> fencedStates =
+                dbContext.ChapterLegacyColorRepairStates.Where(s => s.ChapterId == chapterId);
+            if (claimToken is null)
+            {
+                fencedStates = fencedStates.Where(s =>
+                    s.Status == ChapterLegacyColorRepairStatus.AnalysisComplete
                 );
+            }
+            else
+            {
+                fencedStates = fencedStates.Where(s =>
+                    s.Status == ChapterLegacyColorRepairStatus.Claimed && s.ClaimToken == claimToken
+                );
+            }
+
+            int rows = await fencedStates.ExecuteUpdateAsync(
+                s =>
+                    s.SetProperty(x => x.Status, ChapterLegacyColorRepairStatus.Completed)
+                        .SetProperty(x => x.CompletedAtUtc, now)
+                        .SetProperty(x => x.ClaimToken, (string?)null)
+                        .SetProperty(x => x.ClaimExpiresUtc, (DateTime?)null),
+                cancellationToken
+            );
             if (rows != 1)
             {
                 await transaction.RollbackAsync(cancellationToken);
@@ -619,34 +781,51 @@ public sealed class LegacyColorRepairStateService(ApplicationDbContext dbContext
             return true;
         }
 
-        DateTime now = DateTime.UtcNow;
-        switch (repairState.Status)
+        return !IsExcludedFromFreshClaim(repairState, currentPairFingerprint, DateTime.UtcNow);
+    }
+
+    /// <summary>
+    ///     The shared eligibility decision, used by both the DB-only orchestrator eligibility
+    ///     (<see cref="IsEligibleAsync" />) and the fresh claim (<see cref="TryClaimAsync" />),
+    ///     so scheduler and orchestrator always agree. A state excludes the chapter from a fresh
+    ///     claim when it is a settled decision for the current algorithm version and pair
+    ///     fingerprint (Completed), an unexpired claim (Claimed), or a failure inside its
+    ///     exponential backoff window recorded against the same fingerprint (Failed). Unknown and
+    ///     AnalysisComplete are never excluded: AnalysisComplete is exactly the crash-recovery
+    ///     state the orchestrator reconciles, and a failure outside its backoff (or against a
+    ///     different fingerprint) is eligible again.
+    /// </summary>
+    /// <param name="state">The recorded state row.</param>
+    /// <param name="currentPairFingerprint">The pair fingerprint as of right now.</param>
+    /// <param name="now">The current UTC instant.</param>
+    public static bool IsExcludedFromFreshClaim(
+        ChapterLegacyColorRepairState state,
+        string? currentPairFingerprint,
+        DateTime now
+    )
+    {
+        switch (state.Status)
         {
             case ChapterLegacyColorRepairStatus.Completed:
                 // A settled decision only excludes the chapter while it was made by the current
                 // algorithm against the current archive pair.
-                return !(
-                    repairState.AlgorithmVersion == LegacyColorRepairConstants.AlgorithmVersion
-                    && repairState.ArchiveFingerprint == currentPairFingerprint
+                return (
+                    state.AlgorithmVersion == LegacyColorRepairConstants.AlgorithmVersion
+                    && state.ArchiveFingerprint == currentPairFingerprint
                 );
             case ChapterLegacyColorRepairStatus.Claimed:
-                return !(repairState.ClaimExpiresUtc is DateTime expires && expires > now);
+                return state.ClaimExpiresUtc is DateTime expires && expires > now;
             case ChapterLegacyColorRepairStatus.Failed:
-                if (
-                    repairState.ArchiveFingerprint == currentPairFingerprint
-                    && repairState.LastAttemptUtc is DateTime lastAttempt
-                )
-                {
-                    return now
-                        >= lastAttempt
-                            + LegacyColorRepairConstants.GetRetryDelay(repairState.FailureCount);
-                }
-
-                return true;
+                return (
+                    state.ArchiveFingerprint == currentPairFingerprint
+                    && state.LastAttemptUtc is DateTime lastAttempt
+                    && now
+                        < lastAttempt + LegacyColorRepairConstants.GetRetryDelay(state.FailureCount)
+                );
             default:
                 // Unknown and AnalysisComplete are not settled decisions: AnalysisComplete is
                 // exactly the crash-recovery state the orchestrator reconciles.
-                return true;
+                return false;
         }
     }
 
@@ -654,33 +833,12 @@ public sealed class LegacyColorRepairStateService(ApplicationDbContext dbContext
         ChapterLegacyColorRepairState state,
         string pairFingerprint,
         DateTime now
-    )
-    {
-        switch (state.Status)
-        {
-            case ChapterLegacyColorRepairStatus.Completed:
-                return !(
-                    state.AlgorithmVersion == LegacyColorRepairConstants.AlgorithmVersion
-                    && state.ArchiveFingerprint == pairFingerprint
-                );
-            case ChapterLegacyColorRepairStatus.Claimed:
-                return !(state.ClaimExpiresUtc is DateTime expires && expires > now);
-            case ChapterLegacyColorRepairStatus.Failed:
-                if (
-                    state.ArchiveFingerprint == pairFingerprint
-                    && state.LastAttemptUtc is DateTime lastAttempt
-                )
-                {
-                    return now
-                        >= lastAttempt
-                            + LegacyColorRepairConstants.GetRetryDelay(state.FailureCount);
-                }
-
-                return true;
-            default:
-                return true;
-        }
-    }
+    ) =>
+        // A fresh claim never takes an AnalysisComplete state: reconciliation owns it, and its
+        // claim is fenced on the version and fingerprint the persisted analysis was made
+        // against (TryClaimReconciliationAsync).
+        state.Status != ChapterLegacyColorRepairStatus.AnalysisComplete
+        && !IsExcludedFromFreshClaim(state, pairFingerprint, now);
 
     private static string[] NormalizeEntryNames(IReadOnlyCollection<string> outputEntryNames)
     {

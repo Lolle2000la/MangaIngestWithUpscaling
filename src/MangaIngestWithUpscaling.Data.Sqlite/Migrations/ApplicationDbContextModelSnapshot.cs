@@ -283,15 +283,15 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                     b.Property<int?>("CompressionFormat")
                         .HasColumnType("INTEGER");
 
-                    b.Property<double?>("EffectiveSmartDownscaleFactor")
-                        .HasColumnType("REAL");
-
                     b.Property<bool?>("EnableSmartDownscale")
                         .HasColumnType("INTEGER");
 
                     b.Property<string>("FailureMessage")
                         .HasMaxLength(1000)
                         .HasColumnType("TEXT");
+
+                    b.Property<double?>("GrayscaleDetectionThreshold")
+                        .HasColumnType("REAL");
 
                     b.Property<int?>("MaxDimension")
                         .HasColumnType("INTEGER");

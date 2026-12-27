@@ -140,7 +140,7 @@ public class DbMigratorRoundTripTests
                     EnableSmartDownscale = true,
                     SmartDownscaleThreshold = 0.5,
                     SmartDownscaleFactor = 0.8,
-                    EffectiveSmartDownscaleFactor = 0.7,
+                    GrayscaleDetectionThreshold = 5.5,
                     CompressionFormat = CompressionFormat.Avif,
                     Quality = 90,
                     QualityProvenance = LegacyColorRepairQualityProvenance.FormatDefault,
@@ -221,6 +221,7 @@ public class DbMigratorRoundTripTests
                 LegacyColorRepairQualityProvenance.FormatDefault,
                 migratedRepairPage.QualityProvenance
             );
+            Assert.Equal(5.5, migratedRepairPage.GrayscaleDetectionThreshold);
 
             // If sequences were not reset this would collide with the migrated row (Id = 1).
             postgres.Libraries.Add(
@@ -300,6 +301,7 @@ public class DbMigratorRoundTripTests
             LegacyColorRepairQualityProvenance.FormatDefault,
             roundTrippedRepairPage.QualityProvenance
         );
+        Assert.Equal(5.5, roundTrippedRepairPage.GrayscaleDetectionThreshold);
         Assert.Equal(
             new DateTime(2024, 3, 5, 6, 7, 8, DateTimeKind.Utc),
             roundTrippedRepairPage.UpdatedAtUtc

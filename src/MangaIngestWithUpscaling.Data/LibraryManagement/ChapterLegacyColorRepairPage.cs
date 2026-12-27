@@ -79,8 +79,13 @@ public class ChapterLegacyColorRepairPage
     /// <summary>The smart-downscale factor applied, <c>null</c> when none applied.</summary>
     public double? SmartDownscaleFactor { get; set; }
 
-    /// <summary>The effective smart-downscale factor after clamping, <c>null</c> when not computed.</summary>
-    public double? EffectiveSmartDownscaleFactor { get; set; }
+    /// <summary>
+    /// Snapshot of the grayscale detection threshold (legacy GUI 0-24 units) the analysis ran
+    /// with for this page's routing decision, <c>null</c> when unknown. Crash recovery rebuilds
+    /// the forced payload from the persisted rows, so the threshold must survive with them;
+    /// without it a reconciliation could only guess the current configuration's value.
+    /// </summary>
+    public double? GrayscaleDetectionThreshold { get; set; }
 
     /// <summary>
     /// The compression format the output page was (or will be) encoded with, or <c>null</c> when

@@ -88,11 +88,11 @@ public class RepairService(
             }
         }
 
-        // A forced re-upscaled page may already exist in the upscaled archive under an older output
-        // extension (e.g. 001.jpg when the repair now writes .webp). Removing the stale file from
-        // the extracted temp output before merging keeps the merged archive from carrying two
-        // entries for the same page. Only this temp work copy is touched; the live archive is only
-        // ever replaced by the atomic merge.
+        // A forced re-upscaled page may already exist in the upscaled archive under a differently
+        // spelled extension (e.g. 001.jpeg or 001.JPG when the repair normalizes to 001.jpg).
+        // Removing the stale file from the extracted temp output before merging keeps the merged
+        // archive from carrying two entries for the same page. Only this temp work copy is
+        // touched; the live archive is only ever replaced by the atomic merge.
         if (forcedReupscaleStems is { Count: > 0 })
         {
             var forcedStemSet = new HashSet<string>(

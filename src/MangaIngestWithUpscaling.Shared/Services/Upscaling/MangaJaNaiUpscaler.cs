@@ -555,13 +555,17 @@ public class MangaJaNaiUpscaler(
             preprocessingOptions,
             cancellationToken
         );
-        return await UpscalePreprocessedWithMetadataAsync(
+        // The override carries the grayscale threshold with its preprocessing settings: the
+        // forced legacy colour-route repair must route pages under the threshold its analysis
+        // ran with, not whatever the shared configuration holds now.
+        return await UpscalePreprocessedWithMetadataCoreAsync(
             preprocessed,
             outputPath,
             profile,
             progress,
             spoolContext,
-            cancellationToken
+            cancellationToken,
+            preprocessingOptions.GrayscaleDetectionThreshold
         );
     }
 
@@ -665,13 +669,34 @@ public class MangaJaNaiUpscaler(
         );
     }
 
-    public async Task<UpscaledChapterResult> UpscalePreprocessedWithMetadataAsync(
+    public Task<UpscaledChapterResult> UpscalePreprocessedWithMetadataAsync(
         IPreprocessedInput preprocessed,
         string outputPath,
         UpscalerProfile profile,
         IProgress<UpscaleProgress>? progress,
         PageUpscaleSpoolContext? spoolContext,
         CancellationToken cancellationToken
+    ) =>
+        // Configuration-driven path: no threshold override — the engine falls back to the
+        // worker's own configuration, exactly as before the override interface existed.
+        UpscalePreprocessedWithMetadataCoreAsync(
+            preprocessed,
+            outputPath,
+            profile,
+            progress,
+            spoolContext,
+            cancellationToken,
+            null
+        );
+
+    private async Task<UpscaledChapterResult> UpscalePreprocessedWithMetadataCoreAsync(
+        IPreprocessedInput preprocessed,
+        string outputPath,
+        UpscalerProfile profile,
+        IProgress<UpscaleProgress>? progress,
+        PageUpscaleSpoolContext? spoolContext,
+        CancellationToken cancellationToken,
+        double? grayscaleDetectionThreshold
     )
     {
         string inputPath = preprocessed.InputPath;
@@ -720,7 +745,8 @@ public class MangaJaNaiUpscaler(
             progress,
             spoolContext,
             preprocessed.PageMetadata,
-            cancellationToken
+            cancellationToken,
+            grayscaleDetectionThreshold
         );
     }
 
@@ -758,7 +784,8 @@ public class MangaJaNaiUpscaler(
         IProgress<UpscaleProgress>? progress,
         PageUpscaleSpoolContext? spoolContext,
         IReadOnlyDictionary<string, PreprocessedPageMetadata>? pageMetadata,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        double? grayscaleDetectionThreshold
     )
     {
         logger.LogInformation(
@@ -778,6 +805,9 @@ public class MangaJaNaiUpscaler(
             Scale = profile.ScalingFactor,
             Quality = profile.Quality,
             SpoolContext = MergePageMetadata(spoolContext, pageMetadata),
+            // Null keeps the engine on its own configuration; the preprocessing override carries
+            // the caller's threshold so the run reproduces the settings it was given.
+            GrayscaleDetectionThreshold = grayscaleDetectionThreshold,
         };
 
         try

@@ -85,45 +85,77 @@ public sealed class LegacyColorRoutingRepairService(
 
         if (state is not null)
         {
-            switch (state.Status)
+            if (state.Status == ChapterLegacyColorRepairStatus.AnalysisComplete)
             {
-                case ChapterLegacyColorRepairStatus.Completed:
-                    // A settled decision is terminal for this algorithm version and fingerprint;
-                    // a changed fingerprint or an older version made the chapter eligible again
-                    // and falls through to the claim below.
-                    if (
-                        state.AlgorithmVersion == LegacyColorRepairConstants.AlgorithmVersion
-                        && state.ArchiveFingerprint == fingerprint
+                // Reconcile only against an analysis that still describes this archive: a state
+                // recorded by a different algorithm version or against a different pair is stale
+                // — discard it and re-analyse, never reconcile it into a repair.
+                if (
+                    state.AlgorithmVersion != LegacyColorRepairConstants.AlgorithmVersion
+                    || !string.Equals(
+                        state.ArchiveFingerprint,
+                        fingerprint,
+                        StringComparison.Ordinal
                     )
+                )
+                {
+                    bool discarded = await stateService.DiscardStaleAnalysisAsync(
+                        chapterId,
+                        cancellationToken
+                    );
+                    if (!discarded)
                     {
+                        // The state moved on underneath us (another reconciler claimed or
+                        // replaced it): fail safe and let a later pass decide.
                         return;
                     }
 
-                    break;
-                case ChapterLegacyColorRepairStatus.Claimed:
-                    if (state.ClaimExpiresUtc is DateTime expires && expires > DateTime.UtcNow)
+                    logger.LogInformation(
+                        "Chapter {ChapterId} ({FileName}) carried a stale AnalysisComplete state (algorithm version {StoredVersion}, fingerprint {StoredFingerprint}); it was discarded for a fresh analysis.",
+                        chapterId,
+                        chapter.FileName,
+                        state.AlgorithmVersion,
+                        state.ArchiveFingerprint
+                    );
+                    // The stale state is gone: fall through to the fresh claim below.
+                }
+                else
+                {
+                    // Two reconcilers can meet here: the claim is a single conditional update,
+                    // so exactly one of them reconstructs and enqueues the repair.
+                    string? reconciliationToken = await stateService.TryClaimReconciliationAsync(
+                        chapterId,
+                        fingerprint,
+                        cancellationToken
+                    );
+                    if (reconciliationToken is null)
                     {
-                        // Another worker holds the lease; its analysis is in flight.
+                        // Another reconciler won the claim and owns the enqueue.
                         return;
                     }
 
-                    break;
-                case ChapterLegacyColorRepairStatus.Failed:
-                    if (
-                        state.ArchiveFingerprint == fingerprint
-                        && state.LastAttemptUtc is DateTime lastAttempt
-                        && DateTime.UtcNow
-                            < lastAttempt
-                                + LegacyColorRepairConstants.GetRetryDelay(state.FailureCount)
-                    )
-                    {
-                        return;
-                    }
-
-                    break;
-                case ChapterLegacyColorRepairStatus.AnalysisComplete:
-                    await ReconcileAnalysisCompleteAsync(chapter, fingerprint, cancellationToken);
+                    // The payload carries the stored analysis' fingerprint — equal to the freshly
+                    // computed one by the check above, but taken from the stored state.
+                    await ReconcileAnalysisCompleteAsync(
+                        chapter,
+                        state.ArchiveFingerprint ?? fingerprint,
+                        reconciliationToken,
+                        cancellationToken
+                    );
                     return;
+                }
+            }
+            else if (
+                LegacyColorRepairStateService.IsExcludedFromFreshClaim(
+                    state,
+                    fingerprint,
+                    DateTime.UtcNow
+                )
+            )
+            {
+                // A settled decision for this pair, another worker's live lease, or a failure
+                // inside its backoff window: nothing to do here.
+                return;
             }
         }
 
@@ -391,7 +423,11 @@ public sealed class LegacyColorRoutingRepairService(
             .AnyAsync(cancellationToken);
         if (repairTaskActive)
         {
-            bool queued = await stateService.MarkQueuedAsync(chapterId, cancellationToken);
+            bool queued = await stateService.MarkQueuedAsync(
+                chapterId,
+                claimToken: null,
+                cancellationToken
+            );
             logger.LogInformation(
                 "Chapter {ChapterId} ({FileName}) already has an active repair task; its inferred pages were marked queued without enqueueing a duplicate (queued={Queued}).",
                 chapterId,
@@ -436,7 +472,11 @@ public sealed class LegacyColorRoutingRepairService(
             return;
         }
 
-        bool markQueued = await stateService.MarkQueuedAsync(chapterId, cancellationToken);
+        bool markQueued = await stateService.MarkQueuedAsync(
+            chapterId,
+            claimToken: null,
+            cancellationToken
+        );
         if (!markQueued)
         {
             logger.LogWarning(
@@ -450,14 +490,27 @@ public sealed class LegacyColorRoutingRepairService(
     /// <summary>
     ///     Reconciles an <see cref="ChapterLegacyColorRepairStatus.AnalysisComplete" /> state —
     ///     the crash-recovery path between a persisted analysis and the queueing of its forced
-    ///     repair. Pages already Queued/Repaired/Failed mean the repair ran or was queued by an
-    ///     earlier pass: the state completes. Inferred pages mean the queueing never happened:
-    ///     an active repair task is adopted, otherwise the settings are reconstructed from the
-    ///     persisted rows and the task is enqueued.
+    ///     repair, under the reconciliation claim <paramref name="reconciliationToken" />. Pages
+    ///     already Queued/Repaired/Failed mean the repair ran or was queued by an earlier pass:
+    ///     the state completes. Inferred pages mean the queueing never happened: an active repair
+    ///     task is adopted, otherwise the settings are reconstructed from the persisted rows and
+    ///     the task is enqueued. A failed enqueue reverts the claim so a later pass retries.
     /// </summary>
+    /// <param name="chapter">The chapter being reconciled.</param>
+    /// <param name="storedFingerprint">
+    ///     The <c>ArchiveFingerprint</c> stored with the reconciled analysis (not the freshly
+    ///     computed pair fingerprint): the reconstructed repair payload must describe the
+    ///     archive the analysis actually read.
+    /// </param>
+    /// <param name="reconciliationToken">
+    ///     The claim token from <c>TryClaimReconciliationAsync</c>; every queued transition is
+    ///     fenced on it.
+    /// </param>
+    /// <param name="cancellationToken">Propagates notification that operations should be canceled.</param>
     private async Task ReconcileAnalysisCompleteAsync(
         Chapter chapter,
-        string fingerprint,
+        string storedFingerprint,
+        string reconciliationToken,
         CancellationToken cancellationToken
     )
     {
@@ -478,7 +531,11 @@ public sealed class LegacyColorRoutingRepairService(
                 .AnyAsync(cancellationToken);
             if (repairTaskActive)
             {
-                bool queued = await stateService.MarkQueuedAsync(chapter.Id, cancellationToken);
+                bool queued = await stateService.MarkQueuedAsync(
+                    chapter.Id,
+                    reconciliationToken,
+                    cancellationToken
+                );
                 logger.LogInformation(
                     "Reconciled chapter {ChapterId} ({FileName}): an active repair task already covers its inferred pages (queued={Queued}).",
                     chapter.Id,
@@ -488,7 +545,7 @@ public sealed class LegacyColorRoutingRepairService(
                 return;
             }
 
-            ForcedRepairSettings? reconstructed = ReconstructSettings(pageRows, fingerprint);
+            ForcedRepairSettings? reconstructed = ReconstructSettings(pageRows, storedFingerprint);
             List<ForcedRepairPage> forcedPages =
             [
                 .. pageRows
@@ -511,7 +568,11 @@ public sealed class LegacyColorRoutingRepairService(
                 // The persisted rows cannot be rebuilt into a valid repair payload. Complete
                 // the state so the chapter is not re-analysed forever; the pages stay as they
                 // are and no task is enqueued.
-                bool queued = await stateService.MarkQueuedAsync(chapter.Id, cancellationToken);
+                bool queued = await stateService.MarkQueuedAsync(
+                    chapter.Id,
+                    reconciliationToken,
+                    cancellationToken
+                );
                 logger.LogWarning(
                     "Reconciled chapter {ChapterId} ({FileName}): its inferred pages could not be rebuilt into a valid repair payload; no task was enqueued (completed={Completed}).",
                     chapter.Id,
@@ -536,16 +597,28 @@ public sealed class LegacyColorRoutingRepairService(
             }
             catch (Exception ex)
             {
+                // Hand the claim back: the state stays AnalysisComplete (under its own
+                // fingerprint and version) so a later reconciliation pass retries the enqueue.
+                bool reverted = await stateService.RevertReconciliationClaimAsync(
+                    chapter.Id,
+                    reconciliationToken,
+                    cancellationToken
+                );
                 logger.LogError(
                     ex,
-                    "Could not enqueue the reconstructed repair for chapter {ChapterId} ({FileName}); the analysis stays complete for a later reconciliation.",
+                    "Could not enqueue the reconstructed repair for chapter {ChapterId} ({FileName}); the reconciliation claim was reverted for a later pass (reverted={Reverted}).",
                     chapter.Id,
-                    chapter.FileName
+                    chapter.FileName,
+                    reverted
                 );
                 return;
             }
 
-            bool markQueued = await stateService.MarkQueuedAsync(chapter.Id, cancellationToken);
+            bool markQueued = await stateService.MarkQueuedAsync(
+                chapter.Id,
+                reconciliationToken,
+                cancellationToken
+            );
             logger.LogInformation(
                 "Reconciled chapter {ChapterId} ({FileName}): enqueued the reconstructed forced repair for its inferred pages (queued={Queued}).",
                 chapter.Id,
@@ -564,7 +637,11 @@ public sealed class LegacyColorRoutingRepairService(
             )
         )
         {
-            bool completed = await stateService.MarkQueuedAsync(chapter.Id, cancellationToken);
+            bool completed = await stateService.MarkQueuedAsync(
+                chapter.Id,
+                reconciliationToken,
+                cancellationToken
+            );
             logger.LogInformation(
                 "Reconciled chapter {ChapterId} ({FileName}): its pages already moved past inference; completed the state (completed={Completed}).",
                 chapter.Id,
@@ -576,7 +653,11 @@ public sealed class LegacyColorRoutingRepairService(
 
         // AnalysisComplete with no suspect pages at all is not a state the analysis writes
         // (it completes directly); treat it as settled anyway.
-        bool settled = await stateService.MarkQueuedAsync(chapter.Id, cancellationToken);
+        bool settled = await stateService.MarkQueuedAsync(
+            chapter.Id,
+            reconciliationToken,
+            cancellationToken
+        );
         logger.LogInformation(
             "Reconciled chapter {ChapterId} ({FileName}): no suspect pages remained; completed the state (completed={Completed}).",
             chapter.Id,
@@ -586,14 +667,22 @@ public sealed class LegacyColorRoutingRepairService(
     }
 
     /// <summary>
-    ///     Rebuilds the forced settings from the persisted inferred page rows. The page rows
-    ///     carry every setting except the grayscale detection threshold (there is no column for
-    ///     it), which comes from the current configuration — the same value any re-analysis
-    ///     would run with.
+    ///     Rebuilds the forced settings from the persisted inferred page rows. The rows carry
+    ///     every setting the analysis ran with, the grayscale detection threshold included: the
+    ///     snapshot must survive crash recovery, so reconciliation reproduces the analysis'
+    ///     routing decisions rather than guessing. Only a row persisted without the snapshot
+    ///     (an older algorithm version) falls back to the current configuration's value — the
+    ///     same value any re-analysis would run with. The fingerprint is the one stored with the
+    ///     reconciled analysis, not a freshly computed pair fingerprint: the payload must
+    ///     describe the archive the analysis actually read.
     /// </summary>
+    /// <param name="pageRows">The chapter's persisted page rows.</param>
+    /// <param name="storedFingerprint">
+    ///     The <c>ArchiveFingerprint</c> stored with the analysis being reconciled.
+    /// </param>
     private ForcedRepairSettings? ReconstructSettings(
         IReadOnlyList<ChapterLegacyColorRepairPage> pageRows,
-        string fingerprint
+        string storedFingerprint
     )
     {
         ChapterLegacyColorRepairPage? sample = pageRows.FirstOrDefault(p =>
@@ -618,9 +707,10 @@ public sealed class LegacyColorRoutingRepairService(
             EnableSmartDownscale = sample.EnableSmartDownscale ?? false,
             SmartDownscaleThreshold = sample.SmartDownscaleThreshold,
             SmartDownscaleFactor = sample.SmartDownscaleFactor,
-            GrayscaleDetectionThreshold = upscalerConfig.Value.GrayscaleDetectionThreshold,
+            GrayscaleDetectionThreshold = sample.GrayscaleDetectionThreshold
+                ?? upscalerConfig.Value.GrayscaleDetectionThreshold,
             QualityProvenance = sample.QualityProvenance,
-            ArchiveFingerprint = fingerprint,
+            ArchiveFingerprint = storedFingerprint,
         };
     }
 
@@ -695,6 +785,7 @@ public sealed class LegacyColorRoutingRepairService(
             EnableSmartDownscale = page.InferredSettings?.EnableSmartDownscale,
             SmartDownscaleThreshold = page.InferredSettings?.SmartDownscaleThreshold,
             SmartDownscaleFactor = page.InferredSettings?.SmartDownscaleFactor,
+            GrayscaleDetectionThreshold = page.InferredSettings?.GrayscaleDetectionThreshold,
             CompressionFormat = page.InferredSettings?.CompressionFormat,
             Quality = page.InferredSettings?.Quality,
             QualityProvenance = page.InferredSettings?.QualityProvenance
