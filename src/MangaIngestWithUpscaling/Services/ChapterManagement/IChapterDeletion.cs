@@ -11,13 +11,21 @@ public interface IChapterDeletion
     ///     disposal. A refused or failed file deletion preserves the file but the row is still
     ///     removed; the result reports each file outcome and whether the row was removed.
     ///     <para>
-    ///         A durable <c>DeletionMarker</c> is committed before any file deletion or row removal
-    ///         starts (and removed only after every requested file is verified absent and the row
-    ///         is gone, while the gate is still held), so a concurrent publish discards its output
-    ///         for an intentionally deleted chapter. When the fresh chapter row is already absent
-    ///         but a marker for it is active, the flagged files are deleted from the marker
-    ///         snapshot under the marker library's roots (marker-recovery mode) instead of being
-    ///         preserved; with no marker the existing preserve behaviour stands.
+    ///         Inline chapter deletion uses an in-process deletion marker scope
+    ///         (<see cref="IDeletionMarkerManager.BeginChapterDeletion" />) for the duration of the
+    ///         operation, so the publish/rename/merge guards block while it runs; chapters remain
+    ///         inline (not task-queued). The scope is disposed only when the deletion verified
+    ///         complete (the row removed and every requested file confirmed deleted or already
+    ///         absent); a refused/failed file deletion or a failed row removal retains the marker,
+    ///         so the guards stay blocked. Residual limitation: an inline chapter deletion has no
+    ///         durable marker — an incomplete or interrupted attempt keeps the process-local
+    ///         marker only until the process restarts (the marker dies with the process); recovery
+    ///         relies on the orphan scan/user retry, and the publish guards are not blocked after
+    ///         restart.
+    ///     </para>
+    ///     <para>
+    ///         Single-process assumption: the deletion markers and the library mutation gate live
+    ///         in this process only and are not coordinated across multiple app replicas.
     ///     </para>
     ///     <para>
     ///         The chapter is reloaded by <see cref="Chapter.Id" /> in a short-lived context owned by
@@ -72,13 +80,13 @@ public interface IChapterDeletion
     ///     the chapter rows and the manga row, and saving the graph change versioned while the
     ///     library gate is held.
     ///     <para>
-    ///         A durable manga-scoped <c>DeletionMarker</c> (snapshot of all fresh chapters) is
-    ///         committed before any file deletion or row removal starts and removed only after
-    ///         every requested file is verified absent and the rows are gone. When the manga row is
-    ///         already absent but a marker for it is active, the flagged files are deleted from the
-    ///         marker snapshots under the marker library's roots and surviving chapter rows are
-    ///         removed (marker-recovery mode); with no marker the existing preserve-the-files
-    ///         behaviour stands.
+    ///         Manga deletion is queued as a <c>DeleteMangaTask</c>: the active task row is the
+    ///         source of truth for the in-memory deletion marker (the task's presence and state
+    ///         derive the marker), and the task payload carries a
+    ///         <see cref="MangaDeletionRecoverySnapshot" /> used to finish file deletion when the
+    ///         manga/chapter rows are already gone. Single-process assumption: the deletion
+    ///         markers and the library mutation gate live in this process only and are not
+    ///         coordinated across multiple app replicas.
     ///     </para>
     ///     <para>
     ///         The manga, its library and its chapters are reloaded by <see cref="Manga.Id" /> in a
@@ -99,6 +107,31 @@ public interface IChapterDeletion
         Manga manga,
         bool deleteNormal,
         bool deleteUpscaled,
+        CancellationToken cancellationToken = default
+    );
+
+    /// <summary>
+    ///     Deletes a manga and its chapters like <see cref="DeleteMangaAsync(Manga, bool, bool, CancellationToken)" />,
+    ///     with an optional deletion recovery snapshot for the absent-row path.
+    ///     <para>
+    ///         <paramref name="recoverySnapshot" /> is only consulted when the manga row is already
+    ///         absent (a crash or a failed attempt after row removal): it supplies the library id
+    ///         and the chapter file identities so the flagged files can still be deleted under the
+    ///         snapshot library's roots (same safety policy as live deletion) and any surviving
+    ///         chapter rows of the manga are removed. Without a snapshot, the existing absent-row
+    ///         preserve-the-files behaviour stands unchanged.
+    ///     </para>
+    ///     <para>
+    ///         The row-removal and file-preserve semantics are otherwise unchanged: the result
+    ///         reports the requested file outcomes per chapter, and the rows are removed even when
+    ///         a file is refused or fails.
+    ///     </para>
+    /// </summary>
+    Task<MangaDeletionResult> DeleteMangaAsync(
+        Manga manga,
+        bool deleteNormal,
+        bool deleteUpscaled,
+        MangaDeletionRecoverySnapshot? recoverySnapshot,
         CancellationToken cancellationToken = default
     );
 }

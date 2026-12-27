@@ -223,4 +223,25 @@
   <data name="CancelPending_NotFound" xml:space="preserve">
     <value>The task no longer exists in the queue</value>
   </data>
+  <data name="Button_CancelRunningTask" xml:space="preserve">
+    <value>Cancel running task</value>
+  </data>
+  <data name="Text_TaskCancelling" xml:space="preserve">
+    <value>Cancelling…</value>
+  </data>
+  <data name="Text_TaskFinalizing" xml:space="preserve">
+    <value>Finalizing…</value>
+  </data>
+  <data name="CancelRunning_Requested" xml:space="preserve">
+    <value>Cancellation requested for the running task</value>
+  </data>
+  <data name="CancelRunning_NotProcessing" xml:space="preserve">
+    <value>The task is no longer running</value>
+  </data>
+  <data name="CancelRunning_NotCancellable" xml:space="preserve">
+    <value>This task cannot be cancelled while running</value>
+  </data>
+  <data name="CancelRunning_NotFound" xml:space="preserve">
+    <value>The task no longer exists in the queue</value>
+  </data>
 </root>

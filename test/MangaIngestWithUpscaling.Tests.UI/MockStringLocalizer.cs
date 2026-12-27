@@ -77,6 +77,14 @@ public class MockStringLocalizer<T> : IStringLocalizer<T>
         { "Error_QueuingRename", "Error: the rename could not be queued: {0}" },
         { "Text_MangaLocked", "A background task is modifying this manga." },
         { "Button_CancelQueuedTask", "Cancel queued task" },
+        { "Tooltip_CancelRunningTask", "Cancel the running task for this manga" },
+        { "Button_CancelRunningTask", "Cancel running task" },
+        { "Text_TaskCancelling", "Cancelling…" },
+        { "Text_TaskFinalizing", "Finalizing…" },
+        { "CancelRunning_Requested", "Cancellation requested for the running task" },
+        { "CancelRunning_NotProcessing", "The task is no longer running" },
+        { "CancelRunning_NotCancellable", "This task cannot be cancelled while running" },
+        { "CancelRunning_NotFound", "The task no longer exists in the queue" },
         {
             "Warning_TitleQueuedRename",
             "Saving queues a background task that moves the files and updates the metadata. The title stays unchanged until that task finishes."

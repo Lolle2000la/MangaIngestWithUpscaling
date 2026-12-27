@@ -18,7 +18,7 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
         {
 #pragma warning disable 612, 618
             modelBuilder
-                .HasAnnotation("ProductVersion", "10.0.16")
+                .HasAnnotation("ProductVersion", "10.0.15")
                 .HasAnnotation("Relational:MaxIdentifierLength", 63);
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
@@ -285,46 +285,6 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                         .IsUnique();
 
                     b.ToTable("Chapters");
-                });
-
-            modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.DeletionMarker", b =>
-                {
-                    b.Property<int>("Id")
-                        .ValueGeneratedOnAdd()
-                        .HasColumnType("integer");
-
-                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
-
-                    b.Property<int?>("ChapterId")
-                        .HasColumnType("integer");
-
-                    b.Property<DateTime>("CreatedAt")
-                        .HasColumnType("timestamp with time zone");
-
-                    b.Property<bool>("DeleteOriginalFiles")
-                        .HasColumnType("boolean");
-
-                    b.Property<bool>("DeleteUpscaledFiles")
-                        .HasColumnType("boolean");
-
-                    b.Property<int>("LibraryId")
-                        .HasColumnType("integer");
-
-                    b.Property<int?>("MangaId")
-                        .HasColumnType("integer");
-
-                    b.Property<string>("RelativePathsJson")
-                        .HasColumnType("text");
-
-                    b.HasKey("Id");
-
-                    b.HasIndex("ChapterId");
-
-                    b.HasIndex("LibraryId");
-
-                    b.HasIndex("MangaId");
-
-                    b.ToTable("DeletionMarkers");
                 });
 
             modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.FilteredImage", b =>

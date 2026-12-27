@@ -1,5 +1,6 @@
 ﻿using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.MangaManagement;
 using Microsoft.EntityFrameworkCore;
 
@@ -47,6 +48,7 @@ public class MergeMangaTask : BaseTask
     {
         IMangaMerger merger = services.GetRequiredService<IMangaMerger>();
         ITaskLockService taskLockService = services.GetRequiredService<ITaskLockService>();
+        IDeletionMarkerQuery deletionMarkers = services.GetRequiredService<IDeletionMarkerQuery>();
         IDbContextFactory<ApplicationDbContext> dbContextFactory = services.GetRequiredService<
             IDbContextFactory<ApplicationDbContext>
         >();
@@ -109,17 +111,9 @@ public class MergeMangaTask : BaseTask
             .Where(c => participantMangaIds.Contains(c.MangaId))
             .Select(c => c.Id)
             .ToListAsync(cancellationToken);
-        bool deletionMarkerActive = await dbContext
-            .DeletionMarkers.AsNoTracking()
-            .AnyAsync(
-                marker =>
-                    (marker.MangaId != null && participantMangaIds.Contains(marker.MangaId.Value))
-                    || (
-                        marker.ChapterId != null
-                        && participantChapterIds.Contains(marker.ChapterId.Value)
-                    ),
-                cancellationToken
-            );
+        bool deletionMarkerActive =
+            participantMangaIds.Any(deletionMarkers.IsMangaMarkedForDeletion)
+            || participantChapterIds.Any(deletionMarkers.IsChapterMarkedForDeletion);
         if (deletionMarkerActive)
         {
             throw new InvalidOperationException(

@@ -54,7 +54,6 @@ public class CrossProviderSchemaParityTests
         "ChapterSplitProcessingStates.ModifiedAt: sqlite=text|False, postgres=datetime|False",
         "Chapters.CreatedAt: sqlite=text|True, postgres=datetime|False",
         "Chapters.ModifiedAt: sqlite=text|True, postgres=datetime|False",
-        "DeletionMarkers.CreatedAt: sqlite=text|False, postgres=datetime|False",
         "FilteredImages.DateAdded: sqlite=text|False, postgres=datetime|False",
         "FilteredImages.LastMatchedAt: sqlite=text|False, postgres=datetime|False",
         "Libraries.CreatedAt: sqlite=text|False, postgres=datetime|False",
@@ -75,8 +74,6 @@ public class CrossProviderSchemaParityTests
         "AspNetUsers.PhoneNumberConfirmed: sqlite=integer|False, postgres=boolean|False",
         "AspNetUsers.TwoFactorEnabled: sqlite=integer|False, postgres=boolean|False",
         "Chapters.IsUpscaled: sqlite=integer|False, postgres=boolean|False",
-        "DeletionMarkers.DeleteOriginalFiles: sqlite=integer|False, postgres=boolean|False",
-        "DeletionMarkers.DeleteUpscaledFiles: sqlite=integer|False, postgres=boolean|False",
         "Libraries.MergeChapterParts: sqlite=integer|False, postgres=boolean|False",
         "Libraries.UpscaleOnIngest: sqlite=integer|False, postgres=boolean|False",
         "MangaSeries.MergeChapterParts: sqlite=integer|False, postgres=boolean|False",
@@ -88,6 +85,24 @@ public class CrossProviderSchemaParityTests
         // Added by ALTER TABLE with a default on SQLite only.
         "PersistedTasks.Order: sqlite=integer|True, postgres=integer|False",
     ];
+
+    [Fact]
+    public void EfModel_DeclaresNoDeletionMarkerEntityOrTable()
+    {
+        // The durable DeletionMarker table was removed: manga deletion markers are derived from
+        // active persisted DeleteMangaTask rows and inline chapter scopes from DeletionMarkerService
+        // (in-memory only), so the EF model must not redeclare the entity or its table.
+        DbContextOptions<ApplicationDbContext> options =
+            new DbContextOptionsBuilder<ApplicationDbContext>()
+                .UseSqlite("Data Source=:memory:")
+                .Options;
+        using ApplicationDbContext context = new(options);
+
+        Assert.DoesNotContain(context.Model.GetEntityTypes(), entityType =>
+            entityType.ClrType.Name == "DeletionMarker"
+            || entityType.GetTableName() == "DeletionMarkers"
+        );
+    }
 
     [Fact]
     public async Task MigratedSchemas_AgreeOnTablesColumnsAndNullability()

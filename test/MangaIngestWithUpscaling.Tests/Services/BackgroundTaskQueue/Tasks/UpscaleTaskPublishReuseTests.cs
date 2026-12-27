@@ -4,6 +4,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
@@ -178,6 +179,9 @@ public class UpscaleTaskPublishReuseTests : IAsyncDisposable
                 task,
                 [
                     Substitute.For<IServiceProvider>(),
+                    // The publish guard reads the in-memory marker service; an empty one keeps
+                    // the marker clauses inert for these reuse tests.
+                    new DeletionMarkerService(),
                     db,
                     metadata,
                     new GenericFileSystem(),

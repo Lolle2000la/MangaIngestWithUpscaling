@@ -305,9 +305,6 @@ public static class DataMigrator
         Add("MangaSeries", c => c.MangaSeries, target.MangaSeries);
         Add("MangaAlternativeTitles", c => c.MangaAlternativeTitles, target.MangaAlternativeTitles);
         Add("Chapters", c => c.Chapters, target.Chapters);
-        // No foreign keys by design (markers outlive the rows they reference), so the position only
-        // groups the library-management tables together.
-        Add("DeletionMarkers", c => c.DeletionMarkers, target.DeletionMarkers);
         Add("MergedChapterInfos", c => c.MergedChapterInfos, target.MergedChapterInfos);
         Add("FilteredImages", c => c.FilteredImages, target.FilteredImages);
         Add(
@@ -724,7 +721,6 @@ public static class DataMigrator
         "ChapterSplitProcessingStates",
         "Chapters",
         "DataProtectionKeys",
-        "DeletionMarkers",
         "FilteredImages",
         "Libraries",
         "LibraryFilterRules",

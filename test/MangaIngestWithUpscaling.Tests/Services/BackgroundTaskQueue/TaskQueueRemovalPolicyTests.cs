@@ -94,10 +94,10 @@ public class TaskQueueRemovalPolicyTests : IAsyncDisposable
     public async Task RemoveTaskAsync_PendingNonCancellable_ThrowsAndKeepsRowAndMemory()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        // DeleteMangaTask refuses pending cancellation: removing it would orphan an in-flight
-        // deletion that must run to completion through its marker.
+        // A task type that refuses pending cancellation cannot be removed while it is still
+        // waiting: removing it would take its future run out from under the queue.
         PersistedTask task = await EnqueueLastAsync(
-            new DeleteMangaTask(mangaId: 1, deleteOriginalFiles: true, deleteUpscaledFiles: true),
+            new LoggingTask { Message = "x", CanCancelPending = false },
             ct
         );
 
@@ -107,6 +107,32 @@ public class TaskQueueRemovalPolicyTests : IAsyncDisposable
         Assert.NotNull(row);
         Assert.Equal(PersistedTaskStatus.Pending, row!.Status);
         Assert.Contains(_taskQueue.GetStandardSnapshot(), t => t.Id == task.Id);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RemoveTaskAsync_PendingDeleteMangaTask_RemovesRowMemoryAndAnnounces()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        // A queued deletion has not touched any files yet, so it stays removable until execution
+        // begins (the running deletion is the non-cancellable phase).
+        PersistedTask task = await EnqueueLastAsync(
+            new DeleteMangaTask(mangaId: 1, deleteOriginalFiles: true, deleteUpscaledFiles: true),
+            ct
+        );
+
+        List<int> removedIds = [];
+        _taskQueue.TaskRemoved += t =>
+        {
+            removedIds.Add(t.Id);
+            return Task.CompletedTask;
+        };
+
+        await _taskQueue.RemoveTaskAsync(task);
+
+        Assert.Null(await FindTaskAsync(task.Id, ct));
+        Assert.Empty(_taskQueue.GetStandardSnapshot());
+        Assert.Equal([task.Id], removedIds);
     }
 
     [Fact]
@@ -225,7 +251,7 @@ public class TaskQueueRemovalPolicyTests : IAsyncDisposable
         CancellationToken ct = TestContext.Current.CancellationToken;
         PersistedTask processing = await EnqueueLastAsync(new LoggingTask { Message = "a" }, ct);
         PersistedTask nonCancellable = await EnqueueLastAsync(
-            new DeleteMangaTask(mangaId: 2, deleteOriginalFiles: true, deleteUpscaledFiles: true),
+            new LoggingTask { Message = "b", CanCancelPending = false },
             ct
         );
         PersistedTask pendingCancellable = await EnqueueLastAsync(

@@ -223,4 +223,25 @@
   <data name="CancelPending_NotFound" xml:space="preserve">
     <value>タスクはキューに存在しません</value>
   </data>
+  <data name="Button_CancelRunningTask" xml:space="preserve">
+    <value>実行中のタスクをキャンセル</value>
+  </data>
+  <data name="Text_TaskCancelling" xml:space="preserve">
+    <value>キャンセル中…</value>
+  </data>
+  <data name="Text_TaskFinalizing" xml:space="preserve">
+    <value>最終処理中…</value>
+  </data>
+  <data name="CancelRunning_Requested" xml:space="preserve">
+    <value>実行中のタスクのキャンセルを要求しました</value>
+  </data>
+  <data name="CancelRunning_NotProcessing" xml:space="preserve">
+    <value>タスクは実行されていません</value>
+  </data>
+  <data name="CancelRunning_NotCancellable" xml:space="preserve">
+    <value>このタスクは実行中にキャンセルできません</value>
+  </data>
+  <data name="CancelRunning_NotFound" xml:space="preserve">
+    <value>タスクはキューに存在しません</value>
+  </data>
 </root>

@@ -8,9 +8,6 @@
 @inject ISnackbar Snackbar
 
 @inject TaskQueue TaskQueue
-@inject StandardTaskProcessor StandardTaskProcessor
-@inject UpscaleTaskProcessor UpscaleTaskProcessor
-@inject DistributedUpscaleTaskProcessor DistributedUpscaleTaskProcessor
 @inject TaskRegistry TaskRegistry
 @inject IQuietHoursGate QuietHours
 @inject TimeProvider TimeProvider
@@ -35,12 +32,12 @@
     <MudItem lg="6" xs="12">
         <TaskTable @key="@("standard-tasks")" Upscale="false" Title="@Loc["StandardTasks"]" OnClearCompleted="OnClearCompletedStandardTasks"
             OnClearFailed="OnClearFailedStandardTasks" OnRetryFailed="OnRetryFailed" OnDelete="OnDelete"
-            OnCancel="OnCancelStandardTask" OnCancelPending="OnCancelPendingTask" OnRunNow="OnRunNow" />
+            OnCancel="OnCancelRunningTask" OnCancelPending="OnCancelPendingTask" OnRunNow="OnRunNow" />
     </MudItem>
     <MudItem lg="6" xs="12">
         <TaskTable @key="@("upscale-tasks")" Upscale="true" Title="@Loc["UpscalingTasks"]" OnClearCompleted="OnClearCompletedUpscaleTasks"
             OnClearFailed="OnClearFailedUpscaleTasks" OnRetryFailed="OnRetryFailed" OnDelete="OnDelete"
-            OnCancel="OnCancelUpscaleTask" OnCancelPending="OnCancelPendingTask" OnRunNow="OnRunNow" />
+            OnCancel="OnCancelRunningTask" OnCancelPending="OnCancelPendingTask" OnRunNow="OnRunNow" />
     </MudItem>
 </MudGrid>
 
@@ -222,40 +219,17 @@
         }
     }
 
-    private Task OnCancelStandardTask(PersistedTask task)
+    private async Task OnCancelRunningTask(PersistedTask task)
     {
         try
         {
-            // CancelCurrent reports whether the guarded cancel was actually requested: false
-            // means the task is no longer the processor's current task, refuses running
-            // cancellation, or is in its non-cancellable phase. The table only offers the
-            // button while the policy allows it, so false here is a race or a refusal and
-            // must not pass silently.
-            if (!StandardTaskProcessor.CancelCurrent(task))
-            {
-                Snackbar.Add(Loc["Error_CancelRunning"], Severity.Warning);
-                StateHasChanged();
-            }
-        }
-        catch (Exception ex)
-        {
-            Logger.LogError(ex, "Failed to cancel task {TaskId}", task.Id);
-            Snackbar.Add("Failed to cancel task: " + ex.Message, Severity.Error);
-            StateHasChanged();
-        }
-
-        return Task.CompletedTask;
-    }
-
-    private async Task OnCancelUpscaleTask(PersistedTask task)
-    {
-        try
-        {
-            // An upscale task runs either locally or on a remote worker; each processor only
-            // tracks its own. A cancel is accepted when at least one of them requested it.
-            bool localCancelled = UpscaleTaskProcessor.CancelCurrent(task);
-            bool remoteCancelled = await DistributedUpscaleTaskProcessor.CancelCurrent(task);
-            if (!localCancelled && !remoteCancelled)
+            // The queue freshly validates the Processing status and the live progress gate and
+            // dispatches to the owning processor (local or remote for upscale tasks); this page
+            // must never call processor internals or unlock locally. Requested means the cancel
+            // was accepted and the registry status updates follow; any other outcome is a race
+            // or a refusal and must not pass silently.
+            RunningCancelOutcome outcome = await TaskQueue.TryCancelRunningAsync(task.Id);
+            if (outcome != RunningCancelOutcome.Requested)
             {
                 Snackbar.Add(Loc["Error_CancelRunning"], Severity.Warning);
                 StateHasChanged();

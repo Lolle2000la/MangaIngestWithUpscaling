@@ -28,7 +28,8 @@ public class MangaMerger(
     IFileSystem fileSystem,
     IChapterChangedNotifier chapterChangedNotifier,
     IDbContextFactory<ApplicationDbContext>? dbContextFactory = null,
-    ITaskQueue? taskQueue = null
+    ITaskQueue? taskQueue = null,
+    IDeletionMarkerQuery? deletionMarkers = null
 ) : IMangaMerger
 {
     /// <summary>
@@ -2389,6 +2390,7 @@ public class MangaMerger(
                 writeContext,
                 primaryPlan,
                 mergeOperations,
+                deletionMarkers,
                 cancellationToken
             );
             if (refusalReason is null)
@@ -2706,6 +2708,7 @@ public class MangaMerger(
         ApplicationDbContext writeContext,
         Manga primaryPlan,
         IReadOnlyList<MergeOperation> mergeOperations,
+        IDeletionMarkerQuery? deletionMarkers,
         CancellationToken cancellationToken
     )
     {
@@ -2773,16 +2776,11 @@ public class MangaMerger(
             .Where(c => participantMangaIds.Contains(c.MangaId))
             .Select(c => c.Id)
             .ToListAsync(cancellationToken);
-        bool deletionMarkerActive = await writeContext
-            .DeletionMarkers.AsNoTracking()
-            .AnyAsync(
-                marker =>
-                    (marker.MangaId != null && participantMangaIds.Contains(marker.MangaId.Value))
-                    || (
-                        marker.ChapterId != null
-                        && participantChapterIds.Contains(marker.ChapterId.Value)
-                    ),
-                cancellationToken
+        bool deletionMarkerActive =
+            deletionMarkers is not null
+            && (
+                participantMangaIds.Any(deletionMarkers.IsMangaMarkedForDeletion)
+                || participantChapterIds.Any(deletionMarkers.IsChapterMarkedForDeletion)
             );
         if (deletionMarkerActive)
         {

@@ -859,6 +859,10 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
         public Task<PendingCancelOutcome> TryCancelPendingAsync(int taskId) =>
             Task.FromResult(PendingCancelOutcome.NotFound);
 
+        // Same reasoning for running cancellation: the coordinator never touches running tasks.
+        public Task<RunningCancelOutcome> TryCancelRunningAsync(int taskId) =>
+            Task.FromResult(RunningCancelOutcome.NotFound);
+
         public Task ReplayPendingOrFailed(CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
 

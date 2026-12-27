@@ -6,6 +6,7 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.RepairServices;
 using MangaIngestWithUpscaling.Services.Upscaling;
@@ -171,6 +172,7 @@ public sealed class UpscalingDistributionServiceClaimTests : IAsyncDisposable
         new(
             _processor,
             _serviceDbContext,
+            new DeletionMarkerService(),
             Substitute.For<IFileSystem>(),
             Substitute.For<IChapterChangedNotifier>(),
             Substitute.For<ISplitProcessingService>(),

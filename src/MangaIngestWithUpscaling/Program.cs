@@ -7,6 +7,7 @@ using MangaIngestWithUpscaling.Configuration;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Services;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Services.Inference;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
@@ -382,6 +383,13 @@ using (var scope = app.Services.CreateScope())
         app.Environment,
         logger
     );
+
+    // Seed the in-memory deletion markers from the persisted active DeleteMangaTask rows before
+    // the model download or any request can act on them. Fail startup closed on error: a server
+    // whose deletion state is unknown must not publish or mutate against manga being deleted.
+    await scope
+        .ServiceProvider.GetRequiredService<IDeletionMarkerSeeder>()
+        .SeedAsync(CancellationToken.None);
 
     // Initialize upscaler models
     if (upscalerConfig.Value.RemoteOnly)

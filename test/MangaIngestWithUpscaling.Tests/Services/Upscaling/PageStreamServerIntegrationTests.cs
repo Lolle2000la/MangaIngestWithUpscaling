@@ -17,6 +17,7 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Services.RepairServices;
@@ -227,6 +228,16 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         _splitProcessing = Substitute.For<ISplitProcessingService>();
         builder.Services.AddSingleton(_splitProcessing);
         builder.Services.AddSingleton(Substitute.For<ISplitProcessingCoordinator>());
+        // UpscalingDistributionService takes the marker query as a constructor dependency;
+        // register one in-memory instance under both marker interfaces (mirrors
+        // ServiceRegistration) so MapGrpcService can resolve it.
+        builder.Services.AddSingleton<DeletionMarkerService>();
+        builder.Services.AddSingleton<IDeletionMarkerManager>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
+        builder.Services.AddSingleton<IDeletionMarkerQuery>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
 
         // The distribution service is [Authorize(AuthenticationSchemes = "ApiKey")]; the test
         // authenticates every request so the transport, not auth, is under test.

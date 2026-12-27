@@ -2,6 +2,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Services.QuietHours;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
@@ -161,6 +162,16 @@ public class StandardTaskProcessorGuardTests : IAsyncDisposable
         var cleanup = Substitute.For<IQueueCleanup>();
         cleanup.CleanupAsync().Returns(Task.FromResult<IReadOnlyList<int>>(Array.Empty<int>()));
         services.AddScoped<IQueueCleanup>(_ => cleanup);
+        // Register the in-memory marker service (mirrors ServiceRegistration) so task
+        // ProcessAsync implementations processed through this provider can resolve the marker
+        // query instead of failing on a missing registration.
+        services.AddSingleton<DeletionMarkerService>();
+        services.AddSingleton<IDeletionMarkerManager>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
+        services.AddSingleton<IDeletionMarkerQuery>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
         using ServiceProvider provider = services.BuildServiceProvider();
 
         var taskQueue = new TaskQueue(
@@ -208,6 +219,16 @@ public class StandardTaskProcessorGuardTests : IAsyncDisposable
         var cleanup = Substitute.For<IQueueCleanup>();
         cleanup.CleanupAsync().Returns(Task.FromResult<IReadOnlyList<int>>(Array.Empty<int>()));
         services.AddScoped<IQueueCleanup>(_ => cleanup);
+        // Register the in-memory marker service (mirrors ServiceRegistration) so task
+        // ProcessAsync implementations processed through this provider can resolve the marker
+        // query instead of failing on a missing registration.
+        services.AddSingleton<DeletionMarkerService>();
+        services.AddSingleton<IDeletionMarkerManager>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
+        services.AddSingleton<IDeletionMarkerQuery>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
         using ServiceProvider provider = services.BuildServiceProvider();
 
         var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
@@ -280,6 +301,16 @@ public class StandardTaskProcessorGuardTests : IAsyncDisposable
         var cleanup = Substitute.For<IQueueCleanup>();
         cleanup.CleanupAsync().Returns(Task.FromResult<IReadOnlyList<int>>(Array.Empty<int>()));
         services.AddScoped<IQueueCleanup>(_ => cleanup);
+        // Register the in-memory marker service (mirrors ServiceRegistration) so task
+        // ProcessAsync implementations processed through this provider can resolve the marker
+        // query instead of failing on a missing registration.
+        services.AddSingleton<DeletionMarkerService>();
+        services.AddSingleton<IDeletionMarkerManager>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
+        services.AddSingleton<IDeletionMarkerQuery>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
         using ServiceProvider provider = services.BuildServiceProvider();
 
         var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
@@ -333,6 +364,16 @@ public class StandardTaskProcessorGuardTests : IAsyncDisposable
         var cleanup = Substitute.For<IQueueCleanup>();
         cleanup.CleanupAsync().Returns(Task.FromResult<IReadOnlyList<int>>(Array.Empty<int>()));
         services.AddScoped<IQueueCleanup>(_ => cleanup);
+        // Register the in-memory marker service (mirrors ServiceRegistration) so task
+        // ProcessAsync implementations processed through this provider can resolve the marker
+        // query instead of failing on a missing registration.
+        services.AddSingleton<DeletionMarkerService>();
+        services.AddSingleton<IDeletionMarkerManager>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
+        services.AddSingleton<IDeletionMarkerQuery>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
         using ServiceProvider provider = services.BuildServiceProvider();
 
         var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();

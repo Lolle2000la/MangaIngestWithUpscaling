@@ -1,8 +1,8 @@
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
-using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -126,7 +126,7 @@ public class TaskQueueResurrectionGuardTests : IAsyncDisposable
 
         // A failed deletion whose interrupted attempt left its own marker behind: the retry
         // recovers through the marker, so the guard must not refuse it.
-        int taskId = await SeedDeleteTaskWithMarkerAsync(7, ct);
+        int taskId = await SeedDeleteTaskWithMarkerAsync(provider, 7, ct);
         PersistedTask failed = await LoadDetachedAsync(taskId, ct);
 
         await queue.RetryAsync(failed);
@@ -149,7 +149,7 @@ public class TaskQueueResurrectionGuardTests : IAsyncDisposable
 
         // Every other structural task is still refused by the marker: the rename must not race
         // the deletion for the same manga.
-        int taskId = await SeedRenameTaskWithMarkerAsync(7, ct);
+        int taskId = await SeedRenameTaskWithMarkerAsync(provider, 7, ct);
         PersistedTask failed = await LoadDetachedAsync(taskId, ct);
 
         await queue.RetryAsync(failed);
@@ -172,7 +172,8 @@ public class TaskQueueResurrectionGuardTests : IAsyncDisposable
     private void RegisterRealLockService(IServiceCollection services) =>
         services.AddSingleton<ITaskLockService>(serviceProvider => new TaskLockService(
             serviceProvider.GetRequiredService<IDbContextFactory<ApplicationDbContext>>(),
-            NullLogger<TaskLockService>.Instance
+            NullLogger<TaskLockService>.Instance,
+            serviceProvider.GetRequiredService<IDeletionMarkerQuery>()
         ));
 
     private ServiceProvider BuildProvider(Action<IServiceCollection>? registerLockService = null)
@@ -184,6 +185,12 @@ public class TaskQueueResurrectionGuardTests : IAsyncDisposable
         services.AddSingleton<IDbContextFactory<ApplicationDbContext>>(
             new TestDbContextFactory(_database)
         );
+
+        // The deletion markers live in this process only: one singleton serves both the queue's
+        // mark/unmark side and the lock service's read side.
+        DeletionMarkerService deletionMarkers = new();
+        services.AddSingleton<IDeletionMarkerManager>(deletionMarkers);
+        services.AddSingleton<IDeletionMarkerQuery>(deletionMarkers);
 
         var cleanup = Substitute.For<IQueueCleanup>();
         cleanup.CleanupAsync().Returns(Task.FromResult<IReadOnlyList<int>>(Array.Empty<int>()));
@@ -200,17 +207,13 @@ public class TaskQueueResurrectionGuardTests : IAsyncDisposable
             provider.GetRequiredService<ILogger<TaskQueue>>()
         );
 
-    private async Task<int> SeedDeleteTaskWithMarkerAsync(int mangaId, CancellationToken ct)
+    private async Task<int> SeedDeleteTaskWithMarkerAsync(
+        ServiceProvider provider,
+        int mangaId,
+        CancellationToken ct
+    )
     {
         await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
-        db.DeletionMarkers.Add(
-            new DeletionMarker
-            {
-                MangaId = mangaId,
-                LibraryId = 1,
-                CreatedAt = DateTime.UtcNow,
-            }
-        );
         PersistedTask row = new()
         {
             Data = new DeleteMangaTask(
@@ -224,20 +227,22 @@ public class TaskQueueResurrectionGuardTests : IAsyncDisposable
         };
         db.PersistedTasks.Add(row);
         await db.SaveChangesAsync(ct);
+
+        // The persisted row is the source of the manga marker: mark it keyed by the saved task
+        // id, exactly like the startup seed re-derives markers from active rows.
+        provider
+            .GetRequiredService<IDeletionMarkerManager>()
+            .MarkMangaForDeletion(row.Id, mangaId, libraryId: 1);
         return row.Id;
     }
 
-    private async Task<int> SeedRenameTaskWithMarkerAsync(int mangaId, CancellationToken ct)
+    private async Task<int> SeedRenameTaskWithMarkerAsync(
+        ServiceProvider provider,
+        int mangaId,
+        CancellationToken ct
+    )
     {
         await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
-        db.DeletionMarkers.Add(
-            new DeletionMarker
-            {
-                MangaId = mangaId,
-                LibraryId = 1,
-                CreatedAt = DateTime.UtcNow,
-            }
-        );
         PersistedTask row = new()
         {
             Data = new RenameMangaTask(mangaId, "New Title", false, "op-7"),
@@ -247,6 +252,17 @@ public class TaskQueueResurrectionGuardTests : IAsyncDisposable
         };
         db.PersistedTasks.Add(row);
         await db.SaveChangesAsync(ct);
+
+        // A deletion of this manga is in flight (marked under its own task id): the rename row
+        // itself declares no marker.
+        provider
+            .GetRequiredService<IDeletionMarkerManager>()
+            .MarkMangaForDeletion(
+                // Any positive task id owns the marker; the rename row must not own it.
+                1000,
+                mangaId,
+                libraryId: 1
+            );
         return row.Id;
     }
 

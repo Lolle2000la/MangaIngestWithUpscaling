@@ -5,6 +5,7 @@ using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using Microsoft.EntityFrameworkCore;
 
@@ -24,6 +25,15 @@ public interface ITaskQueue
     ///     instead of having its task deleted out from under it. Never touches a Processing task.
     /// </summary>
     Task<PendingCancelOutcome> TryCancelPendingAsync(int taskId);
+
+    /// <summary>
+    ///     Requests cancellation of a task that is currently Processing. Revalidates the fresh
+    ///     row (status still Processing) and <see cref="TaskLockingPolicy.CanCancelRunning" />,
+    ///     then dispatches to the owning processor's <c>CancelCurrent</c> (the live progress gate
+    ///     is enforced there). Pages use this instead of reaching into processor internals. This
+    ///     method never persists or mutates the row itself.
+    /// </summary>
+    Task<RunningCancelOutcome> TryCancelRunningAsync(int taskId);
 
     /// <summary>
     ///     Removes several tasks in a single database round trip and raises a single removal
@@ -164,6 +174,22 @@ public class TaskQueue : ITaskQueue, IHostedService
                 await taskLockService.EnsureCanEnqueueAsync(taskData);
             }
 
+            // Capture the manga's file identity for a deletion before anything is written, so a
+            // crash mid-deletion (or a restart after the rows are gone) can still recover from
+            // the captured paths. Only filled when the manga row is still present; a missing
+            // manga leaves the snapshot null and the deletion itself decides what to do.
+            if (taskData is DeleteMangaTask deleteTask && deleteTask.RecoverySnapshot is null)
+            {
+                MangaDeletionRecoverySnapshot? snapshot = await BuildRecoverySnapshotAsync(
+                    dbContext,
+                    deleteTask.MangaId
+                );
+                if (snapshot is not null)
+                {
+                    deleteTask.RecoverySnapshot = snapshot;
+                }
+            }
+
             bool isUpscale = IsUpscaleTask(taskData);
             int? newChapterId = GetChapterId(taskData);
             int? targetOrder = null;
@@ -253,6 +279,10 @@ public class TaskQueue : ITaskQueue, IHostedService
             await dbContext.PersistedTasks.AddAsync(taskItem);
             await dbContext.SaveChangesAsync();
 
+            // The marker must be visible before the queued deletion can run or race the publish
+            // below: mark synchronously now that the row (and its id) exists.
+            MarkDeletionMarker(scope.ServiceProvider, taskItem);
+
             var shiftedTasks = new List<PersistedTask>();
             bool added = false;
             lock (_upscaleTasksLock)
@@ -327,6 +357,13 @@ public class TaskQueue : ITaskQueue, IHostedService
 
             var queueCleanup = scope.ServiceProvider.GetRequiredService<IQueueCleanup>();
             var removedTaskIds = await queueCleanup.CleanupAsync();
+
+            // Cleanup removed rows: clear their deletion markers before the removal events so a
+            // subscriber observing the removal never sees a marker for a gone row.
+            foreach (int removedTaskId in removedTaskIds)
+            {
+                UnmarkDeletionMarker(scope.ServiceProvider, removedTaskId);
+            }
 
             var removedHandler = TaskRemoved;
             if (removedHandler != null && removedTaskIds.Count > 0)
@@ -461,6 +498,11 @@ public class TaskQueue : ITaskQueue, IHostedService
             }
         }
 
+        // The row is confirmed gone (deleted here, already gone, or never existed): clear the
+        // deletion marker idempotently before the removal is mirrored. A policy refusal above
+        // throws before this point, so a refused removal never clears the marker.
+        UnmarkDeletionMarker(scope.ServiceProvider, task.Id);
+
         RemoveFromInMemoryQueues(task.Id);
 
         // Notify listeners about the removal
@@ -508,6 +550,9 @@ public class TaskQueue : ITaskQueue, IHostedService
                 );
                 continue;
             }
+
+            // The row is gone: clear its deletion marker before the removal is mirrored.
+            UnmarkDeletionMarker(scope.ServiceProvider, task.Id);
 
             RemoveFromInMemoryQueues(task.Id);
             await RaiseTaskRemovedAsync(task);
@@ -586,15 +631,155 @@ public class TaskQueue : ITaskQueue, IHostedService
         {
             // Someone claimed, completed or removed the row between the read and the delete.
             // Report what the row is now so the caller can tell "lost the race" from "gone".
+            // A lost race must NOT unmark: the winner of the race owns the row (and its marker).
             bool stillExists = await dbContext
                 .PersistedTasks.AsNoTracking()
                 .AnyAsync(t => t.Id == taskId);
             return stillExists ? PendingCancelOutcome.NotPending : PendingCancelOutcome.NotFound;
         }
 
+        // The pending deletion is gone: clear its marker synchronously before the removal is
+        // mirrored, so no publish can observe a marker for a row that no longer exists.
+        UnmarkDeletionMarker(scope.ServiceProvider, taskId);
+
         RemoveFromInMemoryQueues(taskId);
         await RaiseTaskRemovedAsync(row);
         return PendingCancelOutcome.Removed;
+    }
+
+    /// <inheritdoc />
+    public async Task<RunningCancelOutcome> TryCancelRunningAsync(int taskId)
+    {
+        using IServiceScope scope = _scopeFactory.CreateScope();
+
+        // Fresh row revalidation: the passed id may be stale, and only a row that is still
+        // Processing may be cancelled as "running". This method persists nothing itself; the
+        // owning processor's CancelCurrent enforces the live progress gate and any persistence
+        // of its own.
+        PersistedTask? row = await scope
+            .ServiceProvider.GetRequiredService<ApplicationDbContext>()
+            .PersistedTasks.AsNoTracking()
+            .FirstOrDefaultAsync(t => t.Id == taskId);
+
+        if (row is null)
+        {
+            return RunningCancelOutcome.NotFound;
+        }
+
+        if (row.Status != PersistedTaskStatus.Processing)
+        {
+            return RunningCancelOutcome.NotProcessing;
+        }
+
+        if (!TaskLockingPolicy.CanCancelRunning(row))
+        {
+            return RunningCancelOutcome.NotCancellable;
+        }
+
+        // Dispatch to whichever processor owns the task. Resolved with GetService because tests
+        // construct the queue against a bare ServiceCollection that registers no processors.
+        StandardTaskProcessor? standardProcessor =
+            scope.ServiceProvider.GetService<StandardTaskProcessor>();
+        if (standardProcessor is not null && standardProcessor.CancelCurrent(row))
+        {
+            return RunningCancelOutcome.Requested;
+        }
+
+        UpscaleTaskProcessor? upscaleProcessor =
+            scope.ServiceProvider.GetService<UpscaleTaskProcessor>();
+        if (upscaleProcessor is not null && upscaleProcessor.CancelCurrent(row))
+        {
+            return RunningCancelOutcome.Requested;
+        }
+
+        DistributedUpscaleTaskProcessor? distributedProcessor =
+            scope.ServiceProvider.GetService<DistributedUpscaleTaskProcessor>();
+        if (distributedProcessor is not null && await distributedProcessor.CancelCurrent(row))
+        {
+            return RunningCancelOutcome.Requested;
+        }
+
+        return RunningCancelOutcome.NotCancellable;
+    }
+
+    /// <summary>
+    ///     Captures the manga's current file identity (library id plus every chapter's relative
+    ///     path, file name and upscaled flag) for a deletion recovery snapshot. Returns null when
+    ///     the manga row is already gone, leaving the caller's snapshot untouched.
+    /// </summary>
+    private static async Task<MangaDeletionRecoverySnapshot?> BuildRecoverySnapshotAsync(
+        ApplicationDbContext dbContext,
+        int mangaId
+    )
+    {
+        // Project to a plain shape first: the record constructors are not translatable by EF.
+        var manga = await dbContext
+            .MangaSeries.AsNoTracking()
+            .Where(m => m.Id == mangaId)
+            .Select(m => new
+            {
+                m.LibraryId,
+                Chapters = m
+                    .Chapters.OrderBy(c => c.Id)
+                    .Select(c => new
+                    {
+                        c.Id,
+                        c.RelativePath,
+                        c.FileName,
+                        c.IsUpscaled,
+                    })
+                    .ToList(),
+            })
+            .FirstOrDefaultAsync();
+
+        if (manga is null)
+        {
+            return null;
+        }
+
+        return new MangaDeletionRecoverySnapshot(
+            manga.LibraryId,
+            manga
+                .Chapters.Select(c => new MangaDeletionRecoveryChapter(
+                    c.Id,
+                    c.RelativePath,
+                    c.FileName,
+                    c.IsUpscaled
+                ))
+                .ToList()
+        );
+    }
+
+    /// <summary>
+    ///     Marks the manga of a <see cref="DeleteMangaTask" /> row for deletion in the singleton
+    ///     in-memory marker service (idempotent re-mark; a non-delete payload is a no-op). The
+    ///     marker is keyed by the task id, so two concurrent deletion tasks cannot clear each
+    ///     other's markers. Resolved with GetService because tests construct the queue against a
+    ///     bare ServiceCollection that registers no marker service.
+    /// </summary>
+    private static void MarkDeletionMarker(IServiceProvider serviceProvider, PersistedTask task)
+    {
+        IDeletionMarkerManager? markers = serviceProvider.GetService<IDeletionMarkerManager>();
+        if (markers is null || task.Data is not DeleteMangaTask deleteTask)
+        {
+            return;
+        }
+
+        markers.MarkMangaForDeletion(
+            task.Id,
+            deleteTask.MangaId,
+            deleteTask.RecoverySnapshot?.LibraryId,
+            deleteTask.RecoverySnapshot?.Chapters.Select(c => c.ChapterId).ToArray()
+        );
+    }
+
+    /// <summary>
+    ///     Clears the deletion marker owned by <paramref name="taskId" />. Safe no-op for an
+    ///     unknown or non-delete task id; clearing a stale marker is idempotent.
+    /// </summary>
+    private static void UnmarkDeletionMarker(IServiceProvider serviceProvider, int taskId)
+    {
+        serviceProvider.GetService<IDeletionMarkerManager>()?.UnmarkMangaForDeletion(taskId);
     }
 
     /// <summary>
@@ -910,6 +1095,11 @@ public class TaskQueue : ITaskQueue, IHostedService
             return;
         }
 
+        // The row is Pending again: (re-)mark a deletion before it is re-offered to the queue.
+        // Idempotent for an already-marked row, and this is what activates a Canceled -> Pending
+        // resurrection of a deletion.
+        MarkDeletionMarker(scope.ServiceProvider, task);
+
         task.Status = PersistedTaskStatus.Pending;
 
         // A retried task must not inherit the previous attempt's cancellation gate state
@@ -1054,6 +1244,11 @@ public class TaskQueue : ITaskQueue, IHostedService
             // Replayed tasks start from a clean cancellation gate: a stranded attempt's cancel
             // request or finalizing phase must not suppress the replay.
             ResetRuntimeCancellationState(task);
+
+            // (Re-)mark a replayed deletion before it is offered to the queue. Covers Pending and
+            // Failed -> Pending transitions and is idempotent with the startup seed; tasks refused
+            // by the guard above never reach here.
+            MarkDeletionMarker(scope.ServiceProvider, task);
 
             EnqueueInMemory(task);
 

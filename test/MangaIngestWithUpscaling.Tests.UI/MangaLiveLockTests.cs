@@ -31,7 +31,7 @@ namespace MangaIngestWithUpscaling.Tests.UI;
 /// The live manga-lock surface of the <see cref="Mangas" /> page: locks derived from task-registry
 /// updates that the page did not cause (enqueue, status transition, completion), the row and bulk
 /// toolbar gating they drive, the coalesced table reload on release, the resource-subscription
-/// lifecycle and the pending-cancel outcomes.
+/// lifecycle and the pending-/running-cancel outcomes.
 /// <para>
 /// Every lock transition is pushed through the registry's change hooks by the test itself and
 /// flushed explicitly, so nothing races a background flush loop. The database is the
@@ -245,7 +245,7 @@ public class MangaLiveLockTests : BunitContext
     }
 
     [Fact]
-    public async Task QueuedDeleteTask_DisablesUpscale_OffersNoPendingCancel()
+    public async Task QueuedDeleteTask_DisablesUpscale_OffersPendingCancel()
     {
         CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
         await SeedMangaAsync(1, "Lock Test Manga");
@@ -263,8 +263,9 @@ public class MangaLiveLockTests : BunitContext
                 Assert.True(RowShowsLockIcon(page, "Lock Test Manga"));
                 Assert.True(IsDisabled(FindButton(page, "Upscale")));
                 Assert.True(IsDisabled(FindButton(page, "Tooltip_Delete")));
-                // DeleteMangaTask refuses pending cancellation: no cancel affordance at all.
-                Assert.Empty(page.FindAll("button[title='Cancel the queued task for this manga']"));
+                // A queued delete is cancellable (only the running deletion refuses): the
+                // row offers the same queued-task cancel affordance a queued rename does.
+                Assert.NotNull(page.Find("button[title='Cancel the queued task for this manga']"));
             },
             TimeSpan.FromSeconds(10)
         );
@@ -653,6 +654,248 @@ public class MangaLiveLockTests : BunitContext
             {
                 _taskQueue.Received(1).TryCancelPendingAsync(42);
                 _snackbar.Received(1).Add("The task no longer exists in the queue", Severity.Info);
+            },
+            TimeSpan.FromSeconds(10)
+        );
+    }
+
+    [Fact]
+    public async Task CancelPendingDelete_Removed_ShowsSuccessSnackbar_AndUnlocksOnlyViaRegistryUpdate()
+    {
+        // A queued delete is cancellable like any other manga-mutation task: the row offers the
+        // pending cancel and the outcome handling is the same one rename gets.
+        _taskQueue.TryCancelPendingAsync(43).Returns(PendingCancelOutcome.Removed);
+        await SeedMangaAsync(1, "Lock Test Manga");
+        IRenderedComponent<Mangas> page = RenderPage();
+        await WaitForRowsAsync(page, "Lock Test Manga");
+
+        await QueueLockAsync(
+            new DeleteMangaTask(1, deleteOriginalFiles: true, deleteUpscaledFiles: true),
+            43
+        );
+        page.WaitForAssertion(
+            () =>
+                Assert.NotNull(page.Find("button[title='Cancel the queued task for this manga']")),
+            TimeSpan.FromSeconds(10)
+        );
+
+        IElement cancelButton = page.Find("button[title='Cancel the queued task for this manga']");
+        await page.InvokeAsync(() => cancelButton.Click(new MouseEventArgs()));
+
+        page.WaitForAssertion(
+            () =>
+            {
+                _taskQueue.Received(1).TryCancelPendingAsync(43);
+                _snackbar
+                    .Received(1)
+                    .Add("Pending task cancelled and removed from the queue", Severity.Success);
+                // The component never unlocks locally: the row stays locked until the registry
+                // reflects the removal.
+                Assert.True(RowShowsLockIcon(page, "Lock Test Manga"));
+            },
+            TimeSpan.FromSeconds(10)
+        );
+    }
+
+    // ───────────────────────── running-cancel (Processing) ───────────────
+
+    /// <summary>
+    ///     Renders the page with a Processing rename lock on manga 1: the task is queued first,
+    ///     then claimed through the change hook, so the row flips from pending to the running
+    ///     state and the running-cancel affordance appears.
+    /// </summary>
+    private async Task<IRenderedComponent<Mangas>> RenderWithProcessingRenameLockAsync(
+        int taskId = 42
+    )
+    {
+        await SeedMangaAsync(1, "Lock Test Manga");
+        IRenderedComponent<Mangas> page = RenderPage();
+        await WaitForRowsAsync(page, "Lock Test Manga");
+
+        PersistedTask task = await QueueLockAsync(
+            new RenameMangaTask(1, "New Title", true, $"operation-{taskId}"),
+            taskId
+        );
+        await CompleteLockAsync(task, PersistedTaskStatus.Processing);
+
+        page.WaitForAssertion(
+            () => Assert.NotNull(page.Find("button.cancel-running-task-button")),
+            TimeSpan.FromSeconds(10)
+        );
+        return page;
+    }
+
+    [Fact]
+    public async Task ProcessingRenameLock_OffersRunningCancel_ClickCallsTryCancelRunning_AndStaysLocked()
+    {
+        _taskQueue.TryCancelRunningAsync(42).Returns(RunningCancelOutcome.Requested);
+        IRenderedComponent<Mangas> page = await RenderWithProcessingRenameLockAsync();
+
+        IElement runningCancelButton = page.Find("button.cancel-running-task-button");
+        Assert.Equal(
+            "Cancel the running task for this manga",
+            runningCancelButton.GetAttribute("title")
+        );
+        Assert.False(IsDisabled(runningCancelButton));
+        // The pending affordance is gone with the task's claim: the running cancel is distinct.
+        Assert.Empty(page.FindAll("button[title='Cancel the queued task for this manga']"));
+
+        await page.InvokeAsync(() => runningCancelButton.Click(new MouseEventArgs()));
+
+        page.WaitForAssertion(
+            () =>
+            {
+                _taskQueue.Received(1).TryCancelRunningAsync(42);
+                _snackbar
+                    .Received(1)
+                    .Add("Cancellation requested for the running task", Severity.Success);
+                // Never unlock locally: the registry update is the only source of truth.
+                Assert.True(RowShowsLockIcon(page, "Lock Test Manga"));
+            },
+            TimeSpan.FromSeconds(10)
+        );
+    }
+
+    [Fact]
+    public async Task ProcessingRenameCancellationRequested_ShowsDisabledCancellingButton_NoCancelPossible()
+    {
+        RenameMangaTask data = new(1, "New Title", true, "operation-42");
+        Assert.True(data.Progress.TryRequestCancellation());
+
+        await SeedMangaAsync(1, "Lock Test Manga");
+        IRenderedComponent<Mangas> page = RenderPage();
+        await WaitForRowsAsync(page, "Lock Test Manga");
+
+        PersistedTask task = await QueueLockAsync(data, 42);
+        await CompleteLockAsync(task, PersistedTaskStatus.Processing);
+
+        page.WaitForAssertion(
+            () =>
+            {
+                IElement cancellingButton = page.Find("button[title='Cancelling…']");
+                Assert.True(IsDisabled(cancellingButton));
+                Assert.Empty(page.FindAll("button.cancel-running-task-button"));
+                Assert.True(RowShowsLockIcon(page, "Lock Test Manga"));
+            },
+            TimeSpan.FromSeconds(10)
+        );
+
+        // The cancelling state offers no click path: the queue was never asked to cancel.
+        await _taskQueue.DidNotReceive().TryCancelRunningAsync(Arg.Any<int>());
+    }
+
+    [Fact]
+    public async Task ProcessingRenameFinalizing_ShowsFinalizingCaption_NoCancelAffordance()
+    {
+        RenameMangaTask data = new(1, "New Title", true, "operation-42");
+        Assert.True(data.Progress.TryEnterNonCancellablePhase());
+
+        await SeedMangaAsync(1, "Lock Test Manga");
+        IRenderedComponent<Mangas> page = RenderPage();
+        await WaitForRowsAsync(page, "Lock Test Manga");
+
+        PersistedTask task = await QueueLockAsync(data, 42);
+        await CompleteLockAsync(task, PersistedTaskStatus.Processing);
+
+        page.WaitForAssertion(
+            () =>
+            {
+                Assert.Contains("Finalizing…", FindRow(page, "Lock Test Manga").TextContent);
+                Assert.Empty(page.FindAll("button.cancel-running-task-button"));
+                Assert.Empty(page.FindAll("button[title='Cancelling…']"));
+                Assert.True(RowShowsLockIcon(page, "Lock Test Manga"));
+            },
+            TimeSpan.FromSeconds(10)
+        );
+    }
+
+    [Fact]
+    public async Task ProcessingDeleteLock_OffersNoCancelAffordance_StaysLocked()
+    {
+        await SeedMangaAsync(1, "Lock Test Manga");
+        IRenderedComponent<Mangas> page = RenderPage();
+        await WaitForRowsAsync(page, "Lock Test Manga");
+
+        PersistedTask task = await QueueLockAsync(
+            new DeleteMangaTask(1, deleteOriginalFiles: true, deleteUpscaledFiles: true),
+            43
+        );
+        await CompleteLockAsync(task, PersistedTaskStatus.Processing);
+
+        page.WaitForAssertion(
+            () =>
+            {
+                Assert.True(RowShowsLockIcon(page, "Lock Test Manga"));
+                // A delete lock stops upscaling while the manga is about to disappear.
+                Assert.True(IsDisabled(FindButton(page, "Upscale")));
+                // A running delete refuses cancellation and is neither cancelling nor
+                // finalizing here: no affordance at all.
+                Assert.Empty(page.FindAll("button.cancel-running-task-button"));
+                Assert.Empty(page.FindAll("button[title='Cancel the queued task for this manga']"));
+                Assert.Empty(page.FindAll("button[title='Cancelling…']"));
+                Assert.DoesNotContain("Finalizing…", FindRow(page, "Lock Test Manga").TextContent);
+            },
+            TimeSpan.FromSeconds(10)
+        );
+    }
+
+    [Fact]
+    public async Task CancelRunning_NotCancellableOutcome_WarnsAndStaysLocked()
+    {
+        _taskQueue.TryCancelRunningAsync(42).Returns(RunningCancelOutcome.NotCancellable);
+        IRenderedComponent<Mangas> page = await RenderWithProcessingRenameLockAsync();
+
+        IElement runningCancelButton = page.Find("button.cancel-running-task-button");
+        await page.InvokeAsync(() => runningCancelButton.Click(new MouseEventArgs()));
+
+        page.WaitForAssertion(
+            () =>
+            {
+                _taskQueue.Received(1).TryCancelRunningAsync(42);
+                _snackbar
+                    .Received(1)
+                    .Add("This task cannot be cancelled while running", Severity.Warning);
+                Assert.True(RowShowsLockIcon(page, "Lock Test Manga"));
+            },
+            TimeSpan.FromSeconds(10)
+        );
+    }
+
+    [Fact]
+    public async Task CancelRunning_NotProcessingOutcome_WarnsAndStaysLocked()
+    {
+        _taskQueue.TryCancelRunningAsync(42).Returns(RunningCancelOutcome.NotProcessing);
+        IRenderedComponent<Mangas> page = await RenderWithProcessingRenameLockAsync();
+
+        IElement runningCancelButton = page.Find("button.cancel-running-task-button");
+        await page.InvokeAsync(() => runningCancelButton.Click(new MouseEventArgs()));
+
+        page.WaitForAssertion(
+            () =>
+            {
+                _taskQueue.Received(1).TryCancelRunningAsync(42);
+                _snackbar.Received(1).Add("The task is no longer running", Severity.Warning);
+                Assert.True(RowShowsLockIcon(page, "Lock Test Manga"));
+            },
+            TimeSpan.FromSeconds(10)
+        );
+    }
+
+    [Fact]
+    public async Task CancelRunning_NotFoundOutcome_ShowsInfoSnackbar()
+    {
+        _taskQueue.TryCancelRunningAsync(42).Returns(RunningCancelOutcome.NotFound);
+        IRenderedComponent<Mangas> page = await RenderWithProcessingRenameLockAsync();
+
+        IElement runningCancelButton = page.Find("button.cancel-running-task-button");
+        await page.InvokeAsync(() => runningCancelButton.Click(new MouseEventArgs()));
+
+        page.WaitForAssertion(
+            () =>
+            {
+                _taskQueue.Received(1).TryCancelRunningAsync(42);
+                _snackbar.Received(1).Add("The task no longer exists in the queue", Severity.Info);
+                Assert.True(RowShowsLockIcon(page, "Lock Test Manga"));
             },
             TimeSpan.FromSeconds(10)
         );

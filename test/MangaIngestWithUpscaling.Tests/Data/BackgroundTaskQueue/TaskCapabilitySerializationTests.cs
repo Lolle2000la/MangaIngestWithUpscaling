@@ -2,6 +2,7 @@ using System.Text.Json;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 
 namespace MangaIngestWithUpscaling.Tests.Data.BackgroundTaskQueue;
 
@@ -53,9 +54,15 @@ public class TaskCapabilitySerializationTests
 
     [Fact]
     [Trait("Category", "Unit")]
-    public void DeleteMangaTask_RoundTrips_NonCancellableFlagsAndKeys()
+    public void DeleteMangaTask_RoundTrips_FlagsKeysAndRecoverySnapshot()
     {
-        var task = new DeleteMangaTask(9, deleteOriginalFiles: true, deleteUpscaledFiles: false);
+        var task = new DeleteMangaTask(9, deleteOriginalFiles: true, deleteUpscaledFiles: false)
+        {
+            RecoverySnapshot = new MangaDeletionRecoverySnapshot(
+                3,
+                [new MangaDeletionRecoveryChapter(11, "dir/ch.cbz", "ch.cbz", true)]
+            ),
+        };
 
         BaseTask restored = RoundTrip(task);
 
@@ -64,10 +71,21 @@ public class TaskCapabilitySerializationTests
         Assert.True(deleted.DeleteOriginalFiles);
         Assert.False(deleted.DeleteUpscaledFiles);
         Assert.Equal(5, deleted.RetryFor);
-        // A deletion in flight must not be orphaned by a cancel: both flags travel with the row.
-        Assert.False(deleted.CanCancelPending);
+        // A queued deletion stays removable until execution begins (removing it clears its
+        // marker); the running deletion is never cancellable. Both flags travel with the row.
+        Assert.True(deleted.CanCancelPending);
         Assert.False(deleted.CanCancelRunning);
         Assert.Equal([TaskResourceKey.Manga(9)], deleted.GetResourceKeys());
+
+        // The recovery identity survives the round trip so a crash mid-deletion can still
+        // finish from the captured paths after the rows are gone.
+        Assert.NotNull(deleted.RecoverySnapshot);
+        Assert.Equal(3, deleted.RecoverySnapshot!.LibraryId);
+        MangaDeletionRecoveryChapter chapter = Assert.Single(deleted.RecoverySnapshot.Chapters);
+        Assert.Equal(11, chapter.ChapterId);
+        Assert.Equal("dir/ch.cbz", chapter.RelativePath);
+        Assert.Equal("ch.cbz", chapter.FileName);
+        Assert.True(chapter.IsUpscaled);
     }
 
     [Fact]

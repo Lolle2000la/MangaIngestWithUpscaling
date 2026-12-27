@@ -25,6 +25,7 @@ public class ChapterDeletionTests : IAsyncDisposable
     private readonly ApplicationDbContext _dbContext;
     private readonly TestDbContextFactory _factory;
     private readonly string _tempRoot;
+    private readonly DeletionMarkerService _markers = new();
     private readonly ChapterDeletion _deletion;
     private readonly ServiceProvider _provider;
     private readonly IServiceScopeFactory _scopeFactory;
@@ -76,6 +77,7 @@ public class ChapterDeletionTests : IAsyncDisposable
         );
         _deletion = new ChapterDeletion(
             _factory,
+            _markers,
             _coordinator,
             Substitute.For<ILogger<ChapterDeletion>>()
         );
@@ -93,7 +95,7 @@ public class ChapterDeletionTests : IAsyncDisposable
 
     private ChapterDeletion CreateDeletion(
         IDbContextFactory<ApplicationDbContext> dbContextFactory
-    ) => new(dbContextFactory, _coordinator, Substitute.For<ILogger<ChapterDeletion>>());
+    ) => new(dbContextFactory, _markers, _coordinator, Substitute.For<ILogger<ChapterDeletion>>());
 
     [Fact]
     [Trait("Category", "Integration")]
@@ -2022,7 +2024,7 @@ public class ChapterDeletionTests : IAsyncDisposable
             "force_conflict_chapter",
             upscaledAliasOfNotUpscaled: false
         );
-        (_, Chapter chapter) = await SeedMangaAndChapterAsync(
+        (Manga manga, Chapter chapter) = await SeedMangaAndChapterAsync(
             library,
             "Test Manga",
             "chapter1.cbz",
@@ -2033,7 +2035,13 @@ public class ChapterDeletionTests : IAsyncDisposable
             Enabled = true,
             ThrowConcurrency = true,
         };
-        var deletion = CreateDeletion(new TestDbContextFactory(_database, interceptor));
+        RecordingDeletionMarkerManager recorder = new(_markers);
+        var deletion = new ChapterDeletion(
+            new TestDbContextFactory(_database, interceptor),
+            recorder,
+            _coordinator,
+            NullLogger<ChapterDeletion>.Instance
+        );
 
         ChapterDeletionResult result = await deletion.DeleteChapterAsync(
             chapter,
@@ -2046,6 +2054,69 @@ public class ChapterDeletionTests : IAsyncDisposable
         Assert.False(result.Succeeded);
         Assert.False(string.IsNullOrWhiteSpace(result.Error));
         Assert.True(await _dbContext.Chapters.AnyAsync(c => c.Id == chapter.Id, ct));
+
+        // The row survived, so the deletion did not verify complete: the scope was opened but
+        // never disposed and the in-process marker is retained until the process restarts.
+        Assert.Single(recorder.Begins);
+        Assert.Empty(recorder.DisposedScopes);
+        Assert.True(_markers.IsChapterMarkedForDeletion(chapter.Id));
+        Assert.True(_markers.IsMangaMarkedForDeletion(manga.Id));
+        Assert.True(_markers.HasAnyActiveMarker);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task DeleteChapterAsync_WhenFileDeletedButRowRemovalSaveFails_RetainsMarkerAndKeepsRow()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library library = CreateLibrary(
+            "force_conflict_after_file",
+            upscaledAliasOfNotUpscaled: false
+        );
+        (Manga manga, Chapter chapter) = await SeedMangaAndChapterAsync(
+            library,
+            "Test Manga",
+            "chapter1.cbz",
+            isUpscaled: false
+        );
+        string originalPath = Path.Combine(library.NotUpscaledLibraryPath, chapter.RelativePath);
+        await WriteFileAsync(originalPath, "original-bytes");
+
+        var interceptor = new DeleteBeforeSaveInterceptor
+        {
+            Enabled = true,
+            ThrowConcurrency = true,
+        };
+        RecordingDeletionMarkerManager recorder = new(_markers);
+        var deletion = new ChapterDeletion(
+            new TestDbContextFactory(_database, interceptor),
+            recorder,
+            _coordinator,
+            NullLogger<ChapterDeletion>.Instance
+        );
+
+        ChapterDeletionResult result = await deletion.DeleteChapterAsync(
+            chapter,
+            deleteNormal: true,
+            deleteUpscaled: false,
+            ct
+        );
+
+        // The file was deleted under the held gate, but the row-removal save never committed, so
+        // the deletion did not verify complete and is reported as not removed.
+        Assert.False(result.RowRemoved);
+        Assert.False(result.Succeeded);
+        Assert.False(string.IsNullOrWhiteSpace(result.Error));
+        Assert.False(File.Exists(originalPath));
+        Assert.True(await _dbContext.Chapters.AnyAsync(c => c.Id == chapter.Id, ct));
+
+        // The incomplete deletion retains the in-process marker until the process restarts: the
+        // scope was opened but never disposed.
+        Assert.Single(recorder.Begins);
+        Assert.Empty(recorder.DisposedScopes);
+        Assert.True(_markers.IsChapterMarkedForDeletion(chapter.Id));
+        Assert.True(_markers.IsMangaMarkedForDeletion(manga.Id));
+        Assert.True(_markers.HasAnyActiveMarker);
     }
 
     [Fact]
@@ -2297,6 +2368,552 @@ public class ChapterDeletionTests : IAsyncDisposable
         );
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task DeleteChapterAsync_OpensChapterMarkerScopeForTheOperationAndDisposesItAfterSuccess()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library library = CreateLibrary("marker_scope", upscaledAliasOfNotUpscaled: false);
+        (Manga manga, Chapter chapter) = await SeedMangaAndChapterAsync(
+            library,
+            "Test Manga",
+            "chapter1.cbz",
+            isUpscaled: false
+        );
+        string originalPath = Path.Combine(library.NotUpscaledLibraryPath, chapter.RelativePath);
+        await WriteFileAsync(originalPath, "original-bytes");
+
+        RecordingDeletionMarkerManager recorder = new(_markers);
+        ChapterDeletion deletion = new(
+            _factory,
+            recorder,
+            _coordinator,
+            NullLogger<ChapterDeletion>.Instance
+        );
+
+        ChapterDeletionResult result = await deletion.DeleteChapterAsync(
+            chapter,
+            deleteNormal: true,
+            deleteUpscaled: false,
+            ct
+        );
+
+        Assert.True(result.RowRemoved);
+        Assert.True(result.Succeeded);
+
+        // The scope was opened before the file work, with the chapter's manga/chapter/library
+        // identity, and the marker (the chapter and its parent manga) was live for its duration.
+        (int MangaId, int ChapterId, int LibraryId, bool ChapterMarked, bool MangaMarked) begin =
+            Assert.Single(recorder.Begins);
+        Assert.Equal(manga.Id, begin.MangaId);
+        Assert.Equal(chapter.Id, begin.ChapterId);
+        Assert.Equal(library.Id, begin.LibraryId);
+        Assert.True(begin.ChapterMarked);
+        Assert.True(begin.MangaMarked);
+
+        // The scope was disposed exactly once, with the same identity, after the verified-complete
+        // deletion.
+        (int MangaId, int ChapterId, int LibraryId) disposed = Assert.Single(
+            recorder.DisposedScopes
+        );
+        Assert.Equal(manga.Id, disposed.MangaId);
+        Assert.Equal(chapter.Id, disposed.ChapterId);
+        Assert.Equal(library.Id, disposed.LibraryId);
+
+        // Disposed after success: no stale in-memory marker survives the operation.
+        Assert.False(_markers.IsChapterMarkedForDeletion(chapter.Id));
+        Assert.False(_markers.IsMangaMarkedForDeletion(manga.Id));
+        Assert.False(_markers.HasAnyActiveMarker);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task DeleteChapterAsync_WhenFileRefused_StillRemovesRowAndRetainsMarkerUntilProcessRestart()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library library = CreateLibrary("marker_refusal", upscaledAliasOfNotUpscaled: false);
+        (Manga manga, Chapter chapter) = await SeedMangaAndChapterAsync(
+            library,
+            "Test Manga",
+            "chapter1.cbz",
+            isUpscaled: false
+        );
+        chapter.RelativePath = Path.Combine("..", "outside.cbz");
+        await _dbContext.SaveChangesAsync(ct);
+        string outsidePath = Path.Combine(_tempRoot, "outside.cbz");
+        await WriteFileAsync(outsidePath, "outside-bytes");
+
+        RecordingDeletionMarkerManager recorder = new(_markers);
+        ChapterDeletion deletion = new(
+            _factory,
+            recorder,
+            _coordinator,
+            NullLogger<ChapterDeletion>.Instance
+        );
+
+        ChapterDeletionResult result = await deletion.DeleteChapterAsync(
+            chapter,
+            deleteNormal: true,
+            deleteUpscaled: false,
+            ct
+        );
+
+        // The refused-file path still removes the row, but the deletion did not verify complete:
+        // the in-process marker scope is retained (publish/rename/merge stay blocked) until the
+        // process restarts, because inline deletion has no durable marker to recover through.
+        Assert.True(result.RowRemoved);
+        Assert.False(result.Succeeded);
+        ChapterFileDeletionResult file = Assert.Single(result.Files);
+        Assert.Equal(ChapterFileDeletionStatus.PreservedRefused, file.Status);
+        Assert.Equal("outside-bytes", await File.ReadAllTextAsync(outsidePath, ct));
+        Assert.False(await _dbContext.Chapters.AnyAsync(c => c.Id == chapter.Id, ct));
+        Assert.Single(recorder.Begins);
+        Assert.Empty(recorder.DisposedScopes);
+        Assert.True(_markers.IsChapterMarkedForDeletion(chapter.Id));
+        Assert.True(_markers.IsMangaMarkedForDeletion(manga.Id));
+        Assert.True(_markers.HasAnyActiveMarker);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task DeleteMangaAsync_WhenMangaRowAbsentAndSnapshotPresent_RecoversFlaggedFilesAndSurvivingRows()
+    {
+        // The orphan state (a chapter row whose manga row is gone) can only be produced where the
+        // provider does not enforce the foreign key; PostgreSQL always enforces it (cascading the
+        // chapters with the manga), so the setup is skipped there rather than weakened into a
+        // different outcome.
+        Assert.SkipWhen(
+            TestDatabaseFactory.Backend == TestDatabaseBackend.Postgres,
+            "PostgreSQL enforces the manga->chapter foreign key, so the orphan setup cannot exist."
+        );
+
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library library = CreateLibrary("snapshot_recovery", upscaledAliasOfNotUpscaled: false);
+        (Manga manga, Chapter chapter) = await SeedMangaAndChapterAsync(
+            library,
+            "Test Manga",
+            "chapter1.cbz",
+            isUpscaled: true
+        );
+        // A second manga in the same library (already tracked by the seeding context): seeded
+        // directly so the library is not added twice.
+        var otherManga = new Manga
+        {
+            PrimaryTitle = "Other Manga",
+            Library = library,
+            OtherTitles = [],
+            Chapters = [],
+        };
+        var otherChapter = new Chapter
+        {
+            FileName = "other1.cbz",
+            RelativePath = Path.Combine("Other Manga", "other1.cbz"),
+            Manga = otherManga,
+            IsUpscaled = false,
+        };
+        otherManga.Chapters.Add(otherChapter);
+        _dbContext.MangaSeries.Add(otherManga);
+        _dbContext.Chapters.Add(otherChapter);
+        await _dbContext.SaveChangesAsync(ct);
+        string originalPath = Path.Combine(library.NotUpscaledLibraryPath, chapter.RelativePath);
+        string upscaledPath = Path.Combine(library.UpscaledLibraryPath!, chapter.RelativePath);
+        string otherOriginalPath = Path.Combine(
+            library.NotUpscaledLibraryPath,
+            otherChapter.RelativePath
+        );
+        await WriteFileAsync(originalPath, "original-bytes");
+        await WriteFileAsync(upscaledPath, "upscaled-bytes");
+        await WriteFileAsync(otherOriginalPath, "other-original-bytes");
+
+        MangaDeletionRecoverySnapshot snapshot = new(
+            library.Id,
+            [
+                new MangaDeletionRecoveryChapter(
+                    chapter.Id,
+                    chapter.RelativePath,
+                    chapter.FileName,
+                    chapter.IsUpscaled
+                ),
+            ]
+        );
+
+        await using (ApplicationDbContext other = await _database.CreateContextAsync(ct))
+        {
+            // Microsoft.Data.Sqlite enforces foreign keys by default and the model cascades
+            // manga -> chapter, so a plain DELETE would wipe the chapter row too. Turn
+            // enforcement off on the open connection for the duration of the delete so the manga
+            // row goes and the chapter row survives as an orphan the recovery must remove.
+            await other.Database.OpenConnectionAsync(ct);
+            await other.Database.ExecuteSqlRawAsync("PRAGMA foreign_keys=OFF", ct);
+            await other.Database.ExecuteSqlInterpolatedAsync(
+                $"DELETE FROM \"MangaSeries\" WHERE \"Id\" = {manga.Id}",
+                ct
+            );
+            await other.Database.CloseConnectionAsync();
+        }
+
+        MangaDeletionResult result = await _deletion.DeleteMangaAsync(
+            manga,
+            deleteNormal: true,
+            deleteUpscaled: true,
+            snapshot,
+            ct
+        );
+
+        Assert.True(result.RowRemoved);
+        Assert.Null(result.Error);
+        Assert.True(result.Succeeded);
+        ChapterDeletionResult chapterResult = Assert.Single(result.Chapters);
+        Assert.Equal(chapter.Id, chapterResult.ChapterId);
+        Assert.True(chapterResult.RowRemoved);
+        Assert.Null(chapterResult.Error);
+        Assert.True(chapterResult.Succeeded);
+        Assert.Equal(2, chapterResult.Files.Count);
+        Assert.All(chapterResult.Files, file =>
+            Assert.Equal(ChapterFileDeletionStatus.Deleted, file.Status)
+        );
+
+        // The flagged files under the snapshot roots are gone; the other manga's files are not.
+        Assert.False(File.Exists(originalPath));
+        Assert.False(File.Exists(upscaledPath));
+        Assert.Equal("other-original-bytes", await File.ReadAllTextAsync(otherOriginalPath, ct));
+
+        // The surviving chapter row of the deleted manga is removed; the other manga is untouched.
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Assert.False(await verify.MangaSeries.AnyAsync(m => m.Id == manga.Id, ct));
+        Assert.False(await verify.Chapters.AnyAsync(c => c.MangaId == manga.Id, ct));
+        Assert.True(await verify.Chapters.AnyAsync(c => c.Id == otherChapter.Id, ct));
+        Assert.True(await verify.MangaSeries.AnyAsync(m => m.Id == otherManga.Id, ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task DeleteMangaAsync_WhenSnapshotLibraryIsMissing_FailsClosedPreservingFiles()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library library = CreateLibrary(
+            "snapshot_missing_library",
+            upscaledAliasOfNotUpscaled: false
+        );
+        (Manga manga, Chapter chapter) = await SeedMangaAndChapterAsync(
+            library,
+            "Test Manga",
+            "chapter1.cbz",
+            isUpscaled: true
+        );
+        string originalPath = Path.Combine(library.NotUpscaledLibraryPath, chapter.RelativePath);
+        string upscaledPath = Path.Combine(library.UpscaledLibraryPath!, chapter.RelativePath);
+        await WriteFileAsync(originalPath, "original-bytes");
+        await WriteFileAsync(upscaledPath, "upscaled-bytes");
+
+        MangaDeletionRecoverySnapshot snapshot = new(
+            library.Id,
+            [
+                new MangaDeletionRecoveryChapter(
+                    chapter.Id,
+                    chapter.RelativePath,
+                    chapter.FileName,
+                    chapter.IsUpscaled
+                ),
+            ]
+        );
+
+        // The snapshot's library is gone by the time the recovery runs: remove the whole library
+        // tree (the cascade takes the manga and chapter rows) after capturing the snapshot.
+        await using (ApplicationDbContext other = await _database.CreateContextAsync(ct))
+        {
+            Library? libraryRow = await other.Libraries.FirstOrDefaultAsync(
+                l => l.Id == library.Id,
+                ct
+            );
+            Assert.NotNull(libraryRow);
+            other.Libraries.Remove(libraryRow);
+            await other.SaveChangesAsync(ct);
+        }
+
+        MangaDeletionResult result = await _deletion.DeleteMangaAsync(
+            manga,
+            deleteNormal: true,
+            deleteUpscaled: true,
+            snapshot,
+            ct
+        );
+
+        Assert.True(result.RowRemoved);
+        Assert.NotNull(result.Error);
+        Assert.Contains("library", result.Error, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("no longer exists", result.Error, StringComparison.Ordinal);
+        Assert.Contains(library.Id.ToString(), result.Error, StringComparison.Ordinal);
+
+        // Fail closed: every snapshot entry reports its requested file kinds as preserved and no
+        // file on disk is touched.
+        ChapterDeletionResult chapterResult = Assert.Single(result.Chapters);
+        Assert.Equal(chapter.Id, chapterResult.ChapterId);
+        Assert.True(chapterResult.RowRemoved);
+        Assert.Equal(2, chapterResult.Files.Count);
+        Assert.All(chapterResult.Files, file =>
+            Assert.Equal(ChapterFileDeletionStatus.PreservedRefused, file.Status)
+        );
+        Assert.Equal("original-bytes", await File.ReadAllTextAsync(originalPath, ct));
+        Assert.Equal("upscaled-bytes", await File.ReadAllTextAsync(upscaledPath, ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task DeleteMangaAsync_WhenSnapshotHasNoChapters_CompletesIdempotentlyWithoutTouchingFiles()
+    {
+        // The orphan state (a chapter row whose manga row is gone) can only be produced where the
+        // provider does not enforce the cascade; PostgreSQL always cascades the chapters with the
+        // manga, so the setup is skipped there rather than weakened into a different outcome.
+        Assert.SkipWhen(
+            TestDatabaseFactory.Backend == TestDatabaseBackend.Postgres,
+            "PostgreSQL enforces the manga->chapter foreign key, so the orphan setup cannot exist."
+        );
+
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library library = CreateLibrary("snapshot_empty", upscaledAliasOfNotUpscaled: false);
+        (Manga manga, Chapter chapter) = await SeedMangaAndChapterAsync(
+            library,
+            "Test Manga",
+            "chapter1.cbz",
+            isUpscaled: false
+        );
+        string originalPath = Path.Combine(library.NotUpscaledLibraryPath, chapter.RelativePath);
+        await WriteFileAsync(originalPath, "original-bytes");
+
+        // The manga row is gone and the snapshot knows no chapter files: nothing can be attributed
+        // to it, so no file is touched. But the chapter row survived the manga removal (the
+        // foreign keys were off for the raw delete), so the recovery still removes it and reports
+        // the row removal as complete.
+        await using (ApplicationDbContext other = await _database.CreateContextAsync(ct))
+        {
+            // Microsoft.Data.Sqlite enforces foreign keys by default and the model cascades
+            // manga -> chapter, so a plain DELETE would wipe the chapter row too. Turn
+            // enforcement off on the open connection for the duration of the delete so the manga
+            // row goes and the chapter row survives as an orphan the recovery must remove.
+            await other.Database.OpenConnectionAsync(ct);
+            await other.Database.ExecuteSqlRawAsync("PRAGMA foreign_keys=OFF", ct);
+            await other.Database.ExecuteSqlInterpolatedAsync(
+                $"DELETE FROM \"MangaSeries\" WHERE \"Id\" = {manga.Id}",
+                ct
+            );
+            await other.Database.CloseConnectionAsync();
+        }
+
+        MangaDeletionResult result = await _deletion.DeleteMangaAsync(
+            manga,
+            deleteNormal: true,
+            deleteUpscaled: true,
+            new MangaDeletionRecoverySnapshot(library.Id, []),
+            ct
+        );
+
+        Assert.True(result.RowRemoved);
+        Assert.Null(result.Error);
+        Assert.True(result.Succeeded);
+        Assert.Empty(result.Chapters);
+        Assert.Equal("original-bytes", await File.ReadAllTextAsync(originalPath, ct));
+
+        // The surviving chapter row of the absent manga was removed; the file was untouched.
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Assert.False(await verify.MangaSeries.AnyAsync(m => m.Id == manga.Id, ct));
+        Assert.False(await verify.Chapters.AnyAsync(c => c.MangaId == manga.Id, ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task DeleteMangaAsync_WhenSnapshotRecoveryRowRemovalSaveFails_ReportsRowNotRemovedAndKeepsOrphan()
+    {
+        // The orphan state (a chapter row whose manga row is gone) can only be produced where the
+        // provider does not enforce the cascade; PostgreSQL always cascades the chapters with the
+        // manga, so the setup is skipped there rather than weakened into a different outcome.
+        Assert.SkipWhen(
+            TestDatabaseFactory.Backend == TestDatabaseBackend.Postgres,
+            "PostgreSQL enforces the manga->chapter foreign key, so the orphan setup cannot exist."
+        );
+
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library library = CreateLibrary("snapshot_rowfail", upscaledAliasOfNotUpscaled: false);
+        (Manga manga, Chapter chapter) = await SeedMangaAndChapterAsync(
+            library,
+            "Test Manga",
+            "chapter1.cbz",
+            isUpscaled: false
+        );
+        string originalPath = Path.Combine(library.NotUpscaledLibraryPath, chapter.RelativePath);
+        await WriteFileAsync(originalPath, "original-bytes");
+
+        MangaDeletionRecoverySnapshot snapshot = new(
+            library.Id,
+            [
+                new MangaDeletionRecoveryChapter(
+                    chapter.Id,
+                    chapter.RelativePath,
+                    chapter.FileName,
+                    chapter.IsUpscaled
+                ),
+            ]
+        );
+
+        // The manga row is gone but the chapter row survived: turn foreign-key enforcement off
+        // for the raw delete so the orphan survives for the recovery to remove.
+        await using (ApplicationDbContext other = await _database.CreateContextAsync(ct))
+        {
+            await other.Database.OpenConnectionAsync(ct);
+            await other.Database.ExecuteSqlRawAsync("PRAGMA foreign_keys=OFF", ct);
+            await other.Database.ExecuteSqlInterpolatedAsync(
+                $"DELETE FROM \"MangaSeries\" WHERE \"Id\" = {manga.Id}",
+                ct
+            );
+            await other.Database.CloseConnectionAsync();
+        }
+
+        // Every save throws: the flagged file is still deleted from disk (the orphan row is not
+        // in the original archive index because its manga is gone), but the surviving-row removal
+        // cannot commit, so the recovery must report the row removal as incomplete.
+        var interceptor = new DeleteBeforeSaveInterceptor
+        {
+            Enabled = true,
+            ThrowConcurrency = true,
+        };
+        var deletion = new ChapterDeletion(
+            new TestDbContextFactory(_database, interceptor),
+            _markers,
+            _coordinator,
+            NullLogger<ChapterDeletion>.Instance
+        );
+
+        MangaDeletionResult result = await deletion.DeleteMangaAsync(
+            manga,
+            deleteNormal: true,
+            deleteUpscaled: false,
+            snapshot,
+            ct
+        );
+
+        Assert.False(result.RowRemoved);
+        Assert.False(result.Succeeded);
+        Assert.NotNull(result.Error);
+        Assert.Contains("could not be removed", result.Error, StringComparison.Ordinal);
+
+        // The flagged file was deleted under the snapshot library's roots ...
+        Assert.False(File.Exists(originalPath));
+        ChapterDeletionResult chapterResult = Assert.Single(result.Chapters);
+        Assert.Equal(chapter.Id, chapterResult.ChapterId);
+        ChapterFileDeletionResult file = Assert.Single(chapterResult.Files);
+        Assert.Equal(ChapterDeletionFileKind.Normal, file.Kind);
+        Assert.Equal(ChapterFileDeletionStatus.Deleted, file.Status);
+
+        // ... but the failing row-removal save left the orphan chapter row behind.
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Assert.False(await verify.MangaSeries.AnyAsync(m => m.Id == manga.Id, ct));
+        Assert.True(await verify.Chapters.AnyAsync(c => c.Id == chapter.Id, ct));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task DeleteMangaAsync_WhenSnapshotPathIsAnotherChaptersLiveOriginal_RefusesAndPreservesFile()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library library = CreateLibrary("snapshot_collision", upscaledAliasOfNotUpscaled: false);
+        // The unique chapter index is (RelativePath, MangaId), so two different mangas of one
+        // library may legitimately share a relative path. The deleted manga's snapshot points
+        // at the same path another live chapter's original occupies.
+        string sharedRelativePath = Path.Combine("Test Manga", "chapter1.cbz");
+
+        var otherManga = new Manga
+        {
+            PrimaryTitle = "Other Manga",
+            Library = library,
+            OtherTitles = [],
+            Chapters = [],
+        };
+        var liveChapter = new Chapter
+        {
+            FileName = "chapter1.cbz",
+            RelativePath = sharedRelativePath,
+            Manga = otherManga,
+            IsUpscaled = false,
+        };
+        otherManga.Chapters.Add(liveChapter);
+        var deletedManga = new Manga
+        {
+            PrimaryTitle = "Test Manga",
+            Library = library,
+            OtherTitles = [],
+            Chapters = [],
+        };
+        var deletedChapter = new Chapter
+        {
+            FileName = "chapter1.cbz",
+            RelativePath = sharedRelativePath,
+            Manga = deletedManga,
+            IsUpscaled = false,
+        };
+        deletedManga.Chapters.Add(deletedChapter);
+        await using (ApplicationDbContext db = await _database.CreateContextAsync(ct))
+        {
+            db.Libraries.Add(library);
+            db.MangaSeries.AddRange(otherManga, deletedManga);
+            db.Chapters.AddRange(liveChapter, deletedChapter);
+            await db.SaveChangesAsync(ct);
+        }
+
+        string liveOriginalPath = Path.Combine(library.NotUpscaledLibraryPath, sharedRelativePath);
+        await WriteFileAsync(liveOriginalPath, "live-original-bytes");
+
+        // The captured DeleteMangaTask payload snapshot: the file identities the interrupted
+        // deletion left behind (the source of truth for recovery, not a marker table).
+        MangaDeletionRecoverySnapshot snapshot = new(
+            library.Id,
+            [
+                new MangaDeletionRecoveryChapter(
+                    deletedChapter.Id,
+                    sharedRelativePath,
+                    deletedChapter.FileName,
+                    deletedChapter.IsUpscaled
+                ),
+            ]
+        );
+
+        // Simulate the interrupted deletion: the deleted manga's row and its chapter row are
+        // gone (children first so the removal is valid under enforced foreign keys).
+        await using (ApplicationDbContext db = await _database.CreateContextAsync(ct))
+        {
+            Manga? row = await db
+                .MangaSeries.Include(m => m.Chapters)
+                .FirstOrDefaultAsync(m => m.Id == deletedManga.Id, ct);
+            Assert.NotNull(row);
+            db.Chapters.RemoveRange(row.Chapters);
+            db.MangaSeries.Remove(row);
+            await db.SaveChangesAsync(ct);
+        }
+
+        MangaDeletionResult result = await _deletion.DeleteMangaAsync(
+            new Manga { Id = deletedManga.Id },
+            deleteNormal: true,
+            deleteUpscaled: false,
+            snapshot,
+            ct
+        );
+
+        // Recovery must refuse to delete the file: it is another (live) chapter's recorded
+        // original, and the snapshot deletion does not target its owner's original.
+        Assert.False(result.Succeeded);
+        Assert.NotNull(result.Error);
+        ChapterDeletionResult chapterResult = Assert.Single(result.Chapters);
+        Assert.Equal(deletedChapter.Id, chapterResult.ChapterId);
+        ChapterFileDeletionResult file = Assert.Single(chapterResult.Files);
+        Assert.Equal(ChapterDeletionFileKind.Normal, file.Kind);
+        Assert.Equal(ChapterFileDeletionStatus.PreservedRefused, file.Status);
+        Assert.Equal("live-original-bytes", await File.ReadAllTextAsync(liveOriginalPath, ct));
+
+        // The live chapter is untouched; the deleted manga's rows are gone.
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        Assert.True(await verify.Chapters.AnyAsync(c => c.Id == liveChapter.Id, ct));
+        Assert.False(await verify.MangaSeries.AnyAsync(m => m.Id == deletedManga.Id, ct));
+    }
+
     private ApplicationDbContext CreateYieldingContext()
     {
         var optionsBuilder = new DbContextOptionsBuilder<ApplicationDbContext>();
@@ -2433,6 +3050,85 @@ public class ChapterDeletionTests : IAsyncDisposable
             }
 
             return await base.SavingChangesAsync(eventData, result, cancellationToken);
+        }
+    }
+
+    /// <summary>
+    ///     An <see cref="IDeletionMarkerManager" /> that delegates to a real
+    ///     <see cref="DeletionMarkerService" /> while recording the arguments (and the marker
+    ///     visibility right after opening) of every <see cref="BeginChapterDeletion" /> call and
+    ///     the identity of every scope disposal, so a test can assert the inline chapter-deletion
+    ///     scope was opened with the right identity and either disposed again or retained.
+    /// </summary>
+    private sealed class RecordingDeletionMarkerManager(DeletionMarkerService inner)
+        : IDeletionMarkerManager
+    {
+        public List<(
+            int MangaId,
+            int ChapterId,
+            int LibraryId,
+            bool ChapterMarked,
+            bool MangaMarked
+        )> Begins { get; } = [];
+
+        /// <summary>
+        ///     The identity of every scope disposal, in disposal order. A retained scope (an
+        ///     incomplete deletion) never appears here; a scope disposed twice appears twice.
+        /// </summary>
+        public List<(int MangaId, int ChapterId, int LibraryId)> DisposedScopes { get; } = [];
+
+        public void MarkMangaForDeletion(
+            int taskId,
+            int mangaId,
+            int? libraryId = null,
+            IReadOnlyCollection<int>? chapterIds = null
+        ) => inner.MarkMangaForDeletion(taskId, mangaId, libraryId, chapterIds);
+
+        public void UnmarkMangaForDeletion(int taskId) => inner.UnmarkMangaForDeletion(taskId);
+
+        public void SeedMangaDeletionTasks(IEnumerable<MangaDeletionTaskMarkerSeed> activeTasks) =>
+            inner.SeedMangaDeletionTasks(activeTasks);
+
+        public IDisposable BeginChapterDeletion(int mangaId, int chapterId, int libraryId)
+        {
+            IDisposable scope = inner.BeginChapterDeletion(mangaId, chapterId, libraryId);
+            Begins.Add(
+                (
+                    mangaId,
+                    chapterId,
+                    libraryId,
+                    inner.IsChapterMarkedForDeletion(chapterId),
+                    inner.IsMangaMarkedForDeletion(mangaId)
+                )
+            );
+            return new RecordingScope(scope, mangaId, chapterId, libraryId, DisposedScopes);
+        }
+
+        public void Clear() => inner.Clear();
+
+        /// <summary>
+        ///     Records the scope identity on every disposal and disposes the inner scope exactly
+        ///     once, so a double disposal stays visible in <see cref="DisposedScopes" /> while the
+        ///     inner marker removal is never repeated.
+        /// </summary>
+        private sealed class RecordingScope(
+            IDisposable inner,
+            int mangaId,
+            int chapterId,
+            int libraryId,
+            List<(int MangaId, int ChapterId, int LibraryId)> disposedScopes
+        ) : IDisposable
+        {
+            private int _disposed;
+
+            public void Dispose()
+            {
+                disposedScopes.Add((mangaId, chapterId, libraryId));
+                if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                {
+                    inner.Dispose();
+                }
+            }
         }
     }
 

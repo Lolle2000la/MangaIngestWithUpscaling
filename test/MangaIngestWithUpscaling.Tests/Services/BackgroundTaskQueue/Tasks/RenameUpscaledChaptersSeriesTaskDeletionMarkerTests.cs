@@ -6,6 +6,7 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
@@ -23,10 +24,12 @@ namespace MangaIngestWithUpscaling.Tests.Services.BackgroundTaskQueue.Tasks;
 /// <summary>
 ///     Orphan-free publish invariant for the series-rename task: an active deletion marker owns
 ///     the chapter's (or its manga's) files, so the task must refuse to move/rename them instead
-///     of recreating files for a chapter being deleted. The marker is committed before the
-///     deletion acquires the library gate, so a marker visible under the held gate always wins —
-///     these tests plant the marker before the task starts, which is exactly the interleaving the
-///     check exists for. A marker that does not cover the chapter must not block the rename.
+///     of recreating files for a chapter being deleted. The marker is in-memory (the
+///     <see cref="DeletionMarkerService" /> singleton the task resolves through DI), committed
+///     before the deletion acquires the library gate, so a marker visible under the held gate
+///     always wins — these tests plant the marker before the task starts, which is exactly the
+///     interleaving the check exists for. A marker that does not cover the chapter must not block
+///     the rename.
 /// </summary>
 public class RenameUpscaledChaptersSeriesTaskDeletionMarkerTests : IAsyncDisposable
 {
@@ -95,26 +98,35 @@ public class RenameUpscaledChaptersSeriesTaskDeletionMarkerTests : IAsyncDisposa
         }
     }
 
-    private async Task InsertMarkerAsync(
-        int libraryId,
-        int mangaId,
-        int? chapterId,
-        CancellationToken cancellationToken
-    )
+    private ServiceProvider BuildProvider(DeletionMarkerService markers)
     {
-        await using ApplicationDbContext db = await _database.CreateContextAsync(cancellationToken);
-        db.DeletionMarkers.Add(
-            new DeletionMarker
-            {
-                MangaId = mangaId,
-                ChapterId = chapterId,
-                LibraryId = libraryId,
-                DeleteOriginalFiles = true,
-                DeleteUpscaledFiles = true,
-                RelativePathsJson = "[]",
-            }
+        MetadataHandlingService realMetadataHandling = BuildMetadataHandling();
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddDbContext<ApplicationDbContext>(options => _database.Configure(options));
+        services.AddSingleton<IFileSystem>(new GenericFileSystem());
+        services.AddSingleton<IMetadataHandlingService>(realMetadataHandling);
+        services.AddSingleton(Substitute.For<IStringLocalizer<RenameUpscaledChaptersSeriesTask>>());
+        // Mirrors ServiceRegistration: one singleton instance under both marker interfaces so the
+        // planted markers are the ones the task's ProcessAsync reads.
+        services.AddSingleton(markers);
+        services.AddSingleton<IDeletionMarkerManager>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
         );
-        await db.SaveChangesAsync(cancellationToken);
+        services.AddSingleton<IDeletionMarkerQuery>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
+        services.AddSingleton<IMangaMetadataChanger>(provider => new MangaMetadataChanger(
+            realMetadataHandling,
+            provider.GetRequiredService<ApplicationDbContext>(),
+            Substitute.For<IDialogService>(),
+            Substitute.For<ILogger<MangaMetadataChanger>>(),
+            Substitute.For<ITaskQueue>(),
+            provider.GetRequiredService<IFileSystem>(),
+            Substitute.For<IChapterChangedNotifier>(),
+            Substitute.For<IStringLocalizer<MangaMetadataChanger>>()
+        ));
+        return services.BuildServiceProvider();
     }
 
     [Fact]
@@ -123,10 +135,13 @@ public class RenameUpscaledChaptersSeriesTaskDeletionMarkerTests : IAsyncDisposa
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         (Library library, Manga manga, Chapter chapter, string upscaledPath) = await SeedAsync(ct);
-        await InsertMarkerAsync(library.Id, manga.Id, chapter.Id, ct);
+        DeletionMarkerService markers = new();
+        // The chapter-deletion scope is alive across the task run, exactly like the inline
+        // chapter-deletion flow that owns the marker while it deletes.
+        using IDisposable scope = markers.BeginChapterDeletion(manga.Id, chapter.Id, library.Id);
 
         var task = new RenameUpscaledChaptersSeriesTask(chapter.Id, upscaledPath, "New Title");
-        await using ServiceProvider provider = BuildProvider();
+        await using ServiceProvider provider = BuildProvider(markers);
 
         InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(
             () =>
@@ -152,11 +167,13 @@ public class RenameUpscaledChaptersSeriesTaskDeletionMarkerTests : IAsyncDisposa
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         (Library library, Manga manga, Chapter chapter, string upscaledPath) = await SeedAsync(ct);
-        // A manga-scoped marker covers every chapter of the manga, including this one.
-        await InsertMarkerAsync(library.Id, manga.Id, chapterId: null, ct);
+        // A manga-scoped marker (planted without chapter ids) covers every chapter of the
+        // manga, including this one.
+        DeletionMarkerService markers = new();
+        markers.MarkMangaForDeletion(1, manga.Id, library.Id);
 
         var task = new RenameUpscaledChaptersSeriesTask(chapter.Id, upscaledPath, "New Title");
-        await using ServiceProvider provider = BuildProvider();
+        await using ServiceProvider provider = BuildProvider(markers);
 
         InvalidOperationException exception = await Assert.ThrowsAsync<InvalidOperationException>(
             () =>
@@ -173,12 +190,17 @@ public class RenameUpscaledChaptersSeriesTaskDeletionMarkerTests : IAsyncDisposa
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         (Library library, Manga manga, Chapter chapter, string upscaledPath) = await SeedAsync(ct);
-        // Markers for another chapter of another manga must not collide: neither the
+        // A marker for another chapter of another manga must not collide: neither the
         // chapter-scoped nor the manga-scoped clause matches.
-        await InsertMarkerAsync(library.Id, manga.Id + 1000, chapter.Id + 1000, ct);
+        DeletionMarkerService markers = new();
+        using IDisposable scope = markers.BeginChapterDeletion(
+            manga.Id + 1000,
+            chapter.Id + 1000,
+            library.Id
+        );
 
         var task = new RenameUpscaledChaptersSeriesTask(chapter.Id, upscaledPath, "New Title");
-        await using ServiceProvider provider = BuildProvider();
+        await using ServiceProvider provider = BuildProvider(markers);
 
         await task.ProcessAsync(provider, ct);
 
@@ -198,28 +220,6 @@ public class RenameUpscaledChaptersSeriesTaskDeletionMarkerTests : IAsyncDisposa
 
     private MetadataHandlingService BuildMetadataHandling() =>
         new(Substitute.For<ILogger<MetadataHandlingService>>(), new GenericFileSystem());
-
-    private ServiceProvider BuildProvider()
-    {
-        MetadataHandlingService realMetadataHandling = BuildMetadataHandling();
-        var services = new ServiceCollection();
-        services.AddLogging();
-        services.AddDbContext<ApplicationDbContext>(options => _database.Configure(options));
-        services.AddSingleton<IFileSystem>(new GenericFileSystem());
-        services.AddSingleton<IMetadataHandlingService>(realMetadataHandling);
-        services.AddSingleton(Substitute.For<IStringLocalizer<RenameUpscaledChaptersSeriesTask>>());
-        services.AddSingleton<IMangaMetadataChanger>(provider => new MangaMetadataChanger(
-            realMetadataHandling,
-            provider.GetRequiredService<ApplicationDbContext>(),
-            Substitute.For<IDialogService>(),
-            Substitute.For<ILogger<MangaMetadataChanger>>(),
-            Substitute.For<ITaskQueue>(),
-            provider.GetRequiredService<IFileSystem>(),
-            Substitute.For<IChapterChangedNotifier>(),
-            Substitute.For<IStringLocalizer<MangaMetadataChanger>>()
-        ));
-        return services.BuildServiceProvider();
-    }
 
     private static string ComicInfoXml(string? series, string? title, string? number)
     {

@@ -72,6 +72,7 @@ public class UpscaleTask : BaseTask, IChapterTask
         var metadataHandling = services.GetRequiredService<IMetadataHandlingService>();
         var fileSystem = services.GetService<IFileSystem>() ?? new GenericFileSystem();
         var chapterChangedNotifier = services.GetRequiredService<IChapterChangedNotifier>();
+        IDeletionMarkerQuery deletionMarkers = services.GetRequiredService<IDeletionMarkerQuery>();
 
         Chapter? chapter = await dbContext
             .Chapters.Include(c => c.Manga)
@@ -636,6 +637,7 @@ public class UpscaleTask : BaseTask, IChapterTask
 
             await PublishAndReconcileUpscaledOutputAsync(
                 services,
+                deletionMarkers,
                 dbContext,
                 metadataHandling,
                 fileSystem,
@@ -886,6 +888,7 @@ public class UpscaleTask : BaseTask, IChapterTask
     /// </summary>
     private async Task PublishAndReconcileUpscaledOutputAsync(
         IServiceProvider services,
+        IDeletionMarkerQuery deletionMarkers,
         ApplicationDbContext dbContext,
         IMetadataHandlingService metadataHandling,
         IFileSystem fileSystem,
@@ -979,6 +982,7 @@ public class UpscaleTask : BaseTask, IChapterTask
                 ChapterPublishGuardResult publishGuard =
                     await ChapterPublishGuard.TryValidateChapterPublishAsync(
                         dbContext,
+                        deletionMarkers,
                         chapter.Id,
                         plannedMangaId,
                         plannedRelativePath,

@@ -170,15 +170,11 @@ public partial class MangaRenameService
                 }
 
                 List<int> journalChapterIds = journal.Chapters.Select(c => c.ChapterId).ToList();
-                bool deletionMarker = await writeContext
-                    .DeletionMarkers.AsNoTracking()
-                    .AnyAsync(
-                        m =>
-                            m.MangaId == operation.MangaId
-                            || (
-                                m.ChapterId != null && journalChapterIds.Contains(m.ChapterId.Value)
-                            ),
-                        cancellationToken
+                bool deletionMarker =
+                    _deletionMarkers is not null
+                    && (
+                        _deletionMarkers.IsMangaMarkedForDeletion(operation.MangaId)
+                        || journalChapterIds.Any(_deletionMarkers.IsChapterMarkedForDeletion)
                     );
                 if (deletionMarker)
                 {

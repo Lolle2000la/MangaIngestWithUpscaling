@@ -1,5 +1,4 @@
-﻿using System.Text.Json;
-using MangaIngestWithUpscaling.Data;
+﻿using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using Microsoft.EntityFrameworkCore;
@@ -10,6 +9,7 @@ namespace MangaIngestWithUpscaling.Services.ChapterManagement;
 [RegisterScoped]
 public class ChapterDeletion(
     IDbContextFactory<ApplicationDbContext> dbContextFactory,
+    IDeletionMarkerManager deletionMarkers,
     ChapterTaskCoordinator chapterTaskCoordinator,
     ILogger<ChapterDeletion> logger
 ) : IChapterDeletion
@@ -19,11 +19,6 @@ public class ChapterDeletion(
 
     private const string AbsentMangaFileReason =
         "the manga and chapter rows no longer exist; the archive was preserved because it cannot be attributed to a live chapter row";
-
-    private static readonly JsonSerializerOptions MarkerJsonOptions = new()
-    {
-        WriteIndented = false,
-    };
 
     /// <inheritdoc />
     public Task<ChapterDeletionResult> DeleteChapterAsync(
@@ -73,6 +68,22 @@ public class ChapterDeletion(
         bool deleteNormal,
         bool deleteUpscaled,
         CancellationToken cancellationToken = default
+    ) =>
+        DeleteMangaAsync(
+            manga,
+            deleteNormal,
+            deleteUpscaled,
+            recoverySnapshot: null,
+            cancellationToken
+        );
+
+    /// <inheritdoc />
+    public Task<MangaDeletionResult> DeleteMangaAsync(
+        Manga manga,
+        bool deleteNormal,
+        bool deleteUpscaled,
+        MangaDeletionRecoverySnapshot? recoverySnapshot,
+        CancellationToken cancellationToken = default
     )
     {
         ArgumentNullException.ThrowIfNull(manga);
@@ -97,6 +108,7 @@ public class ChapterDeletion(
                     requestedChapterIds,
                     deleteNormal,
                     deleteUpscaled,
+                    recoverySnapshot,
                     cancellationToken
                 ),
             cancellationToken
@@ -116,9 +128,9 @@ public class ChapterDeletion(
             .ConfigureAwait(false);
 
         // The pre-load only identifies the chapter and whether a library mutation session is
-        // needed; every row decision (marker snapshot, file paths, roots) is made against the
-        // fresh load under the gate below, so a concurrent rename/merge cannot move the files
-        // out from under this flow between the pre-load and the gate acquisition.
+        // needed; every row decision (file paths, roots) is made against the fresh load under
+        // the gate below, so a concurrent rename/merge cannot move the files out from under this
+        // flow between the pre-load and the gate acquisition.
         Chapter? preloadedChapter = await db
             .Chapters.AsNoTracking()
             .Include(c => c.Manga)
@@ -144,9 +156,9 @@ public class ChapterDeletion(
             .CancelChapterTasksAsync([chapterId], cancellationToken)
             .ConfigureAwait(false);
 
-        // Acquire the library gate FIRST when file deletion is needed, so the fresh row reload,
-        // the marker snapshot and the file paths are all decided under the held gate. A publish
-        // (which needs the same gate) therefore cannot slip between the guard and the deletion.
+        // Acquire the library gate FIRST when file deletion is needed, so the fresh row reload
+        // and the file paths are all decided under the held gate. A publish (which needs the same
+        // gate) therefore cannot slip between the guard and the deletion.
         LibraryMutationSession? session = null;
         if (
             preloadedLibrary is not null
@@ -160,11 +172,13 @@ public class ChapterDeletion(
         var files = new List<ChapterFileDeletionResult>();
         bool rowRemoved = false;
         string? error = null;
+        IDisposable? chapterMarkerScope = null;
+        bool chapterMarkerComplete = false;
 
         try
         {
             // Fresh reload under the (possibly held) gate. Even without a session the row is
-            // reloaded fresh so the marker snapshot and paths reflect the committed state.
+            // reloaded fresh so the file paths reflect the committed state.
             Chapter? chapter = await db
                 .Chapters.AsNoTracking()
                 .Include(c => c.Manga)
@@ -173,9 +187,9 @@ public class ChapterDeletion(
                 .ConfigureAwait(false);
             if (chapter is null)
             {
-                // The row vanished between the pre-load and the gate. Recovery re-acquires the
-                // gate (RecoverMarkerFilesAsync), so the session is disposed before the
-                // absent-row/recovery logic runs to avoid deadlocking against the held gate.
+                // The row vanished between the pre-load and the gate. The absent-row path does
+                // not hold the gate, so the session is disposed before it runs to release the
+                // held gate first.
                 if (session is not null)
                 {
                     await session.DisposeAsync().ConfigureAwait(false);
@@ -209,45 +223,19 @@ public class ChapterDeletion(
                     .ConfigureAwait(false);
             }
 
-            // Commit the durable deletion marker from the fresh snapshot while the gate is held,
-            // before any file deletion or row removal. The marker (and the publish guard that
-            // reads it) is what keeps a concurrent publish from recreating files for a chapter
-            // being deleted. Even a no-file deletion writes the marker while the row is removed,
-            // so publish stays blocked until the row is verified gone.
-            DeletionMarker? marker = null;
-            if (library is not null)
-            {
-                marker = await UpsertDeletionMarkerAsync(
-                        db,
-                        library.Id,
-                        chapter.Manga?.Id ?? chapter.MangaId,
-                        chapterId,
-                        deleteNormal,
-                        deleteUpscaled,
-                        [
-                            new DeletionMarkerChapterSnapshot(
-                                chapter.Id,
-                                chapter.RelativePath,
-                                chapter.FileName,
-                                chapter.IsUpscaled
-                            ),
-                        ],
-                        cancellationToken
-                    )
-                    .ConfigureAwait(false);
-                if (marker is null)
-                {
-                    // Fail closed: without a committed marker a concurrent publish would not be
-                    // blocked for this chapter, so no file is deleted and the row is kept. The
-                    // held session is released by the finally below.
-                    return new ChapterDeletionResult(
-                        chapterId,
-                        RowRemoved: false,
-                        [],
-                        "the deletion marker could not be committed, so the deletion was refused before any file or row change"
-                    );
-                }
-            }
+            // Mark the chapter with an in-process deletion marker scope before any file deletion
+            // or row removal (single-process assumption: the marker lives in this process only).
+            // The marker (and the publish guard that reads it) is what keeps a concurrent publish
+            // from recreating files for a chapter being deleted; the finally below disposes it
+            // while the gate is still held only when the deletion verified complete, and retains
+            // it otherwise. The scope cannot fail: it is in-memory.
+            chapterMarkerScope = library is null
+                ? null
+                : deletionMarkers.BeginChapterDeletion(
+                    chapter.Manga?.Id ?? chapter.MangaId,
+                    chapterId,
+                    library.Id
+                );
 
             if (library is not null)
             {
@@ -305,39 +293,41 @@ public class ChapterDeletion(
                 )
                 .ConfigureAwait(false);
 
-            // The marker is removed only after the row removal committed and every requested file
-            // outcome is verified absent/deleted, while the gate is still held (session disposal
-            // happens in the finally below). A refused/failed file or a surviving row keeps the
-            // marker: publish stays blocked and recovery retries the deletion.
-            if (
-                marker is not null
-                && rowRemoved
+            // The deletion is only verified complete when the row was removed and every
+            // requested file is confirmed deleted or already absent. Anything else (a refused or
+            // failed file, a surviving row, or an exception thrown before this point) leaves
+            // chapterMarkerComplete false so the finally below retains the inline marker.
+            chapterMarkerComplete =
+                rowRemoved
                 && files.All(file =>
                     file.Status
                         is ChapterFileDeletionStatus.Deleted
                             or ChapterFileDeletionStatus.AlreadyAbsent
-                )
-            )
-            {
-                await TryRemoveDeletionMarkerAsync(
-                        db,
-                        marker.MangaId,
-                        marker.ChapterId,
-                        cancellationToken
-                    )
-                    .ConfigureAwait(false);
-            }
-            else if (marker is not null)
-            {
-                logger.LogWarning(
-                    "Leaving the deletion marker for chapter {ChapterId} in place: the deletion did not verify every requested file absent (row removed: {RowRemoved}). Recovery will retry.",
-                    chapterId,
-                    rowRemoved
                 );
-            }
         }
         finally
         {
+            // The in-process marker scope is disposed BEFORE the library session is released, so
+            // the marker is cleared while the gate is still held (matching the old durable-marker
+            // ordering: publish stays blocked until the gate itself is released). The scope is
+            // only disposed when the deletion verified complete; an incomplete, refused or failed
+            // inline deletion keeps the marker (publish/rename/merge stay blocked) until the
+            // process restarts — inline deletion has no durable marker to recover through.
+            if (chapterMarkerScope is not null)
+            {
+                if (chapterMarkerComplete)
+                {
+                    chapterMarkerScope.Dispose();
+                }
+                else
+                {
+                    logger.LogWarning(
+                        "Chapter {ChapterId} deletion did not verify the row removed and every requested file absent; the in-process deletion marker is retained until the process restarts.",
+                        chapterId
+                    );
+                }
+            }
+
             if (session is not null)
             {
                 await session.DisposeAsync().ConfigureAwait(false);
@@ -348,12 +338,11 @@ public class ChapterDeletion(
     }
 
     /// <summary>
-    ///     Resolves an already-absent chapter row: an active marker for this chapter means a
-    ///     deletion is already in progress (it committed the marker before removing the row), so
-    ///     the flagged file deletion is finished from the marker snapshot instead of preserving
-    ///     files for an absent row. With no marker the existing preserve-the-files behaviour
-    ///     stands. The caller must not hold the library mutation gate here: recovery re-acquires
-    ///     it through <see cref="RecoverMarkerFilesAsync" />.
+    ///     Resolves an already-absent chapter row: the existing preserve-the-files behaviour
+    ///     stands — no file is deleted for an absent row because it cannot be attributed to a
+    ///     live chapter row. Inline chapter deletion markers are process-local and die with the
+    ///     process, so a crash interrupted deletion leaves nothing to recover here; recovery relies
+    ///     on the orphan scan/user retry instead.
     /// </summary>
     private async Task<ChapterDeletionResult> ResolveAbsentChapterAsync(
         ApplicationDbContext db,
@@ -361,28 +350,15 @@ public class ChapterDeletion(
         bool deleteNormal,
         bool deleteUpscaled,
         CancellationToken cancellationToken
-    )
-    {
-        DeletionMarker? existingMarker = await db
-            .DeletionMarkers.AsNoTracking()
-            .FirstOrDefaultAsync(m => m.ChapterId == chapterId, cancellationToken)
-            .ConfigureAwait(false);
-        if (existingMarker is not null)
-        {
-            return await RecoverMarkerChapterAsync(db, existingMarker, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        return BuildAbsentChapterResult(chapterId, deleteNormal, deleteUpscaled);
-    }
+    ) => BuildAbsentChapterResult(chapterId, deleteNormal, deleteUpscaled);
 
     /// <summary>
-    ///     Resolves an already-absent manga row: active manga-scoped markers mean a deletion is
-    ///     already in progress (they committed before the row was removed), so the flagged file
-    ///     deletions are finished from the marker snapshots instead of preserving the files. With
-    ///     no marker the existing preserve-the-files behaviour stands. The caller must not hold the
-    ///     library mutation gate here: recovery re-acquires it through
-    ///     <see cref="RecoverMarkerFilesAsync" />.
+    ///     Resolves an already-absent manga row. With no recovery snapshot the existing
+    ///     preserve-the-files behaviour stands. With a snapshot (carried by the persisted
+    ///     DeleteMangaTask payload — the source of truth, not a marker table) the flagged file
+    ///     deletion is finished from the captured file identities under the snapshot library's
+    ///     roots and any surviving chapter rows of the manga are removed. The caller must not hold
+    ///     the library mutation gate here: the recovery re-acquires it.
     /// </summary>
     private async Task<MangaDeletionResult> ResolveAbsentMangaAsync(
         ApplicationDbContext db,
@@ -390,24 +366,27 @@ public class ChapterDeletion(
         int[] requestedChapterIds,
         bool deleteNormal,
         bool deleteUpscaled,
+        MangaDeletionRecoverySnapshot? recoverySnapshot,
         CancellationToken cancellationToken
     )
     {
-        List<DeletionMarker> markers = await db
-            .DeletionMarkers.AsNoTracking()
-            .Where(m => m.MangaId == mangaId && m.ChapterId == null)
-            .ToListAsync(cancellationToken)
-            .ConfigureAwait(false);
-        if (markers.Count > 0)
+        if (recoverySnapshot is null)
         {
-            return await RecoverMarkerMangaAsync(db, mangaId, markers, cancellationToken)
+            return await BuildAbsentMangaResultAsync(
+                    db,
+                    mangaId,
+                    requestedChapterIds,
+                    deleteNormal,
+                    deleteUpscaled,
+                    cancellationToken
+                )
                 .ConfigureAwait(false);
         }
 
-        return await BuildAbsentMangaResultAsync(
+        return await RecoverMangaFromSnapshotAsync(
                 db,
                 mangaId,
-                requestedChapterIds,
+                recoverySnapshot,
                 deleteNormal,
                 deleteUpscaled,
                 cancellationToken
@@ -689,6 +668,7 @@ public class ChapterDeletion(
         int[] requestedChapterIds,
         bool deleteNormal,
         bool deleteUpscaled,
+        MangaDeletionRecoverySnapshot? recoverySnapshot,
         CancellationToken cancellationToken
     )
     {
@@ -699,9 +679,9 @@ public class ChapterDeletion(
 
         // The pre-load only identifies the manga's library and its chapters (to coordinate the
         // chapter tasks and whether a library mutation session is needed); every row decision
-        // (marker snapshot, file paths, roots) is made against the fresh load under the gate
-        // below, so a concurrent rename/merge cannot move the files out from under this flow
-        // between the pre-load and the gate acquisition.
+        // (file paths, roots) is made against the fresh load under the gate below, so a
+        // concurrent rename/merge cannot move the files out from under this flow between the
+        // pre-load and the gate acquisition.
         Manga? preloadedManga = await db
             .MangaSeries.AsNoTracking()
             .Include(m => m.Library)
@@ -716,6 +696,7 @@ public class ChapterDeletion(
                     requestedChapterIds,
                     deleteNormal,
                     deleteUpscaled,
+                    recoverySnapshot,
                     cancellationToken
                 )
                 .ConfigureAwait(false);
@@ -732,9 +713,9 @@ public class ChapterDeletion(
             )
             .ConfigureAwait(false);
 
-        // Acquire the library gate FIRST when file deletion is needed, so the fresh row reload,
-        // the marker snapshot and the file paths are all decided under the held gate. A publish
-        // (which needs the same gate) therefore cannot slip between the guard and the deletion.
+        // Acquire the library gate FIRST when file deletion is needed, so the fresh row reload
+        // and the file paths are all decided under the held gate. A publish (which needs the same
+        // gate) therefore cannot slip between the guard and the deletion.
         LibraryMutationSession? session = null;
         if (preloadedLibrary is not null && (deleteNormal || deleteUpscaled))
         {
@@ -750,7 +731,7 @@ public class ChapterDeletion(
         try
         {
             // Fresh reload under the (possibly held) gate. Even without a session the row is
-            // reloaded fresh so the marker snapshot and paths reflect the committed state.
+            // reloaded fresh so the file paths reflect the committed state.
             Manga? manga = await db
                 .MangaSeries.AsNoTracking()
                 .Include(m => m.Library)
@@ -760,8 +741,8 @@ public class ChapterDeletion(
             if (manga is null)
             {
                 // The row vanished between the pre-load and the gate. Recovery re-acquires the
-                // gate (RecoverMarkerFilesAsync), so the session is disposed before the
-                // absent-row/recovery logic runs to avoid deadlocking against the held gate.
+                // gate, so the session is disposed before the absent-row/recovery logic runs to
+                // avoid deadlocking against the held gate.
                 if (session is not null)
                 {
                     await session.DisposeAsync().ConfigureAwait(false);
@@ -774,6 +755,7 @@ public class ChapterDeletion(
                         requestedChapterIds,
                         deleteNormal,
                         deleteUpscaled,
+                        recoverySnapshot,
                         cancellationToken
                     )
                     .ConfigureAwait(false);
@@ -801,46 +783,6 @@ public class ChapterDeletion(
                         cancellationToken
                     )
                     .ConfigureAwait(false);
-            }
-
-            // Commit the durable deletion marker from the fresh snapshot while the gate is held,
-            // before any file deletion or row removal. The marker (and the publish guard that
-            // reads it) is what keeps a concurrent publish from recreating files for a manga being
-            // deleted. Even a no-file deletion writes the marker while the rows are removed, so
-            // publish stays blocked until the rows are verified gone.
-            DeletionMarker? marker = null;
-            if (library is not null)
-            {
-                marker = await UpsertDeletionMarkerAsync(
-                        db,
-                        library.Id,
-                        mangaId,
-                        null,
-                        deleteNormal,
-                        deleteUpscaled,
-                        freshChapters
-                            .Select(chapter => new DeletionMarkerChapterSnapshot(
-                                chapter.Id,
-                                chapter.RelativePath,
-                                chapter.FileName,
-                                chapter.IsUpscaled
-                            ))
-                            .ToList(),
-                        cancellationToken
-                    )
-                    .ConfigureAwait(false);
-                if (marker is null)
-                {
-                    // Fail closed: without a committed marker a concurrent publish would not be
-                    // blocked for this manga, so no file is deleted and the rows are kept. The
-                    // held session is released by the finally below.
-                    return new MangaDeletionResult(
-                        mangaId,
-                        RowRemoved: false,
-                        [],
-                        "the deletion marker could not be committed, so the deletion was refused before any file or row change"
-                    );
-                }
             }
 
             foreach (Chapter chapter in freshChapters)
@@ -887,8 +829,7 @@ public class ChapterDeletion(
                     token => MarkMangaRowsForRemovalAsync(db, mangaId, token),
                     // The deletion is only verified complete when the manga row AND every chapter
                     // row of it are gone: a surviving chapter (for example one added concurrently
-                    // between the fresh load and the save) must keep the marker so publish stays
-                    // blocked and recovery retries.
+                    // between the fresh load and the save) means the removal did not finish.
                     async token =>
                         !await db
                             .MangaSeries.AsNoTracking()
@@ -903,35 +844,6 @@ public class ChapterDeletion(
                     cancellationToken
                 )
                 .ConfigureAwait(false);
-
-            // Remove the marker only after the row removal committed and every requested file
-            // outcome is verified absent/deleted, while the gate is still held. A refused/failed
-            // file or surviving rows keep the marker: publish stays blocked and recovery retries.
-            bool allFilesAbsent = chapterFiles.All(entry =>
-                entry.Files.All(file =>
-                    file.Status
-                        is ChapterFileDeletionStatus.Deleted
-                            or ChapterFileDeletionStatus.AlreadyAbsent
-                )
-            );
-            if (marker is not null && rowRemoved && allFilesAbsent)
-            {
-                await TryRemoveDeletionMarkerAsync(
-                        db,
-                        marker.MangaId,
-                        marker.ChapterId,
-                        cancellationToken
-                    )
-                    .ConfigureAwait(false);
-            }
-            else if (marker is not null)
-            {
-                logger.LogWarning(
-                    "Leaving the deletion marker for manga {MangaId} in place: the deletion did not verify every requested file absent (rows removed: {RowRemoved}). Recovery will retry.",
-                    mangaId,
-                    rowRemoved
-                );
-            }
         }
         finally
         {
@@ -1139,363 +1051,38 @@ public class ChapterDeletion(
     }
 
     /// <summary>
-    ///     Commits the durable deletion marker for an in-progress deletion before any file deletion
-    ///     or row removal starts, so a concurrent publish (which validates markers under the library
-    ///     gate) discards its output instead of recreating files for a chapter being deleted.
-    ///     Replaces the flags/snapshot of an already-active marker for the same target (a retry
-    ///     after a partial failure carries the newest request). The write is committed here and
-    ///     deliberately separate from the row removal below.
-    ///     <para>
-    ///         The write goes through direct relational commands instead of the tracked
-    ///         <c>SaveChanges</c> pipeline: the marker has no foreign keys and must commit
-    ///         independently of the target rows, a concurrency conflict on those rows must never
-    ///         surface from the marker write, and the row removal has to stay the flow's first and
-    ///         only <c>SaveChanges</c> so its conflict-retry behaviour is unchanged. Every statement
-    ///         autocommits immediately, so the marker is durably committed before this method
-    ///         returns. Returns <c>null</c> (logged) only when the marker could not be committed;
-    ///         the caller then fails closed instead of deleting files or rows unmarked.
-    ///     </para>
+    ///     Snapshot-recovery mode for a manga deletion whose manga row is already gone: the file
+    ///     identities captured in the DeleteMangaTask payload (the source of truth, not a marker
+    ///     table) finish the flagged file deletion under the snapshot library's roots and remove
+    ///     any surviving chapter rows of the manga.
     /// </summary>
-    private async Task<DeletionMarker?> UpsertDeletionMarkerAsync(
-        ApplicationDbContext db,
-        int libraryId,
-        int mangaId,
-        int? chapterId,
-        bool deleteOriginalFiles,
-        bool deleteUpscaledFiles,
-        IReadOnlyList<DeletionMarkerChapterSnapshot> snapshot,
-        CancellationToken cancellationToken
-    )
-    {
-        DeletionMarker? existing = chapterId is int scopedChapterId
-            ? await db
-                .DeletionMarkers.AsNoTracking()
-                .FirstOrDefaultAsync(m => m.ChapterId == scopedChapterId, cancellationToken)
-                .ConfigureAwait(false)
-            : await db
-                .DeletionMarkers.AsNoTracking()
-                .FirstOrDefaultAsync(
-                    m => m.MangaId == mangaId && m.ChapterId == null,
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
-
-        string snapshotJson = JsonSerializer.Serialize(snapshot, MarkerJsonOptions);
-        try
-        {
-            if (existing is not null)
-            {
-                await db
-                    .DeletionMarkers.Where(m => m.Id == existing.Id)
-                    .ExecuteUpdateAsync(
-                        setters =>
-                            setters
-                                .SetProperty(m => m.LibraryId, libraryId)
-                                .SetProperty(m => m.DeleteOriginalFiles, deleteOriginalFiles)
-                                .SetProperty(m => m.DeleteUpscaledFiles, deleteUpscaledFiles)
-                                .SetProperty(m => m.RelativePathsJson, snapshotJson),
-                        cancellationToken
-                    )
-                    .ConfigureAwait(false);
-                existing.LibraryId = libraryId;
-                existing.DeleteOriginalFiles = deleteOriginalFiles;
-                existing.DeleteUpscaledFiles = deleteUpscaledFiles;
-                existing.RelativePathsJson = snapshotJson;
-                return existing;
-            }
-
-            // EF Core has no non-SaveChanges insert, so the new marker row is written with a
-            // parameterized statement. Double-quoted identifiers are valid on both supported
-            // providers (SQLite and PostgreSQL) and Id stays store-generated.
-            await db
-                .Database.ExecuteSqlInterpolatedAsync(
-                    $"INSERT INTO \"DeletionMarkers\" (\"MangaId\", \"ChapterId\", \"LibraryId\", \"DeleteOriginalFiles\", \"DeleteUpscaledFiles\", \"RelativePathsJson\", \"CreatedAt\") VALUES ({mangaId}, {chapterId}, {libraryId}, {deleteOriginalFiles}, {deleteUpscaledFiles}, {snapshotJson}, {DateTime.UtcNow})",
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
-            return new DeletionMarker
-            {
-                MangaId = mangaId,
-                ChapterId = chapterId,
-                LibraryId = libraryId,
-                DeleteOriginalFiles = deleteOriginalFiles,
-                DeleteUpscaledFiles = deleteUpscaledFiles,
-                RelativePathsJson = snapshotJson,
-            };
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(
-                ex,
-                "Could not commit the deletion marker for manga {MangaId}/chapter {ChapterId}.",
-                mangaId,
-                chapterId
-            );
-            return null;
-        }
-    }
-
-    /// <summary>
-    ///     Removes the marker once the rows are gone and every requested file outcome is verified
-    ///     absent/deleted. Called while the deletion session is still held so no publish can slip
-    ///     between the row commit and the marker removal. A failed marker removal is logged and the
-    ///     marker stays: recovery is idempotent and will retry (the files are already absent, so
-    ///     the next pass only has to remove the marker).
-    ///     <para>
-    ///         The removal is a direct relational delete instead of the tracked <c>SaveChanges</c>
-    ///         pipeline, for the same reason as the marker commit: it must not join the row
-    ///         removal's save pipeline. Every marker of the target is removed, so a duplicate
-    ///         marker (two concurrent deletions racing before the upsert) cannot keep publish
-    ///         blocked after a verified completion.
-    ///     </para>
-    /// </summary>
-    private async Task TryRemoveDeletionMarkerAsync(
-        ApplicationDbContext db,
-        int? mangaId,
-        int? chapterId,
-        CancellationToken cancellationToken
-    )
-    {
-        try
-        {
-            int removed = chapterId is int scopedChapterId
-                ? await db
-                    .DeletionMarkers.Where(m => m.ChapterId == scopedChapterId)
-                    .ExecuteDeleteAsync(cancellationToken)
-                    .ConfigureAwait(false)
-                : await db
-                    .DeletionMarkers.Where(m => m.MangaId == mangaId && m.ChapterId == null)
-                    .ExecuteDeleteAsync(cancellationToken)
-                    .ConfigureAwait(false);
-            if (removed > 0)
-            {
-                logger.LogInformation(
-                    "Removed the deletion marker for manga {MangaId}/chapter {ChapterId}: the rows are gone and every requested file was verified absent or deleted.",
-                    mangaId,
-                    chapterId
-                );
-            }
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(
-                ex,
-                "Deleted the files/rows for the deletion marker of manga {MangaId}/chapter {ChapterId} but failed to remove the marker; it stays in place and recovery will retry (idempotent).",
-                mangaId,
-                chapterId
-            );
-        }
-    }
-
-    private IReadOnlyList<DeletionMarkerChapterSnapshot>? TryParseMarkerSnapshot(
-        DeletionMarker marker
-    )
-    {
-        if (string.IsNullOrWhiteSpace(marker.RelativePathsJson))
-        {
-            return null;
-        }
-
-        try
-        {
-            return JsonSerializer.Deserialize<List<DeletionMarkerChapterSnapshot>>(
-                marker.RelativePathsJson,
-                MarkerJsonOptions
-            );
-        }
-        catch (JsonException)
-        {
-            return null;
-        }
-    }
-
-    /// <summary>
-    ///     Marker-recovery mode for an already-absent chapter row: finishes the flagged file
-    ///     deletion from the marker snapshot under the marker library's roots. The row is verified
-    ///     absent by the caller, so the result reports it removed; the marker is removed by
-    ///     <see cref="RecoverMarkerFilesAsync" /> only when every flagged file is verified absent.
-    /// </summary>
-    private async Task<ChapterDeletionResult> RecoverMarkerChapterAsync(
-        ApplicationDbContext db,
-        DeletionMarker marker,
-        CancellationToken cancellationToken
-    )
-    {
-        int chapterId = marker.ChapterId ?? 0;
-        logger.LogWarning(
-            "Recovering deletion marker {MarkerId} for chapter {ChapterId}: the chapter row is already absent; finishing the flagged file deletion from the marker snapshot.",
-            marker.Id,
-            chapterId
-        );
-
-        IReadOnlyList<DeletionMarkerChapterSnapshot>? snapshot = TryParseMarkerSnapshot(marker);
-        if (snapshot is null || snapshot.Count == 0)
-        {
-            const string reason =
-                "the deletion marker carries no parsable chapter snapshot, so the flagged files cannot be attributed to a path under the marker's library roots";
-            logger.LogError(
-                "Deletion marker {MarkerId} kept in place: {Reason} Publish stays blocked until the marker is resolved.",
-                marker.Id,
-                reason
-            );
-            return new ChapterDeletionResult(chapterId, RowRemoved: true, [], reason);
-        }
-
-        Library? library = await db
-            .Libraries.AsNoTracking()
-            .FirstOrDefaultAsync(l => l.Id == marker.LibraryId, cancellationToken)
-            .ConfigureAwait(false);
-        if (library is null)
-        {
-            string reason =
-                $"the marker's library {marker.LibraryId} no longer exists, so the flagged files cannot be resolved under a configured root";
-            logger.LogError(
-                "Deletion marker {MarkerId} kept in place: {Reason}",
-                marker.Id,
-                reason
-            );
-            return new ChapterDeletionResult(chapterId, RowRemoved: true, [], reason);
-        }
-
-        // Chapter-scoped: the chapter row is verified absent by the caller, so the marker is
-        // removed as soon as every flagged file is verified absent.
-        MarkerRecoveryOutcome outcome = await RecoverMarkerFilesAsync(
-            db,
-            library,
-            marker,
-            snapshot,
-            removeMarkerWhenVerified: true,
-            cancellationToken
-        );
-        List<ChapterFileDeletionResult> files = outcome.PerEntry.SelectMany(e => e.Files).ToList();
-        return new ChapterDeletionResult(chapterId, RowRemoved: true, files, outcome.Error);
-    }
-
-    /// <summary>
-    ///     Marker-recovery mode for an already-absent manga row: finishes the flagged file deletion
-    ///     from every marker's snapshot, removes any surviving chapter rows of the manga and
-    ///     reports the aggregated outcome. With no active marker the caller keeps the existing
-    ///     preserve-the-files behaviour.
-    ///     <para>
-    ///         A manga-scoped marker covers every chapter of the manga, so it may only be removed
-    ///         once the surviving chapter rows are removed AND verified gone as well: removing it
-    ///         earlier would unblock publish for a chapter row that still exists. The file
-    ///         outcomes are collected first, the rows are removed and verified, and only then are
-    ///         the file-verified markers removed. A failed row removal keeps every marker (publish
-    ///         stays blocked) and reports the error.
-    ///     </para>
-    /// </summary>
-    private async Task<MangaDeletionResult> RecoverMarkerMangaAsync(
+    private async Task<MangaDeletionResult> RecoverMangaFromSnapshotAsync(
         ApplicationDbContext db,
         int mangaId,
-        List<DeletionMarker> markers,
+        MangaDeletionRecoverySnapshot recoverySnapshot,
+        bool deleteNormal,
+        bool deleteUpscaled,
         CancellationToken cancellationToken
     )
     {
-        logger.LogWarning(
-            "Recovering {MarkerCount} deletion marker(s) for manga {MangaId}: the manga row is already absent; finishing the flagged file deletion from the marker snapshots.",
-            markers.Count,
-            mangaId
-        );
-
-        var chapterResults = new List<ChapterDeletionResult>();
-        var errors = new List<string>();
-        // Markers whose flagged files are all verified absent/deleted. They are removed only after
-        // the surviving chapter rows below are removed and verified, because the marker also gates
-        // publish for those rows' chapters.
-        var verifiedMarkers = new List<DeletionMarker>();
-
-        foreach (DeletionMarker marker in markers)
+        // The manga row is already gone; remove any chapter rows whose foreign key still points
+        // at it (for example when the database does not enforce the cascade) so the deletion is
+        // verified complete. Chapters that legitimately moved to another manga are not touched:
+        // only rows whose MangaId is the deleted manga are removed. The removal is verified with
+        // a fresh query; a failure returns false with an error instead of throwing. Every return
+        // path of the recovery runs it, so RowRemoved only reports true when no chapter row of
+        // the manga survived.
+        async Task<(bool RowsRemoved, string? Error)> RemoveSurvivingChapterRowsAsync()
         {
-            IReadOnlyList<DeletionMarkerChapterSnapshot>? snapshot = TryParseMarkerSnapshot(marker);
-            if (snapshot is null || snapshot.Count == 0)
-            {
-                string reason =
-                    $"deletion marker {marker.Id} carries no parsable chapter snapshot, so the flagged files cannot be attributed";
-                errors.Add(reason);
-                logger.LogError(
-                    "Deletion marker {MarkerId} kept in place: {Reason} Publish stays blocked until the marker is resolved.",
-                    marker.Id,
-                    reason
-                );
-                continue;
-            }
-
-            Library? library = await db
-                .Libraries.AsNoTracking()
-                .FirstOrDefaultAsync(l => l.Id == marker.LibraryId, cancellationToken)
+            List<Chapter> survivingChapters = await db
+                .Chapters.Where(c => c.MangaId == mangaId)
+                .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
-            if (library is null)
+            if (survivingChapters.Count == 0)
             {
-                string reason =
-                    $"the marker's library {marker.LibraryId} no longer exists, so the flagged files cannot be resolved under a configured root";
-                errors.Add(reason);
-                logger.LogError(
-                    "Deletion marker {MarkerId} kept in place: {Reason}",
-                    marker.Id,
-                    reason
-                );
-                continue;
+                return (true, null);
             }
 
-            // Manga-scoped: the marker is NOT removed here. Its files are recovered, but the
-            // surviving chapter rows of the manga must be removed and verified first.
-            MarkerRecoveryOutcome outcome = await RecoverMarkerFilesAsync(
-                db,
-                library,
-                marker,
-                snapshot,
-                removeMarkerWhenVerified: false,
-                cancellationToken
-            );
-            if (outcome.Error is string markerError)
-            {
-                errors.Add(markerError);
-            }
-            else
-            {
-                verifiedMarkers.Add(marker);
-            }
-
-            foreach (var perEntry in outcome.PerEntry)
-            {
-                bool chapterFilesOk = perEntry.Files.All(file =>
-                    file.Status
-                        is ChapterFileDeletionStatus.Deleted
-                            or ChapterFileDeletionStatus.AlreadyAbsent
-                );
-                chapterResults.Add(
-                    new ChapterDeletionResult(
-                        perEntry.Entry.ChapterId,
-                        RowRemoved: true,
-                        perEntry.Files,
-                        chapterFilesOk ? null : outcome.Error
-                    )
-                );
-            }
-        }
-
-        // The manga row is gone; remove any chapter rows whose foreign key still points at it
-        // (for example when the database does not enforce the cascade) so the "rows absent"
-        // marker precondition holds. Chapters that legitimately moved to another manga are not
-        // touched: only rows whose MangaId is the deleted manga are removed. The removal is
-        // verified with a fresh query: rows that survive (or a failed save) keep every collected
-        // marker in place, because the marker also gates publish for those chapter rows.
-        string? rowsError = null;
-        List<Chapter> survivingChapters = await db
-            .Chapters.Where(c => c.MangaId == mangaId)
-            .ToListAsync(cancellationToken)
-            .ConfigureAwait(false);
-        if (survivingChapters.Count > 0)
-        {
             db.Chapters.RemoveRange(survivingChapters);
             try
             {
@@ -1506,80 +1093,178 @@ public class ChapterDeletion(
                     .ConfigureAwait(false);
                 if (rowsStillPresent)
                 {
-                    rowsError =
+                    string reason =
                         "chapter rows of the deleted manga remained after the row removal was saved";
                     logger.LogWarning(
-                        "Deletion markers for manga {MangaId} kept in place: {Reason} Publish stays blocked until the marker is resolved.",
+                        "Deletion recovery snapshot for manga {MangaId}: {Reason}",
                         mangaId,
-                        rowsError
+                        reason
                     );
+                    return (false, reason);
                 }
+
+                return (true, null);
             }
             catch (Exception ex)
             {
                 logger.LogWarning(
                     ex,
-                    "Could not remove surviving chapter rows of deleted manga {MangaId} during marker recovery.",
+                    "Could not remove surviving chapter rows of deleted manga {MangaId} during deletion recovery snapshot recovery.",
                     mangaId
                 );
-                rowsError ??= "the surviving chapter rows could not be removed";
+                return (false, "the surviving chapter rows could not be removed");
             }
         }
 
-        if (rowsError is null)
+        if (recoverySnapshot.Chapters.Count == 0)
         {
-            // Only now remove the collected markers: every flagged file is verified absent AND the
-            // manga's chapter rows are verified gone. A marker whose file recovery failed was never
-            // collected and stays in place.
-            foreach (DeletionMarker marker in verifiedMarkers)
-            {
-                await TryRemoveDeletionMarkerAsync(
-                        db,
-                        marker.MangaId,
-                        marker.ChapterId,
-                        cancellationToken
-                    )
-                    .ConfigureAwait(false);
-            }
+            // The manga row is already gone and no chapter files are known: nothing can be
+            // deleted, an idempotent completion — but any surviving chapter rows of the manga
+            // are still removed so the deletion is verified complete.
+            (bool emptyRowsRemoved, string? emptyRowsError) =
+                await RemoveSurvivingChapterRowsAsync().ConfigureAwait(false);
+            return new MangaDeletionResult(mangaId, emptyRowsRemoved, [], emptyRowsError);
         }
-        else
+
+        logger.LogWarning(
+            "Recovering deletion of manga {MangaId} from the DeleteMangaTask payload snapshot: the manga row is already absent; finishing the flagged file deletion under the snapshot library's roots.",
+            mangaId
+        );
+
+        var chapterResults = new List<ChapterDeletionResult>();
+        var errors = new List<string>();
+
+        Library? library = await db
+            .Libraries.AsNoTracking()
+            .FirstOrDefaultAsync(l => l.Id == recoverySnapshot.LibraryId, cancellationToken)
+            .ConfigureAwait(false);
+        if (library is null)
         {
-            errors.Add(rowsError);
+            // Fail closed: without the snapshot library there are no configured roots to resolve
+            // the flagged files under, so no file is touched and every snapshot entry reports its
+            // requested file kinds as preserved.
+            string reason =
+                $"the recovery snapshot's library {recoverySnapshot.LibraryId} no longer exists, so the flagged files cannot be resolved under a configured root";
+            errors.Add(reason);
+            logger.LogError(
+                "Deletion recovery snapshot for manga {MangaId}: no file was deleted. {Reason}",
+                mangaId,
+                reason
+            );
+            foreach (MangaDeletionRecoveryChapter entry in recoverySnapshot.Chapters)
+            {
+                var files = new List<ChapterFileDeletionResult>();
+                if (deleteNormal)
+                {
+                    files.Add(
+                        new ChapterFileDeletionResult(
+                            ChapterDeletionFileKind.Normal,
+                            null,
+                            ChapterFileDeletionStatus.PreservedRefused,
+                            reason
+                        )
+                    );
+                }
+
+                if (deleteUpscaled)
+                {
+                    files.Add(
+                        new ChapterFileDeletionResult(
+                            ChapterDeletionFileKind.Upscaled,
+                            null,
+                            ChapterFileDeletionStatus.PreservedRefused,
+                            reason
+                        )
+                    );
+                }
+
+                chapterResults.Add(
+                    new ChapterDeletionResult(entry.ChapterId, RowRemoved: true, files, null)
+                );
+            }
+
+            // The flagged files could not be resolved, but any surviving chapter rows of the
+            // manga are still removed so the row-level state is reported truthfully.
+            (bool missingLibraryRowsRemoved, string? missingLibraryRowsError) =
+                await RemoveSurvivingChapterRowsAsync().ConfigureAwait(false);
+            if (missingLibraryRowsError is not null)
+            {
+                errors.Add(missingLibraryRowsError);
+            }
+
+            string? missingLibraryError =
+                errors.Count == 0 ? null : string.Join("; ", errors.Distinct());
+            return new MangaDeletionResult(
+                mangaId,
+                missingLibraryRowsRemoved,
+                chapterResults,
+                missingLibraryError
+            );
+        }
+
+        SnapshotRecoveryOutcome outcome = await RecoverSnapshotFilesAsync(
+            db,
+            library,
+            recoverySnapshot.Chapters,
+            deleteNormal,
+            deleteUpscaled,
+            cancellationToken
+        );
+        if (outcome.Error is string filesError)
+        {
+            errors.Add(filesError);
+        }
+
+        foreach (var perEntry in outcome.PerEntry)
+        {
+            bool chapterFilesOk = perEntry.Files.All(file =>
+                file.Status
+                    is ChapterFileDeletionStatus.Deleted
+                        or ChapterFileDeletionStatus.AlreadyAbsent
+            );
+            chapterResults.Add(
+                new ChapterDeletionResult(
+                    perEntry.Entry.ChapterId,
+                    RowRemoved: true,
+                    perEntry.Files,
+                    chapterFilesOk ? null : outcome.Error
+                )
+            );
+        }
+
+        (bool survivingRowsRemoved, string? survivingRowsError) =
+            await RemoveSurvivingChapterRowsAsync().ConfigureAwait(false);
+        if (survivingRowsError is not null)
+        {
+            errors.Add(survivingRowsError);
         }
 
         string? error = errors.Count == 0 ? null : string.Join("; ", errors.Distinct());
-        return new MangaDeletionResult(mangaId, RowRemoved: true, chapterResults, error);
+        return new MangaDeletionResult(mangaId, survivingRowsRemoved, chapterResults, error);
     }
 
-    private readonly record struct MarkerRecoveryOutcome(
+    private readonly record struct SnapshotRecoveryOutcome(
         IReadOnlyList<(
-            DeletionMarkerChapterSnapshot Entry,
+            MangaDeletionRecoveryChapter Entry,
             List<ChapterFileDeletionResult> Files
         )> PerEntry,
         string? Error
     );
 
     /// <summary>
-    ///     Deletes the flagged snapshot files under the marker library's roots through a fresh
-    ///     deletion session. Recovery mode resolves snapshot paths (not live rows): the row is
-    ///     gone, so the boundary runs in distinct-from-recorded-originals mode and the snapshot
-    ///     itself attributes each file to its chapter. Fail closed on refusals: the error is
-    ///     reported and the caller keeps the marker.
-    ///     <para>
-    ///         <paramref name="removeMarkerWhenVerified" /> decides who removes the marker once
-    ///         every flagged file is verified absent/deleted: a chapter-scoped marker removes it
-    ///         right here (its row is verified absent by the caller, and the removal happens while
-    ///         the gate is still held); a manga-scoped marker must NOT be removed here — surviving
-    ///         chapter rows of the manga still have to be removed and verified first, so the caller
-    ///         collects the verified markers and removes them after the row removal.
-    ///     </para>
+    ///     Deletes the flagged snapshot files under the snapshot library's roots through a fresh
+    ///     deletion session, reusing the same safe session/gate protocol as the live deletion.
+    ///     Recovery mode resolves snapshot paths (not live rows): the rows are gone, so the
+    ///     boundary runs in distinct-from-recorded-originals mode and the snapshot itself
+    ///     attributes each file to its chapter. Fail closed on refusals: the error is reported and
+    ///     the files are preserved.
     /// </summary>
-    private async Task<MarkerRecoveryOutcome> RecoverMarkerFilesAsync(
+    private async Task<SnapshotRecoveryOutcome> RecoverSnapshotFilesAsync(
         ApplicationDbContext db,
         Library library,
-        DeletionMarker marker,
-        IReadOnlyList<DeletionMarkerChapterSnapshot> snapshot,
-        bool removeMarkerWhenVerified,
+        IReadOnlyList<MangaDeletionRecoveryChapter> snapshot,
+        bool deleteNormal,
+        bool deleteUpscaled,
         CancellationToken cancellationToken
     )
     {
@@ -1587,20 +1272,8 @@ public class ChapterDeletion(
         if (roots.Length == 0)
         {
             // No configured root: no file can exist under one, so the flagged files are already
-            // absent. A chapter-scoped marker is removed here (its row is verified absent); a
-            // manga-scoped marker waits until the surviving chapter rows are removed/verified.
-            if (removeMarkerWhenVerified)
-            {
-                await TryRemoveDeletionMarkerAsync(
-                        db,
-                        marker.MangaId,
-                        marker.ChapterId,
-                        cancellationToken
-                    )
-                    .ConfigureAwait(false);
-            }
-
-            return new MarkerRecoveryOutcome(
+            // absent.
+            return new SnapshotRecoveryOutcome(
                 snapshot
                     .Select(entry =>
                         (
@@ -1623,7 +1296,7 @@ public class ChapterDeletion(
 
         ArchiveDecision? upscaledRootDecision = null;
         string? upscaledRootRefusal = null;
-        if (marker.DeleteUpscaledFiles && snapshot.Any(entry => entry.IsUpscaled))
+        if (deleteUpscaled && snapshot.Any(entry => entry.IsUpscaled))
         {
             upscaledRootDecision = await EvaluateRootAliasPolicyAsync(library, cancellationToken)
                 .ConfigureAwait(false);
@@ -1645,11 +1318,11 @@ public class ChapterDeletion(
             const string reason =
                 "a current complete versioned original archive index could not be loaded under the library mutation gate";
             logger.LogError(
-                "Deletion marker {MarkerId} kept in place: {Reason}. No file was deleted.",
-                marker.Id,
+                "Deletion recovery snapshot for library {LibraryId}: no file was deleted. {Reason}",
+                library.Id,
                 reason
             );
-            return new MarkerRecoveryOutcome(
+            return new SnapshotRecoveryOutcome(
                 snapshot
                     .Select(entry =>
                         (
@@ -1671,19 +1344,13 @@ public class ChapterDeletion(
         }
 
         var perEntry =
-            new List<(
-                DeletionMarkerChapterSnapshot Entry,
-                List<ChapterFileDeletionResult> Files
-            )>();
+            new List<(MangaDeletionRecoveryChapter Entry, List<ChapterFileDeletionResult> Files)>();
         try
         {
-            foreach (DeletionMarkerChapterSnapshot entry in snapshot)
+            foreach (MangaDeletionRecoveryChapter entry in snapshot)
             {
                 var files = new List<ChapterFileDeletionResult>();
-                if (
-                    marker.DeleteOriginalFiles
-                    && !string.IsNullOrWhiteSpace(library.NotUpscaledLibraryPath)
-                )
+                if (deleteNormal && !string.IsNullOrWhiteSpace(library.NotUpscaledLibraryPath))
                 {
                     files.Add(
                         await DeleteSnapshotFileAsync(
@@ -1698,7 +1365,7 @@ public class ChapterDeletion(
                 }
 
                 if (
-                    marker.DeleteUpscaledFiles
+                    deleteUpscaled
                     && entry.IsUpscaled
                     && !string.IsNullOrWhiteSpace(library.UpscaledLibraryPath)
                 )
@@ -1706,7 +1373,7 @@ public class ChapterDeletion(
                     if (upscaledRootRefusal is string refusal)
                     {
                         logger.LogError(
-                            "Refusing recovery deletion of the upscaled archive for chapter {ChapterId}: {Reason}. The file was preserved and the marker kept.",
+                            "Refusing recovery deletion of the upscaled archive for chapter {ChapterId}: {Reason}. The file was preserved.",
                             entry.ChapterId,
                             refusal
                         );
@@ -1746,28 +1413,16 @@ public class ChapterDeletion(
             );
             if (allAbsent)
             {
-                if (removeMarkerWhenVerified)
-                {
-                    // Marker removal happens while the gate is still held (session disposal is in
-                    // the finally below), so no publish can slip in between. A manga-scoped marker
-                    // is left for the caller: its surviving chapter rows must be removed and
-                    // verified before the marker may go.
-                    await TryRemoveDeletionMarkerAsync(
-                            db,
-                            marker.MangaId,
-                            marker.ChapterId,
-                            cancellationToken
-                        )
-                        .ConfigureAwait(false);
-                }
-
-                return new MarkerRecoveryOutcome(perEntry, null);
+                return new SnapshotRecoveryOutcome(perEntry, null);
             }
 
             const string error =
-                "one or more flagged files could not be deleted or were refused; the deletion marker was kept for recovery";
-            logger.LogError("Deletion marker {MarkerId} kept in place: {Error}", marker.Id, error);
-            return new MarkerRecoveryOutcome(perEntry, error);
+                "one or more flagged files could not be deleted or were refused during deletion recovery snapshot recovery";
+            logger.LogError(
+                "Deletion recovery snapshot for the manga deletion did not complete: {Error}",
+                error
+            );
+            return new SnapshotRecoveryOutcome(perEntry, error);
         }
         finally
         {
@@ -1784,7 +1439,7 @@ public class ChapterDeletion(
     private async Task<ChapterFileDeletionResult> DeleteSnapshotFileAsync(
         LibraryMutationSession session,
         string libraryRoot,
-        DeletionMarkerChapterSnapshot entry,
+        MangaDeletionRecoveryChapter entry,
         ChapterDeletionFileKind kind,
         CancellationToken cancellationToken
     )
@@ -1799,7 +1454,7 @@ public class ChapterDeletion(
         )
         {
             logger.LogError(
-                "Refusing recovery deletion of the {Kind} archive for chapter {ChapterId}: {Error}. The file was preserved and the marker kept.",
+                "Refusing recovery deletion of the {Kind} archive for chapter {ChapterId}: {Error}. The file was preserved.",
                 kind,
                 entry.ChapterId,
                 pathError
@@ -1874,7 +1529,7 @@ public class ChapterDeletion(
         {
             logger.LogError(
                 ex,
-                "Failed to delete the {Kind} archive {Path} during deletion-marker recovery for chapter {ChapterId}.",
+                "Failed to delete the {Kind} archive {Path} during deletion recovery snapshot recovery for chapter {ChapterId}.",
                 kind,
                 fullPath,
                 entry.ChapterId

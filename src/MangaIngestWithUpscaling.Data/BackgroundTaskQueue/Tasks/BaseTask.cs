@@ -15,10 +15,12 @@ public class BaseTask : ITaskResourceKeys
 
     /// <summary>
     ///     Whether a pending (not yet started) instance of this task may be cancelled — and
-    ///     therefore removed from the queue — while it is still waiting. Task types whose pending
-    ///     cancel would leave durable state half-written (a deletion in flight, for example)
-    ///     override this to <c>false</c>. Persisted with the payload so the rule travels with old
-    ///     rows: a payload written before this property existed keeps the initializer default.
+    ///     therefore removed from the queue — while it is still waiting. A task type whose pending
+    ///     cancel would leave durable state half-written overrides this to <c>false</c>. Pending
+    ///     cancellation of a deletion is allowed (the queued row has not touched any files yet);
+    ///     only the running deletion is non-cancellable. Persisted with the payload so the rule
+    ///     travels with old rows: a payload written before this property existed keeps the
+    ///     initializer default.
     /// </summary>
     public virtual bool CanCancelPending { get; set; } = true;
 

@@ -223,4 +223,25 @@
   <data name="CancelPending_NotFound" xml:space="preserve">
     <value>Die Aufgabe existiert nicht mehr in der Warteschlange</value>
   </data>
+  <data name="Button_CancelRunningTask" xml:space="preserve">
+    <value>Laufenden Task abbrechen</value>
+  </data>
+  <data name="Text_TaskCancelling" xml:space="preserve">
+    <value>Wird abgebrochen…</value>
+  </data>
+  <data name="Text_TaskFinalizing" xml:space="preserve">
+    <value>Wird abgeschlossen…</value>
+  </data>
+  <data name="CancelRunning_Requested" xml:space="preserve">
+    <value>Abbruch des laufenden Tasks angefordert</value>
+  </data>
+  <data name="CancelRunning_NotProcessing" xml:space="preserve">
+    <value>Der Task läuft nicht mehr</value>
+  </data>
+  <data name="CancelRunning_NotCancellable" xml:space="preserve">
+    <value>Dieser Task kann während der Ausführung nicht abgebrochen werden</value>
+  </data>
+  <data name="CancelRunning_NotFound" xml:space="preserve">
+    <value>Der Task existiert nicht mehr in der Warteschlange</value>
+  </data>
 </root>

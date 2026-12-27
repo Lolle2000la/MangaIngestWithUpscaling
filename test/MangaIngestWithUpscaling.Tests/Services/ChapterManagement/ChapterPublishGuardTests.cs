@@ -10,6 +10,9 @@ namespace MangaIngestWithUpscaling.Tests.Services.ChapterManagement;
 ///     The orphan-free publish invariant: the guard is the last check before a staged upscaled
 ///     artifact is moved into the library, so every outcome it can return — including the
 ///     deletion-marker race it exists to win — is pinned here against a fresh read of real rows.
+///     Markers come from the in-memory <see cref="DeletionMarkerService" />: chapter scopes are
+///     opened with <c>BeginChapterDeletion</c> and stay open across the guard call, manga markers
+///     are planted with <c>MarkMangaForDeletion</c>.
 /// </summary>
 public class ChapterPublishGuardTests : IAsyncDisposable
 {
@@ -60,37 +63,18 @@ public class ChapterPublishGuardTests : IAsyncDisposable
         return (library, manga, chapter);
     }
 
-    private async Task SeedMarkerAsync(
-        int libraryId,
-        int? mangaId,
-        int? chapterId,
-        CancellationToken cancellationToken
-    )
-    {
-        await using ApplicationDbContext db = await _database.CreateContextAsync(cancellationToken);
-        db.DeletionMarkers.Add(
-            new DeletionMarker
-            {
-                MangaId = mangaId,
-                ChapterId = chapterId,
-                LibraryId = libraryId,
-                DeleteOriginalFiles = true,
-                DeleteUpscaledFiles = true,
-            }
-        );
-        await db.SaveChangesAsync(cancellationToken);
-    }
-
     [Fact]
     [Trait("Category", "Integration")]
     public async Task TryValidate_WhenIdentityMatchesAndNoMarker_ReturnsOkWithFreshSnapshot()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         (Library library, Manga manga, Chapter chapter) = await SeedAsync(ct);
+        DeletionMarkerService markers = new();
 
         await using ApplicationDbContext freshDb = await _database.CreateContextAsync(ct);
         ChapterPublishGuardResult result = await ChapterPublishGuard.TryValidateChapterPublishAsync(
             freshDb,
+            markers,
             chapter.Id,
             manga.Id,
             chapter.RelativePath,
@@ -124,9 +108,11 @@ public class ChapterPublishGuardTests : IAsyncDisposable
             await db.SaveChangesAsync(ct);
         }
 
+        DeletionMarkerService markers = new();
         await using ApplicationDbContext freshDb = await _database.CreateContextAsync(ct);
         ChapterPublishGuardResult result = await ChapterPublishGuard.TryValidateChapterPublishAsync(
             freshDb,
+            markers,
             chapter.Id,
             manga.Id,
             null,
@@ -184,9 +170,11 @@ public class ChapterPublishGuardTests : IAsyncDisposable
             }
         }
 
+        DeletionMarkerService markers = new();
         await using ApplicationDbContext freshDb = await _database.CreateContextAsync(ct);
         ChapterPublishGuardResult result = await ChapterPublishGuard.TryValidateChapterPublishAsync(
             freshDb,
+            markers,
             chapter.Id,
             mangaId,
             null,
@@ -205,11 +193,15 @@ public class ChapterPublishGuardTests : IAsyncDisposable
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         (Library library, Manga manga, Chapter chapter) = await SeedAsync(ct);
-        await SeedMarkerAsync(library.Id, manga.Id, chapter.Id, ct);
+        DeletionMarkerService markers = new();
+        // The chapter-deletion scope is alive across the guard call, exactly like the inline
+        // chapter-deletion flow that owns the marker while it deletes.
+        using IDisposable scope = markers.BeginChapterDeletion(manga.Id, chapter.Id, library.Id);
 
         await using ApplicationDbContext freshDb = await _database.CreateContextAsync(ct);
         ChapterPublishGuardResult result = await ChapterPublishGuard.TryValidateChapterPublishAsync(
             freshDb,
+            markers,
             chapter.Id,
             manga.Id,
             chapter.RelativePath,
@@ -233,12 +225,14 @@ public class ChapterPublishGuardTests : IAsyncDisposable
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         (Library library, Manga manga, Chapter chapter) = await SeedAsync(ct);
-        // A manga-scoped marker (ChapterId null) covers every chapter of the manga.
-        await SeedMarkerAsync(library.Id, manga.Id, chapterId: null, ct);
+        // A manga-scoped marker (planted without chapter ids) covers every chapter of the manga.
+        DeletionMarkerService markers = new();
+        markers.MarkMangaForDeletion(1, manga.Id, library.Id);
 
         await using ApplicationDbContext freshDb = await _database.CreateContextAsync(ct);
         ChapterPublishGuardResult result = await ChapterPublishGuard.TryValidateChapterPublishAsync(
             freshDb,
+            markers,
             chapter.Id,
             manga.Id,
             chapter.RelativePath,
@@ -260,12 +254,18 @@ public class ChapterPublishGuardTests : IAsyncDisposable
         // chapter-scoped clause matches the chapter id exactly and the manga-scoped clause the
         // manga id exactly. (Any marker referencing this manga — even a chapter-scoped marker
         // for a sibling chapter — covers this chapter's publish by the manga clause.)
-        await SeedMarkerAsync(library.Id, manga.Id + 1000, chapterId: chapter.Id + 1000, ct);
-        await SeedMarkerAsync(library.Id, manga.Id + 2000, chapterId: null, ct);
+        DeletionMarkerService markers = new();
+        using IDisposable scope = markers.BeginChapterDeletion(
+            manga.Id + 1000,
+            chapter.Id + 1000,
+            library.Id
+        );
+        markers.MarkMangaForDeletion(2, manga.Id + 2000, library.Id);
 
         await using ApplicationDbContext freshDb = await _database.CreateContextAsync(ct);
         ChapterPublishGuardResult result = await ChapterPublishGuard.TryValidateChapterPublishAsync(
             freshDb,
+            markers,
             chapter.Id,
             manga.Id,
             chapter.RelativePath,
@@ -290,9 +290,11 @@ public class ChapterPublishGuardTests : IAsyncDisposable
             await db.SaveChangesAsync(ct);
         }
 
+        DeletionMarkerService markers = new();
         await using ApplicationDbContext freshDb = await _database.CreateContextAsync(ct);
         ChapterPublishGuardResult result = await ChapterPublishGuard.TryValidateChapterPublishAsync(
             freshDb,
+            markers,
             chapter.Id,
             manga.Id,
             chapter.RelativePath, // the stale expectation
@@ -319,11 +321,13 @@ public class ChapterPublishGuardTests : IAsyncDisposable
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         (_, Manga manga, Chapter chapter) = await SeedAsync(ct);
+        DeletionMarkerService markers = new();
 
         await using ApplicationDbContext freshDb = await _database.CreateContextAsync(ct);
         ChapterPublishGuardResult fileNameMismatch =
             await ChapterPublishGuard.TryValidateChapterPublishAsync(
                 freshDb,
+                markers,
                 chapter.Id,
                 manga.Id,
                 null,
@@ -336,6 +340,7 @@ public class ChapterPublishGuardTests : IAsyncDisposable
         ChapterPublishGuardResult mangaMismatch =
             await ChapterPublishGuard.TryValidateChapterPublishAsync(
                 freshDb,
+                markers,
                 chapter.Id,
                 expectedMangaId: manga.Id + 1000,
                 null,
@@ -351,7 +356,8 @@ public class ChapterPublishGuardTests : IAsyncDisposable
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         (Library library, Manga manga, Chapter chapter) = await SeedAsync(ct);
-        await SeedMarkerAsync(library.Id, manga.Id, chapter.Id, ct);
+        DeletionMarkerService markers = new();
+        using IDisposable scope = markers.BeginChapterDeletion(manga.Id, chapter.Id, library.Id);
         await using (ApplicationDbContext db = await _database.CreateContextAsync(ct))
         {
             Chapter tracked = await db.Chapters.SingleAsync(c => c.Id == chapter.Id, ct);
@@ -362,6 +368,7 @@ public class ChapterPublishGuardTests : IAsyncDisposable
         await using ApplicationDbContext freshDb = await _database.CreateContextAsync(ct);
         ChapterPublishGuardResult result = await ChapterPublishGuard.TryValidateChapterPublishAsync(
             freshDb,
+            markers,
             chapter.Id,
             manga.Id,
             null,

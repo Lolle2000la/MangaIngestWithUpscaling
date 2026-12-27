@@ -46,7 +46,8 @@ public partial class LibraryIntegrityChecker(
     ISplitProcessingStateManager stateManager,
     IStringLocalizer<LibraryIntegrityChecker> localizer,
     IChapterMergePostCommitRecoveryService? postCommitRecoveryService = null,
-    LibraryArchiveInspector? archiveInspector = null
+    LibraryArchiveInspector? archiveInspector = null,
+    IDeletionMarkerQuery? deletionMarkers = null
 ) : ILibraryIntegrityChecker
 {
     // Bound concurrency to avoid overloading disk/CPU and to keep services thread-safe
@@ -70,6 +71,8 @@ public partial class LibraryIntegrityChecker(
     /// </summary>
     private readonly LibraryArchiveInspector _archiveInspector = archiveInspector
         ?? new LibraryArchiveInspector();
+
+    private readonly IDeletionMarkerQuery? _deletionMarkers = deletionMarkers;
 
     private readonly IntegrityCounters _counters = new();
     private readonly LibraryIntegrityTestSeams _testSeams = new();

@@ -3,6 +3,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -21,6 +22,7 @@ namespace MangaIngestWithUpscaling.Tests.Services.BackgroundTaskQueue;
 public class TaskQueuePendingCancelTests : IAsyncDisposable
 {
     private readonly List<string> _dbFiles = [];
+    private readonly DeletionMarkerService _markers = new();
     private readonly ServiceProvider _provider;
     private readonly TaskQueue _taskQueue;
 
@@ -163,7 +165,7 @@ public class TaskQueuePendingCancelTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task TryCancelPendingAsync_DeleteMangaTaskPending_ReturnsNotCancellableAndKeepsRow()
+    public async Task TryCancelPendingAsync_DeleteMangaTaskPending_RemovesRowMemoryAndClearsMarker()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         PersistedTask task = await EnqueueLastAsync(
@@ -173,14 +175,60 @@ public class TaskQueuePendingCancelTests : IAsyncDisposable
             ct
         );
 
+        // The enqueue marked the manga for deletion (the queue keys the marker by task id).
+        Assert.True(_markers.IsMangaMarkedForDeletion(1));
+
         PendingCancelOutcome outcome = await _taskQueue.TryCancelPendingAsync(task.Id);
 
-        // A deletion in flight must not be orphaned by a pending cancel.
-        Assert.Equal(PendingCancelOutcome.NotCancellable, outcome);
-        PersistedTask? row = await FindTaskAsync(_provider, task.Id, ct);
+        // A pending deletion has touched no files yet, so cancelling it is allowed and clears
+        // the marker the row owned.
+        Assert.Equal(PendingCancelOutcome.Removed, outcome);
+        Assert.Null(await FindTaskAsync(_provider, task.Id, ct));
+        Assert.DoesNotContain(_taskQueue.GetStandardSnapshot(), t => t.Id == task.Id);
+        Assert.False(_markers.IsMangaMarkedForDeletion(1));
+        Assert.False(_markers.HasAnyActiveMarker);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TryCancelPendingAsync_DeleteMangaTaskClaimWinsTheRace_MarkerStaysActive()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // A second queue whose contexts carry the interceptor, so the race is observable.
+        ClaimBeforeDeleteInterceptor interceptor = new(taskId: 0);
+        await using ServiceProvider racingProvider = BuildQueue(
+            new ServiceCollection(),
+            out string racingDbFile,
+            interceptor
+        ).Provider;
+        _dbFiles.Add(racingDbFile);
+        EnsureCreated(racingProvider);
+
+        TaskQueue racingQueue = new(
+            racingProvider.GetRequiredService<IServiceScopeFactory>(),
+            racingProvider.GetRequiredService<ILogger<TaskQueue>>()
+        );
+        PersistedTask seeded = await EnqueueLastAsync(
+            racingProvider,
+            racingQueue,
+            new DeleteMangaTask(mangaId: 2, deleteOriginalFiles: true, deleteUpscaledFiles: true),
+            ct
+        );
+        interceptor.TaskId = seeded.Id;
+        interceptor.Enabled = true;
+
+        // Deterministic interleaving: the cancel reads the row as Pending, then the concurrent
+        // claim commits before the conditional DELETE runs. The DELETE must affect no row.
+        PendingCancelOutcome outcome = await racingQueue.TryCancelPendingAsync(seeded.Id);
+
+        Assert.Equal(PendingCancelOutcome.NotPending, outcome);
+        PersistedTask? row = await FindTaskAsync(racingProvider, seeded.Id, ct);
         Assert.NotNull(row);
-        Assert.Equal(PersistedTaskStatus.Pending, row!.Status);
-        Assert.Contains(_taskQueue.GetStandardSnapshot(), t => t.Id == task.Id);
+        Assert.Equal(PersistedTaskStatus.Processing, row!.Status);
+        Assert.Contains(racingQueue.GetStandardSnapshot(), t => t.Id == seeded.Id);
+        // The winner of the race owns the row — and its marker: a lost cancel must not unmark.
+        Assert.True(_markers.IsMangaMarkedForDeletion(2));
     }
 
     [Fact]
@@ -254,7 +302,7 @@ public class TaskQueuePendingCancelTests : IAsyncDisposable
         Assert.Null(await FindTaskAsync(_provider, task.Id, ct));
     }
 
-    private static (ServiceProvider Provider, TaskQueue Queue) BuildQueue(
+    private (ServiceProvider Provider, TaskQueue Queue) BuildQueue(
         ServiceCollection services,
         out string dbFile,
         ClaimBeforeDeleteInterceptor? interceptor = null
@@ -278,6 +326,11 @@ public class TaskQueuePendingCancelTests : IAsyncDisposable
         var cleanup = Substitute.For<IQueueCleanup>();
         cleanup.CleanupAsync().Returns(Task.FromResult<IReadOnlyList<int>>(Array.Empty<int>()));
         services.AddScoped<IQueueCleanup>(_ => cleanup);
+
+        // The queue marks/unmarks deletion markers through the singleton service; registering
+        // the same instance for both interfaces keeps every provider built here in sync.
+        services.AddSingleton<IDeletionMarkerManager>(_markers);
+        services.AddSingleton<IDeletionMarkerQuery>(_markers);
 
         ServiceProvider provider = services.BuildServiceProvider();
         TaskQueue queue = new(

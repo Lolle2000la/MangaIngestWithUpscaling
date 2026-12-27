@@ -35,16 +35,18 @@ public class MangaMutationTaskContractTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
-    public void DeleteMangaTask_NeverCancellableWithBoundedRetries()
+    public void DeleteMangaTask_PendingRemovableRunningNonCancellable_BoundedRetries()
     {
         var task = new DeleteMangaTask(7, deleteOriginalFiles: true, deleteUpscaledFiles: false);
 
         Assert.Equal(7, task.MangaId);
         Assert.True(task.DeleteOriginalFiles);
         Assert.False(task.DeleteUpscaledFiles);
-        // A cancel mid-deletion would orphan the marker and half-removed files: the task runs to
-        // completion and bounded retries recover an interrupted attempt through the marker.
-        Assert.False(task.CanCancelPending);
+        // A queued deletion has not touched any files yet, so it stays removable until execution
+        // begins. A cancel mid-running-deletion would orphan the marker and half-removed files:
+        // the task runs to completion and bounded retries recover an interrupted attempt through
+        // the marker.
+        Assert.True(task.CanCancelPending);
         Assert.False(task.CanCancelRunning);
         Assert.Equal(5, task.RetryFor);
         Assert.Equal(new[] { TaskResourceKey.Manga(7) }, task.GetResourceKeys());
@@ -149,7 +151,8 @@ public class MangaMutationTaskContractTests : IAsyncDisposable
     [Trait("Category", "Unit")]
     public void TaskLockingPolicy_PendingCancelRuleLivesInThePayload()
     {
-        Assert.False(
+        // A queued deletion is removable: nothing has run yet.
+        Assert.True(
             TaskLockingPolicy.CanCancelPending(
                 new PersistedTask { Data = new DeleteMangaTask(7, true, true) }
             )
@@ -164,6 +167,15 @@ public class MangaMutationTaskContractTests : IAsyncDisposable
                 new PersistedTask
                 {
                     Data = new MergeMangaTask(new Manga { Id = 1 }, [new Manga { Id = 2 }]),
+                }
+            )
+        );
+        // A payload that explicitly refuses pending cancellation keeps its row.
+        Assert.False(
+            TaskLockingPolicy.CanCancelPending(
+                new PersistedTask
+                {
+                    Data = new LoggingTask { Message = "x", CanCancelPending = false },
                 }
             )
         );
@@ -215,9 +227,9 @@ public class MangaMutationTaskContractTests : IAsyncDisposable
             Assert.Equal(7, delete.MangaId);
             Assert.True(delete.DeleteOriginalFiles);
             Assert.False(delete.DeleteUpscaledFiles);
-            // The rule travels with the payload: an old row written before the flags existed
-            // would keep the initializer default, a new row keeps the explicit override.
-            Assert.False(delete.CanCancelPending);
+            // The rule travels with the payload: a queued deletion stays removable until
+            // execution begins, while the running deletion is never cancellable.
+            Assert.True(delete.CanCancelPending);
             Assert.False(delete.CanCancelRunning);
             Assert.Equal(5, delete.RetryFor);
 
@@ -261,6 +273,7 @@ public class MangaMutationTaskContractTests : IAsyncDisposable
                 Arg.Any<Manga>(),
                 Arg.Any<bool>(),
                 Arg.Any<bool>(),
+                Arg.Any<MangaDeletionRecoverySnapshot?>(),
                 Arg.Any<CancellationToken>()
             )
             .Returns(
@@ -320,6 +333,7 @@ public class MangaMutationTaskContractTests : IAsyncDisposable
                 Arg.Any<Manga>(),
                 Arg.Any<bool>(),
                 Arg.Any<bool>(),
+                Arg.Any<MangaDeletionRecoverySnapshot?>(),
                 Arg.Any<CancellationToken>()
             )
             .Returns(new MangaDeletionResult(7, RowRemoved: true, [], null));
@@ -336,9 +350,17 @@ public class MangaMutationTaskContractTests : IAsyncDisposable
 
         await task.ProcessAsync(provider, cancelled.Token);
 
+        // No manga row exists in this test, so no recovery snapshot was captured: the deletion
+        // runs with a null snapshot and the non-cancellable token.
         await chapterDeletion
             .Received(1)
-            .DeleteMangaAsync(Arg.Is<Manga>(m => m.Id == 7), true, true, CancellationToken.None);
+            .DeleteMangaAsync(
+                Arg.Is<Manga>(m => m.Id == 7),
+                true,
+                true,
+                Arg.Is<MangaDeletionRecoverySnapshot?>(s => s == null),
+                CancellationToken.None
+            );
     }
 
     [Fact]
@@ -387,6 +409,7 @@ public class MangaMutationTaskContractTests : IAsyncDisposable
                 Arg.Any<Manga>(),
                 Arg.Any<bool>(),
                 Arg.Any<bool>(),
+                Arg.Any<MangaDeletionRecoverySnapshot?>(),
                 Arg.Any<CancellationToken>()
             );
     }
@@ -405,6 +428,7 @@ public class MangaMutationTaskContractTests : IAsyncDisposable
                 Arg.Any<Manga>(),
                 Arg.Any<bool>(),
                 Arg.Any<bool>(),
+                Arg.Any<MangaDeletionRecoverySnapshot?>(),
                 Arg.Any<CancellationToken>()
             )
             .Returns(new MangaDeletionResult(7, RowRemoved: true, [], null));
@@ -427,7 +451,13 @@ public class MangaMutationTaskContractTests : IAsyncDisposable
             );
         await chapterDeletion
             .Received(1)
-            .DeleteMangaAsync(Arg.Is<Manga>(m => m.Id == 7), true, false, CancellationToken.None);
+            .DeleteMangaAsync(
+                Arg.Is<Manga>(m => m.Id == 7),
+                true,
+                false,
+                Arg.Is<MangaDeletionRecoverySnapshot?>(s => s == null),
+                CancellationToken.None
+            );
     }
 
     [Fact]
@@ -681,15 +711,15 @@ public class MangaMutationTaskContractTests : IAsyncDisposable
             library.MangaSeries.AddRange(into, first);
             db.Libraries.Add(library);
             await db.SaveChangesAsync(ct);
-            // The marker references the saved participant id.
-            db.DeletionMarkers.Add(
-                new DeletionMarker { MangaId = first.Id, LibraryId = library.Id }
-            );
-            await db.SaveChangesAsync(ct);
-
             MergeMangaTask task = new(into, [first]);
             var merger = Substitute.For<IMangaMerger>();
             await using ServiceProvider provider = BuildProvider((typeof(IMangaMerger), merger));
+
+            // The marker references the saved participant id (the persisted Delete row that owns
+            // it is what marks the manga in the singleton service).
+            provider
+                .GetRequiredService<IDeletionMarkerManager>()
+                .MarkMangaForDeletion(1, first.Id, library.Id);
 
             InvalidOperationException refusal = await Assert.ThrowsAsync<InvalidOperationException>(
                 () =>
@@ -731,15 +761,17 @@ public class MangaMutationTaskContractTests : IAsyncDisposable
             };
             db.Chapters.Add(chapter);
             await db.SaveChangesAsync(ct);
-            // The marker references the saved chapter id.
-            db.DeletionMarkers.Add(
-                new DeletionMarker { ChapterId = chapter.Id, LibraryId = library.Id }
-            );
-            await db.SaveChangesAsync(ct);
 
             MergeMangaTask task = new(into, [first]);
             var merger = Substitute.For<IMangaMerger>();
             await using ServiceProvider provider = BuildProvider((typeof(IMangaMerger), merger));
+
+            // An inline chapter deletion scope over the saved participant chapter. The scope's
+            // manga id is a non-participant (999) so only the chapter check can trigger: the
+            // scope would otherwise also mark its parent manga.
+            using IDisposable chapterScope = provider
+                .GetRequiredService<IDeletionMarkerManager>()
+                .BeginChapterDeletion(999, chapter.Id, library.Id);
 
             InvalidOperationException refusal = await Assert.ThrowsAsync<InvalidOperationException>(
                 () =>
@@ -795,9 +827,14 @@ public class MangaMutationTaskContractTests : IAsyncDisposable
             new TestDbContextFactory(_database)
         );
         collection.AddSingleton<IMangaMerger>(merger);
+        // The merge task resolves the marker query and the lock service at execution time.
+        DeletionMarkerService deletionMarkers = new();
+        collection.AddSingleton<IDeletionMarkerManager>(deletionMarkers);
+        collection.AddSingleton<IDeletionMarkerQuery>(deletionMarkers);
         collection.AddSingleton<ITaskLockService>(serviceProvider => new TaskLockService(
             serviceProvider.GetRequiredService<IDbContextFactory<ApplicationDbContext>>(),
-            NullLogger<TaskLockService>.Instance
+            NullLogger<TaskLockService>.Instance,
+            deletionMarkers
         ));
         await using ServiceProvider provider = collection.BuildServiceProvider();
         var task = new MergeMangaTask(new Manga { Id = intoId }, [new Manga { Id = firstId }]);
@@ -837,6 +874,12 @@ public class MangaMutationTaskContractTests : IAsyncDisposable
         // A test that needs to observe or enforce locking passes its own instance, which is
         // registered after this one and therefore wins.
         collection.AddSingleton<ITaskLockService>(Substitute.For<ITaskLockService>());
+        // Default in-memory deletion markers: the merge task resolves IDeletionMarkerQuery with
+        // GetRequiredService at execution time, so every provider carries the singleton (both
+        // interfaces forward the same instance, like the production root container).
+        DeletionMarkerService deletionMarkers = new();
+        collection.AddSingleton<IDeletionMarkerManager>(deletionMarkers);
+        collection.AddSingleton<IDeletionMarkerQuery>(deletionMarkers);
         foreach ((Type serviceType, object instance) in services)
         {
             collection.AddSingleton(serviceType, instance);

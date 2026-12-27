@@ -42,7 +42,7 @@ namespace MangaIngestWithUpscaling.Tests.UI;
 /// <see cref="RenameMangaTask" /> instead of changing the title inline; the entity keeps the old
 /// title, the page stays on the details view, and an externally appearing lock disables the form
 /// live. Lock release reloads the persisted state (including a completed rename's new title, or a
-/// completed delete's missing row), and every pending-cancel outcome is handled.
+/// completed delete's missing row), and every pending- and running-cancel outcome is handled.
 /// </summary>
 public class EditMangaTaskSaveTests : BunitContext
 {
@@ -315,6 +315,29 @@ public class EditMangaTaskSaveTests : BunitContext
         component.InvokeAsync(async () =>
         {
             IElement? cancelButton = FindEnabledCancelButton(component);
+            Assert.NotNull(cancelButton);
+            await cancelButton!.ClickAsync(new MouseEventArgs());
+        });
+
+    private static IElement? FindEnabledRunningCancelButton(
+        IRenderedComponent<EditManga> component
+    ) =>
+        component
+            .FindAll("button.rename-running-cancel-button")
+            .FirstOrDefault(b =>
+                !b.HasAttribute("disabled") && !b.ClassList.Contains("mud-disabled")
+            );
+
+    /// <summary>
+    ///     Clicks the enabled running-cancel button. The lookup runs inside the dispatcher,
+    ///     synchronously with the click (same staleness reason as the pending-cancel helper).
+    /// </summary>
+    private static Task ClickEnabledRunningCancelButtonAsync(
+        IRenderedComponent<EditManga> component
+    ) =>
+        component.InvokeAsync(async () =>
+        {
+            IElement? cancelButton = FindEnabledRunningCancelButton(component);
             Assert.NotNull(cancelButton);
             await cancelButton!.ClickAsync(new MouseEventArgs());
         });
@@ -695,10 +718,11 @@ public class EditMangaTaskSaveTests : BunitContext
         Assert.True(IsDisabled(upscaleButton));
         Assert.True(IsDisabled(deleteButton));
 
-        // The lock indicator shows, and a delete task refuses pending cancellation: no cancel
-        // affordance at all.
+        // The lock indicator shows; a queued delete is cancellable now (only the running
+        // deletion refuses), so the lock paper offers the queued-task cancel like a queued
+        // rename does.
         Assert.Contains("A background task is modifying this manga.", component.Markup);
-        Assert.Empty(component.FindAll("button.rename-cancel-button"));
+        Assert.NotNull(FindEnabledCancelButton(component));
     }
 
     [Fact]
@@ -888,6 +912,179 @@ public class EditMangaTaskSaveTests : BunitContext
             {
                 _taskQueue.Received(1).TryCancelPendingAsync(42);
                 _snackbar.Received(1).Add("The task no longer exists in the queue", Severity.Info);
+                Assert.Contains("A background task is modifying this manga.", component.Markup);
+            },
+            TimeSpan.FromSeconds(10)
+        );
+    }
+
+    [Fact]
+    public async Task CancelPendingDelete_Removed_ShowsSuccess_AndUnlocksOnlyAfterRegistryUpdate()
+    {
+        // A queued delete is cancellable like any other manga-mutation task: the lock paper
+        // offers the queued-task cancel and the outcome handling is the same one rename gets.
+        _taskQueue.TryCancelPendingAsync(43).Returns(PendingCancelOutcome.Removed);
+        await SeedMangaAsync();
+        PersistedTask task = await QueueMangaLockAsync(
+            new DeleteMangaTask(1, deleteOriginalFiles: true, deleteUpscaledFiles: true),
+            taskId: 43
+        );
+        IRenderedComponent<EditManga> component = RenderEditManga();
+        component.WaitForAssertion(
+            () => Assert.NotNull(FindEnabledCancelButton(component)),
+            TimeSpan.FromSeconds(10)
+        );
+
+        await ClickEnabledCancelButtonAsync(component);
+
+        // The success snackbar appears, but the lock only disappears once the registry
+        // reflects the removal: the page never unlocks locally.
+        component.WaitForAssertion(
+            () =>
+            {
+                _taskQueue.Received(1).TryCancelPendingAsync(43);
+                _snackbar
+                    .Received(1)
+                    .Add("Pending task cancelled and removed from the queue", Severity.Success);
+                Assert.Contains("A background task is modifying this manga.", component.Markup);
+            },
+            TimeSpan.FromSeconds(10)
+        );
+
+        await ReleaseMangaLockAsync(task);
+        component.WaitForAssertion(
+            () =>
+            {
+                Assert.DoesNotContain(
+                    "A background task is modifying this manga.",
+                    component.Markup
+                );
+                Assert.DoesNotContain("disabled", TitleField(component).Markup);
+            },
+            TimeSpan.FromSeconds(10)
+        );
+    }
+
+    // ─────────────────────── running-cancel outcomes ─────────────────────
+
+    /// <summary>
+    ///     Renders the page with a Processing rename lock on manga 1 (queued with the running
+    ///     status before the first render, so the lock paper opens in the running state).
+    /// </summary>
+    private async Task<IRenderedComponent<EditManga>> RenderWithProcessingRenameLockAsync()
+    {
+        await SeedMangaAsync();
+        await QueueMangaLockAsync(
+            new RenameMangaTask(1, "New Title", true, "operation-42"),
+            taskId: 42,
+            status: PersistedTaskStatus.Processing
+        );
+        IRenderedComponent<EditManga> component = RenderEditManga();
+        component.WaitForAssertion(
+            () => Assert.NotNull(FindEnabledRunningCancelButton(component)),
+            TimeSpan.FromSeconds(10)
+        );
+        return component;
+    }
+
+    [Fact]
+    public async Task ProcessingRenameLock_OffersRunningCancel_ClickCallsTryCancelRunning()
+    {
+        _taskQueue.TryCancelRunningAsync(42).Returns(RunningCancelOutcome.Requested);
+        IRenderedComponent<EditManga> component = await RenderWithProcessingRenameLockAsync();
+
+        IElement runningCancelButton = FindEnabledRunningCancelButton(component)!;
+        Assert.Contains("Cancel running task", runningCancelButton.TextContent);
+        // The pending affordance is gone with the task's claim: the running cancel is distinct.
+        Assert.Null(FindEnabledCancelButton(component));
+
+        await ClickEnabledRunningCancelButtonAsync(component);
+
+        component.WaitForAssertion(
+            () =>
+            {
+                _taskQueue.Received(1).TryCancelRunningAsync(42);
+                _snackbar
+                    .Received(1)
+                    .Add("Cancellation requested for the running task", Severity.Success);
+                // Never unlock locally: the registry update is the only source of truth.
+                Assert.Contains("A background task is modifying this manga.", component.Markup);
+            },
+            TimeSpan.FromSeconds(10)
+        );
+    }
+
+    [Fact]
+    public async Task ProcessingDeleteLock_OffersNoCancelAffordance()
+    {
+        await SeedMangaAsync();
+        await QueueMangaLockAsync(
+            new DeleteMangaTask(1, deleteOriginalFiles: true, deleteUpscaledFiles: true),
+            taskId: 43,
+            status: PersistedTaskStatus.Processing
+        );
+        IRenderedComponent<EditManga> component = RenderEditManga();
+        component.WaitForAssertion(
+            () => Assert.Contains("A background task is modifying this manga.", component.Markup),
+            TimeSpan.FromSeconds(10)
+        );
+
+        // A running delete refuses cancellation: no cancel affordance in any state.
+        Assert.Empty(component.FindAll("button.rename-cancel-button"));
+        Assert.Empty(component.FindAll("button.rename-running-cancel-button"));
+        Assert.DoesNotContain("Cancelling…", component.Markup);
+        Assert.DoesNotContain("Finalizing…", component.Markup);
+    }
+
+    [Fact]
+    public async Task ProcessingRenameCancellationRequested_ShowsCancellingText_NoButton()
+    {
+        RenameMangaTask data = new(1, "New Title", true, "operation-42");
+        Assert.True(data.Progress.TryRequestCancellation());
+        await SeedMangaAsync();
+        await QueueMangaLockAsync(data, taskId: 42, status: PersistedTaskStatus.Processing);
+        IRenderedComponent<EditManga> component = RenderEditManga();
+        component.WaitForAssertion(
+            () => Assert.Contains("Cancelling…", component.Markup),
+            TimeSpan.FromSeconds(10)
+        );
+
+        Assert.Empty(component.FindAll("button.rename-cancel-button"));
+        Assert.Empty(component.FindAll("button.rename-running-cancel-button"));
+    }
+
+    [Fact]
+    public async Task ProcessingRenameFinalizing_ShowsFinalizingText_NoButton()
+    {
+        RenameMangaTask data = new(1, "New Title", true, "operation-42");
+        Assert.True(data.Progress.TryEnterNonCancellablePhase());
+        await SeedMangaAsync();
+        await QueueMangaLockAsync(data, taskId: 42, status: PersistedTaskStatus.Processing);
+        IRenderedComponent<EditManga> component = RenderEditManga();
+        component.WaitForAssertion(
+            () => Assert.Contains("Finalizing…", component.Markup),
+            TimeSpan.FromSeconds(10)
+        );
+
+        Assert.Empty(component.FindAll("button.rename-cancel-button"));
+        Assert.Empty(component.FindAll("button.rename-running-cancel-button"));
+    }
+
+    [Fact]
+    public async Task CancelRunning_NotCancellable_Warns_StaysLocked()
+    {
+        _taskQueue.TryCancelRunningAsync(42).Returns(RunningCancelOutcome.NotCancellable);
+        IRenderedComponent<EditManga> component = await RenderWithProcessingRenameLockAsync();
+
+        await ClickEnabledRunningCancelButtonAsync(component);
+
+        component.WaitForAssertion(
+            () =>
+            {
+                _taskQueue.Received(1).TryCancelRunningAsync(42);
+                _snackbar
+                    .Received(1)
+                    .Add("This task cannot be cancelled while running", Severity.Warning);
                 Assert.Contains("A background task is modifying this manga.", component.Markup);
             },
             TimeSpan.FromSeconds(10)

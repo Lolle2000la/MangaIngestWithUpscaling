@@ -3,6 +3,7 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
@@ -26,7 +27,8 @@ public partial class MangaRenameService(
     IFileSystem fileSystem,
     IMetadataHandlingService metadataHandling,
     ITaskLockService taskLockService,
-    IDbContextFactory<ApplicationDbContext> dbContextFactory
+    IDbContextFactory<ApplicationDbContext> dbContextFactory,
+    IDeletionMarkerQuery? deletionMarkers = null
 ) : IMangaRenameService
 {
     /// <summary>
@@ -36,6 +38,8 @@ public partial class MangaRenameService(
     /// </summary>
     internal MangaRenameRecoveryResult LastRecoveryResult { get; private set; } =
         MangaRenameRecoveryResult.Empty;
+
+    private readonly IDeletionMarkerQuery? _deletionMarkers = deletionMarkers;
 
     private ApplicationDbContext CreateFreshDbContext() => dbContextFactory.CreateDbContext();
 
@@ -130,7 +134,13 @@ public partial class MangaRenameService(
 
         // Refuse when a deletion marker covers this manga or any of its chapters.
         List<int> chapterIds = manga.Chapters.Select(c => c.Id).ToList();
-        if (await HasDeletionMarkersAsync(mangaId, chapterIds, cancellationToken))
+        if (
+            _deletionMarkers is not null
+            && (
+                _deletionMarkers.IsMangaMarkedForDeletion(mangaId)
+                || chapterIds.Any(_deletionMarkers.IsChapterMarkedForDeletion)
+            )
+        )
         {
             throw new InvalidOperationException(
                 $"Refusing to rename manga {mangaId} ({manga.PrimaryTitle}) because a deletion marker covers it or one of its chapters. No files or database rows were changed."
@@ -486,23 +496,6 @@ public partial class MangaRenameService(
         }
 
         return roots.ToArray();
-    }
-
-    private async Task<bool> HasDeletionMarkersAsync(
-        int mangaId,
-        IReadOnlyList<int> chapterIds,
-        CancellationToken cancellationToken
-    )
-    {
-        await using ApplicationDbContext context = CreateFreshDbContext();
-        return await context
-            .DeletionMarkers.AsNoTracking()
-            .AnyAsync(
-                m =>
-                    m.MangaId == mangaId
-                    || (m.ChapterId != null && chapterIds.Contains(m.ChapterId.Value)),
-                cancellationToken
-            );
     }
 
     private async Task<OriginalArchiveIndex> LoadFreshOriginalArchiveIndexAsync(

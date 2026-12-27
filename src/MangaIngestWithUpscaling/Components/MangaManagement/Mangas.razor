@@ -131,6 +131,26 @@
                     Size="Size.Small" title="@Loc["Tooltip_CancelQueuedTask"]"
                     OnClick="_ => OnCancelPendingTaskAsync(pendingLock.TaskId)" />
             }
+            @if (GetProcessingLock(context.Id) is { } processingLock)
+            {
+                @if (processingLock.CancellationRequested)
+                {
+                    <MudIconButton Icon="@Icons.Material.Filled.StopCircle" Color="Color.Warning"
+                        Variant="Variant.Text" Size="Size.Small" Disabled="true"
+                        title="@Loc["Text_TaskCancelling"]" />
+                }
+                else if (processingLock.CanCancelRunning)
+                {
+                    <MudIconButton Icon="@Icons.Material.Filled.StopCircle" Color="Color.Warning"
+                        Variant="Variant.Text" Size="Size.Small" Class="cancel-running-task-button"
+                        title="@Loc["Tooltip_CancelRunningTask"]"
+                        OnClick="_ => OnCancelRunningTaskAsync(processingLock.TaskId)" />
+                }
+                else if (processingLock.IsFinalizing)
+                {
+                    <MudText Typo="Typo.caption" Color="Color.Info">@Loc["Text_TaskFinalizing"]</MudText>
+                }
+            }
         </MudTd>
     </RowTemplate>
     <RowEditingTemplate>
@@ -412,6 +432,26 @@
             );
     }
 
+    /// <summary>
+    ///     The currently running (Processing) task locking <paramref name="mangaId" />, if any:
+    ///     the row-level view of an active task, used to reflect its cancelling/finalizing state
+    ///     and to offer running cancellation only while the live policy allows it.
+    /// </summary>
+    private TaskResourceEntry? GetProcessingLock(int mangaId)
+    {
+        ITaskResourceSubscription? subscription = _lockSubscription;
+        if (subscription is null)
+        {
+            return null;
+        }
+
+        return subscription
+            .Current.EntriesFor(TaskResourceKey.Manga(mangaId))
+            .FirstOrDefault(entry =>
+                entry.IsLocking && entry.Status == PersistedTaskStatus.Processing
+            );
+    }
+
     private async Task OnCancelPendingTaskAsync(int taskId)
     {
         try
@@ -443,6 +483,39 @@
         {
             Snackbar.Add($"Error: {e.Message}", Severity.Error);
             Logger.LogError(e, "Failed to cancel pending task {TaskId}", taskId);
+        }
+    }
+
+    private async Task OnCancelRunningTaskAsync(int taskId)
+    {
+        try
+        {
+            // The queue freshly validates the Processing status and the live progress gate and
+            // dispatches to the owning processor; the registry subscription is the source of
+            // truth, so never mutate the lock indicators locally here. Any non-accepted outcome
+            // is a race or a refusal: report it and let the next flush update the indicator.
+            RunningCancelOutcome outcome = await TaskQueue.TryCancelRunningAsync(taskId);
+            switch (outcome)
+            {
+                case RunningCancelOutcome.Requested:
+                    Snackbar.Add(Loc["CancelRunning_Requested"], Severity.Success);
+                    break;
+                case RunningCancelOutcome.NotProcessing:
+                    Snackbar.Add(Loc["CancelRunning_NotProcessing"], Severity.Warning);
+                    break;
+                case RunningCancelOutcome.NotCancellable:
+                    Snackbar.Add(Loc["CancelRunning_NotCancellable"], Severity.Warning);
+                    break;
+                case RunningCancelOutcome.NotFound:
+                    Snackbar.Add(Loc["CancelRunning_NotFound"], Severity.Info);
+                    break;
+            }
+            await RefreshAsync();
+        }
+        catch (Exception e)
+        {
+            Snackbar.Add($"Error: {e.Message}", Severity.Error);
+            Logger.LogError(e, "Failed to cancel running task {TaskId}", taskId);
         }
     }
 

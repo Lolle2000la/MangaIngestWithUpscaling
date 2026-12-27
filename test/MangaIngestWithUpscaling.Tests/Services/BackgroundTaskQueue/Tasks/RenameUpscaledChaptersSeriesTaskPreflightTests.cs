@@ -3,6 +3,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.MangaManagement;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Helpers;
@@ -330,6 +331,16 @@ public class RenameUpscaledChaptersSeriesTaskPreflightTests : IAsyncDisposable
         services.AddSingleton(Substitute.For<IStringLocalizer<RenameUpscaledChaptersSeriesTask>>());
         services.AddSingleton(Substitute.For<IFileSystem>());
         services.AddSingleton(metadataChanger);
+        // RenameUpscaledChaptersSeriesTask.ProcessAsync resolves the marker query through
+        // GetRequiredService, so the fixture must register the in-memory marker service
+        // (mirrors ServiceRegistration).
+        services.AddSingleton<DeletionMarkerService>();
+        services.AddSingleton<IDeletionMarkerManager>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
+        services.AddSingleton<IDeletionMarkerQuery>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
         return services.BuildServiceProvider();
     }
 

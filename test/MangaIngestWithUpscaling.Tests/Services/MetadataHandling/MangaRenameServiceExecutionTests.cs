@@ -6,6 +6,7 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
@@ -43,7 +44,7 @@ public class MangaRenameServiceExecutionTests : IAsyncDisposable
 
     public async ValueTask DisposeAsync() => await _database.DisposeAsync();
 
-    private MangaRenameService CreateService() =>
+    private MangaRenameService CreateService(IDeletionMarkerQuery? deletionMarkers = null) =>
         new(
             NullLogger<MangaRenameService>.Instance,
             new GenericFileSystem(),
@@ -52,7 +53,8 @@ public class MangaRenameServiceExecutionTests : IAsyncDisposable
                 new GenericFileSystem()
             ),
             new TaskLockService(_factory, NullLogger<TaskLockService>.Instance),
-            _factory
+            _factory,
+            deletionMarkers
         );
 
     private sealed record RenameSeed(
@@ -326,6 +328,50 @@ public class MangaRenameServiceExecutionTests : IAsyncDisposable
             // The database carries the committed rename: target title, old title kept as an
             // alternative, target absent from the alternatives, and the new relative path.
             await AssertCommittedRowAsync(seed, ct);
+        }
+        finally
+        {
+            CleanupRoots(seed);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ExecuteAsync_WhenDeletionMarkerCoversTheManga_RefusesWithoutChanges()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const string operationId = "op-exec-deletion-marker";
+        RenameSeed seed = await SeedAsync(operationId, withUpscaledTwin: false, ct);
+        try
+        {
+            // An in-memory deletion marker owns the manga: the rename must refuse before it
+            // touches any file, journal or database row.
+            DeletionMarkerService markers = new();
+            markers.MarkMangaForDeletion(1, seed.MangaId, seed.LibraryId);
+            MangaRenameService service = CreateService(markers);
+
+            InvalidOperationException thrown = await Assert.ThrowsAsync<InvalidOperationException>(
+                () =>
+                    service.ExecuteAsync(
+                        seed.MangaId,
+                        TargetTitle,
+                        addOldTitleToOtherTitles: true,
+                        operationId,
+                        new ProgressInfo(),
+                        ct
+                    )
+            );
+            Assert.Contains(
+                "a deletion marker covers it or one of its chapters",
+                thrown.Message,
+                StringComparison.Ordinal
+            );
+
+            // The archive stayed at its original path and the rows carry the original titles.
+            Assert.True(File.Exists(seed.OldOriginalPath));
+            Assert.False(File.Exists(seed.NewOriginalPath));
+            AssertNoRenameArtifacts(seed);
+            await AssertOldRowAsync(seed, ct);
         }
         finally
         {

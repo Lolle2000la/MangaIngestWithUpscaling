@@ -69,6 +69,7 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
             IStringLocalizer<RenameUpscaledChaptersSeriesTask>
         >();
         var fileSystem = services.GetRequiredService<IFileSystem>();
+        IDeletionMarkerQuery deletionMarkers = services.GetRequiredService<IDeletionMarkerQuery>();
 
         var dbContext = services.GetRequiredService<ApplicationDbContext>();
         Chapter? chapter;
@@ -401,16 +402,13 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
             // Orphan-free invariant: an active deletion marker owns this chapter's (or its
             // manga's) files — the deletion flow removes them and only then clears the marker.
             // Refuse to move/rename them instead of recreating files for a chapter being deleted.
-            // The marker is committed before the deletion acquires this gate, so a marker visible
-            // under the held gate always wins.
-            bool deletionMarked = await freshReadContext
-                .DeletionMarkers.AsNoTracking()
-                .AnyAsync(
-                    m =>
-                        (m.ChapterId != null && m.ChapterId == chapter.Id)
-                        || (m.MangaId != null && m.MangaId == freshChapter.MangaId),
-                    cancellationToken
-                );
+            // The marker timing differs by deletion kind: a queued manga deletion registers its
+            // marker while its task row is active, before the deletion task takes this gate, while
+            // an inline chapter deletion registers its marker under the held gate. This validation
+            // runs under the same held gate, so a marker visible here still wins.
+            bool deletionMarked =
+                deletionMarkers.IsChapterMarkedForDeletion(chapter.Id)
+                || deletionMarkers.IsMangaMarkedForDeletion(freshChapter.MangaId);
             if (deletionMarked)
             {
                 string refusal =

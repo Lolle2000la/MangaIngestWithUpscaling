@@ -1642,6 +1642,7 @@ public partial class UpscalingDistributionService
         ChapterPublishGuardResult assemblyGuard =
             await ChapterPublishGuard.TryValidateChapterPublishAsync(
                 dbContext,
+                _deletionMarkers,
                 chapter.Id,
                 chapter.MangaId,
                 chapter.RelativePath,
@@ -1910,6 +1911,7 @@ public partial class UpscalingDistributionService
             ChapterPublishGuardResult prePublishGuard =
                 await ChapterPublishGuard.TryValidateChapterPublishAsync(
                     dbContext,
+                    _deletionMarkers,
                     chapter.Id,
                     chapter.MangaId,
                     chapter.RelativePath,

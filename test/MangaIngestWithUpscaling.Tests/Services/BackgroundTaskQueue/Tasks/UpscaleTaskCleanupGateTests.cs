@@ -5,6 +5,7 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
@@ -52,6 +53,15 @@ public sealed class UpscaleTaskCleanupGateTests : IAsyncDisposable
         services.AddSingleton(Substitute.For<IChapterChangedNotifier>());
         services.AddSingleton(Substitute.For<ITaskQueue>());
         services.AddSingleton(Substitute.For<IStringLocalizer<UpscaleTask>>());
+        // UpscaleTask.ProcessAsync resolves the marker query through GetRequiredService, so the
+        // fixture must register the in-memory marker service (mirrors ServiceRegistration).
+        services.AddSingleton<DeletionMarkerService>();
+        services.AddSingleton<IDeletionMarkerManager>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
+        services.AddSingleton<IDeletionMarkerQuery>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
         _provider = services.BuildServiceProvider();
     }
 

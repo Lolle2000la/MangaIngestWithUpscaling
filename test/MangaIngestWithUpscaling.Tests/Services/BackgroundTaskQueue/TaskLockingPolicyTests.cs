@@ -82,11 +82,21 @@ public class TaskLockingPolicyTests
 
     [Fact]
     [Trait("Category", "Unit")]
-    public void CanCancelPending_DeleteMangaTaskRefuses_OthersAccept()
+    public void CanCancelPending_DeleteMangaTaskAccepts_FalsePayloadRefuses()
     {
-        Assert.False(
+        // A queued deletion has not touched any files yet, so it stays removable until execution
+        // begins; only a payload that explicitly refuses pending cancellation is kept.
+        Assert.True(
             TaskLockingPolicy.CanCancelPending(
                 Row(new DeleteMangaTask(1, true, true), PersistedTaskStatus.Pending)
+            )
+        );
+        Assert.False(
+            TaskLockingPolicy.CanCancelPending(
+                Row(
+                    new LoggingTask { Message = "x", CanCancelPending = false },
+                    PersistedTaskStatus.Pending
+                )
             )
         );
         Assert.True(
@@ -199,15 +209,24 @@ public class TaskLockingPolicyTests
     [Trait("Category", "Unit")]
     public void CanRemove_PendingOnlyWhenTypeAllows_CanceledCompletedAlways_NeverProcessing()
     {
-        // A pending row is removable exactly when its task type allows pending cancellation.
+        // A pending row is removable exactly when its task type allows pending cancellation:
+        // a queued DeleteMangaTask qualifies, a payload that refuses pending cancellation does not.
         Assert.True(
             TaskLockingPolicy.CanRemove(
                 Row(new LoggingTask { Message = "x" }, PersistedTaskStatus.Pending)
             )
         );
-        Assert.False(
+        Assert.True(
             TaskLockingPolicy.CanRemove(
                 Row(new DeleteMangaTask(1, true, true), PersistedTaskStatus.Pending)
+            )
+        );
+        Assert.False(
+            TaskLockingPolicy.CanRemove(
+                Row(
+                    new LoggingTask { Message = "x", CanCancelPending = false },
+                    PersistedTaskStatus.Pending
+                )
             )
         );
 
@@ -255,6 +274,64 @@ public class TaskLockingPolicyTests
         // A retryable Failed row will run again and still holds its resources.
         Assert.False(TaskLockingPolicy.CanRemove(retryable));
         Assert.True(TaskLockingPolicy.CanRemove(exhausted));
+    }
+
+    [Theory]
+    [Trait("Category", "Unit")]
+    [InlineData(PersistedTaskStatus.Pending)]
+    [InlineData(PersistedTaskStatus.Processing)]
+    [InlineData(PersistedTaskStatus.Failed)]
+    public void IsDeletionMarkerActive_DeleteTaskActiveStatus_Marked(PersistedTaskStatus status)
+    {
+        // A failed or partially-run deletion stays marked until its row is removed or completed
+        // cleanly, so the retry count is irrelevant.
+        Assert.True(
+            TaskLockingPolicy.IsDeletionMarkerActive(
+                Row(new DeleteMangaTask(1, true, true), status)
+            )
+        );
+        Assert.True(
+            TaskLockingPolicy.IsDeletionMarkerActive(
+                Row(new DeleteMangaTask(1, true, true), status, retryCount: 5)
+            )
+        );
+    }
+
+    [Theory]
+    [Trait("Category", "Unit")]
+    [InlineData(PersistedTaskStatus.Completed)]
+    [InlineData(PersistedTaskStatus.Canceled)]
+    public void IsDeletionMarkerActive_DeleteTaskTerminal_NotMarked(PersistedTaskStatus status)
+    {
+        Assert.False(
+            TaskLockingPolicy.IsDeletionMarkerActive(
+                Row(new DeleteMangaTask(1, true, true), status)
+            )
+        );
+    }
+
+    [Theory]
+    [Trait("Category", "Unit")]
+    [InlineData(PersistedTaskStatus.Pending)]
+    [InlineData(PersistedTaskStatus.Processing)]
+    [InlineData(PersistedTaskStatus.Failed)]
+    [InlineData(PersistedTaskStatus.Completed)]
+    [InlineData(PersistedTaskStatus.Canceled)]
+    public void IsDeletionMarkerActive_NonDeleteTask_NeverMarked(PersistedTaskStatus status)
+    {
+        Assert.False(
+            TaskLockingPolicy.IsDeletionMarkerActive(
+                Row(new RenameMangaTask(1, "t", false, "op"), status)
+            )
+        );
+        Assert.False(
+            TaskLockingPolicy.IsDeletionMarkerActive(
+                Row(new MergeMangaTask(new Manga { Id = 1 }, [new Manga { Id = 2 }]), status)
+            )
+        );
+        Assert.False(
+            TaskLockingPolicy.IsDeletionMarkerActive(Row(new LoggingTask { Message = "x" }, status))
+        );
     }
 
     private static PersistedTask Row(BaseTask data, PersistedTaskStatus status) =>

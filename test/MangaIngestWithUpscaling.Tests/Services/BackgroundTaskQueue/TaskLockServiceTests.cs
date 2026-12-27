@@ -1,9 +1,9 @@
-using System.Text.Json;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
@@ -20,8 +20,10 @@ public class TaskLockServiceTests : IAsyncDisposable
 {
     private readonly TestDatabaseHelper.TestDbContext _testDb;
     private readonly ApplicationDbContext _dbContext;
+    private readonly DeletionMarkerService _markers = new();
     private readonly TaskLockService _service;
     private int _order;
+    private int _markerTaskId;
 
     public TaskLockServiceTests()
     {
@@ -29,7 +31,8 @@ public class TaskLockServiceTests : IAsyncDisposable
         _dbContext = _testDb.Context;
         _service = new TaskLockService(
             _testDb.CreateFactory(),
-            Substitute.For<ILogger<TaskLockService>>()
+            Substitute.For<ILogger<TaskLockService>>(),
+            _markers
         );
     }
 
@@ -43,13 +46,20 @@ public class TaskLockServiceTests : IAsyncDisposable
     public async Task EnsureCanEnqueue_ActiveMangaMutation_BlocksSameMangaEnqueue(string activeKind)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        (_, Manga manga, Chapter chapter) = await SeedMangaWithChapterAsync(ct);
+        (Library library, Manga manga, Chapter chapter) = await SeedMangaWithChapterAsync(ct);
 
-        await SeedTaskAsync(
+        PersistedTask seeded = await SeedTaskAsync(
             MutationTask(activeKind, manga.Id, manga.Id),
             PersistedTaskStatus.Pending,
             ct
         );
+
+        // The chapter-scope guard reads the singleton marker service, not DB rows: an active
+        // Delete task row is exactly what marks its manga (rename/merge declare no marker).
+        if (activeKind == "delete")
+        {
+            _markers.MarkMangaForDeletion(seeded.Id, manga.Id, library.Id);
+        }
 
         // A rename of the same manga conflicts with every active mutation of it.
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
@@ -78,11 +88,18 @@ public class TaskLockServiceTests : IAsyncDisposable
         Manga other = await SeedMangaAsync(library, "Other", ct);
         Chapter otherChapter = await SeedChapterAsync(other, "other-ch1.zip", ct);
 
-        await SeedTaskAsync(
+        PersistedTask seeded = await SeedTaskAsync(
             MutationTask(activeKind, manga.Id, manga.Id),
             PersistedTaskStatus.Pending,
             ct
         );
+
+        // An active delete marks its manga in the singleton service; the marker covers that
+        // manga only, so the other manga's enqueues stay unaffected.
+        if (activeKind == "delete")
+        {
+            _markers.MarkMangaForDeletion(seeded.Id, manga.Id, library.Id);
+        }
 
         await _service.EnsureCanEnqueueAsync(Rename(other.Id), ct);
         await _service.EnsureCanEnqueueAsync(Delete(other.Id), ct);
@@ -122,13 +139,16 @@ public class TaskLockServiceTests : IAsyncDisposable
     )
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        (_, Manga manga, Chapter chapter) = await SeedMangaWithChapterAsync(ct);
+        (Library library, Manga manga, Chapter chapter) = await SeedMangaWithChapterAsync(ct);
 
-        await SeedTaskAsync(
+        PersistedTask seeded = await SeedTaskAsync(
             new DeleteMangaTask(manga.Id, deleteOriginalFiles: true, deleteUpscaledFiles: true),
             status,
             ct
         );
+
+        // The guard reads the marker service, so the seeded Delete row marks its manga there.
+        _markers.MarkMangaForDeletion(seeded.Id, manga.Id, library.Id);
 
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             _service.EnsureCanEnqueueAsync(Upscale(chapter.Id), ct)
@@ -142,12 +162,13 @@ public class TaskLockServiceTests : IAsyncDisposable
         CancellationToken ct = TestContext.Current.CancellationToken;
         (Library library, Manga manga, Chapter chapter) = await SeedMangaWithChapterAsync(ct);
 
-        // A chapter-scoped deletion marker with no task row (the rows may already be gone).
-        await SeedMarkerAsync(mangaId: null, chapterId: chapter.Id, library.Id, ct);
-
-        await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            _service.EnsureCanEnqueueAsync(Upscale(chapter.Id), ct)
-        );
+        // An inline chapter deletion scope with no task row (the rows may already be gone).
+        using (_markers.BeginChapterDeletion(manga.Id, chapter.Id, library.Id))
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                _service.EnsureCanEnqueueAsync(Upscale(chapter.Id), ct)
+            );
+        }
     }
 
     [Fact]
@@ -157,7 +178,7 @@ public class TaskLockServiceTests : IAsyncDisposable
         CancellationToken ct = TestContext.Current.CancellationToken;
         (Library library, Manga manga, Chapter chapter) = await SeedMangaWithChapterAsync(ct);
 
-        await SeedMarkerAsync(mangaId: manga.Id, chapterId: null, library.Id, ct);
+        _markers.MarkMangaForDeletion(++_markerTaskId, manga.Id, library.Id);
 
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             _service.EnsureCanEnqueueAsync(Upscale(chapter.Id), ct)
@@ -179,17 +200,18 @@ public class TaskLockServiceTests : IAsyncDisposable
     public async Task EnsureCanEnqueue_UnknownChapter_NoMangaCheck_MarkerByChapterStillBlocks()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        (Library library, _, _) = await SeedMangaWithChapterAsync(ct);
+        (Library library, Manga manga, _) = await SeedMangaWithChapterAsync(ct);
 
         // A chapter row that does not exist contributes no manga; only the marker-by-chapter
         // query can still see it.
         await _service.EnsureCanEnqueueAsync(Upscale(9999), ct);
 
-        await SeedMarkerAsync(mangaId: null, chapterId: 9999, library.Id, ct);
-
-        await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            _service.EnsureCanEnqueueAsync(Upscale(9999), ct)
-        );
+        using (_markers.BeginChapterDeletion(manga.Id, 9999, library.Id))
+        {
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                _service.EnsureCanEnqueueAsync(Upscale(9999), ct)
+            );
+        }
     }
 
     [Theory]
@@ -203,7 +225,7 @@ public class TaskLockServiceTests : IAsyncDisposable
         CancellationToken ct = TestContext.Current.CancellationToken;
         (Library library, Manga manga, _) = await SeedMangaWithChapterAsync(ct);
 
-        await SeedMarkerAsync(mangaId: manga.Id, chapterId: null, library.Id, ct);
+        _markers.MarkMangaForDeletion(++_markerTaskId, manga.Id, library.Id);
 
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             _service.EnsureCanEnqueueAsync(MutationTask(queuedKind, manga.Id, manga.Id), ct)
@@ -219,7 +241,7 @@ public class TaskLockServiceTests : IAsyncDisposable
 
         // The marker is the deletion state a DeleteMangaTask resumes through: a retry must not be
         // refused by the very marker it recovers from.
-        await SeedMarkerAsync(mangaId: manga.Id, chapterId: null, library.Id, ct);
+        _markers.MarkMangaForDeletion(++_markerTaskId, manga.Id, library.Id);
 
         await _service.EnsureCanEnqueueAsync(Delete(manga.Id), ct);
     }
@@ -242,24 +264,18 @@ public class TaskLockServiceTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task EnsureCanEnqueue_ChapterUpscaleBlocked_ByMarkerSnapshot_AfterChapterRowGone()
+    public async Task EnsureCanEnqueue_ChapterUpscaleBlocked_MarkerCoversChapter_AfterChapterRowGone()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         (Library library, Manga manga, Chapter chapter) = await SeedMangaWithChapterAsync(ct);
 
-        // A marker whose columns reference neither the chapter nor the manga, but whose snapshot
-        // lists the chapter: once the chapter row is gone the column checks see nothing, so the
-        // serialized snapshot is the only coverage signal left.
-        string snapshot = JsonSerializer.Serialize(
-            new List<DeletionMarkerChapterSnapshot>
-            {
-                new(chapter.Id, chapter.RelativePath, chapter.FileName, IsUpscaled: false),
-            }
-        );
-        await SeedMarkerAsync(mangaId: null, chapterId: null, library.Id, ct, snapshot);
+        // A manga marker whose chapter ids include this chapter: once the chapter row is gone the
+        // parent-manga resolution sees nothing, so the chapter index is the only coverage signal
+        // left (markers deliberately outlive their rows).
+        _markers.MarkMangaForDeletion(++_markerTaskId, manga.Id, library.Id, [chapter.Id]);
 
         // The deletion removed the chapter row (marker-recovery mode): the enqueue must still be
-        // refused because the marker snapshot covers the chapter.
+        // refused because the marker covers the chapter.
         _dbContext.Chapters.Remove(chapter);
         await _dbContext.SaveChangesAsync(ct);
 
@@ -270,22 +286,20 @@ public class TaskLockServiceTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task EnsureCanEnqueue_ChapterUpscaleAllowed_MarkerSnapshotCoversDifferentChapter()
+    public async Task EnsureCanEnqueue_ChapterUpscaleAllowed_MarkerCoversDifferentChapter()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         (Library library, Manga manga, Chapter chapter) = await SeedMangaWithChapterAsync(ct);
-        Chapter other = await SeedChapterAsync(manga, "ch2.zip", ct);
+        Manga other = await SeedMangaAsync(library, "Other", ct);
+        Chapter otherChapter = await SeedChapterAsync(other, "ch2.zip", ct);
 
-        // The snapshot covers a different chapter, so it says nothing about this enqueue.
-        string snapshot = JsonSerializer.Serialize(
-            new List<DeletionMarkerChapterSnapshot>
-            {
-                new(other.Id, other.RelativePath, other.FileName, IsUpscaled: false),
-            }
-        );
-        await SeedMarkerAsync(mangaId: null, chapterId: null, library.Id, ct, snapshot);
-
-        await _service.EnsureCanEnqueueAsync(Upscale(chapter.Id), ct);
+        // The chapter scope covers another manga's chapter: it marks that manga and chapter, but
+        // says nothing about this enqueue (the chapter marker also marks its parent manga, so the
+        // scope must belong to a different manga than the one being enqueued).
+        using (_markers.BeginChapterDeletion(other.Id, otherChapter.Id, library.Id))
+        {
+            await _service.EnsureCanEnqueueAsync(Upscale(chapter.Id), ct);
+        }
     }
 
     [Fact]
@@ -355,29 +369,6 @@ public class TaskLockServiceTests : IAsyncDisposable
         failed.RetryCount = 2;
         await _dbContext.SaveChangesAsync(ct);
         await _service.EnsureCanExecuteMangaMutationAsync([manga.Id], null, ct);
-    }
-
-    [Fact]
-    [Trait("Category", "Unit")]
-    public async Task HasActiveDeletionForManga_MatchesMangaAndChapterMarkers()
-    {
-        CancellationToken ct = TestContext.Current.CancellationToken;
-        (Library library, Manga manga, Chapter chapter) = await SeedMangaWithChapterAsync(ct);
-        Manga other = await SeedMangaAsync(library, "Other", ct);
-
-        Assert.False(await _service.HasActiveDeletionForMangaAsync(manga.Id, ct));
-
-        // The deletion service sets MangaId on chapter-scoped markers too, so a chapter marker
-        // counts for its manga.
-        await SeedMarkerAsync(mangaId: manga.Id, chapterId: chapter.Id, library.Id, ct);
-        Assert.True(await _service.HasActiveDeletionForMangaAsync(manga.Id, ct));
-        Assert.False(await _service.HasActiveDeletionForMangaAsync(other.Id, ct));
-
-        await SeedMarkerAsync(mangaId: other.Id, chapterId: null, library.Id, ct);
-        Assert.True(await _service.HasActiveDeletionForMangaAsync(other.Id, ct));
-
-        // A non-positive id never matches.
-        Assert.False(await _service.HasActiveDeletionForMangaAsync(0, ct));
     }
 
     private static BaseTask Rename(int mangaId) =>
@@ -468,26 +459,5 @@ public class TaskLockServiceTests : IAsyncDisposable
         _dbContext.PersistedTasks.Add(task);
         await _dbContext.SaveChangesAsync(ct);
         return task;
-    }
-
-    private async Task SeedMarkerAsync(
-        int? mangaId,
-        int? chapterId,
-        int libraryId,
-        CancellationToken ct,
-        string? relativePathsJson = null
-    )
-    {
-        _dbContext.DeletionMarkers.Add(
-            new DeletionMarker
-            {
-                MangaId = mangaId,
-                ChapterId = chapterId,
-                LibraryId = libraryId,
-                RelativePathsJson = relativePathsJson,
-                CreatedAt = DateTime.UtcNow,
-            }
-        );
-        await _dbContext.SaveChangesAsync(ct);
     }
 }

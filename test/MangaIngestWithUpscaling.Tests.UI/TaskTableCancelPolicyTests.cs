@@ -215,11 +215,43 @@ public class TaskTableCancelPolicyTests : BunitContext
     }
 
     [Fact]
-    public async Task PendingNonCancellableTask_OffersNoCancelAndNoDelete()
+    public async Task PendingDeleteTask_OffersRunNowAndPendingCancel_FiresOnCancelPending()
     {
-        // DeleteMangaTask refuses pending cancellation: the row keeps only Run Now.
+        // DeleteMangaTask allows pending cancellation (only the running deletion is
+        // non-cancellable): the pending row keeps Run Now and gains the pending Cancel.
         PersistedTask task = BuildTask(
             new DeleteMangaTask(1, deleteOriginalFiles: true, deleteUpscaledFiles: true),
+            PersistedTaskStatus.Pending
+        );
+        PersistedTask? cancelPendingCalled = null;
+        PersistedTask? deleteCalled = null;
+        IRenderedComponent<TaskTable> table = RenderWith(
+            task,
+            onCancelPending: t => cancelPendingCalled = t,
+            onDelete: t => deleteCalled = t
+        );
+
+        IElement row = OnlyRow(table);
+        Assert.Contains("Pending", row.TextContent);
+        Assert.True(RowHasIcon(row, PlayArrowIcon));
+        Assert.True(RowHasIcon(row, CancelIcon));
+        // A pending row never offers delete: it is pulled out via the pending cancel instead.
+        Assert.False(RowHasIcon(row, DeleteIcon));
+
+        IElement cancelButton = FindButtonByTitle(row, "Cancel pending task");
+        Assert.False(IsDisabled(cancelButton));
+        await table.InvokeAsync(() => cancelButton.Click(new MouseEventArgs()));
+
+        Assert.Same(task, cancelPendingCalled);
+        Assert.Null(deleteCalled);
+    }
+
+    [Fact]
+    public async Task PendingNonCancellableTask_OffersNoCancelAndNoDelete()
+    {
+        // A task type whose payload refuses pending cancellation keeps only Run Now.
+        PersistedTask task = BuildTask(
+            new LoggingTask { Message = "log me", CanCancelPending = false },
             PersistedTaskStatus.Pending
         );
         IRenderedComponent<TaskTable> table = RenderWith(task);

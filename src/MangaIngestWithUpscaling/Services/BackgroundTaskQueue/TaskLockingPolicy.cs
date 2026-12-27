@@ -20,6 +20,19 @@ public static class TaskLockingPolicy
         data is RenameMangaTask or DeleteMangaTask or MergeMangaTask;
 
     /// <summary>
+    ///     Whether the row currently marks its manga for deletion: it is an active
+    ///     <see cref="DeleteMangaTask" /> row (Pending, Processing or Failed). A failed or
+    ///     partially-run deletion stays marked until its row is removed or completed cleanly, so
+    ///     the deletion state survives retries and restarts.
+    /// </summary>
+    public static bool IsDeletionMarkerActive(PersistedTask task) =>
+        task.Data is DeleteMangaTask
+        && task.Status
+            is PersistedTaskStatus.Pending
+                or PersistedTaskStatus.Processing
+                or PersistedTaskStatus.Failed;
+
+    /// <summary>
     ///     Whether the row currently holds a resource lock: it is queued (Pending), being worked on
     ///     (Processing), or failed with retry budget left (it will run again, so its resources stay
     ///     claimed until the budget is exhausted or the row leaves the retryable state).

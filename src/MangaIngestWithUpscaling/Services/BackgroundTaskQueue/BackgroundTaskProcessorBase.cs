@@ -2,6 +2,8 @@ using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Reactive.Linq;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 
@@ -303,6 +305,10 @@ public abstract class BackgroundTaskProcessorBase(
         // resolved.
         ForgetClaimAttempts(task.Id);
 
+        // The task is Processing: make sure its deletion marker is active before the work starts
+        // (idempotent for a row the queue already marked at enqueue/replay time).
+        SyncDeletionMarker(task, active: true);
+
         // Every run starts from a clean cancellation gate: a retry or replay must not inherit the
         // previous attempt's cancel request, finalizing phase or closed gate. A payload that
         // could not be resolved (unknown discriminator, or a missing payload) has no gate; the
@@ -359,6 +365,10 @@ public abstract class BackgroundTaskProcessorBase(
                 return;
             }
 
+            // The deletion completed cleanly: clear its marker before the terminal state is
+            // mirrored, so nothing observes a marker for a finished deletion.
+            SyncDeletionMarker(task, active: false);
+
             task.Status = PersistedTaskStatus.Completed;
             task.ProcessedAt = DateTime.UtcNow;
             StatusChanged?.Invoke(task);
@@ -377,6 +387,9 @@ public abstract class BackgroundTaskProcessorBase(
                 {
                     return;
                 }
+
+                // A requeued (Pending) deletion stays marked; a Canceled one clears its marker.
+                SyncDeletionMarker(task, requeue);
 
                 task.Status = requeue ? PersistedTaskStatus.Pending : PersistedTaskStatus.Canceled;
                 StatusChanged?.Invoke(task);
@@ -398,6 +411,9 @@ public abstract class BackgroundTaskProcessorBase(
                     // Failed status or inflate the in-memory retry count.
                     return;
                 }
+
+                // A failed deletion deliberately keeps its marker active: the row is retryable
+                // and a partially-run deletion must stay marked until it completes cleanly.
 
                 task.Status = PersistedTaskStatus.Failed;
                 task.RetryCount++;
@@ -439,6 +455,9 @@ public abstract class BackgroundTaskProcessorBase(
             {
                 reconciledData.Progress.ResetRuntimeState(reconciledData.CanCancelRunning);
             }
+
+            // A deletion reconciled to Pending keeps (or re-establishes) its marker.
+            SyncDeletionMarker(task, active: true);
 
             if (task.Status != PersistedTaskStatus.Pending)
             {
@@ -566,12 +585,53 @@ public abstract class BackgroundTaskProcessorBase(
                 return;
             }
 
+            // A requeued (Pending) deletion stays marked; a Canceled one clears its marker.
+            SyncDeletionMarker(task, requeue);
+
             task.Status = requeue ? PersistedTaskStatus.Pending : PersistedTaskStatus.Canceled;
             StatusChanged?.Invoke(task);
         }
         catch (Exception dbEx)
         {
             logger.LogError(dbEx, "Failed to update task {TaskId} status", task.Id);
+        }
+    }
+
+    /// <summary>
+    ///     Synchronizes the singleton in-memory deletion marker for a <see cref="DeleteMangaTask" />
+    ///     row with its persisted state: active while the row is Pending/Processing (and on the
+    ///     failure path, which keeps a partially-run deletion marked), cleared once it completes
+    ///     cleanly or is canceled without requeue. A non-delete payload is a no-op. Resolved with
+    ///     GetService because tests may construct processors against a bare container without the
+    ///     marker service.
+    /// </summary>
+    private void SyncDeletionMarker(PersistedTask task, bool active)
+    {
+        if (task.Data is not DeleteMangaTask deleteTask)
+        {
+            return;
+        }
+
+        using IServiceScope scope = scopeFactory.CreateScope();
+        IDeletionMarkerManager? markers =
+            scope.ServiceProvider.GetService<IDeletionMarkerManager>();
+        if (markers is null)
+        {
+            return;
+        }
+
+        if (active)
+        {
+            markers.MarkMangaForDeletion(
+                task.Id,
+                deleteTask.MangaId,
+                deleteTask.RecoverySnapshot?.LibraryId,
+                deleteTask.RecoverySnapshot?.Chapters.Select(c => c.ChapterId).ToArray()
+            );
+        }
+        else
+        {
+            markers.UnmarkMangaForDeletion(task.Id);
         }
     }
 }
