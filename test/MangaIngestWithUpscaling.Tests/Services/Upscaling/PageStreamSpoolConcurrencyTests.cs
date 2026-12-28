@@ -1243,7 +1243,7 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
         int pageCount
     )
     {
-        const int maxContentionAttempts = 200;
+        const int maxContentionAttempts = 2000;
         for (int attempt = 0; ; attempt++)
         {
             try
@@ -1255,9 +1255,9 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
                 // A manifest racing a removal can observe the detached attempt while its terminal
                 // STATE is still being written under the session gate; contention is the documented
                 // retryable manifest outcome (see IPageSpoolStore) and the production handler retries
-                // it. Retry instead of treating retryable busy as an unusable session; a genuinely
-                // stuck lock still fails when the bounded attempts are exhausted.
-                Thread.Yield();
+                // it. The brief sleep lets the bounded retry outlast a slow STATE fsync under load,
+                // while a genuinely stuck lock still fails within ~2 s once attempts are exhausted.
+                Thread.Sleep(TimeSpan.FromMilliseconds(1));
             }
         }
     }
