@@ -5,6 +5,7 @@ using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Shared.Services.QuietHours;
 using Microsoft.EntityFrameworkCore;
@@ -336,6 +337,116 @@ public sealed class UnifiedTaskScheduler : IDisposable
             )
             .ConfigureAwait(false);
         return job.Tasks.First();
+    }
+
+    /// <summary>
+    ///     Enqueues a multi-step upscale workflow DAG (<c>UpscalePages -&gt; FinalizeUpscale</c>)
+    ///     pinned to a shared job staging key.
+    /// </summary>
+    public Task<TaskJob> EnqueueUpscaleJobAsync(
+        int chapterId,
+        int upscalerProfileId,
+        bool updateIfProfileNew = false,
+        string friendlyEntryName = "",
+        string origin = "Manual",
+        CancellationToken cancellationToken = default
+    ) =>
+        EnqueueJobAsync(
+            kind: "Upscale",
+            origin: origin,
+            steps:
+            [
+                new NewTaskSpec(
+                    new UpscalePagesTask(
+                        chapterId,
+                        upscalerProfileId,
+                        isRepair: false,
+                        updateIfProfileNew: updateIfProfileNew,
+                        friendlyEntryName: friendlyEntryName
+                    )
+                ),
+                new NewTaskSpec(
+                    new FinalizeUpscaleTask(chapterId, upscalerProfileId, friendlyEntryName),
+                    DependsOnIndices: [0],
+                    DependencyCondition: TaskDependencyCondition.OnCompleted
+                ),
+            ],
+            cancellationToken: cancellationToken
+        );
+
+    /// <summary>
+    ///     Enqueues a 3-step repair workflow DAG
+    ///     (<c>PrepareRepair -&gt; UpscalePages -&gt; CommitRepair</c>) with durable job staging so
+    ///     restarts between steps never lose the prepared repair manifest.
+    /// </summary>
+    public Task<TaskJob> EnqueueRepairJobAsync(
+        int chapterId,
+        int upscalerProfileId,
+        string friendlyEntryName = "",
+        string origin = "Manual",
+        CancellationToken cancellationToken = default
+    ) =>
+        EnqueueJobAsync(
+            kind: "RepairUpscale",
+            origin: origin,
+            steps:
+            [
+                new NewTaskSpec(
+                    new PrepareRepairTask(chapterId, upscalerProfileId, friendlyEntryName)
+                ),
+                new NewTaskSpec(
+                    new UpscalePagesTask(
+                        chapterId,
+                        upscalerProfileId,
+                        isRepair: true,
+                        updateIfProfileNew: false,
+                        friendlyEntryName: friendlyEntryName
+                    ),
+                    DependsOnIndices: [0],
+                    DependencyCondition: TaskDependencyCondition.OnCompleted
+                ),
+                new NewTaskSpec(
+                    new CommitRepairTask(chapterId, upscalerProfileId, friendlyEntryName),
+                    DependsOnIndices: [1],
+                    DependencyCondition: TaskDependencyCondition.OnCompleted
+                ),
+            ],
+            cancellationToken: cancellationToken
+        );
+
+    /// <summary>
+    ///     Enqueues a split-processing DAG (<c>DetectSplitCandidates -&gt; optional ApplySplits</c>)
+    ///     so dependent steps stay grouped under one cancellable <see cref="TaskJob" />.
+    /// </summary>
+    public Task<TaskJob> EnqueueSplitPipelineAsync(
+        int chapterId,
+        int detectorVersion,
+        bool autoApply,
+        string origin = "Manual",
+        CancellationToken cancellationToken = default
+    )
+    {
+        var steps = new List<NewTaskSpec>
+        {
+            new(new DetectSplitCandidatesTask(chapterId, detectorVersion)),
+        };
+        if (autoApply)
+        {
+            steps.Add(
+                new NewTaskSpec(
+                    new ApplySplitsTask(chapterId, detectorVersion),
+                    DependsOnIndices: [0],
+                    DependencyCondition: TaskDependencyCondition.OnCompleted
+                )
+            );
+        }
+
+        return EnqueueJobAsync(
+            kind: "SplitPipeline",
+            origin: origin,
+            steps: steps,
+            cancellationToken: cancellationToken
+        );
     }
 
     public async Task<(bool Enqueued, PersistedTask? Task)> TryEnqueueDedupAsync<T>(

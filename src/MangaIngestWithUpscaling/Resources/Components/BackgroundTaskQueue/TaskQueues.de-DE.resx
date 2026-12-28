@@ -106,4 +106,43 @@
   <data name="CancelPending_NotCancellable" xml:space="preserve">
     <value>Diese Aufgabe kann im ausstehenden Zustand nicht abgebrochen werden</value>
   </data>
+  <data name="Spool_HighWater" xml:space="preserve">
+    <value>Spool: Hochwasser (Erzeuger pausiert)</value>
+  </data>
+  <data name="Spool_Draining" xml:space="preserve">
+    <value>Spool: Entleerung (Verbraucher priorisiert)</value>
+  </data>
+  <data name="ActiveJobs" xml:space="preserve">
+    <value>Aktive Aufträge</value>
+  </data>
+  <data name="JobHistory" xml:space="preserve">
+    <value>Auftragsverlauf</value>
+  </data>
+  <data name="Col_Job" xml:space="preserve">
+    <value>Auftrag</value>
+  </data>
+  <data name="Col_Kind" xml:space="preserve">
+    <value>Art</value>
+  </data>
+  <data name="Col_Status" xml:space="preserve">
+    <value>Status</value>
+  </data>
+  <data name="Col_Origin" xml:space="preserve">
+    <value>Quelle</value>
+  </data>
+  <data name="Col_Finished" xml:space="preserve">
+    <value>Beendet</value>
+  </data>
+  <data name="Col_Steps" xml:space="preserve">
+    <value>Schritte</value>
+  </data>
+  <data name="Filter_All" xml:space="preserve">
+    <value>Alle</value>
+  </data>
+  <data name="Refresh" xml:space="preserve">
+    <value>Aktualisieren</value>
+  </data>
+  <data name="CancelJob" xml:space="preserve">
+    <value>Auftrag abbrechen</value>
+  </data>
 </root>

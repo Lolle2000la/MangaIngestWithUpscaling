@@ -106,4 +106,43 @@
   <data name="CancelPending_NotCancellable" xml:space="preserve">
     <value>This task cannot be cancelled while it is pending</value>
   </data>
+  <data name="Spool_HighWater" xml:space="preserve">
+    <value>Spool: high-water (producers paused)</value>
+  </data>
+  <data name="Spool_Draining" xml:space="preserve">
+    <value>Spool: draining (consumers boosted)</value>
+  </data>
+  <data name="ActiveJobs" xml:space="preserve">
+    <value>Active Jobs</value>
+  </data>
+  <data name="JobHistory" xml:space="preserve">
+    <value>Job History</value>
+  </data>
+  <data name="Col_Job" xml:space="preserve">
+    <value>Job</value>
+  </data>
+  <data name="Col_Kind" xml:space="preserve">
+    <value>Kind</value>
+  </data>
+  <data name="Col_Status" xml:space="preserve">
+    <value>Status</value>
+  </data>
+  <data name="Col_Origin" xml:space="preserve">
+    <value>Origin</value>
+  </data>
+  <data name="Col_Finished" xml:space="preserve">
+    <value>Finished</value>
+  </data>
+  <data name="Col_Steps" xml:space="preserve">
+    <value>Steps</value>
+  </data>
+  <data name="Filter_All" xml:space="preserve">
+    <value>All</value>
+  </data>
+  <data name="Refresh" xml:space="preserve">
+    <value>Refresh</value>
+  </data>
+  <data name="CancelJob" xml:space="preserve">
+    <value>Cancel job</value>
+  </data>
 </root>

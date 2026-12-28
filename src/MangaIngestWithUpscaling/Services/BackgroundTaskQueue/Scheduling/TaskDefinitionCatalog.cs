@@ -1,5 +1,6 @@
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 using MangaIngestWithUpscaling.Shared.Services.Analysis;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
@@ -63,6 +64,10 @@ public sealed class TaskDefinitionCatalog
         Register(new ApplyImageFiltersTaskDefinition());
         Register(new UpdatePerceptualHashesTaskDefinition());
         Register(new LoggingTaskDefinition());
+        Register(new PrepareRepairTaskDefinition());
+        Register(new UpscalePagesTaskDefinition());
+        Register(new CommitRepairTaskDefinition());
+        Register(new FinalizeUpscaleTaskDefinition());
     }
 
     private sealed class FallbackDefinition : ITaskDefinition
@@ -365,5 +370,76 @@ public sealed class TaskDefinitionCatalog
             [TaskCapabilities.LocalIo];
 
         public IReadOnlyCollection<TaskLockRequest> GetLocks(LoggingTask payload) => [];
+    }
+
+    private sealed class PrepareRepairTaskDefinition : ITaskDefinition<PrepareRepairTask>
+    {
+        public string TaskType => nameof(PrepareRepairTask);
+        public TaskLocality Locality => TaskLocality.LocalOnly;
+        public TaskSlotPolicy SlotPolicy => TaskSlotPolicy.Light;
+        public SpoolRole SpoolRole => SpoolRole.Producer;
+        public bool DefaultIsCancellablePending => true;
+        public bool DefaultIsCancellableRunning => true;
+        public int DefaultMaxRetries => 3;
+
+        public IReadOnlyCollection<string> GetRequiredCapabilities(PrepareRepairTask payload) =>
+            [TaskCapabilities.LocalIo];
+
+        public IReadOnlyCollection<TaskLockRequest> GetLocks(PrepareRepairTask payload) =>
+            payload.ChapterId > 0 ? [TaskLockRequest.Chapter(payload.ChapterId)] : [];
+
+        public string? GetDedupKey(PrepareRepairTask payload) =>
+            payload.ChapterId > 0 ? $"repair-prep:ch:{payload.ChapterId}" : null;
+    }
+
+    private sealed class UpscalePagesTaskDefinition : ITaskDefinition<UpscalePagesTask>
+    {
+        public string TaskType => nameof(UpscalePagesTask);
+        public TaskLocality Locality => TaskLocality.RemoteAllowed;
+        public TaskSlotPolicy SlotPolicy => TaskSlotPolicy.Light;
+        public SpoolRole SpoolRole => SpoolRole.Producer;
+        public bool DefaultIsCancellablePending => true;
+        public bool DefaultIsCancellableRunning => true;
+        public int DefaultMaxRetries => 3;
+
+        public IReadOnlyCollection<string> GetRequiredCapabilities(UpscalePagesTask payload) =>
+            [TaskCapabilities.MlUpscale];
+
+        public IReadOnlyCollection<TaskLockRequest> GetLocks(UpscalePagesTask payload) =>
+            payload.ChapterId > 0 ? [TaskLockRequest.Chapter(payload.ChapterId)] : [];
+    }
+
+    private sealed class CommitRepairTaskDefinition : ITaskDefinition<CommitRepairTask>
+    {
+        public string TaskType => nameof(CommitRepairTask);
+        public TaskLocality Locality => TaskLocality.LocalOnly;
+        public TaskSlotPolicy SlotPolicy => TaskSlotPolicy.Light;
+        public SpoolRole SpoolRole => SpoolRole.Consumer;
+        public bool DefaultIsCancellablePending => true;
+        public bool DefaultIsCancellableRunning => false;
+        public int DefaultMaxRetries => 2;
+
+        public IReadOnlyCollection<string> GetRequiredCapabilities(CommitRepairTask payload) =>
+            [TaskCapabilities.LocalIo];
+
+        public IReadOnlyCollection<TaskLockRequest> GetLocks(CommitRepairTask payload) =>
+            payload.ChapterId > 0 ? [TaskLockRequest.Chapter(payload.ChapterId)] : [];
+    }
+
+    private sealed class FinalizeUpscaleTaskDefinition : ITaskDefinition<FinalizeUpscaleTask>
+    {
+        public string TaskType => nameof(FinalizeUpscaleTask);
+        public TaskLocality Locality => TaskLocality.LocalOnly;
+        public TaskSlotPolicy SlotPolicy => TaskSlotPolicy.Light;
+        public SpoolRole SpoolRole => SpoolRole.Consumer;
+        public bool DefaultIsCancellablePending => true;
+        public bool DefaultIsCancellableRunning => false;
+        public int DefaultMaxRetries => 1;
+
+        public IReadOnlyCollection<string> GetRequiredCapabilities(FinalizeUpscaleTask payload) =>
+            [TaskCapabilities.LocalIo];
+
+        public IReadOnlyCollection<TaskLockRequest> GetLocks(FinalizeUpscaleTask payload) =>
+            payload.ChapterId > 0 ? [TaskLockRequest.Chapter(payload.ChapterId)] : [];
     }
 }

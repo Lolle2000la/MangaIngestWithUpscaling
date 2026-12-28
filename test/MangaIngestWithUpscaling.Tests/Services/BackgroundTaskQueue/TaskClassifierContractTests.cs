@@ -2,6 +2,7 @@ using System.Runtime.CompilerServices;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 
 namespace MangaIngestWithUpscaling.Tests.Services.BackgroundTaskQueue;
 
@@ -50,6 +51,9 @@ public class TaskClassifierContractTests
         [
             .. TaskClassifier.UpscaleFamilyTaskTypeNames,
             nameof(ApplySplitsTask),
+            nameof(PrepareRepairTask),
+            nameof(CommitRepairTask),
+            nameof(FinalizeUpscaleTask),
         ];
 
         Assert.Equal(expected, TaskClassifier.ChapterScopedTaskTypeNames.ToHashSet());
@@ -67,13 +71,21 @@ public class TaskClassifierContractTests
         // contract vacuous).
         Assert.NotEmpty(chapterScoped);
 
+        HashSet<Type> localChapterWorkflowSteps =
+        [
+            typeof(ApplySplitsTask),
+            typeof(PrepareRepairTask),
+            typeof(CommitRepairTask),
+            typeof(FinalizeUpscaleTask),
+        ];
+
         foreach (Type taskType in chapterScoped)
         {
             Assert.Contains(taskType.Name, TaskClassifier.ChapterScopedTaskTypeNames);
             Assert.True(
                 TaskClassifier.UpscaleFamilyTaskTypeNames.Contains(taskType.Name)
-                    || taskType == typeof(ApplySplitsTask),
-                $"{taskType.Name} is chapter-scoped but is neither in the upscale family nor ApplySplitsTask."
+                    || localChapterWorkflowSteps.Contains(taskType),
+                $"{taskType.Name} is chapter-scoped but is neither in the upscale family nor a known local chapter workflow step."
             );
         }
 

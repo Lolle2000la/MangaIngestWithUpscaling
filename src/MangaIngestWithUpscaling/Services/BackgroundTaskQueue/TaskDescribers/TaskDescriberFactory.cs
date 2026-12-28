@@ -1,4 +1,5 @@
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers;
@@ -27,6 +28,8 @@ public class TaskDescriberFactory(IServiceProvider services) : ITaskDescriberFac
             DetectSplitCandidatesTask =>
                 services.GetRequiredService<DetectSplitCandidatesTaskDescriber>(),
             ApplySplitsTask => services.GetRequiredService<ApplySplitsTaskDescriber>(),
+            PrepareRepairTask or UpscalePagesTask or CommitRepairTask or FinalizeUpscaleTask =>
+                services.GetRequiredService<WorkflowStepTaskDescriber>(),
             _ => throw new NotImplementedException(
                 $"No describer for task type {task.GetType().Name}"
             ),

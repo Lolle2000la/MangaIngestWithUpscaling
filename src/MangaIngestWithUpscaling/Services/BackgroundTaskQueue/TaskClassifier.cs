@@ -1,4 +1,5 @@
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 
@@ -19,6 +20,7 @@ public static class TaskClassifier
     private static readonly Type[] UpscaleFamily =
     [
         typeof(UpscaleTask),
+        typeof(UpscalePagesTask),
         typeof(RepairUpscaleTask),
         typeof(DetectSplitCandidatesTask),
         typeof(RenameUpscaledChaptersSeriesTask),
@@ -26,10 +28,18 @@ public static class TaskClassifier
 
     /// <summary>
     ///     The chapter-scoped tasks the merge manager cancels or removes: the upscale family plus
-    ///     <see cref="ApplySplitsTask" />, which runs on the standard processor but still touches a
-    ///     chapter a merge is manipulating.
+    ///     local chapter workflow steps (<see cref="ApplySplitsTask" />,
+    ///     <see cref="PrepareRepairTask" />, <see cref="CommitRepairTask" />,
+    ///     <see cref="FinalizeUpscaleTask" />).
     /// </summary>
-    private static readonly Type[] ChapterScoped = [.. UpscaleFamily, typeof(ApplySplitsTask)];
+    private static readonly Type[] ChapterScoped =
+    [
+        .. UpscaleFamily,
+        typeof(ApplySplitsTask),
+        typeof(PrepareRepairTask),
+        typeof(CommitRepairTask),
+        typeof(FinalizeUpscaleTask),
+    ];
 
     /// <summary>
     ///     The upscale-family task type names. The names are the concrete type names because

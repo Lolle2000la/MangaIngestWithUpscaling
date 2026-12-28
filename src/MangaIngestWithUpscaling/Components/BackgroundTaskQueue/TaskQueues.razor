@@ -36,7 +36,7 @@
             <MudChip T="string"
                 Color="@(_spoolPressure == SpoolPressureLevel.HighWater ? Color.Warning : Color.Info)"
                 Size="Size.Small" Variant="Variant.Outlined" data-testid="spool-pressure-badge">
-                @(_spoolPressure == SpoolPressureLevel.HighWater ? "Spool: high-water (producers paused)" : "Spool: draining (consumers boosted)")
+                @(_spoolPressure == SpoolPressureLevel.HighWater ? Loc["Spool_HighWater"] : Loc["Spool_Draining"])
             </MudChip>
         }
         @foreach (WorkerStatusSnapshot w in _workers)
@@ -64,16 +64,16 @@
 
 @if (_activeJobs.Count > 0)
 {
-    <MudPaper Elevation="2" Class="pa-3 mt-4">
-        <MudText Typo="Typo.h6" Class="mb-2">Active Jobs</MudText>
+    <MudPaper Elevation="2" Class="pa-3 mt-4" data-testid="active-jobs-panel">
+        <MudText Typo="Typo.h6" Class="mb-2">@Loc["ActiveJobs"]</MudText>
         <MudSimpleTable Dense="true" Hover="true">
             <thead>
                 <tr>
-                    <th>Job</th>
-                    <th>Kind</th>
-                    <th>Status</th>
-                    <th>Origin</th>
-                    <th>Steps</th>
+                    <th>@Loc["Col_Job"]</th>
+                    <th>@Loc["Col_Kind"]</th>
+                    <th>@Loc["Col_Status"]</th>
+                    <th>@Loc["Col_Origin"]</th>
+                    <th>@Loc["Col_Steps"]</th>
                 </tr>
             </thead>
             <tbody>
@@ -112,6 +112,62 @@
     </MudPaper>
 }
 
+<MudPaper Elevation="2" Class="pa-3 mt-4" data-testid="job-history-panel">
+    <MudTable T="TaskJob" ServerData="LoadTerminalJobsAsync" RowsPerPage="15" Dense="true" Hover="true" @ref="_historyTable">
+        <ToolBarContent>
+            <MudText Typo="Typo.h6">@Loc["JobHistory"]</MudText>
+            <MudSpacer />
+            <MudSelect T="TaskJobStatus?" Value="_historyStatusFilter" ValueChanged="OnHistoryFilterChanged"
+                Dense="true" Margin="Margin.Dense" Style="max-width: 180px;">
+                <MudSelectItem T="TaskJobStatus?" Value="@((TaskJobStatus?)null)">@Loc["Filter_All"]</MudSelectItem>
+                <MudSelectItem T="TaskJobStatus?" Value="@((TaskJobStatus?)TaskJobStatus.Completed)">@TaskJobStatus.Completed</MudSelectItem>
+                <MudSelectItem T="TaskJobStatus?" Value="@((TaskJobStatus?)TaskJobStatus.Failed)">@TaskJobStatus.Failed</MudSelectItem>
+                <MudSelectItem T="TaskJobStatus?" Value="@((TaskJobStatus?)TaskJobStatus.Canceled)">@TaskJobStatus.Canceled</MudSelectItem>
+            </MudSelect>
+            <MudIconButton Icon="@Icons.Material.Filled.Refresh" Size="Size.Small" OnClick="ReloadHistoryAsync" title="@Loc["Refresh"]" />
+        </ToolBarContent>
+        <HeaderContent>
+            <MudTh>@Loc["Col_Job"]</MudTh>
+            <MudTh>@Loc["Col_Kind"]</MudTh>
+            <MudTh>@Loc["Col_Status"]</MudTh>
+            <MudTh>@Loc["Col_Origin"]</MudTh>
+            <MudTh>@Loc["Col_Finished"]</MudTh>
+            <MudTh>@Loc["Col_Steps"]</MudTh>
+        </HeaderContent>
+        <RowTemplate>
+            <MudTd>#@context.Id</MudTd>
+            <MudTd>@context.Kind</MudTd>
+            <MudTd>
+                @context.Status
+                @if (!string.IsNullOrWhiteSpace(context.ErrorSummary))
+                {
+                    <div>
+                        <MudText Typo="Typo.caption" Color="Color.Error">@context.ErrorSummary</MudText>
+                    </div>
+                }
+            </MudTd>
+            <MudTd>@context.Origin</MudTd>
+            <MudTd>
+                @if (context.FinishedAt is DateTime finished)
+                {
+                    <LocalTime Value="@finished" />
+                }
+            </MudTd>
+            <MudTd>
+                @foreach (PersistedTask step in context.Tasks.OrderBy(t => t.Order).ThenBy(t => t.Id))
+                {
+                    <MudChip T="string" Size="Size.Small" Variant="Variant.Outlined" Class="mr-1 my-0">
+                        @($"{step.TaskType}: {step.Status}")
+                    </MudChip>
+                }
+            </MudTd>
+        </RowTemplate>
+        <PagerContent>
+            <MudTablePager PageSizeOptions="new int[] { 15, 30, 50 }" />
+        </PagerContent>
+    </MudTable>
+</MudPaper>
+
 @code {
     private readonly CancellationTokenSource _quietHoursRefresh = new();
     private Task? _quietHoursRefreshTask;
@@ -134,6 +190,44 @@
     private IReadOnlyList<TaskJob> _activeJobs = Array.Empty<TaskJob>();
     private IReadOnlyList<WorkerStatusSnapshot> _workers = Array.Empty<WorkerStatusSnapshot>();
     private SpoolPressureLevel _spoolPressure = SpoolPressureLevel.Normal;
+    private MudTable<TaskJob>? _historyTable;
+    private TaskJobStatus? _historyStatusFilter;
+
+    private async Task<TableData<TaskJob>> LoadTerminalJobsAsync(
+        TableState state,
+        CancellationToken cancellationToken
+    )
+    {
+        try
+        {
+            (IReadOnlyList<TaskJob> items, int total) = await TaskRegistry.QueryTerminalJobsAsync(
+                state.Page * state.PageSize,
+                state.PageSize,
+                _historyStatusFilter,
+                cancellationToken
+            );
+            return new TableData<TaskJob> { Items = items, TotalItems = total };
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to load terminal job history.");
+            return new TableData<TaskJob> { Items = [], TotalItems = 0 };
+        }
+    }
+
+    private async Task OnHistoryFilterChanged(TaskJobStatus? filter)
+    {
+        _historyStatusFilter = filter;
+        await ReloadHistoryAsync();
+    }
+
+    private async Task ReloadHistoryAsync()
+    {
+        if (_historyTable is not null)
+        {
+            await _historyTable.ReloadServerData();
+        }
+    }
 
     protected override Task OnInitializedAsync()
     {
@@ -157,7 +251,11 @@
     private void OnJobsOrWorkersChanged()
     {
         RefreshSchedulerState();
-        _ = InvokeAsync(StateHasChanged);
+        _ = InvokeAsync(async () =>
+        {
+            StateHasChanged();
+            await ReloadHistoryAsync();
+        });
     }
 
     private QuietHoursState CurrentQuietState() => QuietHours.Current;

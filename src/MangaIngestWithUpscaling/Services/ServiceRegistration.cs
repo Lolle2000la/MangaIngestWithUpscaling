@@ -2,6 +2,7 @@
 using MangaIngestWithUpscaling.Services.Background;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.Integrations;
@@ -68,7 +69,17 @@ public static class ServiceRegistration
         // weighted processor groups with reserved drain headroom, DAG dependencies, and
         // job-pinned spool admission control.
         services.AddSingleton<TaskDefinitionCatalog>();
-        services.AddSingleton<TaskHandlerRegistry>();
+        services.AddSingleton<JobStagingStore>();
+        services.AddSingleton<IPageWorkTransport, InProcessPageWorkTransport>();
+        services.AddSingleton(_ =>
+        {
+            var registry = new TaskHandlerRegistry();
+            registry.Register<PrepareRepairTask, PrepareRepairHandler>();
+            registry.Register<UpscalePagesTask, UpscalePagesHandler>();
+            registry.Register<CommitRepairTask, CommitRepairHandler>();
+            registry.Register<FinalizeUpscaleTask, FinalizeUpscaleHandler>();
+            return registry;
+        });
         services.AddSingleton(sp =>
         {
             PageStreamSpool spool = sp.GetRequiredService<PageStreamSpool>();
