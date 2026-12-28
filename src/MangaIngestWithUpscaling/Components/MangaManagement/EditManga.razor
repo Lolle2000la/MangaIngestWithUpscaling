@@ -1,18 +1,23 @@
 ﻿@page "/mangas/{MangaId:int}"
+@implements IDisposable
 @using MangaIngestWithUpscaling.Components.MangaManagement.Chapters
+@using MangaIngestWithUpscaling.Data.BackgroundTaskQueue
 @using MangaIngestWithUpscaling.Data.LibraryManagement
 @using MangaIngestWithUpscaling.Helpers
+@using MangaIngestWithUpscaling.Services.BackgroundTaskQueue
+@using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks
 @using MangaIngestWithUpscaling.Services.MetadataHandling
 @using MangaIngestWithUpscaling.Shared.Data.LibraryManagement
 @using Microsoft.EntityFrameworkCore.ChangeTracking
 
 @inject ApplicationDbContext DbContext
 @inject IMangaMetadataChanger MetadataChanger
+@inject ITaskQueue TaskQueue
+@inject TaskRegistry TaskRegistry
 @inject NavigationManager NavigationManager
 @inject ISnackbar Snackbar
 @inject ILogger<EditManga> Logger
 @inject IStringLocalizer<EditManga> Loc
-@inject IStringLocalizer<RenameProgressState> RenameLoc
 
 @if (manga is not null)
 {
@@ -24,7 +29,7 @@
             <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="3">
                 <MudTooltip Text="@Loc["Tooltip_Back"]">
                     <MudIconButton Href="mangas" Icon="@Icons.Material.Filled.ArrowBack" Color="Color.Primary"
-                        Size="Size.Large" Disabled="@Rename.IsRenaming" />
+                        Size="Size.Large" Disabled="@_mangaLocked" />
                 </MudTooltip>
                 <div>
                     <MudText Typo="Typo.h4" Class="mb-1">@Loc["Header_EditManga"]</MudText>
@@ -55,17 +60,23 @@
                             <MudTextField Label="@Loc["Label_PrimaryTitle"]" @bind-Value="editPrimaryTitle"
                                 Immediate="true" Variant="Variant.Outlined"
                                 HelperText="@Loc["Helper_PrimaryTitle"]" Required
-                                Disabled="@(Rename.IsRenaming || _isSaving)" />
+                                Disabled="@(_mangaLocked || _isSaving)" />
+                            @if (editPrimaryTitle != originalTitle)
+                            {
+                                <MudAlert Severity="Severity.Warning" Variant="Variant.Text" Class="mt-2">
+                                    @Loc["Warning_TitleQueuedRename"]
+                                </MudAlert>
+                            }
                             <MudCheckBox T="bool" Label="@Loc["Label_AddOldTitle"]"
                                 @bind-Value="addOldTitleToOtherTitles" Size="Size.Small" Class="mt-2"
-                                Disabled="@Rename.IsRenaming" />
+                                Disabled="@_mangaLocked" />
                         </MudItem>
 
                         <MudItem md="6" xs="12">
                             <MudSelect T="int?" Label="@Loc["Label_UpscalerProfile"]"
                                 @bind-Value="editUpscalerProfilePreferenceId"
                                 HelperText="@Loc["Helper_UpscalerProfile"]" Variant="Variant.Outlined"
-                                Disabled="@(Rename.IsRenaming || _isSaving)">
+                                Disabled="@(_mangaLocked || _isSaving)">
                                 <MudSelectItem T="int?" Value="@((int?)null)">@Loc["Option_None"]</MudSelectItem>
                                 @foreach (var profile in upscalerProfiles)
                                 {
@@ -77,7 +88,7 @@
                         <MudItem md="6" xs="12">
                             <MudSelect T="bool?" Label="@Loc["Label_ChapterMerging"]"
                                 @bind-Value="editMergeChapterParts" HelperText="@Loc["Helper_ChapterMerging"]"
-                                Variant="Variant.Outlined" Disabled="@(Rename.IsRenaming || _isSaving)">
+                                Variant="Variant.Outlined" Disabled="@(_mangaLocked || _isSaving)">
                                 <MudSelectItem T="bool?" Value="@((bool?)null)">@Loc["Option_Default"]
                                 </MudSelectItem>
                                 <MudSelectItem T="bool?" Value="@true">@Loc["Option_AlwaysMerge"]</MudSelectItem>
@@ -124,7 +135,7 @@
                                         HelperText="@Loc["Helper_AltTitle"]" />
                                     <MudButton StartIcon="@Icons.Material.Filled.Add" Variant="Variant.Filled"
                                         Color="Color.Primary"
-                                        Disabled="@(string.IsNullOrWhiteSpace(newTitle) || Rename.IsRenaming || _isSaving)"
+                                        Disabled="@(string.IsNullOrWhiteSpace(newTitle) || _mangaLocked || _isSaving)"
                                         OnClick="_ => AddAlternativeTitle()" Class="flex-shrink-0">
                                         @Loc["Button_AddTitle"]
                                     </MudButton>
@@ -161,7 +172,7 @@
                                                         <MudIconButton Icon="@Icons.Material.Filled.Delete" Color="Color.Error"
                                                             Size="Size.Small"
                                                             OnClick="() => RemoveAlternativeTitle(title)"
-                                                            Disabled="@(Rename.IsRenaming || _isSaving)" />
+                                                            Disabled="@(_mangaLocked || _isSaving)" />
                                                     </MudTooltip>
                                                 </MudStack>
                                             </MudPaper>
@@ -194,27 +205,57 @@
                         </MudItem>
 
                         <MudItem xs="12">
-                            <ChapterList Manga="manga" Disabled="Rename.IsRenaming" />
+                            <ChapterList Manga="manga" Disabled="@_mangaLocked"
+                                UpscaleDisabled="@(_deleteLocked || _isSaving)" />
                         </MudItem>
                     </MudGrid>
                 </MudTabPanel>
             </MudTabs>
         </MudForm>
 
-        @if (Rename.IsRenaming)
+        @if (_lockEntry is not null)
         {
             <MudPaper Elevation="2" Class="pa-4">
                 <MudStack Spacing="1">
-                    <MudProgressLinear Indeterminate="@(Rename.Percent is null)" Value="@(Rename.Percent ?? 0)"
+                    <MudProgressLinear Indeterminate="@(_lockEntry.ProgressTotal == 0)"
+                        Value="@(_lockEntry.ProgressTotal > 0
+                            ? Math.Clamp((double)_lockEntry.ProgressCurrent / _lockEntry.ProgressTotal * 100, 0, 100)
+                            : 0)"
                         Color="Color.Primary" />
                     <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="2">
-                        <MudText Typo="Typo.caption" Color="Color.Info">@Rename.Status</MudText>
-                        <MudButton Variant="Variant.Text" Color="Color.Warning" Size="Size.Small"
-                            Class="rename-cancel-button"
-                            StartIcon="@Icons.Material.Filled.Cancel" OnClick="Rename.CancelRename"
-                            Disabled="@Rename.IsCancelling">
-                            @RenameLoc["Rename_Cancel"]
-                        </MudButton>
+                        <MudText Typo="Typo.caption" Color="Color.Info">@Loc["Text_MangaLocked"]</MudText>
+                        @if (
+                            _lockEntry.Status == PersistedTaskStatus.Pending
+                            && _lockEntry.CanCancelPending
+                        )
+                        {
+                            <MudButton Variant="Variant.Text" Color="Color.Warning" Size="Size.Small"
+                                Class="rename-cancel-button"
+                                StartIcon="@Icons.Material.Filled.Cancel"
+                                OnClick="OnCancelPendingLockAsync">
+                                @Loc["Button_CancelQueuedTask"]
+                            </MudButton>
+                        }
+                        else if (_lockEntry.Status == PersistedTaskStatus.Processing)
+                        {
+                            @if (_lockEntry.CancellationRequested)
+                            {
+                                <MudText Typo="Typo.caption" Color="Color.Info">@Loc["Text_TaskCancelling"]</MudText>
+                            }
+                            else if (_lockEntry.CanCancelRunning)
+                            {
+                                <MudButton Variant="Variant.Text" Color="Color.Warning" Size="Size.Small"
+                                    Class="rename-running-cancel-button"
+                                    StartIcon="@Icons.Material.Filled.StopCircle"
+                                    OnClick="OnCancelRunningLockAsync">
+                                    @Loc["Button_CancelRunningTask"]
+                                </MudButton>
+                            }
+                            else if (_lockEntry.IsFinalizing)
+                            {
+                                <MudText Typo="Typo.caption" Color="Color.Info">@Loc["Text_TaskFinalizing"]</MudText>
+                            }
+                        }
                     </MudStack>
                 </MudStack>
             </MudPaper>
@@ -237,12 +278,12 @@
                 <MudStack Row="true" Spacing="2">
                     <MudButton StartIcon="@Icons.Material.Filled.Cancel" Variant="Variant.Text"
                         Color="Color.Default" OnClick="Cancel"
-                        Disabled="@(Rename.IsRenaming || _isSaving)">
+                        Disabled="@(_mangaLocked || _isSaving)">
                         @Loc["Button_Cancel"]
                     </MudButton>
                     <MudButton StartIcon="@Icons.Material.Filled.Save" Variant="Variant.Filled" Color="Color.Primary"
                         OnClick="Save"
-                        Disabled="@(!isTouched || !isValid || Rename.IsRenaming || _renameStateUncertain || _isSaving)">
+                        Disabled="@(!isTouched || !isValid || _mangaLocked || _isSaving)">
                         @Loc["Button_SaveChanges"]
                     </MudButton>
                 </MudStack>
@@ -273,11 +314,19 @@ else
     private bool? editMergeChapterParts;
     private List<AltTitleDraft> draftAlternativeTitles = [];
 
-    private RenameProgressState? _rename;
-    private RenameProgressState Rename => _rename ??= new RenameProgressState(RenameLoc, RefreshAsync);
-
-    private bool _renameStateUncertain;
     private bool _isSaving;
+
+    // Live view of the manga-mutation background task (rename/delete/merge) locking this manga,
+    // rebuilt from the registry's resource snapshot on every flush that changes the projection.
+    private ITaskResourceSubscription? _lockSubscription;
+    private TaskResourceEntry? _lockEntry;
+
+    private bool _mangaLocked => _lockEntry is not null;
+
+    // A queued/running delete task removes the manga: upscaling must stop too, while a
+    // rename/merge lock only gates mutations (the upscale output paths are about to move).
+    private bool _deleteLocked =>
+        _lockEntry is not null && _lockEntry.TaskTypeName == nameof(DeleteMangaTask);
 
     // Circuit-scoped gate shared by all UI components/dialogs; non-reentrant. Gated operations
     // call helpers directly and must not acquire it again or await dialogs while holding it.
@@ -328,7 +377,144 @@ else
         if (notFound)
         {
             NavigationManager.NavigateTo("/mangas");
+            return;
         }
+
+        // Watch this manga's resource lock: a queued/running rename, delete or merge shows up as
+        // the lock indicator and disables the form while it runs. Progress is included so the
+        // indicator's progress bar tracks the task.
+        _lockSubscription = TaskRegistry.SubscribeResources(
+            [TaskResourceKey.Manga(MangaId)],
+            OnResourceLocksChanged,
+            includeProgress: true
+        );
+        _lockEntry = CurrentLockEntry(_lockSubscription.Current);
+    }
+
+    private TaskResourceEntry? CurrentLockEntry(TaskResourceSnapshot snapshot) =>
+        snapshot
+            .EntriesFor(TaskResourceKey.Manga(MangaId))
+            .FirstOrDefault(entry => entry.IsLocking);
+
+    private void OnResourceLocksChanged(TaskResourceSnapshot snapshot)
+    {
+        // The callback runs on the registry's flush thread, outside the registry lock: marshal
+        // into the circuit context and treat a disposed component (navigation) as a no-op.
+        _ = InvokeAsync(async () =>
+        {
+            try
+            {
+                TaskResourceEntry? previous = _lockEntry;
+                _lockEntry = CurrentLockEntry(snapshot);
+                StateHasChanged();
+
+                if (previous is not null && _lockEntry is null && manga is not null)
+                {
+                    // The locking task finished or was cancelled: ALWAYS reload the persisted
+                    // row so the form does not keep showing pre-task state (e.g. the old title
+                    // after a completed rename), even when the user has unsaved drafts — the
+                    // reload intentionally replaces them with the committed state.
+                    bool found = await _dbGate.RunAsync(
+                        async () => await ReloadPersistedMangaAsync()
+                    );
+                    if (!found)
+                    {
+                        // A completed delete task removed the row: leave the details view.
+                        NavigationManager.NavigateTo("/mangas");
+                        return;
+                    }
+                    StateHasChanged();
+                }
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        });
+    }
+
+    private async Task OnCancelPendingLockAsync()
+    {
+        if (_lockEntry is null)
+        {
+            return;
+        }
+
+        int taskId = _lockEntry.TaskId;
+        try
+        {
+            // A Removed outcome is reflected by the next registry flush: the lock entry
+            // disappears, the reload-on-release path refreshes the row and the form becomes
+            // editable again. Never unlock locally here — the registry update is the only
+            // source of truth. Any other outcome means the task is no longer
+            // pending-cancellable; tell the user why and let the next flush update the
+            // indicator (the manga stays locked when the task already started).
+            PendingCancelOutcome outcome = await TaskQueue.TryCancelPendingAsync(taskId);
+            switch (outcome)
+            {
+                case PendingCancelOutcome.Removed:
+                    Snackbar.Add(Loc["CancelPending_Removed"], Severity.Success);
+                    break;
+                case PendingCancelOutcome.NotPending:
+                    Snackbar.Add(Loc["CancelPending_NotPending"], Severity.Warning);
+                    break;
+                case PendingCancelOutcome.NotCancellable:
+                    Snackbar.Add(Loc["CancelPending_NotCancellable"], Severity.Warning);
+                    break;
+                case PendingCancelOutcome.NotFound:
+                    Snackbar.Add(Loc["CancelPending_NotFound"], Severity.Info);
+                    break;
+            }
+            await RefreshAsync();
+        }
+        catch (Exception e)
+        {
+            Snackbar.Add($"Error: {e.Message}", Severity.Error);
+            Logger.LogError(e, "Failed to cancel pending task {TaskId}", taskId);
+        }
+    }
+
+    private async Task OnCancelRunningLockAsync()
+    {
+        if (_lockEntry is null)
+        {
+            return;
+        }
+
+        int taskId = _lockEntry.TaskId;
+        try
+        {
+            // The queue freshly validates the Processing status and the live progress gate and
+            // dispatches to the owning processor; the registry subscription is the source of
+            // truth, so never unlock locally here. Any non-accepted outcome is a race or a
+            // refusal: report it and let the next flush update the indicator (the manga stays
+            // locked when the task already finished or refuses cancellation).
+            RunningCancelOutcome outcome = await TaskQueue.TryCancelRunningAsync(taskId);
+            switch (outcome)
+            {
+                case RunningCancelOutcome.Requested:
+                    Snackbar.Add(Loc["CancelRunning_Requested"], Severity.Success);
+                    break;
+                case RunningCancelOutcome.NotProcessing:
+                    Snackbar.Add(Loc["CancelRunning_NotProcessing"], Severity.Warning);
+                    break;
+                case RunningCancelOutcome.NotCancellable:
+                    Snackbar.Add(Loc["CancelRunning_NotCancellable"], Severity.Warning);
+                    break;
+                case RunningCancelOutcome.NotFound:
+                    Snackbar.Add(Loc["CancelRunning_NotFound"], Severity.Info);
+                    break;
+            }
+            await RefreshAsync();
+        }
+        catch (Exception e)
+        {
+            Snackbar.Add($"Error: {e.Message}", Severity.Error);
+            Logger.LogError(e, "Failed to cancel running task {TaskId}", taskId);
+        }
+    }
+
+    public void Dispose()
+    {
+        _lockSubscription?.Dispose();
     }
 
     private void InitializeDraftsFromManga()
@@ -375,23 +561,28 @@ else
         catch (InvalidOperationException) { }
     }
 
-    private async Task<bool> ReloadMangaStateAfterCancellationAsync()
+    /// <summary>
+    ///     Reloads the persisted row and resets the drafts to it. Returns <c>false</c> when the
+    ///     row no longer exists (a delete task completed), so the caller can navigate away.
+    /// </summary>
+    private async Task<bool> ReloadPersistedMangaAsync()
     {
         if (manga is null)
         {
-            return false;
+            return true;
         }
 
         try
         {
-            // A cancelled rename may already have committed the title and chapter paths in its
-            // database transaction, so local form state is no longer trustworthy. Detach this
-            // graph and reload the persisted row so originalTitle and the form match the database.
-            // Chapters must be detached too: the changer mutates their tracked RelativePath while
-            // moving files, and leaving those modifications tracked would let a later save
-            // persist stale paths over the committed ones. Detaching the manga alone does not
-            // guarantee this — EF only removes tracked dependents with it when the change tracker
-            // cascade timing is Immediate — so detach them explicitly.
+            // A background mutation task (rename/delete/merge) may have committed changes to the
+            // row, its chapter paths or its alternative titles while this page was open, so local
+            // form state is no longer trustworthy. Detach this graph and reload the persisted row
+            // so originalTitle and the form match the database. Chapters must be detached too:
+            // the rename task mutates their tracked RelativePath while moving files, and leaving
+            // those modifications tracked would let a later save persist stale paths over the
+            // committed ones. Detaching the manga alone does not guarantee this — EF only removes
+            // tracked dependents with it when the change tracker cascade timing is Immediate — so
+            // detach them explicitly.
             foreach (
                 var altEntry in DbContext
                     .ChangeTracker.Entries<MangaAlternativeTitle>()
@@ -422,8 +613,8 @@ else
 
             if (reloaded is null)
             {
-                Logger.LogError(
-                    "Manga {MangaId} could not be reloaded after a cancelled rename: row not found.",
+                Logger.LogWarning(
+                    "Manga {MangaId} could not be reloaded after a background task finished: row not found (delete completed?).",
                     MangaId
                 );
                 return false;
@@ -438,16 +629,16 @@ else
         {
             Logger.LogError(
                 ex,
-                "Failed to reload manga {MangaId} after a cancelled rename.",
+                "Failed to reload manga {MangaId} after a background task finished.",
                 MangaId
             );
-            return false;
+            return true;
         }
     }
 
     private Task Cancel()
     {
-        if (manga is null || _isSaving || Rename.IsRenaming)
+        if (manga is null || _isSaving || _mangaLocked)
         {
             return Task.CompletedTask;
         }
@@ -462,7 +653,7 @@ else
 
     private async Task Save()
     {
-        if (manga is null || _isSaving || Rename.IsRenaming || _renameStateUncertain)
+        if (manga is null || _isSaving || _mangaLocked)
         {
             return;
         }
@@ -482,31 +673,102 @@ else
                 return;
             }
 
-            bool navigate = false;
+            bool willRename = editPrimaryTitle != originalTitle;
 
-            if (editPrimaryTitle != originalTitle)
+            if (willRename)
             {
-                // Resolve the title-collision prompt before taking the circuit-wide gate: awaiting
-                // the user while holding it would block every other gated operation on the circuit.
-                RenameResult? collision = await MetadataChanger.ResolveTitleCollisionAsync(
-                    manga.Id,
-                    editPrimaryTitle
-                );
-                if (collision is not null)
+                // Persist the non-title drafts first, under the gate, while the tracked title
+                // still holds its original value: the rename itself runs as a background task and
+                // must not race the draft save. SaveCore never touches the tracked PrimaryTitle.
+                bool saved = false;
+                await _dbGate.RunAsync(async () =>
                 {
-                    Snackbar.Add(Loc["Error_ChangeTitle"], Severity.Error);
+                    saved = await SaveCore();
+                });
+                if (!saved)
+                {
                     return;
                 }
+
+                // Resolve the title-collision prompt outside the gate: it awaits the user, and
+                // the gate is not re-entrant and must not be held across dialogs.
+                RenameResult? collision;
+                try
+                {
+                    collision = await MetadataChanger.ResolveTitleCollisionAsync(
+                        manga.Id,
+                        editPrimaryTitle
+                    );
+                }
+                catch (Exception e)
+                {
+                    // The other settings are already saved; report the failure, refresh the
+                    // persisted state and stay on the details view.
+                    Snackbar.Add($"Error: {e.Message}", Severity.Error);
+                    Logger.LogError(e, Loc["Error_Saving"], manga.Id);
+                    await _dbGate.RunAsync(async () => await ReloadPersistedMangaAsync());
+                    return;
+                }
+
+                switch (collision)
+                {
+                    case null:
+                        try
+                        {
+                            await TaskQueue.EnqueueAsync(
+                                new RenameMangaTask(
+                                    manga.Id,
+                                    editPrimaryTitle,
+                                    addOldTitleToOtherTitles,
+                                    Guid.NewGuid().ToString()
+                                )
+                            );
+                            Snackbar.Add(
+                                string.Format(Loc["Rename_Queued"], editPrimaryTitle),
+                                Severity.Info
+                            );
+                        }
+                        catch (Exception e)
+                        {
+                            // The queue refused the task (most likely another mutation task
+                            // already locks this manga). The other settings stay saved and the
+                            // title stays old; the reload below resets the drafts to it.
+                            Snackbar.Add($"Error: {e.Message}", Severity.Error);
+                            Logger.LogError(
+                                e,
+                                "Failed to queue rename for manga {MangaId}",
+                                manga.Id
+                            );
+                        }
+                        break;
+                    case RenameResult.Merged:
+                        // The resolver queued the merge task itself; the other settings are
+                        // already saved.
+                        Snackbar.Add(Loc["Rename_Merged"], Severity.Info);
+                        break;
+                    case RenameResult.Cancelled:
+                        Snackbar.Add(Loc["Rename_Cancelled"], Severity.Warning);
+                        break;
+                }
+
+                // Stay on the details view in every outcome above: the rename/merge runs as a
+                // background task, so reload the persisted state (the title is still the old
+                // one) and reset the drafts to it. The lock subscription shows the queued task
+                // and its completion/cancellation reloads again when the task finishes.
+                await _dbGate.RunAsync(async () => await ReloadPersistedMangaAsync());
             }
-
-            await _dbGate.RunAsync(async () =>
+            else
             {
-                navigate = await SaveCore();
-            });
-
-            if (navigate)
-            {
-                NavigationManager.NavigateTo("/mangas");
+                bool navigate = false;
+                await _dbGate.RunAsync(async () =>
+                {
+                    navigate = await SaveCore();
+                });
+                if (navigate)
+                {
+                    Snackbar.Add(Loc["Success_Update"], Severity.Success);
+                    NavigationManager.NavigateTo("/mangas");
+                }
             }
         }
         catch (Exception e)
@@ -529,72 +791,18 @@ else
             bool willRename = editPrimaryTitle != originalTitle;
             snapshot = ApplyDraftsToTrackedManga(willRename);
 
-            if (willRename)
-            {
-                string targetTitle = editPrimaryTitle;
-                // ChangeMangaTitle adds the tracked PrimaryTitle (the original) to alternative
-                // titles and removes the target title from them, so the tracked title must still
-                // be the original at this point.
-                manga!.PrimaryTitle = originalTitle;
-
-                Rename.BeginRename(string.Format(RenameLoc["Rename_Started"], targetTitle));
-                // Render the progress bar and status before the changer can block on the library
-                // mutation gate or index.
-                await RefreshAsync();
-
-                CancellationToken renameToken = Rename.BeginCancellation();
-                var renameProgress = Rename.CreateProgress();
-
-                RenameResult result;
-                try
-                {
-                    result = await MetadataChanger.ChangeMangaTitle(
-                        manga,
-                        targetTitle,
-                        addOldTitleToOtherTitles,
-                        cancellationToken: renameToken,
-                        progress: renameProgress
-                    );
-                }
-                catch (OperationCanceledException)
-                {
-                    Snackbar.Add(RenameLoc["Rename_Cancelled"], Severity.Warning);
-                    if (!await ReloadMangaStateAfterCancellationAsync())
-                    {
-                        _renameStateUncertain = true;
-                        Snackbar.Add(Loc["Error_RenameStateRefresh"], Severity.Error);
-                    }
-                    return false;
-                }
-                finally
-                {
-                    Rename.EndRename();
-                }
-
-                if (result is not RenameResult.Ok)
-                {
-                    RestoreSnapshot(manga, snapshot);
-                    Snackbar.Add(Loc["Error_ChangeTitle"], Severity.Error);
-                    return false;
-                }
-
-                originalTitle = manga.PrimaryTitle;
-            }
-            else
-            {
-                manga!.PrimaryTitle = editPrimaryTitle;
-            }
-
+            // The tracked title keeps its original value even when a rename was queued: the
+            // rename task changes it through the journaled rename service, never through this
+            // save. ApplyDraftsToTrackedManga still needs to know about the pending rename so a
+            // same-titled alternative title is not removed from the tracked graph.
             await DbContext.SaveChangesAsync();
-
-            Snackbar.Add(Loc["Success_Update"], Severity.Success);
             return true;
         }
         catch (Exception e)
         {
-            if (snapshot is not null)
+            if (snapshot is not null && manga is not null)
             {
-                RestoreSnapshot(manga!, snapshot);
+                RestoreSnapshot(manga, snapshot);
             }
             Snackbar.Add($"Error: {e.Message}", Severity.Error);
             Logger.LogError(e, Loc["Error_Saving"], manga?.Id);

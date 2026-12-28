@@ -76,4 +76,13 @@
   <data name="Error_Merging" xml:space="preserve">
     <value>Error: the merge failed: {0}</value>
   </data>
+  <data name="Queued_Multiple" xml:space="preserve">
+    <value>Added the merge of {0} mangas into '{1}' to the task queue.</value>
+  </data>
+  <data name="Queued_Single" xml:space="preserve">
+    <value>Added the merge into '{0}' to the task queue.</value>
+  </data>
+  <data name="Error_Queuing" xml:space="preserve">
+    <value>Error: the merge could not be queued: {0}</value>
+  </data>
 </root>

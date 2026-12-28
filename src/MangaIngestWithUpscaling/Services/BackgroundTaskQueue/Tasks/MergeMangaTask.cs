@@ -1,5 +1,6 @@
 ﻿using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.MangaManagement;
 using Microsoft.EntityFrameworkCore;
 
@@ -21,48 +22,111 @@ public class MergeMangaTask : BaseTask
 
     public List<int> ToMerge { get; set; }
 
-    public override int RetryFor { get; set; } = 1;
+    public override int RetryFor { get; set; } = 0;
+
+    // A merge mutates the filesystem and the database in steps that cannot be undone halfway;
+    // like the delete task it runs to completion once started.
+    public override bool CanCancelRunning { get; set; } = false;
+
+    // The merge locks every manga it touches, the target included, so a concurrent rename or
+    // delete of any of them is refused while the merge holds the lock.
+    public override IReadOnlyCollection<TaskResourceKey> GetResourceKeys()
+    {
+        List<int> ids = [IntoMangaId];
+        if (ToMerge is not null)
+        {
+            ids.AddRange(ToMerge);
+        }
+
+        return [.. ids.Distinct().Select(TaskResourceKey.Manga)];
+    }
 
     public override async Task ProcessAsync(
         IServiceProvider services,
         CancellationToken cancellationToken
     )
     {
-        var merger = services.GetRequiredService<IMangaMerger>();
-        var dbContext = services.GetRequiredService<ApplicationDbContext>();
-        var logger = services.GetRequiredService<ILogger<MergeMangaTask>>();
-        var into = await dbContext.MangaSeries.FindAsync(IntoMangaId, cancellationToken);
-        var toMerge = await dbContext
-            .MangaSeries.Where(m => ToMerge.Contains(m.Id))
+        IMangaMerger merger = services.GetRequiredService<IMangaMerger>();
+        ITaskLockService taskLockService = services.GetRequiredService<ITaskLockService>();
+        IDeletionMarkerQuery deletionMarkers = services.GetRequiredService<IDeletionMarkerQuery>();
+        IDbContextFactory<ApplicationDbContext> dbContextFactory = services.GetRequiredService<
+            IDbContextFactory<ApplicationDbContext>
+        >();
+
+        // Fail closed on fresh data: a merge mutates rows and files in steps that cannot be
+        // undone halfway, so the payload's ids are revalidated against the database right before
+        // the merge instead of trusting the queue-time snapshot. RetryFor is 0, so a refusal fails
+        // the task visibly and releases its resource locks instead of silently completing.
+        List<int> requestedParticipantIds = ToMerge ?? [];
+        if (requestedParticipantIds.Count == 0)
+        {
+            throw new InvalidOperationException(
+                $"Merge into manga {IntoMangaId} declares no participants; refusing the merge. No files or database rows were changed."
+            );
+        }
+
+        await using ApplicationDbContext dbContext = await dbContextFactory.CreateDbContextAsync(
+            cancellationToken
+        );
+
+        Manga? into = await dbContext
+            .MangaSeries.AsNoTracking()
+            .FirstOrDefaultAsync(m => m.Id == IntoMangaId, cancellationToken);
+        if (into is null)
+        {
+            throw new InvalidOperationException(
+                $"Manga {IntoMangaId} no longer exists; refusing the merge. No files or database rows were changed."
+            );
+        }
+
+        if (requestedParticipantIds.Contains(IntoMangaId))
+        {
+            throw new InvalidOperationException(
+                $"Manga {IntoMangaId} cannot be merged into itself; refusing the merge. No files or database rows were changed."
+            );
+        }
+
+        List<Manga> toMerge = await dbContext
+            .MangaSeries.AsNoTracking()
+            .Where(m => requestedParticipantIds.Contains(m.Id))
             .ToListAsync(cancellationToken);
 
-        if (into == null)
+        List<int> missingParticipantIds = requestedParticipantIds
+            .Where(id => !toMerge.Select(m => m.Id).Contains(id))
+            .Distinct()
+            .ToList();
+        if (missingParticipantIds.Count > 0)
         {
-            logger.LogCritical(
-                "Could not find manga to merge into with the id of {IntoMangaId}",
-                IntoMangaId
+            throw new InvalidOperationException(
+                $"Manga {string.Join("/", missingParticipantIds)} no longer exists; refusing the merge into manga {IntoMangaId}. No files or database rows were changed."
             );
-            return;
         }
 
-        if (toMerge.Count == 0)
+        // An active deletion marker means a deletion is in progress for one of the participants:
+        // the merge must not race it for the same rows and files. The marker may reference a
+        // manga directly or a chapter of one of the participants.
+        List<int> participantMangaIds = [IntoMangaId, .. requestedParticipantIds.Distinct()];
+        List<int> participantChapterIds = await dbContext
+            .Chapters.AsNoTracking()
+            .Where(c => participantMangaIds.Contains(c.MangaId))
+            .Select(c => c.Id)
+            .ToListAsync(cancellationToken);
+        bool deletionMarkerActive =
+            participantMangaIds.Any(deletionMarkers.IsMangaMarkedForDeletion)
+            || participantChapterIds.Any(deletionMarkers.IsChapterMarkedForDeletion);
+        if (deletionMarkerActive)
         {
-            logger.LogCritical(
-                "Could not find any of the mangas to merge into {IntoMangaId}: {ToMerge}",
-                IntoMangaId,
-                ToMerge
+            throw new InvalidOperationException(
+                $"A deletion is in progress for manga {IntoMangaId} or one of its merge participants; refusing the merge. No files or database rows were changed."
             );
-            return;
         }
 
-        if (toMerge.Count != ToMerge.Count)
-        {
-            logger.LogWarning(
-                "Could not find some of the mangas to merge into {IntoMangaId}: {ToMergeMissing}",
-                IntoMangaId,
-                ToMerge.Where(t => !toMerge.Select(m => m.Id).Contains(t))
-            );
-        }
+        // Another locking task may already own one of these mangas. The running task never locks
+        // itself out: the lock service excludes the ambient task id (see TaskExecutionContext).
+        await taskLockService.EnsureCanExecuteMangaMutationAsync(
+            participantMangaIds,
+            cancellationToken: cancellationToken
+        );
 
         await merger.MergeAsync(into, toMerge, cancellationToken);
     }

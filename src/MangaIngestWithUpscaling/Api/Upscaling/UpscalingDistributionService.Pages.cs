@@ -1833,6 +1833,69 @@ public partial class UpscalingDistributionService
             return;
         }
 
+        // Orphan-free publish invariant (distributed publish): validate the fresh chapter row and
+        // active deletion markers before any assembly/publish of this run's output. A deletion
+        // commits its marker before acquiring the library gate, so a marker seen here wins the
+        // race: discard this run's artifacts (temp/spool handled by the finalizer and the finally
+        // below) without publishing and without integrity recovery for a deleted chapter.
+        ChapterPublishGuardResult assemblyGuard =
+            await ChapterPublishGuard.TryValidateChapterPublishAsync(
+                dbContext,
+                _deletionMarkers,
+                chapter.Id,
+                chapter.MangaId,
+                chapter.RelativePath,
+                chapter.FileName,
+                cancellationToken
+            );
+        if (
+            assemblyGuard.Outcome
+            is ChapterPublishValidationOutcome.ChapterMissing
+                or ChapterPublishValidationOutcome.MangaMissing
+                or ChapterPublishValidationOutcome.DeletionMarked
+        )
+        {
+            _logger.LogWarning(
+                "Discarding the upscaled output for task {TaskId}: chapter {ChapterId} was deleted or is marked for deletion while its pages were streamed ({Outcome}: {Reason}). No file was published into the library.",
+                pageContext.Task.Id,
+                chapter.Id,
+                assemblyGuard.Outcome,
+                assemblyGuard.Reason
+            );
+            // The chapter was intentionally deleted/marked, so this run's output is discarded
+            // rather than published. The task still has to leave the queue: complete it here so it
+            // does not linger as in-progress (the finalizer treats a normal return as success and
+            // does not mark the task itself).
+            await taskProcessor.TaskCompleted(pageContext.Task.Id);
+            return;
+        }
+
+        if (assemblyGuard.Outcome == ChapterPublishValidationOutcome.ChapterChanged)
+        {
+            string? resolvedDestination = TryResolveChangedPublishDestination(
+                assemblyGuard.FreshChapter,
+                library
+            );
+            if (resolvedDestination is null)
+            {
+                // The row moved somewhere the captured library cannot describe: fail safely without
+                // writing the old path; a retry re-runs the preflight against the fresh row.
+                string message =
+                    $"Refusing to assemble upscaled output for task {pageContext.Task.Id}: the chapter row changed while its pages were streamed and the fresh row cannot be resolved against the captured library ({assemblyGuard.Reason}). No file was published.";
+                _logger.LogWarning(message);
+                await MarkTaskFailedQuietlyAsync(pageContext.Task.Id, message);
+                return;
+            }
+
+            destination = resolvedDestination;
+            _logger.LogInformation(
+                "Chapter {ChapterId} changed while its pages were streamed for task {TaskId}; re-resolving the publish destination from the fresh row to '{Destination}'.",
+                chapter.Id,
+                pageContext.Task.Id,
+                destination
+            );
+        }
+
         async Task<AssemblyPreflightResult> EvaluateAssemblyPreflightAsync(
             OriginalArchiveIndex index,
             Library refreshedLibrary,
@@ -1974,6 +2037,7 @@ public partial class UpscalingDistributionService
         string? destinationDirectory = Path.GetDirectoryName(destination);
         bool createdDestinationDirectory = false;
         LibraryMutationBatch? stagingBatch = null;
+        LibraryMutationBatch? publishBatch = null;
         AtomicFileReplacement? replacement = null;
         try
         {
@@ -2065,6 +2129,77 @@ public partial class UpscalingDistributionService
                 stagingBatch = null;
             }
 
+            // Hold the library gate continuously from the pre-publish guard through the publish
+            // boundary: a deletion that commits between the guard and the publish would otherwise
+            // orphan this run's output for an intentionally deleted chapter. The gate is
+            // non-reentrant, so this batch is released right after the publish (reconciliation and
+            // the mark batch re-acquire the same roots) and again in the finally for exception paths.
+            publishBatch = await LibraryArchiveMutationGate.AcquireBatchAsync(
+                BuildLibraryRoots(library.NotUpscaledLibraryPath, library.UpscaledLibraryPath),
+                CancellationToken.None
+            );
+
+            // Second orphan-free check immediately before handing the built archive to the publish
+            // boundary: a deletion that committed during assembly still wins — discard this run's
+            // temp artifact (the finally disposes the replacement) and let the finalizer drop the
+            // spool, without publishing anything into the library.
+            ChapterPublishGuardResult prePublishGuard =
+                await ChapterPublishGuard.TryValidateChapterPublishAsync(
+                    dbContext,
+                    _deletionMarkers,
+                    chapter.Id,
+                    chapter.MangaId,
+                    chapter.RelativePath,
+                    chapter.FileName,
+                    CancellationToken.None
+                );
+            if (
+                prePublishGuard.Outcome
+                is ChapterPublishValidationOutcome.ChapterMissing
+                    or ChapterPublishValidationOutcome.MangaMissing
+                    or ChapterPublishValidationOutcome.DeletionMarked
+            )
+            {
+                _logger.LogWarning(
+                    "Discarding the assembled upscaled output for task {TaskId}: chapter {ChapterId} was deleted or is marked for deletion during assembly ({Outcome}: {Reason}). No file was published into the library.",
+                    pageContext.Task.Id,
+                    chapter.Id,
+                    prePublishGuard.Outcome,
+                    prePublishGuard.Reason
+                );
+                // Complete the task before discarding: a deletion that committed during assembly
+                // wins, the temp artifact is dropped by the finally and the spool by the finalizer,
+                // but the task row must still leave the queue instead of lingering in-progress.
+                await taskProcessor.TaskCompleted(pageContext.Task.Id);
+                return;
+            }
+
+            if (prePublishGuard.Outcome == ChapterPublishValidationOutcome.ChapterChanged)
+            {
+                string? resolvedDestination = TryResolveChangedPublishDestination(
+                    prePublishGuard.FreshChapter,
+                    library
+                );
+                if (resolvedDestination is null)
+                {
+                    // Fail safely like the assembly-stage guard: the built temp archive is
+                    // discarded (finally) and nothing is published; the task is failed rather than
+                    // writing a stale or foreign path.
+                    string message =
+                        $"Refusing to publish upscaled output for task {pageContext.Task.Id}: the chapter row changed during assembly and the fresh row cannot be resolved against the captured library ({prePublishGuard.Reason}). No file was published.";
+                    _logger.LogWarning(message);
+                    await MarkTaskFailedQuietlyAsync(pageContext.Task.Id, message);
+                    return;
+                }
+
+                destination = resolvedDestination;
+            }
+
+            // Pre-existence signal for the mark-conflict cleanup below: only a destination this
+            // run created (no pre-existing/ambiguous target) may be deleted when the chapter row
+            // turns out deleted/changed after publishing. Never delete pre-existing data.
+            bool destinationExistedBeforePublish = File.Exists(destination);
+
             // The publish boundary acquires the alias-aware exclusive gate for the staged output and
             // destination, re-evaluates original-archive protection under the lock, publishes to a
             // missing destination exclusively, and routes every existing destination through the
@@ -2087,8 +2222,16 @@ public partial class UpscalingDistributionService
                     publishRequest,
                     fileSystem,
                     _logger,
-                    CancellationToken.None
+                    CancellationToken.None,
+                    heldLibraryBatch: publishBatch
                 );
+
+            // Release the held publish gate now that the boundary has committed (or refused) the
+            // publish: reconciliation and the mark batch below re-acquire the same roots and the
+            // library gate is non-reentrant, so holding it across them would deadlock. The finally
+            // disposes the batch only when an exception skipped this point.
+            await publishBatch.DisposeAsync();
+            publishBatch = null;
 
             if (!publishResult.IsSatisfied)
             {
@@ -2229,6 +2372,89 @@ public partial class UpscalingDistributionService
                     }
 
                     markConflictOutcome = markOutcome;
+
+                    // If this run created the destination file itself (it did not exist before the
+                    // publish and the boundary committed to exactly this path) and the row was
+                    // deleted/changed concurrently: remove only that file under the still-held
+                    // mark batch and discard this run's output instead of preserving files for an
+                    // intentionally deleted chapter or scheduling integrity recovery for it.
+                    // Pre-existing/ambiguous destinations always fall through to preserve + recovery.
+                    string committedDestination = publishResult.FinalPath ?? destination;
+                    bool destinationCreatedThisRun =
+                        !destinationExistedBeforePublish
+                        && string.Equals(
+                            committedDestination,
+                            destination,
+                            StringComparison.Ordinal
+                        );
+                    if (
+                        destinationCreatedThisRun
+                        && !string.IsNullOrWhiteSpace(markLibrary.UpscaledLibraryPath)
+                    )
+                    {
+                        try
+                        {
+                            OriginalArchiveIndex markOriginals =
+                                await OriginalArchiveIndex.LoadForLibraryAsync(
+                                    dbContext,
+                                    markLibrary,
+                                    CancellationToken.None
+                                );
+                            ArchiveDecision deleteDecision =
+                                await ArchiveMutationBoundary.DeleteFileWithHeldLibraryGateAsync(
+                                    markBatch,
+                                    committedDestination,
+                                    markLibrary.UpscaledLibraryPath!,
+                                    _logger,
+                                    markOriginals,
+                                    chapter.Id,
+                                    operationTargetsOwnOriginal: false,
+                                    deleteFile: null,
+                                    CancellationToken.None,
+                                    invalidateProtectedOriginals: false
+                                );
+                            if (deleteDecision.Action == ArchiveMutationDecision.Proceed)
+                            {
+                                _logger.LogWarning(
+                                    "Chapter {ChapterId} was {Outcome} concurrently after the upscaled output for task {TaskId} was published; deleted this run's created destination '{Destination}' under the held gate. No integrity recovery was scheduled for the intentionally deleted chapter.",
+                                    chapter.Id,
+                                    markOutcome == ChapterMarkUpscaledOutcome.Deleted
+                                        ? "deleted"
+                                        : "changed",
+                                    pageContext.Task.Id,
+                                    committedDestination
+                                );
+                                await taskProcessor.TaskCompleted(pageContext.Task.Id);
+                                return;
+                            }
+
+                            _logger.LogWarning(
+                                "Chapter {ChapterId} was {Outcome} concurrently after the upscaled output for task {TaskId} was published, but this run's created destination '{Destination}' could not be deleted: {Reason}. It was preserved and integrity recovery will be scheduled.",
+                                chapter.Id,
+                                markOutcome == ChapterMarkUpscaledOutcome.Deleted
+                                    ? "deleted"
+                                    : "changed",
+                                pageContext.Task.Id,
+                                committedDestination,
+                                deleteDecision.Reason
+                                    ?? "the delete boundary refused without a reason"
+                            );
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger.LogWarning(
+                                ex,
+                                "Chapter {ChapterId} was {Outcome} concurrently after the upscaled output for task {TaskId} was published, but deleting this run's created destination '{Destination}' failed. It was preserved and integrity recovery will be scheduled.",
+                                chapter.Id,
+                                markOutcome == ChapterMarkUpscaledOutcome.Deleted
+                                    ? "deleted"
+                                    : "changed",
+                                pageContext.Task.Id,
+                                committedDestination
+                            );
+                        }
+                    }
+
                     _logger.LogWarning(
                         "Could not mark chapter {ChapterId} upscaled for task {TaskId}: its row was {Outcome} concurrently after reconciliation. All files were preserved, the chapter was not overwritten, and integrity recovery was scheduled.",
                         chapter.Id,
@@ -2297,6 +2523,11 @@ public partial class UpscalingDistributionService
                 await stagingBatch.DisposeAsync();
             }
 
+            if (publishBatch is not null)
+            {
+                await publishBatch.DisposeAsync();
+            }
+
             if (createdDestinationDirectory && !string.IsNullOrEmpty(destinationDirectory))
             {
                 await CleanupCreatedDestinationDirectoryAsync(
@@ -2306,6 +2537,34 @@ public partial class UpscalingDistributionService
                 );
             }
         }
+    }
+
+    /// <summary>
+    ///     Re-resolves the publish destination from a changed chapter row (rename/merge). Returns
+    ///     the fresh destination only when the fresh row still belongs to the same upscaled library
+    ///     root as the captured library; a null result means the caller must fail safely instead of
+    ///     writing a stale or foreign path.
+    /// </summary>
+    private static string? TryResolveChangedPublishDestination(
+        ChapterPublishGuardSnapshot? fresh,
+        Library library
+    )
+    {
+        if (
+            fresh is null
+            || string.IsNullOrWhiteSpace(fresh.UpscaledLibraryPath)
+            || string.IsNullOrWhiteSpace(library.UpscaledLibraryPath)
+            || !string.Equals(
+                fresh.UpscaledLibraryPath,
+                library.UpscaledLibraryPath,
+                StringComparison.Ordinal
+            )
+        )
+        {
+            return null;
+        }
+
+        return Path.Combine(fresh.UpscaledLibraryPath, fresh.RelativePath);
     }
 
     /// <summary>

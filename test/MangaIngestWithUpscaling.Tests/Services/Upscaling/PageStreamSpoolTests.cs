@@ -880,13 +880,12 @@ public class PageStreamSpoolTests : IDisposable
         await service.StartAsync(CancellationToken.None);
         try
         {
-            // The startup sweep may run on the background task rather than inline; wait briefly for
-            // it so the test is not order-dependent.
-            DateTime deadline = DateTime.UtcNow.AddSeconds(5);
-            while (_spool.TryGetSession(70) is not null && DateTime.UtcNow < deadline)
-            {
-                await Task.Delay(20, TestContext.Current.CancellationToken);
-            }
+            // The startup sweep runs on the background task rather than inline; await its
+            // deterministic completion signal so the test is not order-dependent and never polls.
+            await service.StartupSweepCompleted.WaitAsync(
+                TimeSpan.FromSeconds(10),
+                TestContext.Current.CancellationToken
+            );
 
             Assert.Null(_spool.TryGetSession(70));
             // Interrupted for adoption, not deleted: a restart resumes the chapter within retention.

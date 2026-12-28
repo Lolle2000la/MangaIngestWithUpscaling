@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 
 /// <summary>
@@ -13,27 +15,101 @@ public sealed class PageSpoolRootLock : IDisposable
     /// <summary>How long <see cref="Acquire"/> waits for a contended lock before giving up.</summary>
     public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(10);
 
-    private static readonly TimeSpan RetryDelay = TimeSpan.FromMilliseconds(50);
+    private const int InitialRetryDelayMs = 5;
+    private const int MaxRetryDelayMs = 100;
+    private const int MaxRetryJitterMs = 4;
 
     private readonly FileStream _stream;
 
     private PageSpoolRootLock(FileStream stream) => _stream = stream;
 
     /// <summary>
-    ///     Acquires the root lock, retrying every <see cref="RetryDelay"/> until
-    ///     <paramref name="timeout"/> elapses. Throws <see cref="PageSpoolContentionException"/> when
-    ///     another owner still holds it: contention means busy, never broken, so the caller must not
-    ///     work around it.
+    ///     Acquires the root lock, retrying with a short jittered exponential backoff (starting at
+    ///     <see cref="InitialRetryDelayMs"/> ms, doubling up to <see cref="MaxRetryDelayMs"/> ms)
+    ///     until <paramref name="timeout"/> (default <see cref="DefaultTimeout"/>) elapses on a
+    ///     monotonic clock. Forwards with <see cref="CancellationToken.None"/>; use
+    ///     <see cref="Acquire(string, TimeSpan?, CancellationToken)"/> to make the retry wait
+    ///     cancellable. Throws <see cref="PageSpoolContentionException"/> when another owner still
+    ///     holds it: contention means busy, never broken, so the caller must not work around it.
     /// </summary>
-    public static PageSpoolRootLock Acquire(string spoolParent, TimeSpan? timeout = null)
+    public static PageSpoolRootLock Acquire(string spoolParent, TimeSpan? timeout = null) =>
+        Acquire(spoolParent, timeout, onContended: null, CancellationToken.None);
+
+    /// <summary>
+    ///     The retrying acquire above, additionally aborting the retry wait with
+    ///     <see cref="OperationCanceledException"/> when <paramref name="cancellationToken"/>
+    ///     fires.
+    /// </summary>
+    public static PageSpoolRootLock Acquire(
+        string spoolParent,
+        TimeSpan? timeout,
+        CancellationToken cancellationToken
+    ) => Acquire(spoolParent, timeout, onContended: null, cancellationToken);
+
+    /// <summary>
+    ///     Attempts the root lock once with no retry or sleep and returns <see langword="null"/> when
+    ///     another owner holds it. Unlike <see cref="Acquire"/> this never blocks or throws on
+    ///     contention; use it for a deterministic contention probe.
+    /// </summary>
+    public static PageSpoolRootLock? TryAcquire(string spoolParent)
+    {
+        try
+        {
+            Directory.CreateDirectory(spoolParent);
+            return new PageSpoolRootLock(
+                new FileStream(
+                    Path.Combine(spoolParent, LockFileName),
+                    FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite,
+                    FileShare.None
+                )
+            );
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    ///     The retrying acquire, with an optional contention callback invoked on every failed
+    ///     attempt before the backoff delay (production passes <see langword="null"/>; a test uses
+    ///     it to observe that a caller is genuinely waiting on a contended lock). Forwards with
+    ///     <see cref="CancellationToken.None"/>; see
+    ///     <see cref="Acquire(string, TimeSpan?, Action?, CancellationToken)"/> for the
+    ///     cancellation-aware form.
+    /// </summary>
+    internal static PageSpoolRootLock Acquire(
+        string spoolParent,
+        TimeSpan? timeout,
+        Action? onContended
+    ) => Acquire(spoolParent, timeout, onContended, CancellationToken.None);
+
+    /// <summary>
+    ///     The retrying acquire with a contention callback and cancellation: the callback is invoked
+    ///     on every failed attempt before the backoff delay (production passes
+    ///     <see langword="null"/>; a test uses it to observe that a caller is genuinely waiting on a
+    ///     contended lock), and <paramref name="cancellationToken"/> aborts the retry wait with
+    ///     <see cref="OperationCanceledException"/>.
+    /// </summary>
+    internal static PageSpoolRootLock Acquire(
+        string spoolParent,
+        TimeSpan? timeout,
+        Action? onContended,
+        CancellationToken cancellationToken
+    )
     {
         Directory.CreateDirectory(spoolParent);
         string path = Path.Combine(spoolParent, LockFileName);
         TimeSpan budget = timeout ?? DefaultTimeout;
-        DateTime deadline = DateTime.UtcNow + budget;
+
+        // Monotonic deadline: wall-clock adjustments must not stretch or shrink the wait budget.
+        Stopwatch stopwatch = Stopwatch.StartNew();
+        int delayMs = InitialRetryDelayMs;
 
         while (true)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             try
             {
                 return new PageSpoolRootLock(
@@ -47,14 +123,22 @@ public sealed class PageSpoolRootLock : IDisposable
             }
             catch (IOException)
             {
-                if (DateTime.UtcNow >= deadline)
+                onContended?.Invoke();
+                if (stopwatch.Elapsed >= budget)
                 {
                     throw new PageSpoolContentionException(
                         $"Another owner holds the page-spool root lock '{path}' for over {budget.TotalSeconds:0} s."
                     );
                 }
 
-                Thread.Sleep(RetryDelay);
+                // Jittered exponential backoff: waiters on the same lock stagger their retries
+                // instead of piling up in lockstep on every probe.
+                TimeSpan delay = TimeSpan.FromMilliseconds(
+                    delayMs + Random.Shared.Next(0, MaxRetryJitterMs + 1)
+                );
+                delayMs = Math.Min(delayMs * 2, MaxRetryDelayMs);
+                cancellationToken.WaitHandle.WaitOne(delay);
+                cancellationToken.ThrowIfCancellationRequested();
             }
         }
     }
@@ -65,9 +149,12 @@ public sealed class PageSpoolRootLock : IDisposable
 /// <summary>
 ///     The per-attempt lock: an <c>attempt.lock</c> file inside the attempt directory, held for the
 ///     whole life of an open attempt. A lock that cannot be acquired means another owner is actively
-///     using the attempt — the caller must neither delete it, quarantine it, nor create a competing
-///     attempt next to it. Ownership acquisition stamps the owner into the file; short candidacy
-///     checks use <see cref="TryProbe"/> so they never write, truncate or fsync the lock.
+///     using the attempt: while the attempt is non-terminal the caller must neither delete it,
+///     quarantine it, nor create a competing attempt next to it. A terminal STATE observed on a
+///     locked attempt (Abandoned, Published or Quarantined) instead indicates an owner that is
+///     closing it — the lock is about to be released — so the candidate may be skipped and a fresh
+///     attempt created beside it. Ownership acquisition stamps the owner into the file; short
+///     candidacy checks use <see cref="TryProbe"/> so they never write, truncate or fsync the lock.
 /// </summary>
 public sealed class PageSpoolAttemptLock : IDisposable
 {
@@ -185,5 +272,22 @@ public sealed class PageSpoolAttemptLock : IDisposable
         }
     }
 
-    public void Dispose() => _stream.Dispose();
+    /// <summary>
+    ///     Test seam: invoked after the underlying stream has been disposed, so a hook that throws
+    ///     simulates an exception escaping <see cref="Dispose" /> after the OS lock was already
+    ///     released. Null in production.
+    /// </summary>
+    internal Action? AfterDisposeForTests { get; set; }
+
+    public void Dispose()
+    {
+        try
+        {
+            _stream.Dispose();
+        }
+        finally
+        {
+            AfterDisposeForTests?.Invoke();
+        }
+    }
 }

@@ -3,6 +3,7 @@ using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.QuietHours;
@@ -48,6 +49,16 @@ public class RemoteOnlyReroutedTaskTests : IAsyncDisposable
         // The rename task resolves these before the IsUpscaled short-circuit, so they must exist.
         services.AddSingleton(Substitute.For<IStringLocalizer<RenameUpscaledChaptersSeriesTask>>());
         services.AddSingleton(Substitute.For<IFileSystem>());
+        // RenameUpscaledChaptersSeriesTask.ProcessAsync resolves the marker query through
+        // GetRequiredService, so the rerouted task needs the in-memory marker service registered
+        // (mirrors ServiceRegistration).
+        services.AddSingleton<DeletionMarkerService>();
+        services.AddSingleton<IDeletionMarkerManager>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
+        services.AddSingleton<IDeletionMarkerQuery>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
 
         _provider = services.BuildServiceProvider();
         using (var scope = _provider.CreateScope())

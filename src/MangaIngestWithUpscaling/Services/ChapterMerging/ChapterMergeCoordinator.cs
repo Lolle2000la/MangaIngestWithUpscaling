@@ -3091,6 +3091,44 @@ public class ChapterMergeCoordinator(
 
         foreach (PersistedTask task in existingTasks)
         {
+            // Removal policy: a Processing row is owned by its processor and must not be deleted
+            // out from under it (RemoveTaskAsync refuses it); a Pending row goes through the
+            // race-safe conditional cancel so a concurrent claim wins instead of losing its task;
+            // terminal rows are cleaned up directly.
+            if (task.Status == PersistedTaskStatus.Processing)
+            {
+                logger.LogWarning(
+                    "Upscale task {TaskId} for merged chapter {ChapterId} is processing; leaving it to finish instead of removing it, due to new parts addition",
+                    task.Id,
+                    existingMergedChapter.Id
+                );
+                continue;
+            }
+
+            if (task.Status == PersistedTaskStatus.Pending)
+            {
+                PendingCancelOutcome outcome = await taskQueue.TryCancelPendingAsync(task.Id);
+                if (outcome == PendingCancelOutcome.Removed)
+                {
+                    logger.LogDebug(
+                        "Canceled existing pending upscale task {TaskId} for merged chapter {ChapterId} due to new parts addition",
+                        task.Id,
+                        existingMergedChapter.Id
+                    );
+                }
+                else
+                {
+                    logger.LogWarning(
+                        "Could not cancel pending upscale task {TaskId} for merged chapter {ChapterId} due to new parts addition ({Outcome})",
+                        task.Id,
+                        existingMergedChapter.Id,
+                        outcome
+                    );
+                }
+
+                continue;
+            }
+
             await taskQueue.RemoveTaskAsync(task);
             logger.LogDebug(
                 "Canceled existing upscale task for merged chapter {ChapterId} due to new parts addition",

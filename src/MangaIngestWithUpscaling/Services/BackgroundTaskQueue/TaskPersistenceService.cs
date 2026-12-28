@@ -1,5 +1,6 @@
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using Microsoft.EntityFrameworkCore;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
@@ -34,6 +35,19 @@ public interface ITaskPersistenceService
     ///     completed, was claimed elsewhere, or was removed while the backoff elapsed.
     /// </summary>
     Task<bool> IsTaskPendingAsync(int taskId, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    ///     Replaces the payload of a still-active task row (Pending or Processing). Used by
+    ///     <see cref="DeleteMangaTask" /> to persist its fresh recovery snapshot before deleting
+    ///     files, so a crash mid-deletion can still recover from the captured file identities.
+    ///     The affected row count is returned so callers can tell whether the guarded write
+    ///     applied.
+    /// </summary>
+    Task<int> UpdateTaskDataAsync(
+        int taskId,
+        BaseTask data,
+        CancellationToken cancellationToken = default
+    );
 }
 
 [RegisterSingleton]
@@ -181,5 +195,63 @@ public class TaskPersistenceService(IServiceScopeFactory scopeFactory) : ITaskPe
             t => t.Id == taskId && t.Status == PersistedTaskStatus.Pending,
             cancellationToken
         );
+    }
+
+    public async Task<int> UpdateTaskDataAsync(
+        int taskId,
+        BaseTask data,
+        CancellationToken cancellationToken = default
+    )
+    {
+        using var scope = scopeFactory.CreateScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+
+        ArgumentNullException.ThrowIfNull(data);
+
+        // Guarded update: only a still-active row may have its payload replaced, so a late write
+        // from a task that was concurrently canceled or removed cannot resurrect terminal state.
+        if (dbContext.Database.IsRelational())
+        {
+            return await dbContext
+                .PersistedTasks.Where(t =>
+                    t.Id == taskId
+                    && (
+                        t.Status == PersistedTaskStatus.Pending
+                        || t.Status == PersistedTaskStatus.Processing
+                    )
+                )
+                .ExecuteUpdateAsync(
+                    setters => setters.SetProperty(t => t.Data, data),
+                    cancellationToken
+                );
+        }
+
+        // The in-memory provider (used by some tests) does not implement ExecuteUpdate, so fall
+        // back to the equivalent tracked conditional update.
+        PersistedTask? tracked = await dbContext.PersistedTasks.FirstOrDefaultAsync(
+            t =>
+                t.Id == taskId
+                && (
+                    t.Status == PersistedTaskStatus.Pending
+                    || t.Status == PersistedTaskStatus.Processing
+                ),
+            cancellationToken
+        );
+        if (tracked is null)
+        {
+            return 0;
+        }
+
+        tracked.Data = data;
+        try
+        {
+            await dbContext.SaveChangesAsync(cancellationToken);
+            return 1;
+        }
+        catch (DbUpdateConcurrencyException)
+        {
+            dbContext.ChangeTracker.Clear();
+            return 0;
+        }
     }
 }

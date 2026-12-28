@@ -94,6 +94,144 @@ public sealed class PageSpoolStore
     public int OpenAttemptCount => _openAttempts.Count;
 
     /// <summary>
+    ///     Runs the global lazy reconcile once outside any per-task spool lock; equivalent to
+    ///     <see cref="PrepareForOpen(CancellationToken)"/> with <see cref="CancellationToken.None"/>
+    ///     (see that overload for the full contract).
+    /// </summary>
+    public void PrepareForOpen() => PrepareForOpen(CancellationToken.None);
+
+    /// <summary>
+    ///     Runs the store's global lazy reconcile (the first-use sweep and the capacity check that
+    ///     follows it) once, outside any per-task spool lock, so a caller about to open several
+    ///     attempts can pay for it up front instead of under each open's locks. Run it only when a
+    ///     new, adopted or fresh attempt is actually needed — held-attempt reuse short-circuits
+    ///     before any reconcile (see <see cref="FindReusableHeldAttempt"/> and
+    ///     <see cref="TryReuseHeldAttempt"/>) and must not pay for the sweep or the capacity check.
+    ///     <paramref name="cancellationToken"/> aborts the sweep and the root-lock waits it takes.
+    ///     Throws <see cref="PageSpoolException"/> after shutdown and
+    ///     <see cref="PageSpoolCapacityException"/> when the spool stays over its soft limit.
+    /// </summary>
+    public void PrepareForOpen(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_shutDown)
+        {
+            throw new PageSpoolException(
+                "The page spool is shutting down; no new attempts are opened."
+            );
+        }
+
+        EnsureReconciled(cancellationToken);
+    }
+
+    /// <summary>
+    ///     Tests whether <paramref name="attempt"/> is still this store's held, active attempt and
+    ///     its manifest matches <paramref name="request"/>; when it does, the attempt is touched so
+    ///     a sweep treats it as live. This is the same short-circuit
+    ///     <see cref="OpenOrAdopt(PageSpoolOpenRequest, CancellationToken, bool)"/> applies to a
+    ///     held attempt — before the global reconcile and the soft-limit check — so a caller
+    ///     reusing a held session never runs a global sweep under its own locks and is never
+    ///     refused by the soft limit. Returns <see langword="false"/> after shutdown (and for a
+    ///     closed, non-active, unheld or mismatched attempt) instead of throwing, so the caller
+    ///     falls through to <see cref="PrepareForOpen(CancellationToken)"/> and the open, which
+    ///     then rejects with <see cref="PageSpoolException"/>.
+    /// </summary>
+    public bool TryReuseHeldAttempt(PageSpoolAttempt attempt, PageSpoolOpenRequest request)
+    {
+        if (_shutDown)
+        {
+            return false;
+        }
+
+        lock (attempt.CommitGate)
+        {
+            if (attempt.Closed || attempt.State != PageSpoolState.Active)
+            {
+                return false;
+            }
+
+            if (
+                !_openAttempts.TryGetValue(attempt.Directory, out PageSpoolAttempt? held)
+                || !ReferenceEquals(held, attempt)
+            )
+            {
+                return false;
+            }
+
+            if (!ManifestMatchesRequest(attempt.Manifest, request))
+            {
+                return false;
+            }
+
+            attempt.LastTouchedUtc = DateTime.UtcNow;
+            return true;
+        }
+    }
+
+    /// <summary>
+    ///     Finds an attempt this store already holds that is active and whose manifest matches
+    ///     <paramref name="request"/>, without running the reconcile or scanning disk: the same
+    ///     held-attempt short-circuit <see cref="OpenOrAdopt(PageSpoolOpenRequest, CancellationToken, bool)"/>
+    ///     applies before its global reconcile and soft-limit check. <c>PageStreamSpool</c> uses it
+    ///     so a held-session reuse neither runs a reconcile under its session lease nor is refused
+    ///     by the soft limit; <see langword="null"/> means the caller must run
+    ///     <see cref="PrepareForOpen(CancellationToken)"/> and
+    ///     <see cref="OpenOrAdopt(PageSpoolOpenRequest, CancellationToken, bool)"/> instead.
+    ///     Mismatched held attempts are left alone here (never closed by this check), and closed
+    ///     handles encountered on the way are dropped from the held set. Returns
+    ///     <see langword="null"/> after shutdown.
+    /// </summary>
+    public PageSpoolAttempt? FindReusableHeldAttempt(PageSpoolOpenRequest request)
+    {
+        if (_shutDown)
+        {
+            return null;
+        }
+
+        string safeKey = SanitizeTaskKey(request.TaskKey);
+        string taskDir = Path.Combine(SpoolParent, safeKey);
+        string prefix = taskDir + Path.DirectorySeparatorChar;
+        foreach (PageSpoolAttempt attempt in _openAttempts.Values.ToArray())
+        {
+            if (!attempt.Directory.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            lock (attempt.CommitGate)
+            {
+                if (attempt.Closed)
+                {
+                    _openAttempts.TryRemove(
+                        new KeyValuePair<string, PageSpoolAttempt>(attempt.Directory, attempt)
+                    );
+                    continue;
+                }
+
+                if (
+                    attempt.State == PageSpoolState.Active
+                    && ManifestMatchesRequest(attempt.Manifest, request)
+                )
+                {
+                    attempt.LastTouchedUtc = DateTime.UtcNow;
+                    return attempt;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    ///     Returns the attempt serving <paramref name="request"/>; equivalent to
+    ///     <see cref="OpenOrAdopt(PageSpoolOpenRequest, CancellationToken, bool)"/> with
+    ///     <see cref="CancellationToken.None"/> and no reconcile skip (see that overload for the
+    ///     full contract).
+    /// </summary>
+    public PageSpoolAttempt OpenOrAdopt(PageSpoolOpenRequest request) =>
+        OpenOrAdopt(request, CancellationToken.None);
+
+    /// <summary>
     ///     Returns the attempt serving <paramref name="request"/>: an existing on-disk attempt whose
     ///     manifest matches is adopted (its journal revalidated), a matching attempt this store
     ///     already holds is reused, and anything else gets a fresh attempt. Attempts already in a
@@ -105,11 +243,21 @@ public sealed class PageSpoolStore
     ///     <see cref="RetainedTerminalAttemptsPerTask"/> in batches of at most
     ///     <see cref="MaxPrunedTerminalAttemptsPerOpen"/> oldest excess per open (preselected and
     ///     measured outside the lock, revalidated/renamed/accounted under it; a very large backlog
-    ///     therefore needs repeated opens and the sweep finishes the rest). Attempts locked by
-    ///     another owner raise <see cref="PageSpoolContentionException"/>; an over-limit spool whose
-    ///     sweep cannot reclaim enough raises <see cref="PageSpoolCapacityException"/>.
+    ///     therefore needs repeated opens and the sweep finishes the rest). An attempt actively
+    ///     locked by another owner that is not closing raises
+    ///     <see cref="PageSpoolContentionException"/>; an attempt observed terminal — even if still
+    ///     briefly locked by an owner closing it — is skipped and a fresh attempt may be created
+    ///     beside it; an over-limit spool whose sweep cannot reclaim enough raises
+    ///     <see cref="PageSpoolCapacityException"/>. The global lazy reconcile runs here unless
+    ///     <paramref name="skipReconcile"/> is set (callers that already ran
+    ///     <see cref="PrepareForOpen"/> outside their per-task locks set it);
+    ///     <paramref name="cancellationToken"/> aborts the reconcile and the root-lock wait.
     /// </summary>
-    public PageSpoolAttempt OpenOrAdopt(PageSpoolOpenRequest request)
+    public PageSpoolAttempt OpenOrAdopt(
+        PageSpoolOpenRequest request,
+        CancellationToken cancellationToken,
+        bool skipReconcile = false
+    )
     {
         if (_shutDown)
         {
@@ -129,7 +277,10 @@ public sealed class PageSpoolStore
             return held;
         }
 
-        EnsureReconciled();
+        if (!skipReconcile)
+        {
+            EnsureReconciled(cancellationToken);
+        }
 
         // Outside the root lock: read every attempt's STATE once (reused by the scan below) and, only
         // when the task key has excess terminal attempts, select the bounded prune batch and compute
@@ -141,7 +292,13 @@ public sealed class PageSpoolStore
         var renamedForDeletion = new List<string>();
         try
         {
-            using (PageSpoolRootLock.Acquire(SpoolParent))
+            using (
+                PageSpoolRootLock.Acquire(
+                    SpoolParent,
+                    timeout: null,
+                    cancellationToken: cancellationToken
+                )
+            )
             {
                 var candidates = new List<(string Directory, PageSpoolManifest Manifest)>();
 
@@ -208,7 +365,11 @@ public sealed class PageSpoolStore
                             // concurrent request: its lock is released while the handle leaves the
                             // held set, so the re-check above can miss it just before the lock is
                             // free. Probe once more before reporting contention — a genuine other
-                            // owner still holds the lock and still raises.
+                            // owner still holds the lock and still raises. An owner that went
+                            // terminal and released the lock in between makes this second probe
+                            // succeed, and the adoptability re-read under the probe then skips the
+                            // sealed candidate; a still-locked attempt takes the single STATE read
+                            // below instead.
                             if (
                                 !PageSpoolAttemptLock.TryProbe(
                                     attemptDir,
@@ -216,6 +377,16 @@ public sealed class PageSpoolStore
                                 )
                             )
                             {
+                                // Still locked after the re-probe: this is the only STATE read on
+                                // the locked path. An owner closing the attempt writes the terminal
+                                // STATE before releasing the lock, so a terminal STATE observed
+                                // here is a close in progress — the candidate is skipped instead
+                                // of surfacing retryable contention.
+                                if (IsTerminalAdoptionState(ReadState(attemptDir)))
+                                {
+                                    continue;
+                                }
+
                                 throw new PageSpoolContentionException(
                                     $"Attempt '{name}' for task key '{safeKey}' is locked by another owner."
                                 );
@@ -226,9 +397,9 @@ public sealed class PageSpoolStore
 
                         // An owner that closed the attempt writes STATE
                         // (Published/Abandoned/Quarantined) before releasing its lock, so a close
-                        // that raced the ReadState above can only be observed now. Re-read while
-                        // holding the probe: the attempt must not be adopted (and its terminal state
-                        // overwritten with Active) once it was sealed.
+                        // that raced the STATE reads and probes above can only be observed now.
+                        // Re-read while holding the probe: the attempt must not be adopted (and its
+                        // terminal state overwritten with Active) once it was sealed.
                         bool adoptable;
                         try
                         {
@@ -687,28 +858,90 @@ public sealed class PageSpoolStore
     }
 
     /// <summary>
-    ///     Marks the attempt's state, releases its lock and detaches it from this store. Idempotent;
-    ///     the directory is left on disk for the sweep. The store stops handing out the handle before
-    ///     the lock is released, so a concurrent open cannot wrap an attempt that is being closed.
+    ///     Marks the attempt's state, releases its lock and detaches it from this store, in that
+    ///     order: the store stops handing out the handle only after the close has run. The
+    ///     close-before-detach sequence is exception-safe — the detach runs even if the
+    ///     best-effort STATE write or the lock dispose throws — but the terminal STATE is not
+    ///     guaranteed to be on disk, because that write is best effort. The directory is left on
+    ///     disk for the sweep.
     /// </summary>
     public void CloseAttempt(PageSpoolAttempt attempt, PageSpoolState state)
     {
-        DetachAttempt(attempt);
-        attempt.Close(state);
+        try
+        {
+            attempt.Close(state);
+        }
+        finally
+        {
+            DetachAttempt(attempt);
+        }
     }
 
     /// <summary>
-    ///     Removes a held attempt from this store's open set without closing it. Used by a spool that
-    ///     finalizes a session under its own gate and then releases the attempt lock off that gate:
-    ///     once detached, a concurrent opener cannot pick up the held handle and wrap it while the
-    ///     close is about to happen; it either sees the still-held lock as contention or adopts /
-    ///     creates a fresh attempt after the terminal state is written.
+    ///     Removes a held attempt from this store's open set without closing it: the attempt keeps
+    ///     its lock and STATE until a caller closes it. A concurrent opener cannot pick up the
+    ///     detached handle and wrap it; it either sees the still-held lock as contention or observes
+    ///     the terminal STATE once the close writes it.
     /// </summary>
     public void DetachAttempt(PageSpoolAttempt attempt)
     {
         _openAttempts.TryRemove(
             new KeyValuePair<string, PageSpoolAttempt>(attempt.Directory, attempt)
         );
+    }
+
+    /// <summary>
+    ///     Reclaims a detached attempt directory with the same root-lock protocol the sweep and
+    ///     prune use; equivalent to <see cref="DeleteAttemptDirectory(string, CancellationToken)"/>
+    ///     with <see cref="CancellationToken.None"/> (see that overload for the full contract).
+    /// </summary>
+    public void DeleteAttemptDirectory(string directory) =>
+        DeleteAttemptDirectory(directory, CancellationToken.None);
+
+    /// <summary>
+    ///     Reclaims a detached attempt directory with the same root-lock protocol the sweep and
+    ///     prune use: under the spool root lock the directory is renamed to a unique
+    ///     <c>deleting-*</c> sibling, and the recursive delete runs outside the lock. Renaming
+    ///     under the lock is what keeps a concurrent open scan (which also holds the root lock)
+    ///     from ever observing a half-deleted attempt: it sees either the terminal attempt
+    ///     (skipped) or the <c>deleting-*</c> entry (ignored by open scans). A crash between the
+    ///     rename and the delete leaves a <c>deleting-*</c> directory for the sweep to reclaim.
+    ///     <paramref name="cancellationToken"/> aborts the root-lock wait.
+    ///     Best-effort: a rename that fails leaves the directory for the sweep.
+    /// </summary>
+    public void DeleteAttemptDirectory(string directory, CancellationToken cancellationToken)
+    {
+        if (Path.GetDirectoryName(directory) is null)
+        {
+            return;
+        }
+
+        var renamedForDeletion = new List<string>();
+        using (
+            PageSpoolRootLock.Acquire(
+                SpoolParent,
+                timeout: null,
+                RootLockContendedForTests,
+                cancellationToken
+            )
+        )
+        {
+            if (!Directory.Exists(directory))
+            {
+                return;
+            }
+
+            if (!TryRenameForDeletion(directory, renamedForDeletion))
+            {
+                _logger.LogDebug(
+                    "Failed to rename spool attempt directory {Directory} for deletion; leaving it for the sweep.",
+                    directory
+                );
+                return;
+            }
+        }
+
+        DeleteRenamedDirectories(renamedForDeletion);
     }
 
     /// <summary>
@@ -719,24 +952,45 @@ public sealed class PageSpoolStore
     public void ShutdownGracefully()
     {
         _shutDown = true;
-        foreach (PageSpoolAttempt attempt in _openAttempts.Values.ToArray())
+        try
         {
-            try
+            foreach (PageSpoolAttempt attempt in _openAttempts.Values.ToArray())
             {
-                CloseAttempt(attempt, PageSpoolState.Interrupted);
-            }
-            catch (IOException ex)
-            {
-                _logger.LogWarning(
-                    ex,
-                    "Failed to interrupt spool attempt '{Attempt}' during shutdown.",
-                    attempt.AttemptId
-                );
+                try
+                {
+                    CloseAttempt(attempt, PageSpoolState.Interrupted);
+                }
+                catch (Exception ex)
+                {
+                    // One throwing close must not abort the rest: every held handle still gets its
+                    // turn, and the open set is cleared below regardless.
+                    _logger.LogWarning(
+                        ex,
+                        "Failed to interrupt spool attempt '{Attempt}' during shutdown.",
+                        attempt.AttemptId
+                    );
+                }
             }
         }
-
-        _openAttempts.Clear();
+        finally
+        {
+            _openAttempts.Clear();
+        }
     }
+
+    /// <summary>
+    ///     Sweeps with the given retention and stale-attempt window, without cancellation; see
+    ///     <see cref="Sweep(TimeSpan, TimeSpan?, CancellationToken)"/> for the full contract.
+    /// </summary>
+    public PageSpoolSweepResult Sweep(TimeSpan retention, TimeSpan? staleAttemptRetention = null) =>
+        Sweep(retention, staleAttemptRetention, CancellationToken.None);
+
+    /// <summary>
+    ///     Sweeps with the given retention and the default stale-attempt window; see
+    ///     <see cref="Sweep(TimeSpan, TimeSpan?, CancellationToken)"/> for the full contract.
+    /// </summary>
+    public PageSpoolSweepResult Sweep(TimeSpan retention, CancellationToken cancellationToken) =>
+        Sweep(retention, null, cancellationToken);
 
     /// <summary>
     ///     Reconciles the spool: reclaims stale idle attempts (Interrupted, Abandoned, Committed,
@@ -758,16 +1012,28 @@ public sealed class PageSpoolStore
     ///     no concurrent accounting change happened, otherwise the sweep applies its own deletion
     ///     delta so concurrent commits/adoptions are never overwritten.
     ///     </para>
+    ///     The non-cancelling overloads
+    ///     <see cref="Sweep(TimeSpan, TimeSpan?)"/> and
+    ///     <see cref="Sweep(TimeSpan, CancellationToken)"/> forward here with
+    ///     <see cref="CancellationToken.None"/>; the latter uses the default stale-attempt window.
     /// </summary>
-    public PageSpoolSweepResult Sweep(TimeSpan retention, TimeSpan? staleAttemptRetention = null)
+    public PageSpoolSweepResult Sweep(
+        TimeSpan retention,
+        TimeSpan? staleAttemptRetention,
+        CancellationToken cancellationToken
+    )
     {
         lock (_sweepGate)
         {
-            return SweepCore(retention, staleAttemptRetention);
+            return SweepCore(retention, staleAttemptRetention, cancellationToken);
         }
     }
 
-    private PageSpoolSweepResult SweepCore(TimeSpan retention, TimeSpan? staleAttemptRetention)
+    private PageSpoolSweepResult SweepCore(
+        TimeSpan retention,
+        TimeSpan? staleAttemptRetention,
+        CancellationToken cancellationToken
+    )
     {
         TimeSpan stale = staleAttemptRetention ?? retention;
         DateTime staleCutoff = DateTime.UtcNow - stale;
@@ -779,7 +1045,13 @@ public sealed class PageSpoolStore
         var quarantineDirs = new List<string>();
         var deletingDirs = new List<string>();
         long accountingVersionAtInspection;
-        using (PageSpoolRootLock.Acquire(SpoolParent))
+        using (
+            PageSpoolRootLock.Acquire(
+                SpoolParent,
+                timeout: null,
+                cancellationToken: cancellationToken
+            )
+        )
         {
             if (Directory.Exists(SpoolParent))
             {
@@ -896,7 +1168,13 @@ public sealed class PageSpoolStore
 
         // Phase 3: short validation and structural mutation under the root lock. Every probe here is
         // a non-writing one and is disposed before any rename.
-        using (PageSpoolRootLock.Acquire(SpoolParent))
+        using (
+            PageSpoolRootLock.Acquire(
+                SpoolParent,
+                timeout: null,
+                cancellationToken: cancellationToken
+            )
+        )
         {
             foreach (AttemptInspection inspection in attemptInspections)
             {
@@ -1082,7 +1360,13 @@ public sealed class PageSpoolStore
         // Phase 5: reclaim task-key directories this sweep emptied, under a short root lock so an
         // opener cannot add an attempt between the emptiness check and the delete. It runs after the
         // recursive deletes: inside Phase 3 the task directory still holds its `deleting-*` child.
-        using (PageSpoolRootLock.Acquire(SpoolParent))
+        using (
+            PageSpoolRootLock.Acquire(
+                SpoolParent,
+                timeout: null,
+                cancellationToken: cancellationToken
+            )
+        )
         {
             if (Directory.Exists(SpoolParent))
             {
@@ -1157,7 +1441,7 @@ public sealed class PageSpoolStore
     ///     admitting work when the sweep cannot bring the spool back under the limit: an over-limit
     ///     spool whose remainder is all active must not grow further.
     /// </summary>
-    private void EnsureReconciled()
+    private void EnsureReconciled(CancellationToken cancellationToken)
     {
         lock (_reconcileGate)
         {
@@ -1170,7 +1454,7 @@ public sealed class PageSpoolStore
                 return;
             }
 
-            Sweep(TimeSpan.FromHours(24));
+            Sweep(TimeSpan.FromHours(24), cancellationToken);
             Volatile.Write(ref _reconciled, 1);
         }
 
@@ -1215,11 +1499,19 @@ public sealed class PageSpoolStore
                 }
 
                 // Our own handle no longer matches the request: abandon it so the scan below creates
-                // a fresh attempt beside it.
-                attempt.Close(PageSpoolState.Abandoned);
-                _openAttempts.TryRemove(
-                    new KeyValuePair<string, PageSpoolAttempt>(attempt.Directory, attempt)
-                );
+                // a fresh attempt beside it. Close leaves the handle closed and its lock reference
+                // cleared even when it throws (e.g. its lock dispose fails), so the detach runs
+                // regardless: a throwing close must still leave the held set without the handle.
+                try
+                {
+                    attempt.Close(PageSpoolState.Abandoned);
+                }
+                finally
+                {
+                    _openAttempts.TryRemove(
+                        new KeyValuePair<string, PageSpoolAttempt>(attempt.Directory, attempt)
+                    );
+                }
             }
         }
 
@@ -1233,7 +1525,31 @@ public sealed class PageSpoolStore
     )
     {
         BeforeAdoptAttemptLockForTests?.Invoke(attemptDir);
-        PageSpoolAttemptLock attemptLock = PageSpoolAttemptLock.Acquire(attemptDir);
+        PageSpoolAttemptLock? acquired = PageSpoolAttemptLock.TryAcquire(attemptDir);
+        if (acquired is null)
+        {
+            // A candidate can vanish between the scan and acquisition (e.g. concurrent reclaim) and
+            // TryAcquire reports any IO failure as null; skip a vanished directory like any other
+            // unusable candidate instead of surfacing contention for a path that no longer exists.
+            if (!Directory.Exists(attemptDir))
+            {
+                return null;
+            }
+
+            // The lock may be held by an owner that already wrote its terminal STATE and is
+            // releasing it: another owner closed the attempt, so skip it instead of raising
+            // retryable contention for a candidate that is already dead to adoption.
+            if (IsTerminalAdoptionState(ReadState(attemptDir)))
+            {
+                return null;
+            }
+
+            throw new PageSpoolContentionException(
+                $"Attempt '{attemptDir}' is locked by another owner."
+            );
+        }
+
+        PageSpoolAttemptLock attemptLock = acquired;
         try
         {
             // Re-check the state under the lock: an owner that sealed/abandoned the attempt may
@@ -1906,6 +2222,14 @@ public sealed class PageSpoolStore
             // mtime touching is a hint for the sweep, not a durability requirement.
         }
     }
+
+    /// <summary>
+    ///     Test seam: invoked by <see cref="DeleteAttemptDirectory"/> each time its attempt to take
+    ///     the spool root lock fails, before the retry delay, so a test can deterministically prove
+    ///     the delete waits on the root lock instead of observing a timed negative wait. Null in
+    ///     production.
+    /// </summary>
+    internal Action? RootLockContendedForTests { get; set; }
 
     /// <summary>
     ///     Test seam: makes the named directory's rename-for-deletion fail deterministically so a

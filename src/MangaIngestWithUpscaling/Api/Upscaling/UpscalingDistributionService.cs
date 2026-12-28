@@ -10,6 +10,7 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Configuration;
@@ -28,6 +29,7 @@ namespace MangaIngestWithUpscaling.Api.Upscaling;
 public partial class UpscalingDistributionService(
     DistributedUpscaleTaskProcessor taskProcessor,
     ApplicationDbContext dbContext,
+    IDeletionMarkerQuery deletionMarkers,
     IFileSystem fileSystem,
     IChapterChangedNotifier chapterChangedNotifier,
     ISplitProcessingService splitProcessingService,
@@ -44,6 +46,7 @@ public partial class UpscalingDistributionService(
 {
     private readonly ILogger<UpscalingDistributionService> _logger = logger;
     private readonly UpscalerConfig _upscalerConfig = upscalerConfig.Value;
+    private readonly IDeletionMarkerQuery _deletionMarkers = deletionMarkers;
     private readonly PageStreamFinalizer _pageStreamFinalizer = new(pageStreamSpool, logger);
 
     public override Task<CheckConnectionResponse> CheckConnection(

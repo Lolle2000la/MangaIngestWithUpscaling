@@ -76,6 +76,9 @@
   <data name="Error_ClearFailed" xml:space="preserve">
     <value>失敗したタスクのクリアに失敗しました: {0}</value>
   </data>
+  <data name="ClearFailed_SkippedRetryable" xml:space="preserve">
+    <value>再試行が残っている失敗タスク {0} 件をキューに残しました。再度実行されます。</value>
+  </data>
   <data name="Error_RunNow" xml:space="preserve">
     <value>タスクを先頭に移動できませんでした: {0}</value>
   </data>
@@ -84,5 +87,23 @@
   </data>
   <data name="QuietHours_Paused_NoEnd" xml:space="preserve">
     <value>静かな時間帯 — 一時停止中</value>
+  </data>
+  <data name="Error_CancelRunning" xml:space="preserve">
+    <value>キャンセル要求は受け付けられませんでした。タスクはすでに終了しているか、キャンセル不可の段階にある可能性があります</value>
+  </data>
+  <data name="Error_CancelPending" xml:space="preserve">
+    <value>保留中のタスクのキャンセルに失敗しました: {0}</value>
+  </data>
+  <data name="CancelPending_Removed" xml:space="preserve">
+    <value>保留中のタスクをキャンセルし、キューから削除しました</value>
+  </data>
+  <data name="CancelPending_NotPending" xml:space="preserve">
+    <value>タスクはもはや保留中ではありません。すでに開始しているか、完了している可能性があります</value>
+  </data>
+  <data name="CancelPending_NotFound" xml:space="preserve">
+    <value>タスクはキューに存在しません</value>
+  </data>
+  <data name="CancelPending_NotCancellable" xml:space="preserve">
+    <value>このタスクは保留中はキャンセルできません</value>
   </data>
 </root>

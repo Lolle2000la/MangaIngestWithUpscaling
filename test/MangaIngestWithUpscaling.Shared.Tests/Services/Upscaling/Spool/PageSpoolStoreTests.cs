@@ -79,6 +79,52 @@ public class PageSpoolStoreTests
     }
 
     [Fact]
+    public void OpenOrAdopt_LockedAttemptThatBecameTerminalBeforeProbe_SkipsInsteadOfContention()
+    {
+        using var env = new SpoolTestEnvironment();
+
+        // Build the attempt directory by hand, exactly as a crashed-but-still-locked owner left it,
+        // and hold the lock from this test.
+        string taskDir = Path.Combine(env.SpoolDirectory, "k-task-1");
+        string attemptDir = Path.Combine(taskDir, "attempt-123");
+        Directory.CreateDirectory(Path.Combine(attemptDir, "pages"));
+        WriteManifest(attemptDir, schemaVersion: 1);
+        File.WriteAllText(Path.Combine(attemptDir, "STATE"), "Active");
+        using FileStream holder = new(
+            Path.Combine(attemptDir, "attempt.lock"),
+            FileMode.OpenOrCreate,
+            FileAccess.ReadWrite,
+            FileShare.None
+        );
+
+        // Exercises the single post-re-probe STATE read branch of the scan: the hook turns the
+        // STATE terminal (Published) before the first probe while the test still holds the lock,
+        // so both the initial probe and the re-probe fail, and the one STATE read the still-locked
+        // path performs then observes the terminal state and skips the candidate instead of
+        // surfacing retryable contention for an attempt that is already dead to adoption.
+        bool terminalBeforeProbe = false;
+        env.Store.BeforeAttemptProbeForTests = directory =>
+        {
+            if (string.Equals(directory, attemptDir, StringComparison.Ordinal))
+            {
+                File.WriteAllText(Path.Combine(attemptDir, "STATE"), "Published");
+                terminalBeforeProbe = true;
+            }
+        };
+
+        PageSpoolAttempt opened = env.Store.OpenOrAdopt(SpoolTestEnvironment.Request());
+
+        Assert.True(terminalBeforeProbe);
+        Assert.False(opened.Adopted);
+        Assert.NotEqual(attemptDir, opened.Directory);
+        Assert.Equal(PageSpoolState.Active, opened.State);
+        // The locked terminal attempt was skipped, not adopted, quarantined or deleted.
+        Assert.True(Directory.Exists(attemptDir));
+        Assert.Equal("Published", File.ReadAllText(Path.Combine(attemptDir, "STATE")).Trim());
+        Assert.Equal("Active", File.ReadAllText(Path.Combine(opened.Directory, "STATE")).Trim());
+    }
+
+    [Fact]
     public void OpenOrAdopt_AttemptSealedBetweenStateReadAndProbe_CreatesFreshAttempt()
     {
         using var env = new SpoolTestEnvironment();
@@ -147,6 +193,97 @@ public class PageSpoolStoreTests
     }
 
     [Fact]
+    public void OpenOrAdopt_LockedTerminalAttemptWhenAdoptAcquiresLock_SkipsInsteadOfContention()
+    {
+        using var env = new SpoolTestEnvironment();
+        PageSpoolOpenRequest request = SpoolTestEnvironment.Request();
+
+        // An unlocked Active attempt a crashed owner left behind: the scan probes it as a candidate.
+        string taskDir = Path.Combine(env.SpoolDirectory, "k-task-1");
+        string attemptDir = Path.Combine(taskDir, "attempt-1");
+        Directory.CreateDirectory(Path.Combine(attemptDir, "pages"));
+        WriteManifest(attemptDir, schemaVersion: 1);
+        File.WriteAllText(Path.Combine(attemptDir, "STATE"), "Active");
+
+        // In the window before adoption acquires the lock, another owner closes the attempt: it
+        // holds the lock while writing the terminal STATE, then releases it. Adoption's lock
+        // acquisition therefore fails on an attempt whose STATE is already terminal — a close in
+        // progress, not contention to surface — so the candidate is skipped and a fresh attempt
+        // is created instead of raising PageSpoolContentionException.
+        FileStream? holder = null;
+        bool terminalAndLockedInAdoptWindow = false;
+        env.Store.BeforeAdoptAttemptLockForTests = directory =>
+        {
+            if (string.Equals(directory, attemptDir, StringComparison.Ordinal))
+            {
+                holder = new FileStream(
+                    Path.Combine(attemptDir, "attempt.lock"),
+                    FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite,
+                    FileShare.None
+                );
+                File.WriteAllText(Path.Combine(attemptDir, "STATE"), "Published");
+                terminalAndLockedInAdoptWindow = true;
+            }
+        };
+
+        try
+        {
+            PageSpoolAttempt opened = env.Store.OpenOrAdopt(request);
+
+            Assert.True(terminalAndLockedInAdoptWindow);
+            Assert.False(opened.Adopted);
+            Assert.NotEqual(attemptDir, opened.Directory);
+            Assert.Equal(PageSpoolState.Active, opened.State);
+            // The skipped candidate keeps its terminal STATE and directory.
+            Assert.True(Directory.Exists(attemptDir));
+            Assert.Equal("Published", File.ReadAllText(Path.Combine(attemptDir, "STATE")).Trim());
+            Assert.Equal(
+                "Active",
+                File.ReadAllText(Path.Combine(opened.Directory, "STATE")).Trim()
+            );
+        }
+        finally
+        {
+            holder?.Dispose();
+        }
+    }
+
+    [Fact]
+    public void OpenOrAdopt_CandidateVanishesBeforeAdoptLock_CreatesFreshAttemptInsteadOfContention()
+    {
+        using var env = new SpoolTestEnvironment();
+        PageSpoolOpenRequest request = SpoolTestEnvironment.Request();
+
+        // An unlocked Active attempt a crashed owner left behind: the scan probes it as a candidate.
+        string taskDir = Path.Combine(env.SpoolDirectory, "k-task-1");
+        string attemptDir = Path.Combine(taskDir, "attempt-1");
+        Directory.CreateDirectory(Path.Combine(attemptDir, "pages"));
+        WriteManifest(attemptDir, schemaVersion: 1);
+        File.WriteAllText(Path.Combine(attemptDir, "STATE"), "Active");
+
+        // Delete it after the probe released the lock, in the window before adoption acquires it.
+        bool vanished = false;
+        env.Store.BeforeAdoptAttemptLockForTests = directory =>
+        {
+            if (string.Equals(directory, attemptDir, StringComparison.Ordinal))
+            {
+                Directory.Delete(attemptDir, recursive: true);
+                vanished = true;
+            }
+        };
+
+        PageSpoolAttempt opened = env.Store.OpenOrAdopt(request);
+
+        Assert.True(vanished);
+        Assert.False(opened.Adopted);
+        Assert.NotEqual(attemptDir, opened.Directory);
+        Assert.Equal(PageSpoolState.Active, opened.State);
+        Assert.False(Directory.Exists(attemptDir));
+        Assert.Equal("Active", File.ReadAllText(Path.Combine(opened.Directory, "STATE")).Trim());
+    }
+
+    [Fact]
     public void ShutdownGracefully_PreservesDirectoryInterruptsStateAndLetsANewStoreAdopt()
     {
         using var env = new SpoolTestEnvironment();
@@ -176,6 +313,96 @@ public class PageSpoolStoreTests
         Assert.Equal([0], adopted.Completed.ToArray());
         Assert.Equal(3, adopted.TotalBytes);
         Assert.Equal(3, adopted.PageSizes[0]);
+    }
+
+    [Fact]
+    public void CloseAttempt_STATEWriteUnauthorizedAccess_StillReleasesLockDetachesAndCloses()
+    {
+        using var env = new SpoolTestEnvironment();
+        PageSpoolAttempt attempt = env.Store.OpenOrAdopt(SpoolTestEnvironment.Request());
+        attempt.BeforeStateWriteForTests = () =>
+        {
+            throw new UnauthorizedAccessException("injected");
+        };
+
+        // The STATE write is best effort: its failure must not abort the close, the lock release
+        // or the detach, and CloseAttempt must not surface it.
+        env.Store.CloseAttempt(attempt, PageSpoolState.Published);
+
+        Assert.True(attempt.Closed);
+        Assert.Equal(PageSpoolState.Published, attempt.State);
+        Assert.Equal(0, env.Store.OpenAttemptCount);
+
+        // The lock was released even though the STATE write failed.
+        PageSpoolAttemptLock? released = PageSpoolAttemptLock.TryAcquire(attempt.Directory);
+        Assert.NotNull(released);
+        released.Dispose();
+
+        // A second close is idempotent and must not throw either.
+        env.Store.CloseAttempt(attempt, PageSpoolState.Published);
+        Assert.Equal(0, env.Store.OpenAttemptCount);
+    }
+
+    [Fact]
+    public void CloseAttempt_AttemptLockDisposeThrows_StillDetachesAndLeavesClosed()
+    {
+        using var env = new SpoolTestEnvironment();
+        PageSpoolAttempt attempt = env.Store.OpenOrAdopt(SpoolTestEnvironment.Request());
+        attempt.AttemptLock!.AfterDisposeForTests = () =>
+        {
+            throw new UnauthorizedAccessException("dispose failed");
+        };
+
+        // The dispose exception escapes after the OS lock was already released and the handle was
+        // already closed and detached; the store must not swallow it, but the cleanup still ran.
+        Assert.Throws<UnauthorizedAccessException>(() =>
+            env.Store.CloseAttempt(attempt, PageSpoolState.Abandoned)
+        );
+
+        Assert.True(attempt.Closed);
+        Assert.Null(attempt.AttemptLock);
+        Assert.Equal(0, env.Store.OpenAttemptCount);
+        Assert.Equal("Abandoned", File.ReadAllText(attempt.StatePath).Trim());
+
+        // The release dispose hook ran after the stream dispose, so the OS lock is free.
+        PageSpoolAttemptLock? released = PageSpoolAttemptLock.TryAcquire(attempt.Directory);
+        Assert.NotNull(released);
+        released.Dispose();
+    }
+
+    [Fact]
+    public void ShutdownGracefully_ContinuesPastThrowingCloseAndClearsOpenSet()
+    {
+        using var env = new SpoolTestEnvironment();
+        PageSpoolAttempt first = env.Store.OpenOrAdopt(
+            SpoolTestEnvironment.Request(taskKey: "task-1")
+        );
+        PageSpoolAttempt second = env.Store.OpenOrAdopt(
+            SpoolTestEnvironment.Request(taskKey: "task-2")
+        );
+        first.AttemptLock!.AfterDisposeForTests = () =>
+        {
+            throw new UnauthorizedAccessException("dispose failed");
+        };
+
+        // One throwing close must not abort the shutdown: the second attempt still gets closed
+        // and the open set is cleared regardless.
+        env.Store.ShutdownGracefully();
+
+        Assert.True(env.Store.IsShutDown);
+        Assert.Equal(0, env.Store.OpenAttemptCount);
+        Assert.True(first.Closed);
+        Assert.True(second.Closed);
+        Assert.Equal("Interrupted", File.ReadAllText(first.StatePath).Trim());
+        Assert.Equal("Interrupted", File.ReadAllText(second.StatePath).Trim());
+
+        // Both locks were released despite the throwing dispose.
+        PageSpoolAttemptLock? firstReleased = PageSpoolAttemptLock.TryAcquire(first.Directory);
+        Assert.NotNull(firstReleased);
+        firstReleased.Dispose();
+        PageSpoolAttemptLock? secondReleased = PageSpoolAttemptLock.TryAcquire(second.Directory);
+        Assert.NotNull(secondReleased);
+        secondReleased.Dispose();
     }
 
     [Fact]
@@ -222,6 +449,54 @@ public class PageSpoolStoreTests
         Assert.NotEqual(first.Directory, second.Directory);
         Assert.False(second.Adopted);
         Assert.Equal("Abandoned", File.ReadAllText(Path.Combine(first.Directory, "STATE")));
+        Assert.Equal(1, env.Store.OpenAttemptCount);
+    }
+
+    [Fact]
+    public void OpenOrAdopt_HeldMismatchCloseThrows_StillDetachesHeldAttempt()
+    {
+        using var env = new SpoolTestEnvironment();
+        PageSpoolAttempt attempt = env.Store.OpenOrAdopt(
+            SpoolTestEnvironment.Request(taskKey: "task-1", identity: "old")
+        );
+        attempt.AttemptLock!.AfterDisposeForTests = () =>
+            throw new UnauthorizedAccessException("dispose failed");
+
+        // The mismatched held attempt is abandoned during the open's held scan; its lock
+        // dispose throws after the STATE write already succeeded and the handle is already
+        // closed. The exception must propagate, but the detach must have run regardless:
+        // the held set must not keep the dead handle.
+        Assert.Throws<UnauthorizedAccessException>(() =>
+            env.Store.OpenOrAdopt(SpoolTestEnvironment.Request(taskKey: "task-1", identity: "new"))
+        );
+
+        Assert.True(attempt.Closed);
+        Assert.Equal(0, env.Store.OpenAttemptCount);
+        Assert.Equal("Abandoned", File.ReadAllText(attempt.StatePath).Trim());
+
+        // The throwing dispose hook ran after the stream dispose, so the OS lock is free.
+        PageSpoolAttemptLock? released = PageSpoolAttemptLock.TryAcquire(attempt.Directory);
+        Assert.NotNull(released);
+        released.Dispose();
+    }
+
+    [Fact]
+    public void OpenOrAdopt_HeldAttemptReusedOverSoftLimit()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "1");
+        PageSpoolAttempt attempt = env.Store.OpenOrAdopt(SpoolTestEnvironment.Request());
+        Assert.Equal(
+            PageSpoolCommitResult.Committed,
+            SpoolTestEnvironment.Commit(env.Store, attempt, 0, [1, 2, 3])
+        );
+        Assert.True(env.Store.ApproxTotalBytes > 1);
+
+        // Held-attempt reuse short-circuits before the reconcile and the capacity check: the
+        // over-limit spool whose only attempt is active must still serve a repeat open of the
+        // attempt this store already holds, instead of refusing it.
+        PageSpoolAttempt reused = env.Store.OpenOrAdopt(SpoolTestEnvironment.Request());
+
+        Assert.Same(attempt, reused);
         Assert.Equal(1, env.Store.OpenAttemptCount);
     }
 
@@ -447,7 +722,13 @@ public class PageSpoolStoreTests
             )
         )
         {
-            using (PageSpoolRootLock.Acquire(env.SpoolDirectory))
+            using (
+                PageSpoolRootLock.Acquire(
+                    env.SpoolDirectory,
+                    timeout: null,
+                    TestContext.Current.CancellationToken
+                )
+            )
             {
                 env.Store.PruneTerminalAttempts(candidates, renamed);
             }
@@ -556,7 +837,7 @@ public class PageSpoolStoreTests
         Directory.SetLastWriteTimeUtc(crashLeftover, DateTime.UtcNow.AddHours(-48));
 
         env.Store.RenameForDeletionBlockerForTests = null;
-        env.Store.Sweep(TimeSpan.FromHours(24));
+        env.Store.Sweep(TimeSpan.FromHours(24), TestContext.Current.CancellationToken);
 
         Assert.False(Directory.Exists(crashLeftover));
         Assert.True(Directory.Exists(blocked));
@@ -612,7 +893,13 @@ public class PageSpoolStoreTests
         var candidates = env.Store.PreparePruneCandidates(taskDir);
         Assert.Equal(2, candidates.Count);
         var renamed = new List<string>();
-        using (PageSpoolRootLock.Acquire(env.SpoolDirectory))
+        using (
+            PageSpoolRootLock.Acquire(
+                env.SpoolDirectory,
+                timeout: null,
+                TestContext.Current.CancellationToken
+            )
+        )
         {
             env.Store.PruneTerminalAttempts(candidates, renamed);
         }
@@ -653,7 +940,13 @@ public class PageSpoolStoreTests
         };
 
         var renamed = new List<string>();
-        using (PageSpoolRootLock.Acquire(env.SpoolDirectory))
+        using (
+            PageSpoolRootLock.Acquire(
+                env.SpoolDirectory,
+                timeout: null,
+                TestContext.Current.CancellationToken
+            )
+        )
         {
             env.Store.PruneTerminalAttempts(candidates, renamed);
         }
@@ -726,7 +1019,13 @@ public class PageSpoolStoreTests
 
             // Page-byte enumeration happens outside the root lock: the lock is free and no rename
             // or accounting adjustment has happened yet.
-            using (PageSpoolRootLock.Acquire(env.SpoolDirectory, TimeSpan.FromSeconds(1)))
+            using (
+                PageSpoolRootLock.Acquire(
+                    env.SpoolDirectory,
+                    TimeSpan.FromSeconds(1),
+                    TestContext.Current.CancellationToken
+                )
+            )
             {
                 Assert.Equal(reconciledBeforePrune, env.Store.ApproxTotalBytes);
                 Assert.Empty(Directory.GetDirectories(taskDir, "deleting-*"));
@@ -822,7 +1121,10 @@ public class PageSpoolStoreTests
 
             // A sweep reconciling while the renamed directories are still awaiting recursive delete
             // must not count them (already subtracted) nor let the later delete subtract them again.
-            PageSpoolSweepResult sweep = env.Store.Sweep(TimeSpan.FromHours(24));
+            PageSpoolSweepResult sweep = env.Store.Sweep(
+                TimeSpan.FromHours(24),
+                TestContext.Current.CancellationToken
+            );
             Assert.Equal(40, sweep.RemainingBytes);
             Assert.Equal(40, env.Store.ApproxTotalBytes);
         }
@@ -901,15 +1203,8 @@ public class PageSpoolStoreTests
             // locked section; and the prune's byte subtraction has already happened (the reconciled
             // 50 bytes minus the two pruned 5-byte attempts), not deferred until after the lock is
             // released. Moving the subtraction outside the lock fails both assertions.
-            PageSpoolRootLock? unexpected = null;
-            Assert.Throws<PageSpoolContentionException>(() =>
-            {
-                unexpected = PageSpoolRootLock.Acquire(
-                    env.SpoolDirectory,
-                    TimeSpan.FromMilliseconds(200)
-                );
-            });
-            unexpected?.Dispose();
+            // A one-shot probe proves the lock is held without any timed negative wait.
+            Assert.Null(PageSpoolRootLock.TryAcquire(env.SpoolDirectory));
             Assert.Equal(40, observedBytes);
         }
         finally
@@ -947,7 +1242,10 @@ public class PageSpoolStoreTests
 
         // Another store reconciles and counts all 50 bytes.
         PageSpoolStore other = env.NewStore("0");
-        PageSpoolSweepResult otherSweep = other.Sweep(TimeSpan.FromHours(24));
+        PageSpoolSweepResult otherSweep = other.Sweep(
+            TimeSpan.FromHours(24),
+            TestContext.Current.CancellationToken
+        );
         Assert.Equal(50, otherSweep.RemainingBytes);
         Assert.Equal(50, other.ApproxTotalBytes);
 
@@ -961,7 +1259,10 @@ public class PageSpoolStoreTests
         Assert.Equal(9, Directory.GetDirectories(taskDir, "attempt-*").Length);
 
         // The other store's next reconcile sees the remaining 8 attempts (40 bytes).
-        PageSpoolSweepResult after = other.Sweep(TimeSpan.FromHours(24));
+        PageSpoolSweepResult after = other.Sweep(
+            TimeSpan.FromHours(24),
+            TestContext.Current.CancellationToken
+        );
         Assert.Equal(40, after.RemainingBytes);
         Assert.Equal(40, other.ApproxTotalBytes);
         Assert.True(Directory.Exists(anchor.Directory));
@@ -1003,7 +1304,13 @@ public class PageSpoolStoreTests
         var candidates = env.Store.PreparePruneCandidates(taskDir);
         Assert.Equal(2, candidates.Count);
         var renamed = new List<string>();
-        using (PageSpoolRootLock.Acquire(env.SpoolDirectory))
+        using (
+            PageSpoolRootLock.Acquire(
+                env.SpoolDirectory,
+                timeout: null,
+                TestContext.Current.CancellationToken
+            )
+        )
         {
             env.Store.PruneTerminalAttempts(candidates, renamed);
         }
@@ -1098,7 +1405,10 @@ public class PageSpoolStoreTests
 
             // The sweep must likewise treat it conservatively as protected/active and complete;
             // the stale attempt is not reclaimed and its bytes count as active.
-            PageSpoolSweepResult result = env.Store.Sweep(TimeSpan.FromHours(24));
+            PageSpoolSweepResult result = env.Store.Sweep(
+                TimeSpan.FromHours(24),
+                TestContext.Current.CancellationToken
+            );
             Assert.True(Directory.Exists(attemptDir));
             Assert.Equal(0, result.DeletedCount);
             Assert.Equal(7, result.ActiveBytes);

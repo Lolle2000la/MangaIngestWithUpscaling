@@ -93,6 +93,24 @@ public class CrossProviderSchemaParityTests
     ];
 
     [Fact]
+    public void EfModel_DeclaresNoDeletionMarkerEntityOrTable()
+    {
+        // The durable DeletionMarker table was removed: manga deletion markers are derived from
+        // active persisted DeleteMangaTask rows and inline chapter scopes from DeletionMarkerService
+        // (in-memory only), so the EF model must not redeclare the entity or its table.
+        DbContextOptions<ApplicationDbContext> options =
+            new DbContextOptionsBuilder<ApplicationDbContext>()
+                .UseSqlite("Data Source=:memory:")
+                .Options;
+        using ApplicationDbContext context = new(options);
+
+        Assert.DoesNotContain(context.Model.GetEntityTypes(), entityType =>
+            entityType.ClrType.Name == "DeletionMarker"
+            || entityType.GetTableName() == "DeletionMarkers"
+        );
+    }
+
+    [Fact]
     public async Task MigratedSchemas_AgreeOnTablesColumnsAndNullability()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

@@ -5482,6 +5482,12 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
         public Task RemoveTasksAsync(IEnumerable<PersistedTask> tasks) =>
             inner.RemoveTasksAsync(tasks);
 
+        public Task<PendingCancelOutcome> TryCancelPendingAsync(int taskId) =>
+            inner.TryCancelPendingAsync(taskId);
+
+        public Task<RunningCancelOutcome> TryCancelRunningAsync(int taskId) =>
+            inner.TryCancelRunningAsync(taskId);
+
         public Task ReplayPendingOrFailed(CancellationToken cancellationToken = default) =>
             inner.ReplayPendingOrFailed(cancellationToken);
 

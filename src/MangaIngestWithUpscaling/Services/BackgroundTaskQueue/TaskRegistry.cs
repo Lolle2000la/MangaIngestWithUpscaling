@@ -19,6 +19,13 @@ public class TaskRegistry : IHostedService, IDisposable
     private readonly CompositeDisposable _cleanups = new();
     private readonly DistributedUpscaleTaskProcessor _distributedUpscaleProcessor;
     private readonly IServiceScopeFactory _scopeFactory;
+
+    // Serializes everything that reads or mutates the flush state: _tasks.Edit + snapshot rebuild
+    // + keyed subscription updates in FlushPendingUpdates, the initial snapshot build and
+    // registration in SubscribeResources, and subscription removal on Dispose. Change callbacks
+    // never run under this lock.
+    private readonly object _registryLock = new();
+
     private readonly StandardTaskProcessor _standardProcessor;
     private readonly TaskQueue _taskQueue;
     private readonly SourceCache<PersistedTask, int> _tasks = new(x => x.Id);
@@ -26,6 +33,7 @@ public class TaskRegistry : IHostedService, IDisposable
     private readonly ILogger<TaskRegistry>? _logger;
     private readonly PendingTaskChanges _pending = new();
     private readonly CancellationTokenSource _cts = new();
+    private readonly List<ResourceSubscription> _subscriptions = [];
 
     // A single immutable holder so readers always observe the standard and upscale snapshots from
     // the same generation. Swapped atomically once per rebuild; never null.
@@ -110,6 +118,68 @@ public class TaskRegistry : IHostedService, IDisposable
     /// </summary>
     public IReadOnlyList<PersistedTask> GetUpscaleSnapshot() => _snapshots.Upscale;
 
+    /// <summary>
+    ///     Subscribes to the registry's resource-lock view for <paramref name="keys" />. The
+    ///     returned handle's <see cref="ITaskResourceSubscription.Current" /> is built
+    ///     atomically under the same lock as the flush path, so the first snapshot can never mix
+    ///     generations with a concurrent flush.
+    /// </summary>
+    /// <param name="keys">The resource keys to watch.</param>
+    /// <param name="onChanged">
+    ///     Invoked after each flush whose watched projection changed, outside the registry lock.
+    ///     Exceptions are logged and swallowed so one faulty subscriber cannot stop the flush loop
+    ///     or the other subscribers.
+    /// </param>
+    /// <param name="includeProgress">
+    ///     When <c>false</c> (the default), notifications fire only when the lock/cancellation
+    ///     projection changes; progress values changing alone stays silent. When <c>true</c>,
+    ///     progress changes also notify.
+    /// </param>
+    public ITaskResourceSubscription SubscribeResources(
+        IEnumerable<TaskResourceKey> keys,
+        Action<TaskResourceSnapshot>? onChanged = null,
+        bool includeProgress = false
+    )
+    {
+        ArgumentNullException.ThrowIfNull(keys);
+        HashSet<TaskResourceKey> keySet = keys.Distinct().ToHashSet();
+
+        lock (_registryLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                // A disposed registry never flushes again; hand back an inert subscription so a
+                // late caller degrades to "nothing locked" instead of hanging on a dead view.
+                return new ResourceSubscription(
+                    keySet,
+                    onChanged,
+                    includeProgress,
+                    TaskResourceSnapshot.Empty,
+                    static _ => { }
+                );
+            }
+
+            TaskResourceSnapshot initial = BuildSnapshotLocked(keySet);
+            ResourceSubscription subscription = new(
+                keySet,
+                onChanged,
+                includeProgress,
+                initial,
+                RemoveSubscription
+            );
+            _subscriptions.Add(subscription);
+            return subscription;
+        }
+    }
+
+    private void RemoveSubscription(ResourceSubscription subscription)
+    {
+        lock (_registryLock)
+        {
+            _subscriptions.Remove(subscription);
+        }
+    }
+
     public void Dispose()
     {
         // The instance is registered both as a plain singleton (TaskRegistry) and as an
@@ -138,6 +208,13 @@ public class TaskRegistry : IHostedService, IDisposable
         }
         catch (AggregateException) { }
         catch (ObjectDisposedException) { }
+
+        // No flush runs again; drop the subscriptions so a lingering callback cannot resurrect
+        // notifications against disposed collections.
+        lock (_registryLock)
+        {
+            _subscriptions.Clear();
+        }
 
         _cts.Dispose();
         _cleanups.Dispose();
@@ -294,25 +371,159 @@ public class TaskRegistry : IHostedService, IDisposable
             }
         }
 
-        _tasks.Edit(updater =>
+        List<ResourceSubscription> subscriptionsToNotify = [];
+        lock (_registryLock)
         {
-            foreach (var item in itemsToRemove)
+            _tasks.Edit(updater =>
             {
-                updater.Remove(item.Id);
-            }
+                foreach (var item in itemsToRemove)
+                {
+                    updater.Remove(item.Id);
+                }
 
-            if (itemsToUpdate.Count > 0)
-            {
-                updater.AddOrUpdate(itemsToUpdate);
-            }
-        });
+                if (itemsToUpdate.Count > 0)
+                {
+                    updater.AddOrUpdate(itemsToUpdate);
+                }
+            });
 
-        RebuildSnapshots();
+            RebuildSnapshots();
+            UpdateSubscriptionsLocked(subscriptionsToNotify);
+        }
 
         if (standardChanged)
             StandardTasksChanged?.Invoke();
         if (upscaleChanged)
             UpscaleTasksChanged?.Invoke();
+
+        NotifySubscriptions(subscriptionsToNotify);
+    }
+
+    /// <summary>
+    ///     Rebuilds every subscription's snapshot from the freshly rebuilt views and collects the
+    ///     ones whose watched projection changed. Runs under <c>_registryLock</c>; the callbacks
+    ///     themselves run later, outside the lock.
+    /// </summary>
+    private void UpdateSubscriptionsLocked(List<ResourceSubscription> subscriptionsToNotify)
+    {
+        foreach (ResourceSubscription subscription in _subscriptions)
+        {
+            TaskResourceSnapshot snapshot = BuildSnapshotLocked(subscription.Keys);
+            subscription.Publish(snapshot);
+
+            if (subscription.LastNotified.SameAs(snapshot, subscription.IncludeProgress))
+            {
+                continue;
+            }
+
+            subscription.LastNotified = snapshot;
+            subscriptionsToNotify.Add(subscription);
+        }
+    }
+
+    /// <summary>
+    ///     Runs the collected change callbacks outside <c>_registryLock</c>. A subscriber that
+    ///     throws must not take the flush loop or the other subscribers down with it.
+    /// </summary>
+    private void NotifySubscriptions(List<ResourceSubscription> subscriptionsToNotify)
+    {
+        foreach (ResourceSubscription subscription in subscriptionsToNotify)
+        {
+            Action<TaskResourceSnapshot>? callback = subscription.OnChanged;
+            if (callback is null)
+            {
+                continue;
+            }
+
+            try
+            {
+                callback(subscription.Current);
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogError(ex, "Task resource subscription callback failed.");
+            }
+        }
+    }
+
+    /// <summary>
+    ///     Builds the snapshot for one subscription's key set from the current immutable views.
+    ///     Runs under <c>_registryLock</c>. A merge task appears under every watched manga key it
+    ///     declares, and the mutation-lock set is answered from the mutation tasks observed for
+    ///     this subscription's keys only: a task on an unrelated manga contributes neither an
+    ///     entry nor a locked id, so it can never notify or change this subscription's view.
+    /// </summary>
+    private TaskResourceSnapshot BuildSnapshotLocked(IReadOnlySet<TaskResourceKey> keys)
+    {
+        Dictionary<TaskResourceKey, List<TaskResourceEntry>> byKey = new();
+        HashSet<int> mangaMutationLocked = [];
+
+        foreach (PersistedTask task in _snapshots.Standard.Concat(_snapshots.Upscale))
+        {
+            IReadOnlyList<TaskResourceKey> effective = TaskLockingPolicy.EffectiveResourceKeys(
+                task
+            );
+            if (effective.Count == 0)
+            {
+                continue;
+            }
+
+            bool isLocking = TaskLockingPolicy.IsLocking(task);
+            bool isMangaMutation = TaskLockingPolicy.IsMangaMutationTask(task.Data);
+            TaskResourceEntry? entry = null;
+
+            foreach (TaskResourceKey key in effective)
+            {
+                bool watched = keys.Contains(key);
+
+                if (
+                    watched
+                    && isLocking
+                    && isMangaMutation
+                    && key.Kind == TaskResourceKind.Manga
+                    && key.Id > 0
+                )
+                {
+                    mangaMutationLocked.Add(key.Id);
+                }
+
+                if (!watched)
+                {
+                    continue;
+                }
+
+                entry ??= TaskResourceEntry.FromTask(
+                    task,
+                    isLocking,
+                    isLocking && effective.Count > 0
+                );
+
+                if (!byKey.TryGetValue(key, out List<TaskResourceEntry>? list))
+                {
+                    list = [];
+                    byKey[key] = list;
+                }
+
+                list.Add(entry);
+            }
+        }
+
+        // Deterministic order: per-key lists and the flat union sorted by task id, so two
+        // snapshots with identical state always compare equal.
+        Dictionary<TaskResourceKey, IReadOnlyList<TaskResourceEntry>> orderedByKey = new();
+        foreach ((TaskResourceKey key, List<TaskResourceEntry> list) in byKey)
+        {
+            orderedByKey[key] = list.OrderBy(entry => entry.TaskId).ToList();
+        }
+
+        IReadOnlyList<TaskResourceEntry> entries = orderedByKey
+            .SelectMany(pair => pair.Value)
+            .GroupBy(entry => entry.TaskId)
+            .Select(group => group.First())
+            .OrderBy(entry => entry.TaskId)
+            .ToList();
+
+        return new TaskResourceSnapshot(orderedByKey, entries, mangaMutationLocked);
     }
 
     /// <summary>

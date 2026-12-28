@@ -1377,6 +1377,117 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task CheckForOrphanedFiles_TargetScopedScanWithLibraryLevelDeletionMarker_RefusesAndPreservesOrphan()
+    {
+        using ApplicationDbContext ctx = _db.CreateContext();
+
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        var lib = new Library
+        {
+            Name = "MarkerBreadthLib",
+            NotUpscaledLibraryPath = temp,
+            IngestPaths = [new LibraryIngestPath { Path = temp }],
+        };
+        ctx.Libraries.Add(lib);
+
+        // The scan is scoped to this manga, but the active deletion marker belongs to a DIFFERENT
+        // manga of the same library: the breadth rule must still refuse the target-scoped scan.
+        var targetManga = new Manga
+        {
+            PrimaryTitle = "Target Series",
+            LibraryId = lib.Id,
+            Library = lib,
+        };
+        var otherManga = new Manga
+        {
+            PrimaryTitle = "Other Series",
+            LibraryId = lib.Id,
+            Library = lib,
+        };
+        ctx.MangaSeries.AddRange(targetManga, otherManga);
+        await ctx.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        // An orphaned file under the target manga's directory that the scan adopts when no
+        // marker is active (the sanity half below proves exactly that).
+        string testFileName = "Chapter 001.cbz";
+        string testRelativePath = Path.Join("Target Series", testFileName);
+        string testFullPath = Path.Combine(temp, testRelativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(testFullPath)!);
+        await File.WriteAllTextAsync(
+            testFullPath,
+            "test content",
+            TestContext.Current.CancellationToken
+        );
+
+        var foundChapter =
+            new MangaIngestWithUpscaling.Shared.Services.ChapterRecognition.FoundChapter(
+                testFileName,
+                testRelativePath,
+                MangaIngestWithUpscaling.Shared.Services.ChapterRecognition.ChapterStorageType.Cbz,
+                new MangaIngestWithUpscaling.Shared.Services.MetadataHandling.ExtractedMetadata(
+                    "Target Series",
+                    "Chapter 001",
+                    "001"
+                )
+            );
+        _chapterRecognition
+            .FindAllChaptersAt(temp, null, Arg.Any<CancellationToken>())
+            .Returns(new[] { foundChapter }.ToAsyncEnumerable());
+        _upscalerJsonHandling
+            .ReadUpscalerJsonAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(Task.FromResult<UpscalerProfileJsonDto?>(null));
+        StubStatefulMetadata(_ => new ExtractedMetadata("Target Series", "Chapter 001", "001"));
+
+        // A library-scoped marker on the OTHER manga (as a queued DeleteMangaTask would create);
+        // the target manga itself carries no marker.
+        DeletionMarkerService markers = new();
+        markers.MarkMangaForDeletion(taskId: 1, mangaId: otherManga.Id, libraryId: lib.Id);
+        Assert.True(markers.HasActiveDeletionMarkerInLibrary(lib.Id));
+        Assert.False(markers.IsMangaMarkedForDeletion(targetManga.Id));
+
+        var checker = CreateChecker(ctx, deletionMarkers: markers);
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // Refused: an active marker anywhere in the library owns files this target-scoped scan
+        // must not adopt or delete, so the scan fails closed before touching anything.
+        bool changed = await checker.CheckForOrphanedFiles(
+            lib,
+            new Progress<IntegrityProgress>(_ => { }),
+            baseProgressCount: 0,
+            ct,
+            targetManga: targetManga
+        );
+        Assert.False(changed);
+        await using (ApplicationDbContext verify = _db.CreateContext())
+        {
+            Assert.Equal(0, await verify.Chapters.CountAsync(ct));
+        }
+        Assert.True(File.Exists(testFullPath));
+
+        // Sanity: with the marker cleared the very same target-scoped scan adopts the orphan, so
+        // the refusal above is caused by the marker breadth and not by the scan setup.
+        markers.Clear();
+        bool unmarkedChanged = await checker.CheckForOrphanedFiles(
+            lib,
+            new Progress<IntegrityProgress>(_ => { }),
+            baseProgressCount: 0,
+            ct,
+            targetManga: targetManga
+        );
+        Assert.True(unmarkedChanged);
+        await using (ApplicationDbContext verify = _db.CreateContext())
+        {
+            Chapter adopted = Assert.Single(await verify.Chapters.ToListAsync(ct));
+            Assert.Equal(testFileName, adopted.FileName);
+            Assert.Equal(targetManga.Id, adopted.MangaId);
+        }
+
+        // Clean up
+        Directory.Delete(temp, true);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task CheckIntegrity_OrphanedOriginalAndUpscaledFiles_CreatesSingleChapterEntity()
     {
         using ApplicationDbContext ctx = _db.CreateContext();
@@ -2635,7 +2746,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
         IDbContextFactory<ApplicationDbContext>? factory = null,
         IChapterInIngestRecognitionService? chapterRecognition = null,
         IOptions<IntegrityCheckerConfig>? options = null,
-        LibraryArchiveInspector? archiveInspector = null
+        LibraryArchiveInspector? archiveInspector = null,
+        IDeletionMarkerQuery? deletionMarkers = null
     )
     {
         IFileSystem effectiveFileSystem = fileSystem ?? _fileSystem;
@@ -2665,7 +2777,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
             postCommitRecoveryService: null,
-            archiveInspector: archiveInspector
+            archiveInspector: archiveInspector,
+            deletionMarkers: deletionMarkers
         );
     }
 

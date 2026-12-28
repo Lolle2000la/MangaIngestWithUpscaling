@@ -54,8 +54,14 @@ public class OnnxUpscaleEngineMemoryRetryTests : IDisposable
         string inputPath = CreateTestJpeg(width, height);
 
         var factory = new MemoryPressureSessionFactory(modelPath);
+        // The budget is pinned so the plan and descent are host-VRAM independent.
         var config = Options.Create(
-            new UpscalerConfig { ModelsDirectory = _tempDir, UseCPU = true }
+            new UpscalerConfig
+            {
+                ModelsDirectory = _tempDir,
+                UseCPU = true,
+                MemoryBudgetBytes = "2GiB",
+            }
         );
         var engine = new OnnxUpscaleEngine(
             factory,
@@ -120,8 +126,14 @@ public class OnnxUpscaleEngineMemoryRetryTests : IDisposable
 
         var factory = new MemoryPressureSessionFactory(modelPath, alwaysFails: true);
         var logger = new RecordingLogger();
+        // The budget is pinned so the plan and descent are host-VRAM independent.
         var config = Options.Create(
-            new UpscalerConfig { ModelsDirectory = _tempDir, UseCPU = true }
+            new UpscalerConfig
+            {
+                ModelsDirectory = _tempDir,
+                UseCPU = true,
+                MemoryBudgetBytes = "2GiB",
+            }
         );
         var engine = new OnnxUpscaleEngine(
             factory,
@@ -661,8 +673,14 @@ public class OnnxUpscaleEngineMemoryRetryTests : IDisposable
         string inputPath = CreateTestJpeg(width, height);
 
         var factory = new MemoryPressureSessionFactory(modelPath, scopeFailures: false);
+        // The budget is pinned so the plan and descent are host-VRAM independent.
         var config = Options.Create(
-            new UpscalerConfig { ModelsDirectory = _tempDir, UseCPU = true }
+            new UpscalerConfig
+            {
+                ModelsDirectory = _tempDir,
+                UseCPU = true,
+                MemoryBudgetBytes = "2GiB",
+            }
         );
         var engine = new TilerFaultEngine(
             new OutOfMemoryException("simulated pressure at the tiler call"),

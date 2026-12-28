@@ -854,6 +854,15 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
         public Task RemoveTasksAsync(IEnumerable<PersistedTask> tasks) =>
             throw new NotSupportedException();
 
+        // The coordinator never cancels pending tasks; report "no such row" rather than throwing so
+        // a future call site cannot be bricked by this fake.
+        public Task<PendingCancelOutcome> TryCancelPendingAsync(int taskId) =>
+            Task.FromResult(PendingCancelOutcome.NotFound);
+
+        // Same reasoning for running cancellation: the coordinator never touches running tasks.
+        public Task<RunningCancelOutcome> TryCancelRunningAsync(int taskId) =>
+            Task.FromResult(RunningCancelOutcome.NotFound);
+
         public Task ReplayPendingOrFailed(CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
 

@@ -46,9 +46,11 @@ public interface IPageSpoolStore
     /// destination and page set all match is adopted — its committed pages survive a server
     /// restart — and anything else gets a fresh attempt beside the abandoned one.
     /// <para>
-    /// Attempts locked by another owner raise <see cref="PageSpoolContentionException"/> and an
-    /// over-limit spool raises <see cref="PageSpoolCapacityException"/>; both are retryable and
-    /// must never be answered by deleting the competing attempt.
+    /// Attempts actively locked by another non-closing owner raise
+    /// <see cref="PageSpoolContentionException"/>; an attempt observed terminal — or being closed
+    /// by its owner — is skipped and a fresh attempt may be created beside it; an over-limit spool
+    /// raises <see cref="PageSpoolCapacityException"/>. Both exceptions are retryable and must
+    /// never be answered by deleting the competing attempt.
     /// </para>
     /// </summary>
     Task<PageStreamSession> GetOrCreateSessionAsync(
@@ -215,6 +217,11 @@ public interface IPageSpoolStore
     /// </summary>
     bool SealSession(PageStreamSession session, PageSpoolState state);
 
-    /// <summary>Deletes a detached session's directory. Best-effort.</summary>
+    /// <summary>
+    /// Deletes a detached session's directory. Best-effort: the store renames the detached attempt
+    /// out of the manifest-scan namespace under the spool's structural lock before recursively
+    /// deleting it outside the lock, so a concurrent manifest can never observe a half-deleted
+    /// attempt.
+    /// </summary>
     void DeleteDirectory(string directory);
 }

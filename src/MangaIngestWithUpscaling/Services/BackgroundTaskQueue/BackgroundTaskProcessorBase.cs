@@ -2,6 +2,8 @@ using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Reactive.Linq;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 
@@ -102,20 +104,48 @@ public abstract class BackgroundTaskProcessorBase(
     protected virtual void OnProgressChanged(PersistedTask task) { }
 
     /// <summary>
-    /// Cancels the current task if it matches the given task.
+    /// Cancels the current task if it matches the given task and the task accepts cancellation.
     /// The task is necessary to prevent canceling another if the task has already been processed.
     /// Otherwise, consistency issues may arise. Virtual so a test can observe which processor was
     /// asked to cancel a task.
     /// </summary>
     /// <param name="checkAgainst">The task to check against if it is still the current task. Does so by using the Id.</param>
-    public virtual void CancelCurrent(PersistedTask checkAgainst)
+    /// <returns>
+    ///     <c>true</c> when the cancel was requested (the per-task token is cancelled); <c>false</c>
+    ///     when no current task matches, or the task type refuses running cancellation, or the task
+    ///     is in its non-cancellable phase. A row without a payload has no gate to consult and is
+    ///     cancelled directly.
+    /// </returns>
+    public virtual bool CancelCurrent(PersistedTask checkAgainst)
     {
         using (_lock.EnterScope())
         {
-            if (currentTask?.Id == checkAgainst.Id)
+            if (currentTask?.Id != checkAgainst.Id)
             {
-                currentStoppingToken?.Cancel();
+                return false;
             }
+
+            if (currentTask.Data is null)
+            {
+                // Id-only row (no payload): nothing to consult, cancel directly.
+                currentStoppingToken?.Cancel();
+                return true;
+            }
+
+            if (!TaskLockingPolicy.CanCancelRunning(currentTask))
+            {
+                return false;
+            }
+
+            // Record the request on the progress gate first so the task itself can observe it,
+            // then sever the token. A refused request changes nothing.
+            if (!currentTask.Data.Progress.TryRequestCancellation())
+            {
+                return false;
+            }
+
+            currentStoppingToken?.Cancel();
+            return true;
         }
     }
 
@@ -275,6 +305,20 @@ public abstract class BackgroundTaskProcessorBase(
         // resolved.
         ForgetClaimAttempts(task.Id);
 
+        // The task is Processing: make sure its deletion marker is active before the work starts
+        // (idempotent for a row the queue already marked at enqueue/replay time).
+        SyncDeletionMarker(task, active: true);
+
+        // Every run starts from a clean cancellation gate: a retry or replay must not inherit the
+        // previous attempt's cancel request, finalizing phase or closed gate. A payload that
+        // could not be resolved (unknown discriminator, or a missing payload) has no gate; the
+        // guarded try below lets its ProcessAsync failure surface as a normal task failure
+        // instead of faulting the processor loop with an unguarded dereference.
+        if (task.Data is { } resetData)
+        {
+            resetData.Progress.ResetRuntimeState(resetData.CanCancelRunning);
+        }
+
         // Update the in-memory task status
         task.Status = PersistedTaskStatus.Processing;
         StatusChanged?.Invoke(task);
@@ -303,7 +347,12 @@ public abstract class BackgroundTaskProcessorBase(
                     }
                 });
 
-            await task.Data.ProcessAsync(scope.ServiceProvider, stoppingToken);
+            // Ambient task identity so services reached from ProcessAsync (e.g. the rename
+            // service's lock check) can exclude the running task itself.
+            using (TaskExecutionContext.Begin(task.Id))
+            {
+                await task.Data.ProcessAsync(scope.ServiceProvider, stoppingToken);
+            }
             StatusChanged?.Invoke(task);
 
             int completedRows = await taskPersistenceService.CompleteTaskAsync(task.Id);
@@ -315,6 +364,10 @@ public abstract class BackgroundTaskProcessorBase(
             {
                 return;
             }
+
+            // The deletion completed cleanly: clear its marker before the terminal state is
+            // mirrored, so nothing observes a marker for a finished deletion.
+            SyncDeletionMarker(task, active: false);
 
             task.Status = PersistedTaskStatus.Completed;
             task.ProcessedAt = DateTime.UtcNow;
@@ -334,6 +387,9 @@ public abstract class BackgroundTaskProcessorBase(
                 {
                     return;
                 }
+
+                // A requeued (Pending) deletion stays marked; a Canceled one clears its marker.
+                SyncDeletionMarker(task, requeue);
 
                 task.Status = requeue ? PersistedTaskStatus.Pending : PersistedTaskStatus.Canceled;
                 StatusChanged?.Invoke(task);
@@ -355,6 +411,9 @@ public abstract class BackgroundTaskProcessorBase(
                     // Failed status or inflate the in-memory retry count.
                     return;
                 }
+
+                // A failed deletion deliberately keeps its marker active: the row is retryable
+                // and a partially-run deletion must stay marked until it completes cleanly.
 
                 task.Status = PersistedTaskStatus.Failed;
                 task.RetryCount++;
@@ -389,10 +448,22 @@ public abstract class BackgroundTaskProcessorBase(
             return;
         }
 
-        if (affected > 0 && task.Status != PersistedTaskStatus.Pending)
+        if (affected > 0)
         {
-            task.Status = PersistedTaskStatus.Pending;
-            StatusChanged?.Invoke(task);
+            // The row is back to Pending; the next run must start from a clean cancellation gate.
+            if (task.Data is { } reconciledData)
+            {
+                reconciledData.Progress.ResetRuntimeState(reconciledData.CanCancelRunning);
+            }
+
+            // A deletion reconciled to Pending keeps (or re-establishes) its marker.
+            SyncDeletionMarker(task, active: true);
+
+            if (task.Status != PersistedTaskStatus.Pending)
+            {
+                task.Status = PersistedTaskStatus.Pending;
+                StatusChanged?.Invoke(task);
+            }
         }
     }
 
@@ -514,12 +585,53 @@ public abstract class BackgroundTaskProcessorBase(
                 return;
             }
 
+            // A requeued (Pending) deletion stays marked; a Canceled one clears its marker.
+            SyncDeletionMarker(task, requeue);
+
             task.Status = requeue ? PersistedTaskStatus.Pending : PersistedTaskStatus.Canceled;
             StatusChanged?.Invoke(task);
         }
         catch (Exception dbEx)
         {
             logger.LogError(dbEx, "Failed to update task {TaskId} status", task.Id);
+        }
+    }
+
+    /// <summary>
+    ///     Synchronizes the singleton in-memory deletion marker for a <see cref="DeleteMangaTask" />
+    ///     row with its persisted state: active while the row is Pending/Processing (and on the
+    ///     failure path, which keeps a partially-run deletion marked), cleared once it completes
+    ///     cleanly or is canceled without requeue. A non-delete payload is a no-op. Resolved with
+    ///     GetService because tests may construct processors against a bare container without the
+    ///     marker service.
+    /// </summary>
+    private void SyncDeletionMarker(PersistedTask task, bool active)
+    {
+        if (task.Data is not DeleteMangaTask deleteTask)
+        {
+            return;
+        }
+
+        using IServiceScope scope = scopeFactory.CreateScope();
+        IDeletionMarkerManager? markers =
+            scope.ServiceProvider.GetService<IDeletionMarkerManager>();
+        if (markers is null)
+        {
+            return;
+        }
+
+        if (active)
+        {
+            markers.MarkMangaForDeletion(
+                task.Id,
+                deleteTask.MangaId,
+                deleteTask.RecoverySnapshot?.LibraryId,
+                deleteTask.RecoverySnapshot?.Chapters.Select(c => c.ChapterId).ToArray()
+            );
+        }
+        else
+        {
+            markers.UnmarkMangaForDeletion(task.Id);
         }
     }
 }

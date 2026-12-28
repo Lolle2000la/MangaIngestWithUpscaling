@@ -28,7 +28,8 @@ public class MangaMerger(
     IFileSystem fileSystem,
     IChapterChangedNotifier chapterChangedNotifier,
     IDbContextFactory<ApplicationDbContext>? dbContextFactory = null,
-    ITaskQueue? taskQueue = null
+    ITaskQueue? taskQueue = null,
+    IDeletionMarkerQuery? deletionMarkers = null
 ) : IMangaMerger
 {
     /// <summary>
@@ -2389,6 +2390,7 @@ public class MangaMerger(
                 writeContext,
                 primaryPlan,
                 mergeOperations,
+                deletionMarkers,
                 cancellationToken
             );
             if (refusalReason is null)
@@ -2706,6 +2708,7 @@ public class MangaMerger(
         ApplicationDbContext writeContext,
         Manga primaryPlan,
         IReadOnlyList<MergeOperation> mergeOperations,
+        IDeletionMarkerQuery? deletionMarkers,
         CancellationToken cancellationToken
     )
     {
@@ -2759,6 +2762,29 @@ public class MangaMerger(
             {
                 return $"library {expectedLibrary.Key} configured roots changed";
             }
+        }
+
+        // A deletion in progress owns these rows and files: refuse the commit rather than race a
+        // concurrent deletion of the target or any participant. The marker may reference a manga
+        // directly or a chapter of one of the participants. This runs under the library batch and
+        // the serializable transaction, so a deletion that started after planning is still caught
+        // before any row changes.
+        List<int> participantMangaIds = [primaryPlan.Id];
+        participantMangaIds.AddRange(mergeOperations.Select(operation => operation.SourceManga.Id));
+        List<int> participantChapterIds = await writeContext
+            .Chapters.AsNoTracking()
+            .Where(c => participantMangaIds.Contains(c.MangaId))
+            .Select(c => c.Id)
+            .ToListAsync(cancellationToken);
+        bool deletionMarkerActive =
+            deletionMarkers is not null
+            && (
+                participantMangaIds.Any(deletionMarkers.IsMangaMarkedForDeletion)
+                || participantChapterIds.Any(deletionMarkers.IsChapterMarkedForDeletion)
+            );
+        if (deletionMarkerActive)
+        {
+            return "a deletion is in progress for the merge target or one of its participants";
         }
 
         Manga? primaryRow = await writeContext

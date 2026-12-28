@@ -100,4 +100,16 @@
   <data name="Status_Remote" xml:space="preserve">
     <value>リモート</value>
   </data>
+  <data name="Tooltip_CancelPending" xml:space="preserve">
+    <value>保留中のタスクをキャンセル</value>
+  </data>
+  <data name="Status_Finalizing" xml:space="preserve">
+    <value>確定処理中…</value>
+  </data>
+  <data name="Status_Cancelling" xml:space="preserve">
+    <value>キャンセル中…</value>
+  </data>
+  <data name="Status_NotCancellable" xml:space="preserve">
+    <value>キャンセル不可</value>
+  </data>
 </root>

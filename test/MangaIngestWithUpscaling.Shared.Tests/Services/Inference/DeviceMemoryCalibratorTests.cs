@@ -277,9 +277,10 @@ public class DeviceMemoryCalibratorTests
             var sessionFactory = Substitute.For<IOnnxSessionFactory>();
             sessionFactory.GetOrCreateSession(Arg.Any<string>()).Returns((InferenceSession)null!);
 
+            // Pinned so the benchmark is attempted on any host: 4 GiB clears the 128 px gate.
             DeviceMemoryCalibrator calibrator = new(
                 sessionFactory,
-                Options.Create(new UpscalerConfig()),
+                Options.Create(new UpscalerConfig { MemoryBudgetBytes = "4GiB" }),
                 store,
                 NullLogger<DeviceMemoryCalibrator>.Instance
             );
@@ -343,9 +344,10 @@ public class DeviceMemoryCalibratorTests
                 .GetOrCreateSession(Arg.Any<string>())
                 .Returns((InferenceSession)null!);
 
+            // Pinned so the benchmark is attempted on any host: 4 GiB clears the 128 px gate.
             DeviceMemoryCalibrator calibrator = new(
                 sessionFactory,
-                Options.Create(new UpscalerConfig()),
+                Options.Create(new UpscalerConfig { MemoryBudgetBytes = "4GiB" }),
                 store,
                 NullLogger<DeviceMemoryCalibrator>.Instance
             );
@@ -393,9 +395,16 @@ public class DeviceMemoryCalibratorTests
             // ends in, without needing one to set up.
             sessionFactory.GetOrCreateSession(Arg.Any<string>()).Returns((InferenceSession)null!);
 
+            // Pinned so the benchmark is attempted on any host: 4 GiB clears the 128 px gate.
             DeviceMemoryCalibrator calibrator = new(
                 sessionFactory,
-                Options.Create(new UpscalerConfig { RecalibrateDeviceMemory = true }),
+                Options.Create(
+                    new UpscalerConfig
+                    {
+                        RecalibrateDeviceMemory = true,
+                        MemoryBudgetBytes = "4GiB",
+                    }
+                ),
                 store,
                 NullLogger<DeviceMemoryCalibrator>.Instance
             );
@@ -452,9 +461,16 @@ public class DeviceMemoryCalibratorTests
             var sessionFactory = Substitute.For<IOnnxSessionFactory>();
             sessionFactory.GetOrCreateSession(Arg.Any<string>()).Returns((InferenceSession)null!);
 
+            // Pinned so the benchmark is attempted on any host: 4 GiB clears the 128 px gate.
             DeviceMemoryCalibrator calibrator = new(
                 sessionFactory,
-                Options.Create(new UpscalerConfig { RecalibrateDeviceMemory = true }),
+                Options.Create(
+                    new UpscalerConfig
+                    {
+                        RecalibrateDeviceMemory = true,
+                        MemoryBudgetBytes = "4GiB",
+                    }
+                ),
                 store,
                 NullLogger<DeviceMemoryCalibrator>.Instance
             );

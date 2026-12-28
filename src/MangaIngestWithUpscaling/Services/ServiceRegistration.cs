@@ -1,9 +1,11 @@
 ﻿using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.Background;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.LibraryFiltering;
+using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Services.RepairServices;
 using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Services;
@@ -29,6 +31,31 @@ public static class ServiceRegistration
         );
 
         services.RegisterIntegrations();
+
+        // In-memory deletion markers: one singleton instance registered under both its read and
+        // write interfaces. Manga markers are derived from active persisted DeleteMangaTask rows
+        // and seeded in Program right after the startup migrations; they live in this process
+        // only (single-process assumption), so no DB marker table or query is involved.
+        services.AddSingleton<DeletionMarkerService>();
+        services.AddSingleton<IDeletionMarkerManager>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
+        services.AddSingleton<IDeletionMarkerQuery>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
+        services.AddSingleton<IDeletionMarkerSeeder, DeletionMarkerSeeder>();
+
+        // Resource-lock coordination for background tasks (enqueue/execute conflict checks and
+        // active-deletion lookups). Singleton on purpose: the locks describe process-wide queue
+        // state, and TaskQueue resolves it from its own scopes.
+        services.AddSingleton<ITaskLockService, TaskLockService>();
+
+        // Startup recovery must complete before the queue and processors start replaying tasks:
+        // the rename-journal recovery reconciles stranded rename tasks against the journals. It
+        // is registered before the TaskQueue/processor hosted services so it runs first.
+        // Deletion markers are not recovered here: they are seeded in Program right after the
+        // migrations, derived from the persisted active DeleteMangaTask rows.
+        services.AddHostedService<MangaRenameStartupRecoveryHostedService>();
 
         services.AddSingleton<TaskQueue>();
         services.AddSingleton<ITaskQueue>(sp => sp.GetRequiredService<TaskQueue>());

@@ -180,6 +180,66 @@ public class DistributedUpscaleTaskProcessorTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task CancelCurrent_WhenTaskTypeRefusesCancellation_DoesNotPersistOrSeverTracking()
+    {
+        // DeleteMangaTask refuses running cancellation: the guard must not persist a cancel and
+        // must not drop tracking, or the remote worker would keep writing an unmanaged task.
+        var task = new PersistedTask
+        {
+            Id = 9103,
+            Data = new DeleteMangaTask(
+                mangaId: 3,
+                deleteOriginalFiles: true,
+                deleteUpscaledFiles: true
+            ),
+            Status = PersistedTaskStatus.Processing,
+        };
+
+        Dictionary<int, PersistedTask> runningTasks = GetPrivateField<
+            Dictionary<int, PersistedTask>
+        >(_processor, "runningTasks");
+        runningTasks[task.Id] = task;
+
+        bool cancelled = await _processor.CancelCurrent(task);
+
+        Assert.False(cancelled);
+        await _mockPersistence
+            .DidNotReceive()
+            .CancelTaskAsync(Arg.Any<int>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+        Assert.True(_processor.IsRunningRemotely(task.Id));
+        Assert.False(task.Data.Progress.CancellationRequested);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task CancelCurrent_WhenTaskIsFinalizing_DoesNotPersistOrSeverTracking()
+    {
+        // A task in its non-cancellable phase runs to completion regardless of the request.
+        var task = new PersistedTask
+        {
+            Id = 9104,
+            Data = new DetectSplitCandidatesTask(1, 1),
+            Status = PersistedTaskStatus.Processing,
+        };
+        Assert.True(task.Data.Progress.TryEnterNonCancellablePhase());
+
+        Dictionary<int, PersistedTask> runningTasks = GetPrivateField<
+            Dictionary<int, PersistedTask>
+        >(_processor, "runningTasks");
+        runningTasks[task.Id] = task;
+
+        bool cancelled = await _processor.CancelCurrent(task);
+
+        Assert.False(cancelled);
+        await _mockPersistence
+            .DidNotReceive()
+            .CancelTaskAsync(Arg.Any<int>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+        Assert.True(_processor.IsRunningRemotely(task.Id));
+        Assert.True(task.Data.Progress.IsFinalizing);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task CancelCurrent_WhenTaskRemovedWhileCancelInFlight_StillEmitsCanceledStatus()
     {
         // Regression guard: TaskCompleted can drop the task from runningTasks while the guarded
@@ -269,34 +329,130 @@ public class DistributedUpscaleTaskProcessorTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task RemoveTaskAsync_ShouldCancelRunningRemoteTask()
+    public async Task RemoveTaskAsync_WhenRemoteTaskIsProcessing_RefusesAndKeepsTracking()
     {
-        // Removal is the stop signal for in-flight remote work: a removed task must not keep
-        // running just because the removal happened through its row's queue.
-        var cts = new CancellationTokenSource();
-        await _taskQueue.EnqueueAsync(new DetectSplitCandidatesTask(1, 1));
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        // A claimed remote task's row is Processing: the removal policy must refuse the removal
+        // (cancel it first) — it must not delete the row out from under the running task, sever
+        // its tracking, or cancel it through the back door.
+        PersistedTask task = new()
+        {
+            Data = new DetectSplitCandidatesTask(1, 1),
+            Status = PersistedTaskStatus.Processing,
+            Order = 1,
+        };
+        _dbContext.PersistedTasks.Add(task);
+        await _dbContext.SaveChangesAsync(ct);
 
-        var runTask = _processor.StartAsync(cts.Token);
-        var task = await _processor.GetTask(cts.Token);
+        Dictionary<int, PersistedTask> runningTasks = GetPrivateField<
+            Dictionary<int, PersistedTask>
+        >(_processor, "runningTasks");
+        runningTasks[task.Id] = task;
 
-        Assert.NotNull(task);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _taskQueue.RemoveTaskAsync(task));
+
+        PersistedTask? row = await _dbContext
+            .PersistedTasks.AsNoTracking()
+            .FirstOrDefaultAsync(t => t.Id == task.Id, ct);
+        Assert.NotNull(row);
+        Assert.Equal(PersistedTaskStatus.Processing, row!.Status);
         Assert.True(_processor.IsRunningRemotely(task.Id));
-
-        // Act
-        await _taskQueue.RemoveTaskAsync(task);
-
-        // Assert: removal stops tracking without writing a status for the already-deleted row.
-        Assert.False(_processor.IsRunningRemotely(task.Id));
         await _mockPersistence
             .DidNotReceive()
             .CancelTaskAsync(Arg.Any<int>(), Arg.Any<bool>(), Arg.Any<CancellationToken>());
+    }
 
-        await cts.CancelAsync();
-        try
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task CancelCurrent_WhenCancelPersistenceThrows_AbortsGateRequestAndKeepsTracking()
+    {
+        // The gate accepted the cancel request but the persistence threw: the request must be
+        // cleared so the UI is not stuck on "Cancelling" and a second cancel can be requested,
+        // while tracking stays so the remote worker is still managed.
+        var task = new PersistedTask
         {
-            await runTask;
-        }
-        catch (OperationCanceledException) { }
+            Id = 9201,
+            Data = new DetectSplitCandidatesTask(1, 1),
+            Status = PersistedTaskStatus.Processing,
+        };
+
+        Dictionary<int, PersistedTask> runningTasks = GetPrivateField<
+            Dictionary<int, PersistedTask>
+        >(_processor, "runningTasks");
+        runningTasks[task.Id] = task;
+
+        _mockPersistence
+            .CancelTaskAsync(task.Id, Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(
+                (Func<NSubstitute.Core.CallInfo, int>)(
+                    _ => throw new InvalidOperationException("database unavailable")
+                )
+            );
+
+        var emitted = new List<PersistedTaskStatus>();
+        _processor.StatusChanged += emittedTask =>
+        {
+            lock (emitted)
+            {
+                emitted.Add(emittedTask.Status);
+            }
+
+            return Task.CompletedTask;
+        };
+
+        bool cancelled = await _processor.CancelCurrent(task);
+
+        Assert.False(cancelled);
+        Assert.False(task.Data.Progress.CancellationRequested);
+        Assert.True(_processor.IsRunningRemotely(task.Id));
+        Assert.Empty(emitted);
+        await _mockPersistence
+            .Received(1)
+            .CancelTaskAsync(task.Id, Arg.Any<bool>(), Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task CancelCurrent_WhenCancelAffectsNoRow_AbortsGateRequestWithoutStatus()
+    {
+        // The guarded cancel matched no row (the task reached a terminal state concurrently):
+        // no Canceled status may be raised, tracking ends with the terminal state, and the gate's
+        // cancel request must be cleared so a stale "Cancelling" cannot survive.
+        var task = new PersistedTask
+        {
+            Id = 9202,
+            Data = new DetectSplitCandidatesTask(1, 1),
+            Status = PersistedTaskStatus.Processing,
+        };
+
+        Dictionary<int, PersistedTask> runningTasks = GetPrivateField<
+            Dictionary<int, PersistedTask>
+        >(_processor, "runningTasks");
+        runningTasks[task.Id] = task;
+
+        _mockPersistence
+            .CancelTaskAsync(task.Id, Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(0);
+
+        var emitted = new List<PersistedTaskStatus>();
+        _processor.StatusChanged += emittedTask =>
+        {
+            lock (emitted)
+            {
+                emitted.Add(emittedTask.Status);
+            }
+
+            return Task.CompletedTask;
+        };
+
+        bool cancelled = await _processor.CancelCurrent(task);
+
+        Assert.False(cancelled);
+        Assert.False(task.Data.Progress.CancellationRequested);
+        Assert.Empty(emitted);
+        // The terminal state won, so the task leaves tracking without a Canceled write.
+        Assert.False(_processor.IsRunningRemotely(task.Id));
+        Assert.Equal(PersistedTaskStatus.Processing, task.Status);
     }
 
     [Fact]

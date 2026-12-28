@@ -8,6 +8,7 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.MangaManagement;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
@@ -1622,6 +1623,102 @@ public class MangaMergerTests : IAsyncDisposable
         Assert.False(
             await verify.Chapters.AnyAsync(
                 c => c.Id == chapter.Id && c.RelativePath == targetRelative,
+                ct
+            )
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MergeAsync_WhenParticipantMangaHasActiveDeletionMarker_RefusesCommitWithoutFileChanges()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        Library library = CreateNamedLibrary("Deletion Marker Guard");
+        Manga primaryManga = CreateTestManga(library, "Primary Manga");
+        Manga mergedManga = CreateTestManga(library, "Merged Manga");
+        Chapter chapter = CreateTestChapter(mergedManga, "chapter1.cbz");
+        mergedManga.Chapters.Add(chapter);
+        await using (ApplicationDbContext seed = await database.CreateContextAsync(ct))
+        {
+            seed.Libraries.Add(library);
+            seed.MangaSeries.AddRange(primaryManga, mergedManga);
+            await seed.SaveChangesAsync(ct);
+        }
+
+        string sourcePath = Path.Combine(library.NotUpscaledLibraryPath!, chapter.RelativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(sourcePath)!);
+        await File.WriteAllTextAsync(sourcePath, "chapter content", ct);
+        string targetRelative = ChapterArchivePath.Relative("Primary Manga", chapter.FileName);
+        string targetPath = Path.Combine(library.NotUpscaledLibraryPath!, targetRelative);
+        _mockMetadataHandling
+            .GetSeriesAndTitleFromComicInfoAsync(sourcePath)
+            .Returns(Task.FromResult(new ExtractedMetadata("Merged Manga", "Chapter 1", "1")));
+
+        // An in-memory deletion marker owns the source manga: the commit revalidation must
+        // refuse the merge while the deletion is in progress, before any row or file changes.
+        DeletionMarkerService markers = new();
+        markers.MarkMangaForDeletion(1, mergedManga.Id, library.Id);
+
+        await using ApplicationDbContext db = await database.CreateContextAsync(ct);
+        Manga trackedPrimary = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .Include(m => m.OtherTitles)
+            .FirstAsync(m => m.Id == primaryManga.Id, ct);
+        Manga trackedMerged = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .Include(m => m.OtherTitles)
+            .FirstAsync(m => m.Id == mergedManga.Id, ct);
+        var merger = new MangaMerger(
+            db,
+            _mockMetadataHandling,
+            _mockMetadataChanger,
+            _mockLogger,
+            _mockFileSystem,
+            _mockChapterChangedNotifier,
+            deletionMarkers: markers
+        );
+        long versionBefore = MutationGateTestSupport.Version(
+            library.NotUpscaledLibraryPath,
+            library.UpscaledLibraryPath
+        );
+
+        InvalidOperationException thrown = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            merger.MergeAsync(trackedPrimary, [trackedMerged], ct)
+        );
+        Assert.Contains(
+            "a deletion is in progress for the merge target or one of its participants",
+            thrown.Message,
+            StringComparison.Ordinal
+        );
+        Assert.Contains(
+            "database row changed after planning",
+            thrown.Message,
+            StringComparison.Ordinal
+        );
+
+        // Nothing moved or changed: the deletion flow still owns the source files and rows.
+        Assert.True(File.Exists(sourcePath));
+        Assert.False(File.Exists(targetPath));
+        Assert.Equal(
+            versionBefore,
+            MutationGateTestSupport.Version(
+                library.NotUpscaledLibraryPath,
+                library.UpscaledLibraryPath
+            )
+        );
+        await using ApplicationDbContext verify = await database.CreateContextAsync(ct);
+        Assert.False(
+            await verify.MangaAlternativeTitles.AnyAsync(
+                t => t.MangaId == primaryManga.Id && t.Title == "Merged Manga",
+                ct
+            )
+        );
+        Assert.True(
+            await verify.Chapters.AnyAsync(
+                c => c.Id == chapter.Id && c.MangaId == mergedManga.Id,
                 ct
             )
         );

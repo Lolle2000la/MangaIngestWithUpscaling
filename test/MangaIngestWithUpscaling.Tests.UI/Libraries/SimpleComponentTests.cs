@@ -13,6 +13,7 @@ using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.ImageFiltering;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using MangaIngestWithUpscaling.Tests.UI.Helpers;
 using Microsoft.AspNetCore.Components;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -67,6 +68,7 @@ public class SimpleComponentTests : BunitContext
         Services.AddSingleton(typeof(IStringLocalizer<>), typeof(MockStringLocalizer<>));
         Services.AddSingleton(_dbContext);
         Services.AddSingleton(_mockTaskQueue);
+        Services.AddSingleton(TaskQueueUiTestSupport.CreateInertTaskRegistry());
         Services.AddSingleton(_mockMetadataChanger);
         Services.AddSingleton(_mockImageFilterService);
         Services.AddSingleton(_mockDialogService);

@@ -3,6 +3,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.MangaManagement;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Helpers;
@@ -83,11 +84,17 @@ public class RenameUpscaledChaptersSeriesTaskPreflightTests : IAsyncDisposable
                 // answers null.
                 Arg.Is<OriginalArchiveIndex>(i =>
                     i.GetMutationStaleReason() == null && i.IsComplete
-                )
+                ),
+                // The relocation shares the pre-flight session's gate batch instead of acquiring
+                // its own, so no deletion/mutation can interleave with the move. Pin coverage of
+                // the library roots rather than liveness: IsDisposed is already true by the time
+                // this verification runs (ProcessAsync returned and the session disposed the
+                // batch), while root coverage survives disposal.
+                Arg.Is<LibraryMutationBatch>(b => b != null && b.CoversAll(roots))
             );
         Assert.False(
             LibraryArchiveMutationGate.IsTracked(_notUpscaledRoot),
-            "the pre-flight session must release the library gate before Apply"
+            "the task must release the library gate once the relocation completes (no leak)"
         );
     }
 
@@ -119,7 +126,8 @@ public class RenameUpscaledChaptersSeriesTaskPreflightTests : IAsyncDisposable
                 Arg.Any<Chapter>(),
                 Arg.Any<string>(),
                 Arg.Any<string>(),
-                Arg.Any<OriginalArchiveIndex>()
+                Arg.Any<OriginalArchiveIndex>(),
+                Arg.Any<LibraryMutationBatch>()
             );
         Assert.False(LibraryArchiveMutationGate.IsTracked(_notUpscaledRoot));
     }
@@ -164,7 +172,8 @@ public class RenameUpscaledChaptersSeriesTaskPreflightTests : IAsyncDisposable
                 Arg.Any<Chapter>(),
                 Arg.Any<string>(),
                 Arg.Any<string>(),
-                Arg.Any<OriginalArchiveIndex>()
+                Arg.Any<OriginalArchiveIndex>(),
+                Arg.Any<LibraryMutationBatch>()
             );
         Assert.False(LibraryArchiveMutationGate.IsTracked(_notUpscaledRoot));
         Assert.False(LibraryArchiveMutationGate.IsTracked(_upscaledRoot));
@@ -214,7 +223,8 @@ public class RenameUpscaledChaptersSeriesTaskPreflightTests : IAsyncDisposable
                 Arg.Any<Chapter>(),
                 Arg.Any<string>(),
                 Arg.Any<string>(),
-                Arg.Any<OriginalArchiveIndex>()
+                Arg.Any<OriginalArchiveIndex>(),
+                Arg.Any<LibraryMutationBatch>()
             );
     }
 
@@ -321,6 +331,16 @@ public class RenameUpscaledChaptersSeriesTaskPreflightTests : IAsyncDisposable
         services.AddSingleton(Substitute.For<IStringLocalizer<RenameUpscaledChaptersSeriesTask>>());
         services.AddSingleton(Substitute.For<IFileSystem>());
         services.AddSingleton(metadataChanger);
+        // RenameUpscaledChaptersSeriesTask.ProcessAsync resolves the marker query through
+        // GetRequiredService, so the fixture must register the in-memory marker service
+        // (mirrors ServiceRegistration).
+        services.AddSingleton<DeletionMarkerService>();
+        services.AddSingleton<IDeletionMarkerManager>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
+        services.AddSingleton<IDeletionMarkerQuery>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
         return services.BuildServiceProvider();
     }
 

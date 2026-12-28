@@ -3,6 +3,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Services.QuietHours;
 using Microsoft.EntityFrameworkCore;
@@ -42,6 +43,16 @@ public class UpscaleTaskProcessorTests : IDisposable
 
         services.AddScoped<IQueueCleanup>(_ => mockQueueCleanup);
         services.AddSingleton(_mockPersistence);
+
+        // UpscaleTask.ProcessAsync resolves the marker query through GetRequiredService, so this
+        // provider must register the in-memory marker service (mirrors ServiceRegistration).
+        services.AddSingleton<DeletionMarkerService>();
+        services.AddSingleton<IDeletionMarkerManager>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
+        services.AddSingleton<IDeletionMarkerQuery>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
 
         var serviceProvider = services.BuildServiceProvider();
         _serviceProvider = serviceProvider;

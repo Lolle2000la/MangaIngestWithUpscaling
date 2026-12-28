@@ -76,4 +76,13 @@
   <data name="Error_Merging" xml:space="preserve">
     <value>Fehler: Das Zusammenführen ist fehlgeschlagen: {0}</value>
   </data>
+  <data name="Queued_Multiple" xml:space="preserve">
+    <value>Das Zusammenführen von {0} Mangas in '{1}' wurde in die Task-Warteschlange eingestellt.</value>
+  </data>
+  <data name="Queued_Single" xml:space="preserve">
+    <value>Das Zusammenführen in '{0}' wurde in die Task-Warteschlange eingestellt.</value>
+  </data>
+  <data name="Error_Queuing" xml:space="preserve">
+    <value>Fehler: Die Zusammenführung konnte nicht eingereiht werden: {0}</value>
+  </data>
 </root>

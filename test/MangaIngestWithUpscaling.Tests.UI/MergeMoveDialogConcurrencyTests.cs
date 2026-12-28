@@ -10,6 +10,8 @@ using MangaIngestWithUpscaling.Components.MangaManagement;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.MangaManagement;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using MangaIngestWithUpscaling.Tests.UI.Helpers;
@@ -28,6 +30,7 @@ public class MergeMoveDialogConcurrencyTests : BunitContext
 {
     private readonly IMangaMerger _merger = Substitute.For<IMangaMerger>();
     private readonly IMangaLibraryMover _mover = Substitute.For<IMangaLibraryMover>();
+    private readonly ITaskQueue _taskQueue = Substitute.For<ITaskQueue>();
     private readonly ISnackbar _snackbar = Substitute.For<ISnackbar>();
     private readonly RecordingLogger<MergeMangaDialog> _mergeLogger = new();
     private readonly RecordingLogger<MoveMangasToLibraryDialog> _moveLogger = new();
@@ -50,6 +53,7 @@ public class MergeMoveDialogConcurrencyTests : BunitContext
         Services.AddSingleton(typeof(IStringLocalizer<>), typeof(MockStringLocalizer<>));
         Services.AddSingleton(_merger);
         Services.AddSingleton(_mover);
+        Services.AddSingleton(_taskQueue);
         Services.AddSingleton(_dbContext);
         Services.AddSingleton(new CircuitDbContextGate());
 
@@ -70,22 +74,16 @@ public class MergeMoveDialogConcurrencyTests : BunitContext
     }
 
     [Fact]
-    public async Task MergeMangaDialog_Submit_DoubleClickRunsMergerOnceAndDisablesButtons()
+    public async Task MergeMangaDialog_Submit_EnqueuesMergeTaskOnceAndDisablesButtons()
     {
         Manga primary = CreateManga(1, "Primary");
         Manga other = CreateManga(2, "Other");
         var started = new TaskCompletionSource<bool>(
             TaskCreationOptions.RunContinuationsAsynchronously
         );
-        var release = new TaskCompletionSource<bool>(
-            TaskCreationOptions.RunContinuationsAsynchronously
-        );
-        _merger
-            .MergeAsync(
-                Arg.Any<Manga>(),
-                Arg.Any<IEnumerable<Manga>>(),
-                Arg.Any<CancellationToken>()
-            )
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _taskQueue
+            .EnqueueAsync(Arg.Any<MergeMangaTask>())
             .Returns(call =>
             {
                 started.TrySetResult(true);
@@ -118,7 +116,7 @@ public class MergeMoveDialogConcurrencyTests : BunitContext
         {
             IRenderedComponent<MudButton> mergeButton = provider
                 .FindComponents<MudButton>()
-                .First(button => button.Markup.Contains("Button_Merge"));
+                .First(button => button.Markup.Contains("Merge"));
             await provider.InvokeAsync(() =>
             {
                 _ = mergeButton.Instance.OnClick.InvokeAsync(new MouseEventArgs());
@@ -133,16 +131,9 @@ public class MergeMoveDialogConcurrencyTests : BunitContext
                     .First(button => button.Markup.Contains("Cancel"));
                 Assert.Contains("disabled", mergeButton.Markup);
                 Assert.Contains("disabled", cancelButton.Markup);
-                _merger
-                    .Received(1)
-                    .MergeAsync(
-                        primary,
-                        Arg.Is<IEnumerable<Manga>>(mangas => mangas.SequenceEqual(new[] { other })),
-                        Arg.Any<CancellationToken>()
-                    );
             });
 
-            release.TrySetResult(true);
+            release.TrySetResult();
             DialogResult? result = await dialog.Result.WaitAsync(
                 TimeSpan.FromSeconds(5),
                 CancellationToken.None
@@ -151,31 +142,36 @@ public class MergeMoveDialogConcurrencyTests : BunitContext
             Assert.False(result.Canceled);
             Assert.True(Assert.IsType<bool>(result.Data));
             provider.WaitForAssertion(() => Assert.Empty(provider.FindComponents<MudButton>()));
-            _ = _merger
+
+            // One merge task, primary first, every other selected manga merged into it. The
+            // double click must not queue a second merge.
+            _ = _taskQueue
                 .Received(1)
-                .MergeAsync(
-                    primary,
-                    Arg.Is<IEnumerable<Manga>>(mangas => mangas.SequenceEqual(new[] { other })),
-                    Arg.Any<CancellationToken>()
+                .EnqueueAsync(
+                    Arg.Is<MergeMangaTask>(t =>
+                        t.IntoMangaId == primary.Id && t.ToMerge.SequenceEqual(new[] { other.Id })
+                    )
+                );
+            _snackbar
+                .Received(1)
+                .Add(
+                    "Added the merge of 2 mangas into 'Primary' to the task queue.",
+                    Severity.Info
                 );
         }
         finally
         {
-            release.TrySetResult(true);
+            release.TrySetResult();
         }
     }
 
     [Fact]
-    public async Task MergeMangaDialog_Submit_WhenMergerThrows_ReportsAndClosesNotOk()
+    public async Task MergeMangaDialog_Submit_WhenEnqueueThrows_ReportsErrorAndClosesNotOk()
     {
         Manga primary = CreateManga(1, "Primary");
         Manga other = CreateManga(2, "Other");
-        _merger
-            .MergeAsync(
-                Arg.Any<Manga>(),
-                Arg.Any<IEnumerable<Manga>>(),
-                Arg.Any<CancellationToken>()
-            )
+        _taskQueue
+            .EnqueueAsync(Arg.Any<MergeMangaTask>())
             .Returns(call => Task.FromException(new InvalidOperationException("merge boom")));
 
         IRenderedComponent<MudDialogProvider> provider = Render<MudDialogProvider>();
@@ -202,7 +198,7 @@ public class MergeMoveDialogConcurrencyTests : BunitContext
 
         IRenderedComponent<MudButton> mergeButton = provider
             .FindComponents<MudButton>()
-            .First(button => button.Markup.Contains("Button_Merge"));
+            .First(button => button.Markup.Contains("Merge"));
         await provider.InvokeAsync(() =>
             mergeButton.Instance.OnClick.InvokeAsync(new MouseEventArgs())
         );
@@ -214,9 +210,12 @@ public class MergeMoveDialogConcurrencyTests : BunitContext
         Assert.NotNull(result);
         Assert.False(result.Canceled);
         Assert.False(Assert.IsType<bool>(result.Data));
-        _snackbar.Received(1).Add("Error_Merging", Severity.Error);
+        _snackbar
+            .Received(1)
+            .Add("Error: the merge could not be queued: merge boom", Severity.Error);
         Assert.Contains(_mergeLogger.Entries, entry =>
-            entry.Level == LogLevel.Error && entry.Message == "Failed to merge mangas into 1"
+            entry.Level == LogLevel.Error
+            && entry.Message == $"Failed to queue merge into {primary.Id}"
         );
     }
 

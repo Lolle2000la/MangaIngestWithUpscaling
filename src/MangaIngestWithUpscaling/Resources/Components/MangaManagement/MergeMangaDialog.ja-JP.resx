@@ -76,4 +76,13 @@
   <data name="Error_Merging" xml:space="preserve">
     <value>エラー: 結合に失敗しました: {0}</value>
   </data>
+  <data name="Queued_Multiple" xml:space="preserve">
+    <value>{0} 冊のマンガを '{1}' に結合する処理をタスクキューに追加しました。</value>
+  </data>
+  <data name="Queued_Single" xml:space="preserve">
+    <value>'{0}' への結合をタスクキューに追加しました。</value>
+  </data>
+  <data name="Error_Queuing" xml:space="preserve">
+    <value>エラー: 結合をキューに追加できませんでした: {0}</value>
+  </data>
 </root>

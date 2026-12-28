@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.IO.Compression;
+using System.Runtime.ExceptionServices;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Helpers;
@@ -70,6 +71,22 @@ public enum ReserveInFlightResult
 ///
 /// This is the server's <see cref="IPageSpoolStore"/> implementation; see that interface for the
 /// single-replica constraint the store's advisory locks assume.
+/// <para>
+/// Lifecycle operations (open/replace, seal, detach, remove, sweep, shutdown) are serialized by a
+/// per-task ref-counted <see cref="TaskLifecycle"/> — its monitor plus a pending-finalizer count
+/// and a single-flight open completion — under a lifecycle read/write lock that shutdown takes
+/// exclusively. The strict lock order is lifecycle read lock → task monitor →
+/// <see cref="PageStreamSession.Gate"/> → attempt/commit gate → spool root lock. The task monitor
+/// is never held across a blocking session-gate wait (a contended session gate is waited on
+/// outside the monitor, then the decision is retried top-to-bottom) nor across the store's
+/// root-lock/sweep waits. On the open path a reusable held session (and an assembling one)
+/// short-circuits before any reconcile or capacity check; when the store must open or adopt, the
+/// reconcile and the open run with the task monitor released and — when an existing session was
+/// found — its gate held across them as the attempt ownership lease, so a concurrent finalizer
+/// cannot close the attempt mid-open and no global sweep runs under the task monitor. A
+/// finalizer registers a pending intent before waiting on the session gate, so a same-task open
+/// waits on the finalizer's completion signal instead of stealing the gate from under it.
+/// </para>
 /// </summary>
 public sealed class PageStreamSpool : IPageSpoolStore
 {
@@ -85,6 +102,153 @@ public sealed class PageStreamSpool : IPageSpoolStore
     private readonly ILogger<PageStreamSpool> _logger;
     private readonly PageSpoolStore _store;
     private readonly long _maxTaskBytes;
+
+    /// <summary>
+    ///     Serializes the lifecycle operations (open/replace, seal, detach, remove, sweep,
+    ///     shutdown) against each other: opens and finalizers take the read lock, shutdown takes
+    ///     the write lock exclusively, so no open or finalize can interleave with the shutdown
+    ///     sweep. Non-recursive: a public method holding the read lock must call the
+    ///     <c>*Core</c> helpers, never another public read-lock-acquiring method.
+    /// </summary>
+    private readonly ReaderWriterLockSlim _lifecycleLock = new(LockRecursionPolicy.NoRecursion);
+
+    /// <summary>
+    ///     Per-task lifecycle state serializing the open/replace and finalize operations of one
+    ///     task, ref-counted so a lifecycle entry is only retired when no operation is using it.
+    ///     Replaces the former fixed stripe array: two operations on different tasks no longer
+    ///     share a gate, and the entry count is bounded by the live tasks.
+    /// </summary>
+    private readonly ConcurrentDictionary<int, TaskLifecycle> _taskLifecycles = new();
+
+    /// <summary>
+    ///     Set once <see cref="ShutdownGracefully"/> has claimed the write lock. Accessed only
+    ///     under <see cref="_lifecycleLock"/>: written under the write lock, read under the read
+    ///     lock by opens and finalizers, which then refuse instead of touching the store or the
+    ///     session map.
+    /// </summary>
+    private bool _shutdown;
+
+    /// <summary>Per-task lifecycle entry: the task monitor plus the single-flight open and
+    /// pending-finalizer bookkeeping described on <see cref="PageStreamSpool"/>.</summary>
+    private sealed class TaskLifecycle
+    {
+        /// <summary>The task monitor: acquired under the lifecycle read lock, released before any
+        /// blocking session-gate wait and before the store's open/sweep/root-lock waits; it is
+        /// held across a finalizer's own close/detach/remove transition (which blocks on neither
+        /// a session gate nor the root lock) and across short session-map decisions. Guards
+        /// <see cref="OpenCompletion"/>, <see cref="PendingFinalizers"/> and
+        /// <see cref="FinalizeCompletion"/>.</summary>
+        public object Gate { get; } = new();
+
+        /// <summary>Guards <see cref="RefCount"/> and <see cref="Retired"/>; separate from
+        /// <see cref="Gate"/> so taking or releasing a reference never blocks behind an operation
+        /// holding <see cref="Gate"/> (which would also bypass the contention seam in
+        /// <see cref="EnterTaskMonitor"/>).</summary>
+        public object LifetimeGate { get; } = new();
+
+        /// <summary>Number of in-flight operations holding this entry; the entry is retired and
+        /// removed from the map when the last one releases it. Guarded by
+        /// <see cref="LifetimeGate"/>.</summary>
+        public int RefCount;
+
+        /// <summary>Set once the entry is retired: no new references may be taken. Guarded by
+        /// <see cref="LifetimeGate"/>.</summary>
+        public bool Retired;
+
+        /// <summary>The single-flight open claimed by the current opener, if any. Other opens of
+        /// the same task wait on it instead of racing the store. Guarded by <see cref="Gate"/>.</summary>
+        public TaskCompletionSource? OpenCompletion;
+
+        /// <summary>Number of finalizers in flight for this task; while it is positive, opens of
+        /// the same task wait on <see cref="FinalizeCompletion"/> instead of stealing the session
+        /// gate. Guarded by <see cref="Gate"/>.</summary>
+        public int PendingFinalizers;
+
+        /// <summary>Completed when the last pending finalizer leaves; created when
+        /// <see cref="PendingFinalizers"/> rises from zero. Guarded by <see cref="Gate"/>.</summary>
+        public TaskCompletionSource? FinalizeCompletion;
+    }
+
+    /// <summary>
+    ///     A reference-counted hold on a <see cref="TaskLifecycle"/> entry. Disposing decrements
+    ///     the entry's ref count and retires it (marks it retired and removes it from the map)
+    ///     when the count reaches zero, so a concurrent acquirer either joins the entry or starts
+    ///     a fresh one. Idempotent.
+    /// </summary>
+    private sealed class TaskLifecycleLease : IDisposable
+    {
+        private readonly PageStreamSpool _owner;
+        private readonly int _taskId;
+        private readonly TaskLifecycle _lifecycle;
+        private bool _disposed;
+
+        public TaskLifecycleLease(PageStreamSpool owner, int taskId, TaskLifecycle lifecycle)
+        {
+            _owner = owner;
+            _taskId = taskId;
+            _lifecycle = lifecycle;
+        }
+
+        public TaskLifecycle Lifecycle => _lifecycle;
+
+        public void Dispose()
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            lock (_lifecycle.LifetimeGate)
+            {
+                if (--_lifecycle.RefCount == 0)
+                {
+                    _lifecycle.Retired = true;
+                    _owner._taskLifecycles.TryRemove(
+                        new KeyValuePair<int, TaskLifecycle>(_taskId, _lifecycle)
+                    );
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    ///     Takes a reference-counted hold on the task's lifecycle entry, creating it if absent.
+    ///     An entry retired between the lookup and the lock is skipped and the loop retries with a
+    ///     fresh entry.
+    /// </summary>
+    private TaskLifecycleLease AcquireTaskLifecycle(int taskId)
+    {
+        while (true)
+        {
+            TaskLifecycle lifecycle = _taskLifecycles.GetOrAdd(
+                taskId,
+                static _ => new TaskLifecycle()
+            );
+            lock (lifecycle.LifetimeGate)
+            {
+                if (!lifecycle.Retired)
+                {
+                    lifecycle.RefCount++;
+                    return new TaskLifecycleLease(this, taskId, lifecycle);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    ///     Enters the task's lifecycle monitor, invoking <see cref="TaskLifecycleContendedForTests"/>
+    ///     first when the non-blocking attempt fails. The caller must always pair this with a
+    ///     <see cref="Monitor.Exit"/> in a finally.
+    /// </summary>
+    private void EnterTaskMonitor(TaskLifecycle lifecycle, int taskId)
+    {
+        if (!Monitor.TryEnter(lifecycle.Gate))
+        {
+            TaskLifecycleContendedForTests?.Invoke(taskId);
+            Monitor.Enter(lifecycle.Gate);
+        }
+    }
 
     /// <summary>
     ///     Source fingerprints per task, so a repeat manifest stats the source instead of re-hashing
@@ -149,7 +313,8 @@ public sealed class PageStreamSpool : IPageSpoolStore
             placeholders,
             sourcePath: null,
             destinationIdentity: null,
-            sourceFingerprint: string.Empty
+            sourceFingerprint: string.Empty,
+            CancellationToken.None
         );
     }
 
@@ -157,10 +322,14 @@ public sealed class PageStreamSpool : IPageSpoolStore
     /// Returns the session for a task, opening or adopting the on-disk attempt for its pipeline: an
     /// existing attempt whose identity, engine, pipeline fingerprint, source fingerprint,
     /// destination and page set all match is adopted (its committed pages survive a restart), and
-    /// anything else gets a fresh attempt beside the abandoned one. Attempts locked by another
-    /// owner raise <see cref="PageSpoolContentionException"/> and an over-limit spool raises
-    /// <see cref="PageSpoolCapacityException"/>; both are retryable and must never be answered by
-    /// deleting the competing attempt.
+    /// anything else gets a fresh attempt beside the abandoned one.
+    /// <para>
+    /// Attempts actively locked by another non-closing owner raise
+    /// <see cref="PageSpoolContentionException"/>; an attempt observed terminal — or being closed by
+    /// its owner — is skipped and a fresh attempt may be created beside it; an over-limit spool
+    /// raises <see cref="PageSpoolCapacityException"/>. Both are retryable and must never be
+    /// answered by deleting the competing attempt.
+    /// </para>
     /// </summary>
     public async Task<PageStreamSession> GetOrCreateSessionAsync(
         int taskId,
@@ -184,14 +353,23 @@ public sealed class PageStreamSpool : IPageSpoolStore
             pages,
             sourcePath,
             destinationIdentity,
-            sourceFingerprint
+            sourceFingerprint,
+            cancellationToken
         );
     }
 
     /// <summary>
-    /// Opens (or adopts) the attempt for the request and reconciles it with the in-memory session
-    /// map. The store call happens before the session map is touched, so a rejected open (contention,
-    /// capacity, shutdown) never leaves a half-replaced session behind.
+    ///     Serializes the lifecycle operations of one task (open/replace, seal, detach, remove,
+    ///     sweep) on the task's lifecycle entry, under the lifecycle read lock. Lock order is
+    ///     strictly lifecycle read lock → task monitor → <see cref="PageStreamSession.Gate"/> →
+    ///     attempt/commit gate → spool root lock. The reconcile is not run here: a reusable held
+    ///     session (and an assembling one) short-circuits inside <see cref="OpenSessionCore"/>
+    ///     before any reconcile or capacity check. Only a new/adopted/fresh attempt pays for the
+    ///     store's global lazy reconcile (<see cref="PageSpoolStore.PrepareForOpen(CancellationToken)"/>),
+    ///     which runs in the open's store block outside the task monitor — with the existing
+    ///     session's gate still held as the attempt ownership lease when one was found — and the
+    ///     store open then runs with <c>skipReconcile</c> so it never re-enters that reconcile
+    ///     under the locks.
     /// </summary>
     private PageStreamSession OpenSession(
         int taskId,
@@ -200,7 +378,60 @@ public sealed class PageStreamSpool : IPageSpoolStore
         IReadOnlyList<SpoolPageDescriptor> pages,
         string? sourcePath,
         string? destinationIdentity,
-        string sourceFingerprint
+        string sourceFingerprint,
+        CancellationToken cancellationToken
+    )
+    {
+        _lifecycleLock.EnterReadLock();
+        try
+        {
+            if (_shutdown)
+            {
+                throw new PageSpoolException(
+                    "The page spool is shutting down; no new sessions are opened."
+                );
+            }
+
+            return OpenSessionCore(
+                taskId,
+                identity,
+                engineIdentity,
+                pages,
+                sourcePath,
+                destinationIdentity,
+                sourceFingerprint,
+                cancellationToken
+            );
+        }
+        finally
+        {
+            _lifecycleLock.ExitReadLock();
+        }
+    }
+
+    /// <summary>
+    ///     Opens (or adopts) the attempt for the request and reconciles it with the in-memory
+    ///     session map. Each iteration takes a lifecycle lease and decides under the task monitor:
+    ///     wait behind a pending finalizer, wait behind an in-flight open, reuse an assembling
+    ///     session, fast-reuse a session whose held attempt still matches the request (no reconcile
+    ///     or capacity check runs for it), or claim the single-flight open. The store block runs
+    ///     with the task monitor released; when an existing session was found, its gate is held
+    ///     across the store block as the attempt ownership lease, so a concurrent finalizer cannot
+    ///     close the attempt mid-open — the finalizer's pending intent meanwhile keeps this task's
+    ///     opens queued behind it. With no existing session a reusable held attempt is checked
+    ///     first; otherwise the store's global reconcile runs in the store block (outside the task
+    ///     monitor, before the open). Must be called under the lifecycle read lock (see
+    ///     <see cref="OpenSession"/>).
+    /// </summary>
+    private PageStreamSession OpenSessionCore(
+        int taskId,
+        string identity,
+        string engineIdentity,
+        IReadOnlyList<SpoolPageDescriptor> pages,
+        string? sourcePath,
+        string? destinationIdentity,
+        string sourceFingerprint,
+        CancellationToken cancellationToken
     )
     {
         PageSpoolOpenRequest request = new(
@@ -224,65 +455,281 @@ public sealed class PageStreamSpool : IPageSpoolStore
 
         while (true)
         {
-            PageStreamSession? existing = TryGetSession(taskId);
-            if (existing is not null)
+            cancellationToken.ThrowIfCancellationRequested();
+
+            using (TaskLifecycleLease lease = AcquireTaskLifecycle(taskId))
             {
-                lock (existing.Gate)
+                TaskLifecycle lifecycle = lease.Lifecycle;
+
+                PageStreamSession? existing = null;
+                TaskCompletionSource? openCompletion = null;
+                bool ownsOpen = false;
+                PageStreamSession? outcome = null;
+                Exception? openFailure = null;
+
+                // ---- Decide under the task monitor ----
+                bool monitorHeld = false;
+                try
                 {
-                    if (!existing.Finalized && existing.Assembling)
+                    EnterTaskMonitor(lifecycle, taskId);
+                    monitorHeld = true;
+
+                    if (lifecycle.PendingFinalizers > 0)
                     {
-                        // An assembly in progress owns the attempt: resetting now would abandon the
-                        // spool out from under the finalizer, which would then commit a superseded
-                        // identity's results. Leave the session alone: the caller sees the old
-                        // identity and restarts its worker, and once assembly finishes (and the
-                        // session is sealed) a later manifest opens a fresh attempt.
-                        existing.LastTouchedUtc = DateTime.UtcNow;
-                        return existing;
+                        // A finalizer of this task is in flight (it may be waiting for an assembly
+                        // to finish). Wait for its completion outside the monitor, then re-decide.
+                        TaskCompletionSource? finalizeCompletion = lifecycle.FinalizeCompletion;
+                        Monitor.Exit(lifecycle.Gate);
+                        monitorHeld = false;
+                        PendingFinalizeWaitForTests?.Invoke(taskId);
+                        finalizeCompletion!.Task.GetAwaiter().GetResult();
+                        continue;
+                    }
+
+                    if (lifecycle.OpenCompletion is { } inFlightOpen)
+                    {
+                        // Another open of this task is in flight: wait for it outside the monitor,
+                        // then re-decide against the session it installed.
+                        Monitor.Exit(lifecycle.Gate);
+                        monitorHeld = false;
+                        inFlightOpen.Task.GetAwaiter().GetResult();
+                        continue;
+                    }
+
+                    existing = TryGetSession(taskId);
+                    if (existing is not null)
+                    {
+                        // Probe with Lock.TryEnter, not Monitor.TryEnter: on this
+                        // System.Threading.Lock gate, Monitor.TryEnter observes neither a
+                        // lock-statement hold nor a Lock-API hold, so it would wrongly
+                        // succeed while the gate is busy.
+                        if (existing.Gate.TryEnter())
+                        {
+                            if (!existing.Finalized && existing.Assembling)
+                            {
+                                // An assembly in progress owns the attempt: resetting now would
+                                // abandon the spool out from under the finalizer, which would then
+                                // commit a superseded identity's results. Leave the session alone:
+                                // the caller sees the old identity and restarts its worker, and
+                                // once assembly finishes (and the session is sealed) a later
+                                // manifest opens a fresh attempt.
+                                existing.LastTouchedUtc = DateTime.UtcNow;
+                                outcome = existing;
+
+                                // Release the session gate first, then the task monitor.
+                                existing.Gate.Exit();
+                                Monitor.Exit(lifecycle.Gate);
+                                monitorHeld = false;
+                                return existing;
+                            }
+
+                            if (
+                                !existing.Finalized
+                                && _store.TryReuseHeldAttempt(existing.Attempt, request)
+                            )
+                            {
+                                // Fast reuse: the store still holds this session's attempt and its
+                                // manifest matches. Short-circuit exactly like the store's held
+                                // short-circuit — no reconcile, no capacity check, no open lease —
+                                // so an active session's repeat manifest never runs a global sweep
+                                // under these locks or is refused by the soft limit.
+                                existing.PageCount = pages.Count;
+                                existing.LastTouchedUtc = DateTime.UtcNow;
+
+                                // Release the session gate first, then the task monitor.
+                                existing.Gate.Exit();
+                                Monitor.Exit(lifecycle.Gate);
+                                monitorHeld = false;
+                                return existing;
+                            }
+
+                            // Claim the single-flight open and keep the session gate as the
+                            // attempt ownership lease across the store call.
+                            openCompletion = new TaskCompletionSource(
+                                TaskCreationOptions.RunContinuationsAsynchronously
+                            );
+                            lifecycle.OpenCompletion = openCompletion;
+                            ownsOpen = true;
+                        }
+                        else
+                        {
+                            // The session gate is busy: never block on it while holding the task
+                            // monitor. Release the monitor, wait for the gate outside it, and
+                            // re-decide from the top.
+                            Monitor.Exit(lifecycle.Gate);
+                            monitorHeld = false;
+                            SessionGateContendedForTests?.Invoke(taskId);
+                            lock (existing.Gate) { }
+                            continue;
+                        }
+                    }
+                    else
+                    {
+                        // Claim the single-flight open with no session gate to hold.
+                        openCompletion = new TaskCompletionSource(
+                            TaskCreationOptions.RunContinuationsAsynchronously
+                        );
+                        lifecycle.OpenCompletion = openCompletion;
+                        ownsOpen = true;
+                    }
+
+                    // The task monitor is never held across the store call.
+                    Monitor.Exit(lifecycle.Gate);
+                    monitorHeld = false;
+                }
+                finally
+                {
+                    if (monitorHeld)
+                    {
+                        Monitor.Exit(lifecycle.Gate);
                     }
                 }
-            }
 
-            PageSpoolAttempt attempt = _store.OpenOrAdopt(request);
-
-            if (existing is not null)
-            {
-                lock (existing.Gate)
+                // ---- Store block (single-flight open claimed) ----
+                if (!ownsOpen)
                 {
-                    if (!existing.Finalized && ReferenceEquals(existing.Attempt, attempt))
+                    // Defensive: every path that did not claim the open already continued or
+                    // returned above; never reach the store without the single-flight claim.
+                    continue;
+                }
+
+                try
+                {
+                    PageSpoolAttempt attempt;
+                    if (existing is null)
                     {
-                        // The opened attempt is the one this session already wraps: the pipeline is
-                        // unchanged, so reuse the session instead of churning instances.
-                        existing.PageCount = pages.Count;
-                        existing.LastTouchedUtc = DateTime.UtcNow;
-                        return existing;
+                        // No session to lease: check the store's held set for a reusable attempt
+                        // first — a short in-memory check with no reconcile and no disk scan.
+                        // Only a fresh or adopted open pays for the global reconcile, which runs
+                        // here outside the task monitor.
+                        PageSpoolAttempt? reusableHeld = _store.FindReusableHeldAttempt(request);
+                        if (reusableHeld is not null)
+                        {
+                            attempt = reusableHeld;
+                        }
+                        else
+                        {
+                            _store.PrepareForOpen(cancellationToken);
+                            attempt = _store.OpenOrAdopt(
+                                request,
+                                cancellationToken,
+                                skipReconcile: true
+                            );
+                        }
+                    }
+                    else
+                    {
+                        // Existing mismatch/finalized path: the task monitor is released and only
+                        // same-task operations wait, so running the reconcile here — with the
+                        // existing session's gate held as the attempt ownership lease — is
+                        // acceptable per the protocol.
+                        _store.PrepareForOpen(cancellationToken);
+                        attempt = _store.OpenOrAdopt(
+                            request,
+                            cancellationToken,
+                            skipReconcile: true
+                        );
+                    }
+
+                    AfterStoreOpenForTests?.Invoke();
+
+                    if (existing is not null)
+                    {
+                        // The existing session's gate is still held (the ownership lease).
+                        if (!existing.Finalized && ReferenceEquals(existing.Attempt, attempt))
+                        {
+                            // The opened attempt is the one this session already wraps: the
+                            // pipeline is unchanged, so reuse the session instead of churning
+                            // instances.
+                            existing.PageCount = pages.Count;
+                            existing.LastTouchedUtc = DateTime.UtcNow;
+                            outcome = existing;
+                        }
+                        else
+                        {
+                            // The identity, engine or pipeline changed, or the old session was
+                            // finalized under us: the store already abandoned the old attempt, so
+                            // replace the session instance. Callers still holding the old one see
+                            // Finalized and restart against the new attempt.
+                            existing.Finalized = true;
+                            existing.LastTouchedUtc = DateTime.UtcNow;
+
+                            PageStreamSession replacement = new(
+                                taskId,
+                                identity,
+                                engineIdentity,
+                                pages.Count,
+                                attempt
+                            );
+                            if (_sessions.TryUpdate(taskId, replacement, existing))
+                            {
+                                outcome = replacement;
+                            }
+
+                            // TryUpdate false: another path replaced the session concurrently.
+                            // Loop without closing the returned attempt — its owner is unknown.
+                        }
+                    }
+                    else
+                    {
+                        PageStreamSession session = new(
+                            taskId,
+                            identity,
+                            engineIdentity,
+                            pages.Count,
+                            attempt
+                        );
+                        if (_sessions.TryAdd(taskId, session))
+                        {
+                            outcome = session;
+                        }
+
+                        // TryAdd false: another manifest won the race to insert; re-evaluate
+                        // against its session next iteration.
                     }
                 }
-            }
-
-            PageStreamSession session = new(taskId, identity, engineIdentity, pages.Count, attempt);
-            if (existing is null)
-            {
-                if (_sessions.TryAdd(taskId, session))
+                catch (Exception ex)
                 {
-                    return session;
+                    openFailure = ex;
+                }
+                finally
+                {
+                    // Release the session gate BEFORE re-acquiring the task monitor.
+                    if (existing is not null)
+                    {
+                        existing.Gate.Exit();
+                    }
+
+                    EnterTaskMonitor(lifecycle, taskId);
+                    try
+                    {
+                        if (ReferenceEquals(lifecycle.OpenCompletion, openCompletion))
+                        {
+                            lifecycle.OpenCompletion = null;
+                        }
+                    }
+                    finally
+                    {
+                        Monitor.Exit(lifecycle.Gate);
+                    }
+
+                    // Wake anyone queued behind this open; they re-decide from the top.
+                    openCompletion?.TrySetResult();
                 }
 
-                // Another manifest won the race to insert; re-evaluate against its session.
-                continue;
-            }
+                if (openFailure is not null)
+                {
+                    // The claimed open is cleared and waiters woken; propagate the failure
+                    // (including OperationCanceledException) unchanged.
+                    ExceptionDispatchInfo.Capture(openFailure).Throw();
+                }
 
-            // The identity, engine or pipeline changed, or the old session was finalized under us:
-            // the store already abandoned the old attempt, so replace the session instance. Callers
-            // still holding the old one see Finalized and restart against the new attempt.
-            lock (existing.Gate)
-            {
-                existing.Finalized = true;
-                existing.LastTouchedUtc = DateTime.UtcNow;
-            }
+                if (outcome is not null)
+                {
+                    return outcome;
+                }
 
-            if (_sessions.TryUpdate(taskId, session, existing))
-            {
-                return session;
+                // Defensive race lost (session map changed under us): loop and re-decide.
             }
         }
     }
@@ -817,13 +1264,27 @@ public sealed class PageStreamSpool : IPageSpoolStore
     /// </summary>
     public string? Detach(int taskId)
     {
-        PageStreamSession? session = TryGetSession(taskId);
-        if (session is null || !TryFinalizeSession(session, PageSpoolState.Abandoned))
+        _lifecycleLock.EnterReadLock();
+        try
         {
-            return null;
-        }
+            if (_shutdown)
+            {
+                // Shutdown already finalized and closed every session; no new finalize runs.
+                return null;
+            }
 
-        return session.Directory;
+            PageStreamSession? session = TryGetSession(taskId);
+            if (session is null || !TryFinalizeSessionCore(session, PageSpoolState.Abandoned, null))
+            {
+                return null;
+            }
+
+            return session.Directory;
+        }
+        finally
+        {
+            _lifecycleLock.ExitReadLock();
+        }
     }
 
     /// <summary>
@@ -833,65 +1294,203 @@ public sealed class PageStreamSpool : IPageSpoolStore
     /// </summary>
     public string? Detach(PageStreamSession session)
     {
-        if (!TryFinalizeSession(session, PageSpoolState.Abandoned))
+        _lifecycleLock.EnterReadLock();
+        try
         {
-            return null;
-        }
+            if (_shutdown)
+            {
+                return null;
+            }
 
-        return session.Directory;
+            if (!TryFinalizeSessionCore(session, PageSpoolState.Abandoned, null))
+            {
+                return null;
+            }
+
+            return session.Directory;
+        }
+        finally
+        {
+            _lifecycleLock.ExitReadLock();
+        }
     }
 
     /// <summary>
-    /// Finalizes one specific session under its gate. The session is marked finalized and its held
-    /// attempt is detached from the store before the session is compare-and-removed from the map, so
-    /// a concurrent manifest either still observes the session (and, once it takes the gate, sees
-    /// <see cref="PageStreamSession.Finalized"/>) or observes none and opens through the store,
-    /// where the attempt is already detached and therefore seen as locked or terminal rather than
-    /// handed back as the held handle this finalization is about to close. When
-    /// <paramref name="closeState"/> is given, the detached attempt is closed — recording its
-    /// terminal STATE and releasing its lock — under this same gate, so a concurrent finalizer that
-    /// waits on the gate observes the closed attempt and its STATE, not a close still pending off
-    /// the gate. Returns false when another owner already finalized the session.
+    ///     Closes an attempt through the test seam when one is installed, otherwise through the
+    ///     store. Both finalize and sweep closures route through here so the hook sees every
+    ///     terminal close.
     /// </summary>
-    private bool TryFinalizeSession(PageStreamSession session, PageSpoolState? closeState = null)
+    private void CloseAttemptForState(PageSpoolAttempt attempt, PageSpoolState state)
     {
-        lock (session.Gate)
+        if (CloseAttemptForTests is { } closeAttemptForTests)
         {
-            if (session.Finalized)
-            {
-                return false;
-            }
-
-            session.Finalized = true;
-            _store.DetachAttempt(session.Attempt);
-            // The attempt is detached before the session leaves the map, so a manifest that sees no
-            // session can no longer obtain the held handle. The compare-and-remove still guards
-            // against a concurrent replacement; if it no longer matches, the session is already
-            // unobservable and the caller still closes the detached attempt.
-            _sessions.TryRemove(new KeyValuePair<int, PageStreamSession>(session.TaskId, session));
-            AfterSessionRemovedForTests?.Invoke();
-            // Close while still holding the gate (after the post-removal window): a racing caller
-            // that finds the session finalized only gets the gate once the STATE write and lock
-            // release are done, so it never returns to a worker before the terminal state is on
-            // disk. Keep the attempt lock held until after the window so a manifest sees contention
-            // rather than wrapping the handle being closed.
-            if (closeState is { } state)
-            {
-                // Hook in place of the real close, under the session gate as production does, so a
-                // test can hold one finalizer inside CloseAttempt and prove a concurrent finalizer
-                // waits on the gate and observes the closed attempt/STATE rather than racing it.
-                if (CloseAttemptForTests is { } closeAttemptForTests)
-                {
-                    closeAttemptForTests(session.Attempt, state);
-                }
-                else
-                {
-                    _store.CloseAttempt(session.Attempt, state);
-                }
-            }
-
-            return true;
+            closeAttemptForTests(attempt, state);
         }
+        else
+        {
+            _store.CloseAttempt(attempt, state);
+        }
+    }
+
+    /// <summary>
+    ///     Finalizes one specific session: marks it finalized and attempts to close its held
+    ///     attempt with the terminal <paramref name="state"/> (a best-effort STATE write plus the
+    ///     lock release) before the session is compare-and-removed from the map and before the
+    ///     post-removal test hook runs. The lock release, the detach, the removal and the hook all
+    ///     still run even if the close throws (the exception propagates after them), but the
+    ///     terminal STATE may lag on disk when its best-effort write failed — a caller that
+    ///     observes the session as gone observes the released attempt lock, never a close still
+    ///     pending off the gate.
+    ///     <para>
+    ///     Runs under the task lifecycle monitor and the session gate together. A pending
+    ///     finalizer is registered before any wait on the session gate and stays registered until
+    ///     this method exits, so a same-task open waits on the finalizer's completion signal
+    ///     instead of stealing the gate from under it. When the session gate is busy (e.g. an
+    ///     assembly in flight) the task monitor is released first and the gate is waited on
+    ///     outside it, then the transition is retried from the top — the task monitor is never
+    ///     held across a blocking session-gate wait.
+    ///     </para>
+    ///     Returns false when the session no longer qualifies (already finalized, replaced,
+    ///     assembling, or idle-fresh under <paramref name="idleCutoff"/>).
+    /// </summary>
+    private bool TryFinalizeSessionCore(
+        PageStreamSession session,
+        PageSpoolState state,
+        DateTime? idleCutoff
+    )
+    {
+        using TaskLifecycleLease lease = AcquireTaskLifecycle(session.TaskId);
+        TaskLifecycle lifecycle = lease.Lifecycle;
+
+        // Register the pending intent once, before any wait on the session gate: while
+        // PendingFinalizers is positive, opens of this task wait on FinalizeCompletion instead of
+        // racing for the gate.
+        bool pendingRegistered = false;
+        EnterTaskMonitor(lifecycle, session.TaskId);
+        try
+        {
+            if (lifecycle.PendingFinalizers == 0)
+            {
+                lifecycle.FinalizeCompletion = new TaskCompletionSource(
+                    TaskCreationOptions.RunContinuationsAsynchronously
+                );
+            }
+
+            lifecycle.PendingFinalizers++;
+            pendingRegistered = true;
+        }
+        finally
+        {
+            Monitor.Exit(lifecycle.Gate);
+        }
+
+        bool finalized = false;
+        try
+        {
+            while (true)
+            {
+                EnterTaskMonitor(lifecycle, session.TaskId);
+                bool monitorHeld = true;
+                try
+                {
+                    // Lock.TryEnter, not Monitor.TryEnter: monitor probes observe neither a
+                    // lock-statement hold nor a Lock-API hold on this gate.
+                    if (session.Gate.TryEnter())
+                    {
+                        try
+                        {
+                            // Revalidate under both gates: the session may have been touched,
+                            // finalized or started assembling while this finalizer waited.
+                            if (idleCutoff is { } cutoff)
+                            {
+                                if (
+                                    session.LastTouchedUtc >= cutoff
+                                    || session.Assembling
+                                    || session.Finalized
+                                )
+                                {
+                                    break;
+                                }
+                            }
+                            else if (session.Finalized)
+                            {
+                                break;
+                            }
+
+                            session.Finalized = true;
+
+                            // Attempt the close before the session becomes unobservable: while
+                            // both gates are still held the close writes its best-effort STATE
+                            // and releases the attempt lock, so a manifest that waits on the task
+                            // lifecycle observes the released lock rather than a close still
+                            // pending off the gate (the STATE may lag if its best-effort write
+                            // failed). The detach and removal run even if the close throws; a
+                            // throwing close propagates after them.
+                            try
+                            {
+                                CloseAttemptForState(session.Attempt, state);
+                            }
+                            finally
+                            {
+                                _store.DetachAttempt(session.Attempt);
+                                _sessions.TryRemove(
+                                    new KeyValuePair<int, PageStreamSession>(
+                                        session.TaskId,
+                                        session
+                                    )
+                                );
+                                AfterSessionRemovedForTests?.Invoke();
+                            }
+
+                            finalized = true;
+                        }
+                        finally
+                        {
+                            // Release the session gate before the task monitor.
+                            session.Gate.Exit();
+                        }
+
+                        break;
+                    }
+                }
+                finally
+                {
+                    if (monitorHeld)
+                    {
+                        Monitor.Exit(lifecycle.Gate);
+                    }
+                }
+
+                // The session gate is busy: never block on it while holding the task monitor.
+                // The pending intent keeps same-task opens queued behind this finalizer while it
+                // waits for the gate to free up.
+                SessionGateContendedForTests?.Invoke(session.TaskId);
+                lock (session.Gate) { }
+            }
+        }
+        finally
+        {
+            // De-register the pending intent; the last finalizer out releases anyone waiting on
+            // it. Any exception still propagates after this cleanup.
+            TaskCompletionSource? release = null;
+            EnterTaskMonitor(lifecycle, session.TaskId);
+            try
+            {
+                if (pendingRegistered && --lifecycle.PendingFinalizers == 0)
+                {
+                    release = lifecycle.FinalizeCompletion;
+                    lifecycle.FinalizeCompletion = null;
+                }
+            }
+            finally
+            {
+                Monitor.Exit(lifecycle.Gate);
+            }
+
+            release?.TrySetResult();
+        }
+
+        return finalized;
     }
 
     /// <summary>
@@ -901,18 +1500,35 @@ public sealed class PageStreamSpool : IPageSpoolStore
     /// later process adopts it. Returns false when this instance is no longer the task's current
     /// session, so a concurrent manifest that replaced it leaves its fresh state alone.
     /// </summary>
-    public bool SealSession(PageStreamSession session, PageSpoolState state) =>
-        TryFinalizeSession(session, state);
+    public bool SealSession(PageStreamSession session, PageSpoolState state)
+    {
+        _lifecycleLock.EnterReadLock();
+        try
+        {
+            if (_shutdown)
+            {
+                return false;
+            }
 
-    /// <summary>Deletes a detached session's directory. Best-effort.</summary>
+            return TryFinalizeSessionCore(session, state, null);
+        }
+        finally
+        {
+            _lifecycleLock.ExitReadLock();
+        }
+    }
+
+    /// <summary>
+    /// Deletes a detached session's directory. Best-effort: the store reclaims the detached
+    /// attempt under the spool root lock (renaming it to a <c>deleting-*</c> sibling) so a
+    /// concurrent manifest scan can never observe a half-deleted attempt; the recursive delete
+    /// runs outside the lock. Failures are best-effort and logged.
+    /// </summary>
     public void DeleteDirectory(string directory)
     {
         try
         {
-            if (Directory.Exists(directory))
-            {
-                Directory.Delete(directory, recursive: true);
-            }
+            _store.DeleteAttemptDirectory(directory);
         }
         catch (Exception ex)
         {
@@ -920,9 +1536,36 @@ public sealed class PageStreamSpool : IPageSpoolStore
         }
     }
 
+    /// <summary>
+    /// Detaches and finalizes the session, then deletes the detached attempt directory through the
+    /// root-lock-synchronized delete path. The recursive delete runs outside the lifecycle read
+    /// lock, so a large delete never delays a concurrent shutdown.
+    /// </summary>
     public void Remove(int taskId)
     {
-        string? directory = Detach(taskId);
+        string? directory = null;
+        _lifecycleLock.EnterReadLock();
+        try
+        {
+            if (_shutdown)
+            {
+                return;
+            }
+
+            PageStreamSession? session = TryGetSession(taskId);
+            if (
+                session is not null
+                && TryFinalizeSessionCore(session, PageSpoolState.Abandoned, null)
+            )
+            {
+                directory = session.Directory;
+            }
+        }
+        finally
+        {
+            _lifecycleLock.ExitReadLock();
+        }
+
         if (directory is not null)
         {
             DeleteDirectory(directory);
@@ -937,71 +1580,111 @@ public sealed class PageStreamSpool : IPageSpoolStore
     /// </summary>
     public void SweepStale(TimeSpan retention)
     {
-        DateTime cutoff = DateTime.UtcNow - retention;
-        foreach ((int taskId, PageStreamSession session) in _sessions)
-        {
-            bool interrupted;
-            lock (session.Gate)
-            {
-                // Check, close and remove atomically under the gate: a manifest/upload that
-                // refreshed LastTouchedUtc, or a finalize/reset that replaced the session, must not
-                // be swept. The compare-and-remove overload removes only this exact instance, so a
-                // newer live session is left alone.
-                if (session.LastTouchedUtc >= cutoff || session.Assembling || session.Finalized)
-                {
-                    continue;
-                }
-
-                // Close the attempt before the session becomes unobservable: a caller that sees
-                // the session gone must also observe the Interrupted STATE on disk, not a still
-                // Active attempt whose close is still pending off the gate. Detaching first keeps
-                // a racing manifest from grabbing the held handle; closing here releases the
-                // attempt lock so the manifest sees it as adoptable (Interrupted) or absent rather
-                // than wrapping an attempt about to close. SweepStale already checked !Assembling
-                // under the gate, and setting Finalized stops new writes/assembly.
-                session.Finalized = true;
-                _store.DetachAttempt(session.Attempt);
-                _store.CloseAttempt(session.Attempt, PageSpoolState.Interrupted);
-                interrupted = _sessions.TryRemove(
-                    new KeyValuePair<int, PageStreamSession>(taskId, session)
-                );
-                AfterSessionRemovedForTests?.Invoke();
-            }
-
-            if (interrupted)
-            {
-                _logger.LogInformation("Interrupting idle page spool for task {TaskId}.", taskId);
-            }
-        }
-
+        _lifecycleLock.EnterReadLock();
         try
         {
-            _store.Sweep(retention);
+            if (_shutdown)
+            {
+                return;
+            }
+
+            DateTime cutoff = DateTime.UtcNow - retention;
+            foreach ((int taskId, PageStreamSession session) in _sessions.ToArray())
+            {
+                try
+                {
+                    // The idle/assembly/finalized revalidation and the compare-and-remove happen
+                    // inside the core under the task lifecycle monitor and the session gate, so a
+                    // manifest that refreshed LastTouchedUtc — or a finalize/reset that replaced
+                    // the session — is never swept by mistake.
+                    if (TryFinalizeSessionCore(session, PageSpoolState.Interrupted, cutoff))
+                    {
+                        _logger.LogInformation(
+                            "Interrupting idle page spool for task {TaskId}.",
+                            taskId
+                        );
+                    }
+                }
+                catch (Exception ex)
+                {
+                    // One throwing close must not abort the rest of the sweep; the core already
+                    // detached and removed the session in its finally.
+                    _logger.LogWarning(ex, "Failed to sweep page spool for task {TaskId}.", taskId);
+                }
+            }
+
+            try
+            {
+                // The store sweep takes the spool root lock itself; keep it inside the lifecycle
+                // read lock so shutdown waits for it.
+                _store.Sweep(retention);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Page spool sweep failed.");
+            }
         }
-        catch (Exception ex)
+        finally
         {
-            _logger.LogWarning(ex, "Page spool sweep failed.");
+            _lifecycleLock.ExitReadLock();
         }
     }
 
     /// <summary>
-    /// Graceful shutdown: marks every open attempt Interrupted and releases its locks so a later
-    /// process can adopt the committed pages, and finalizes this instance's sessions. No spool
-    /// directory is deleted. Idempotent at the store level; new opens raise
-    /// <see cref="PageSpoolException"/> afterwards.
+    /// Graceful shutdown: takes the lifecycle write lock exclusively (so no open or finalize can
+    /// interleave), marks the spool shutting down, finalizes every session with the terminal
+    /// Interrupted state, and lets the store close every open attempt and release its locks so a
+    /// later process can adopt the committed pages. No spool directory is deleted. Idempotent at
+    /// the store level; new opens raise <see cref="PageSpoolException"/> afterwards.
     /// </summary>
     public void ShutdownGracefully()
     {
-        foreach (PageStreamSession session in _sessions.Values.ToArray())
+        if (!_lifecycleLock.TryEnterWriteLock(0))
         {
-            lock (session.Gate)
-            {
-                session.Finalized = true;
-            }
+            ShutdownContendedForTests?.Invoke();
+            _lifecycleLock.EnterWriteLock();
         }
 
-        _sessions.Clear();
-        _store.ShutdownGracefully();
+        try
+        {
+            _shutdown = true;
+
+            foreach (PageStreamSession session in _sessions.Values.ToArray())
+            {
+                try
+                {
+                    // The write lock excludes opens and finalizers, and the core takes no
+                    // lifecycle read lock, so the core is called directly here — never a public
+                    // read-lock-acquiring method. One throwing close must not abort the rest; the
+                    // core's finally already detached and removed the session.
+                    TryFinalizeSessionCore(session, PageSpoolState.Interrupted, null);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(
+                        ex,
+                        "Failed to finalize page spool for task {TaskId} during shutdown.",
+                        session.TaskId
+                    );
+                }
+            }
+
+            // Defensive: anything a racing path left behind is unobservable now.
+            _sessions.Clear();
+
+            try
+            {
+                _store.ShutdownGracefully();
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Page spool store shutdown failed.");
+            }
+        }
+        finally
+        {
+            _lifecycleLock.ExitWriteLock();
+        }
     }
 
     /// <summary>
@@ -1069,18 +1752,59 @@ public sealed class PageStreamSpool : IPageSpoolStore
 
     /// <summary>
     /// Test hook invoked inside the session gate immediately after a finalized/swept session is
-    /// compare-and-removed from the map. Lets a test pause at the point where a concurrent caller
-    /// can first observe the session as absent and assert the attempt was detached/closed first.
+    /// compare-and-removed from the map — by which point the attempt's terminal STATE is already on
+    /// disk and its lock released. Lets a test pause at the point where a concurrent caller can
+    /// first observe the session as absent and assert the terminal state is already observable.
+    /// Production leaves this null.
     /// </summary>
     internal Action? AfterSessionRemovedForTests { get; set; }
 
     /// <summary>
     /// Test seam invoked in place of <see cref="PageSpoolStore.CloseAttempt(PageSpoolAttempt, PageSpoolState)"/>
-    /// while the session gate is held (production leaves this null and calls the store directly).
-    /// Lets a test pause a finalizer inside the close and prove a concurrent finalizer blocks on
-    /// the gate until the terminal STATE is written and the attempt lock released.
+    /// while the task lifecycle monitor and the session gate are held (production leaves this null
+    /// and calls the store directly). Both finalize and sweep closures route through
+    /// <see cref="CloseAttemptForState"/>, so the hook sees every terminal close. The hook is
+    /// expected to close the attempt; the spool detaches it afterwards regardless. Lets a test
+    /// pause a finalizer inside the close and prove a concurrent finalizer blocks on the gates
+    /// until the terminal STATE is written and the attempt lock released.
     /// </summary>
     internal Action<PageSpoolAttempt, PageSpoolState>? CloseAttemptForTests { get; set; }
+
+    /// <summary>
+    /// Test seam invoked before blocking on a task's lifecycle monitor when the non-blocking
+    /// <see cref="Monitor.TryEnter"/> fails (production leaves this null). Lets a test observe and
+    /// delay contention on the per-task lifecycle monitor.
+    /// </summary>
+    internal Action<int>? TaskLifecycleContendedForTests { get; set; }
+
+    /// <summary>
+    /// Test seam invoked each time a lifecycle operation fails the non-blocking
+    /// <see cref="Lock.TryEnter()"/> probe on a session gate and is about to wait on it (or
+    /// retry) outside the task monitor (production leaves this null). Lets a test observe
+    /// session-gate contention without deadlocking it.
+    /// </summary>
+    internal Action<int>? SessionGateContendedForTests { get; set; }
+
+    /// <summary>
+    /// Test seam invoked by an open before it waits on a pending finalizer's completion signal
+    /// (production leaves this null). Lets a test observe an open parked behind a finalizer.
+    /// </summary>
+    internal Action<int>? PendingFinalizeWaitForTests { get; set; }
+
+    /// <summary>
+    /// Test seam invoked by an open immediately after the store's open/adopt returns and before the
+    /// session map is reconciled — while the existing session's gate (the attempt ownership lease)
+    /// is still held when there was one (production leaves this null). Lets a test pause the open
+    /// between the store call and the session replacement.
+    /// </summary>
+    internal Action? AfterStoreOpenForTests { get; set; }
+
+    /// <summary>
+    /// Test seam invoked at the start of <see cref="ShutdownGracefully"/> when the lifecycle write
+    /// lock could not be taken non-blockingly, before the blocking take (production leaves this
+    /// null). Lets a test observe a shutdown parked behind an open or finalize.
+    /// </summary>
+    internal Action? ShutdownContendedForTests { get; set; }
 
     private readonly record struct SourceFingerprintCacheEntry(
         string SourcePath,

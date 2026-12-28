@@ -1,6 +1,7 @@
 ﻿@page "/mangas"
 @using System.Web
 @using System.Reactive.Subjects
+@using MangaIngestWithUpscaling.Data.BackgroundTaskQueue
 @using MangaIngestWithUpscaling.Data.LibraryManagement
 @using MangaIngestWithUpscaling.Services.BackgroundTaskQueue
 @using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks
@@ -9,7 +10,6 @@
 @using MangaIngestWithUpscaling.Helpers
 @using Humanizer
 @using System.Globalization
-@using System.Diagnostics
 @using Microsoft.EntityFrameworkCore.ChangeTracking
 @implements IDisposable
 
@@ -18,10 +18,10 @@
 @inject NavigationManager NavigationManager
 @inject IMangaMetadataChanger MangaMetadataChanger
 @inject ITaskQueue TaskQueue
+@inject TaskRegistry TaskRegistry
 @inject ISnackbar Snackbar
 @inject ILogger<Mangas> Logger
 @inject IStringLocalizer<Mangas> Loc
-@inject IStringLocalizer<RenameProgressState> RenameLoc
 
 <PageTitle>@Loc["PageTitle"]</PageTitle>
 
@@ -52,39 +52,22 @@
             <MudItem xs="12">
                 <MudStack Row="true">
                     <MudButton Variant="Variant.Filled" Color="Color.Primary" StartIcon="@Icons.Material.Filled.Merge"
-                        Disabled="@(_isProcessing || selectedMangas == null || selectedMangas.Count < 2)"
+                        Disabled="@(_isProcessing || selectedMangas == null || selectedMangas.Count < 2 || AnySelectedLocked)"
                         OnClick="OnMergeSelected">
                         @Loc["MergeSelected"]
                     </MudButton>
                     <MudButton Variant="Variant.Filled" Color="Color.Secondary"
                         StartIcon="@Icons.Material.Filled.Shuffle"
-                        Disabled="@(_isProcessing || selectedMangas == null || selectedMangas.Count == 0)"
+                        Disabled="@(_isProcessing || selectedMangas == null || selectedMangas.Count == 0 || AnySelectedLocked)"
                         OnClick="OnMoveSelectedToNewLibrary">@Loc["MoveSelected"]
                     </MudButton>
                     <MudButton Variant="Variant.Filled" Color="Color.Error" OnClick="OnDeleteSelected"
                         StartIcon="@Icons.Material.Filled.DeleteSweep"
-                        Disabled="@(_isProcessing || selectedMangas == null || selectedMangas.Count == 0)">
+                        Disabled="@(_isProcessing || selectedMangas == null || selectedMangas.Count == 0 || AnySelectedLocked)">
                         @Loc["DeleteSelected"]
                     </MudButton>
                 </MudStack>
             </MudItem>
-            @if (Rename.IsRenaming)
-            {
-                <MudItem xs="12">
-                    <MudStack Spacing="1" Class="mt-1">
-                        <MudProgressLinear Indeterminate="@(Rename.Percent is null)" Value="@(Rename.Percent ?? 0)"
-                            Color="Color.Primary" />
-                        <MudStack Row="true" AlignItems="AlignItems.Center" Spacing="2">
-                            <MudText Typo="Typo.caption" Color="Color.Info">@Rename.Status</MudText>
-                            <MudButton Variant="Variant.Text" Color="Color.Warning" Size="Size.Small"
-                                StartIcon="@Icons.Material.Filled.Cancel" OnClick="Rename.CancelRename"
-                                Disabled="@Rename.IsCancelling">
-                                @RenameLoc["Rename_Cancel"]
-                            </MudButton>
-                        </MudStack>
-                    </MudStack>
-                </MudItem>
-            }
         </MudGrid>
 
     </ToolBarContent>
@@ -109,7 +92,16 @@
     </HeaderContent>
     <RowTemplate>
         <MudTd DataLabel="@Loc["Header_Library"]">@context.Library.Name</MudTd>
-        <MudTd DataLabel="@Loc["Header_Title"]">@context.PrimaryTitle</MudTd>
+        <MudTd DataLabel="@Loc["Header_Title"]">
+            @context.PrimaryTitle
+            @if (IsMangaLocked(context.Id))
+            {
+                <MudTooltip Text="@Loc["Tooltip_MangaLocked"]">
+                    <MudIcon Icon="@Icons.Material.Filled.Lock" Size="Size.Small" Color="Color.Warning"
+                        Class="ml-1" />
+                </MudTooltip>
+            }
+        </MudTd>
         <MudTd DataLabel="@Loc["Header_Chapters"]">@string.Format(Loc["ChapterCount"],
                         Loc["Word_Chapter"].Value.ToLocalizedQuantity(context.Chapters.Count(),
                         CultureInfo.CurrentUICulture), context.Chapters.Count(c => c.IsUpscaled))
@@ -117,7 +109,7 @@
         <MudTd DataLabel="@Loc["Header_ShouldUpscale"]">@(context.ShouldUpscale is not null ?
                         context.ShouldUpscale.Value : Loc["UseLibrarySettings"])</MudTd>
         <MudTd>
-            @if (_isProcessing)
+            @if (_isProcessing || IsMangaLocked(context.Id))
             {
                 <MudIconButton Icon="@Icons.Material.Filled.Edit" Variant="Variant.Text" Size="Size.Small" Disabled="true" />
             }
@@ -128,22 +120,51 @@
                 </a>
             }
             <MudIconButton Icon="@Icons.Material.Filled.ImageAspectRatio" Variant="Variant.Text" Size="Size.Small"
-                title="@Loc["Tooltip_Upscale"]" OnClick="_ => OnUpscaleSpecific(context)" Disabled="@_isProcessing" />
+                title="@Loc["Tooltip_Upscale"]" OnClick="_ => OnUpscaleSpecific(context)"
+                Disabled="@(_isProcessing || IsMangaDeleteLocked(context.Id))" />
             <MudIconButton Icon="@Icons.Material.Filled.Delete" Color="Color.Error" Variant="Variant.Text"
                 OnClick="_ => OnDeleteSpecific(context)" title="@Loc["Tooltip_Delete"]" Size="Size.Small"
-                Disabled="@_isProcessing" />
+                Disabled="@(_isProcessing || IsMangaLocked(context.Id))" />
+            @if (GetPendingCancellableLock(context.Id) is { } pendingLock)
+            {
+                <MudIconButton Icon="@Icons.Material.Filled.Cancel" Color="Color.Warning" Variant="Variant.Text"
+                    Size="Size.Small" title="@Loc["Tooltip_CancelQueuedTask"]"
+                    OnClick="_ => OnCancelPendingTaskAsync(pendingLock.TaskId)" />
+            }
+            @if (GetProcessingLock(context.Id) is { } processingLock)
+            {
+                @if (processingLock.CancellationRequested)
+                {
+                    <MudIconButton Icon="@Icons.Material.Filled.StopCircle" Color="Color.Warning"
+                        Variant="Variant.Text" Size="Size.Small" Disabled="true"
+                        title="@Loc["Text_TaskCancelling"]" />
+                }
+                else if (processingLock.CanCancelRunning)
+                {
+                    <MudIconButton Icon="@Icons.Material.Filled.StopCircle" Color="Color.Warning"
+                        Variant="Variant.Text" Size="Size.Small" Class="cancel-running-task-button"
+                        title="@Loc["Tooltip_CancelRunningTask"]"
+                        OnClick="_ => OnCancelRunningTaskAsync(processingLock.TaskId)" />
+                }
+                else if (processingLock.IsFinalizing)
+                {
+                    <MudText Typo="Typo.caption" Color="Color.Info">@Loc["Text_TaskFinalizing"]</MudText>
+                }
+            }
         </MudTd>
     </RowTemplate>
     <RowEditingTemplate>
         <MudTd DataLabel="@Loc["Header_Library"]">@context.Library.Name</MudTd>
         <MudTd DataLabel="@Loc["Header_Title"]">
-            <MudTextField @bind-Value="context.PrimaryTitle" Required Disabled="@_isProcessing" />
+            <MudTextField @bind-Value="context.PrimaryTitle" Required
+                Disabled="@(_isProcessing || IsMangaLocked(context.Id))" />
         </MudTd>
         <MudTd DataLabel="@Loc["Header_Chapters"]">@string.Format(Loc["ChapterCount"],
                         context.Chapters.Count(), context.Chapters.Count(c => c.IsUpscaled))
         </MudTd>
         <MudTd DataLabel="@Loc["Header_ShouldUpscale"]">
-            <MudCheckBox T="bool?" TriState="true" @bind-Value="context.ShouldUpscale" Disabled="@_isProcessing" />
+            <MudCheckBox T="bool?" TriState="true" @bind-Value="context.ShouldUpscale"
+                Disabled="@(_isProcessing || IsMangaLocked(context.Id))" />
         </MudTd>
 
     </RowEditingTemplate>
@@ -160,9 +181,25 @@
     private bool _parametersInitialized = false;
     private bool _isOwnNavigation = false;
     private bool _isProcessing;
-    private RenameProgressState? _rename;
-    private RenameProgressState Rename => _rename ??= new RenameProgressState(RenameLoc, RefreshAsync);
     private readonly Subject<string> _searchSubject = new();
+
+    // Live view of which displayed mangas are locked by a manga-mutation background task
+    // (rename/delete/merge). The subscription is rebuilt whenever the loaded page's id set
+    // changes; the callback runs on the registry's flush thread and marshals into the circuit.
+    private ITaskResourceSubscription? _lockSubscription;
+    private HashSet<int> _displayedMangaIds = new();
+    private HashSet<int> _lockedMangaIds = new();
+
+    // Subset of _lockedMangaIds held by a delete task: upscaling must stop for those rows,
+    // while rename/merge locks only gate mutations.
+    private HashSet<int> _deleteLockedMangaIds = new();
+    private bool _tableReloadInFlight;
+    private bool _tableReloadRequested;
+
+    // Set by Dispose: navigation during an in-flight reload must not create a new lock
+    // subscription after disposal, and a registry callback that lands after disposal must
+    // not marshal work into the dead circuit.
+    private volatile bool _disposed;
 
     [Parameter]
     [SupplyParameterFromQuery(Name = "search")]
@@ -353,6 +390,7 @@
         {
             var totalItems = await query.CountAsync(cancellationToken: cancellationToken);
             var items = await query.Skip(state.Page * state.PageSize).Take(state.PageSize).ToListAsync(cancellationToken);
+            ResubscribeLocks(items);
             return new TableData<Manga> { Items = items, TotalItems = totalItems };
         }
         catch (Exception e)
@@ -363,9 +401,237 @@
         }
     }
 
+    private bool IsMangaLocked(int mangaId) => _lockedMangaIds.Contains(mangaId);
+
+    // Rename/merge locks keep upscaling allowed; only a delete lock (the manga is about to
+    // disappear) disables the row's upscale action.
+    private bool IsMangaDeleteLocked(int mangaId) => _deleteLockedMangaIds.Contains(mangaId);
+
+    private bool AnySelectedLocked =>
+        selectedMangas != null
+        && selectedMangas.Any(manga => IsMangaLocked(manga.Id));
+
+    /// <summary>
+    ///     The pending, cancellable task locking <paramref name="mangaId" />, if any: the row-level
+    ///     affordance to pull a queued rename/delete/merge back out before it starts running.
+    /// </summary>
+    private TaskResourceEntry? GetPendingCancellableLock(int mangaId)
+    {
+        ITaskResourceSubscription? subscription = _lockSubscription;
+        if (subscription is null)
+        {
+            return null;
+        }
+
+        return subscription
+            .Current.EntriesFor(TaskResourceKey.Manga(mangaId))
+            .FirstOrDefault(entry =>
+                entry.IsLocking
+                && entry.Status == PersistedTaskStatus.Pending
+                && entry.CanCancelPending
+            );
+    }
+
+    /// <summary>
+    ///     The currently running (Processing) task locking <paramref name="mangaId" />, if any:
+    ///     the row-level view of an active task, used to reflect its cancelling/finalizing state
+    ///     and to offer running cancellation only while the live policy allows it.
+    /// </summary>
+    private TaskResourceEntry? GetProcessingLock(int mangaId)
+    {
+        ITaskResourceSubscription? subscription = _lockSubscription;
+        if (subscription is null)
+        {
+            return null;
+        }
+
+        return subscription
+            .Current.EntriesFor(TaskResourceKey.Manga(mangaId))
+            .FirstOrDefault(entry =>
+                entry.IsLocking && entry.Status == PersistedTaskStatus.Processing
+            );
+    }
+
+    private async Task OnCancelPendingTaskAsync(int taskId)
+    {
+        try
+        {
+            // A Removed outcome is reflected by the next registry flush: the lock projection
+            // changes, the coalesced reload below refreshes the row and the cancel button
+            // disappears. Never unlock locally here. Any other outcome means the task is no
+            // longer pending-cancellable; report it and let the next flush update the indicator
+            // (the row stays locked when the task already started).
+            PendingCancelOutcome outcome = await TaskQueue.TryCancelPendingAsync(taskId);
+            switch (outcome)
+            {
+                case PendingCancelOutcome.Removed:
+                    Snackbar.Add(Loc["CancelPending_Removed"], Severity.Success);
+                    break;
+                case PendingCancelOutcome.NotPending:
+                    Snackbar.Add(Loc["CancelPending_NotPending"], Severity.Warning);
+                    break;
+                case PendingCancelOutcome.NotCancellable:
+                    Snackbar.Add(Loc["CancelPending_NotCancellable"], Severity.Warning);
+                    break;
+                case PendingCancelOutcome.NotFound:
+                    Snackbar.Add(Loc["CancelPending_NotFound"], Severity.Info);
+                    break;
+            }
+            await RefreshAsync();
+        }
+        catch (Exception e)
+        {
+            Snackbar.Add($"Error: {e.Message}", Severity.Error);
+            Logger.LogError(e, "Failed to cancel pending task {TaskId}", taskId);
+        }
+    }
+
+    private async Task OnCancelRunningTaskAsync(int taskId)
+    {
+        try
+        {
+            // The queue freshly validates the Processing status and the live progress gate and
+            // dispatches to the owning processor; the registry subscription is the source of
+            // truth, so never mutate the lock indicators locally here. Any non-accepted outcome
+            // is a race or a refusal: report it and let the next flush update the indicator.
+            RunningCancelOutcome outcome = await TaskQueue.TryCancelRunningAsync(taskId);
+            switch (outcome)
+            {
+                case RunningCancelOutcome.Requested:
+                    Snackbar.Add(Loc["CancelRunning_Requested"], Severity.Success);
+                    break;
+                case RunningCancelOutcome.NotProcessing:
+                    Snackbar.Add(Loc["CancelRunning_NotProcessing"], Severity.Warning);
+                    break;
+                case RunningCancelOutcome.NotCancellable:
+                    Snackbar.Add(Loc["CancelRunning_NotCancellable"], Severity.Warning);
+                    break;
+                case RunningCancelOutcome.NotFound:
+                    Snackbar.Add(Loc["CancelRunning_NotFound"], Severity.Info);
+                    break;
+            }
+            await RefreshAsync();
+        }
+        catch (Exception e)
+        {
+            Snackbar.Add($"Error: {e.Message}", Severity.Error);
+            Logger.LogError(e, "Failed to cancel running task {TaskId}", taskId);
+        }
+    }
+
+    private void ResubscribeLocks(IReadOnlyList<Manga> items)
+    {
+        if (_disposed)
+        {
+            // The component was disposed while this table load was still in flight: subscribing
+            // now would leak the subscription past disposal.
+            return;
+        }
+
+        HashSet<int> ids = items.Select(manga => manga.Id).ToHashSet();
+        if (_displayedMangaIds.SetEquals(ids))
+        {
+            // Same id set (e.g. a sort change within the page): the subscription stays valid.
+            return;
+        }
+
+        _displayedMangaIds = ids;
+        _lockSubscription?.Dispose();
+        _lockSubscription = TaskRegistry.SubscribeResources(
+            ids.Select(id => TaskResourceKey.Manga(id)),
+            OnMangaLocksChanged
+        );
+        // Seed the indicator from the initial snapshot; the render that follows this load picks
+        // the values up, so no explicit StateHasChanged is needed here.
+        ApplyLockSnapshot(_lockSubscription.Current);
+    }
+
+    private void OnMangaLocksChanged(TaskResourceSnapshot snapshot)
+    {
+        // The callback runs on the registry's flush thread, outside the registry lock: marshal
+        // into the circuit context and treat a disposed component (navigation) as a no-op.
+        if (_disposed)
+        {
+            return;
+        }
+
+        _ = InvokeAsync(() =>
+        {
+            try
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                bool released = ApplyLockSnapshot(snapshot);
+                StateHasChanged();
+                if (released)
+                {
+                    _ = RequestCoalescedTableReloadAsync();
+                }
+            }
+            catch (ObjectDisposedException) { }
+            catch (InvalidOperationException) { }
+        });
+    }
+
+    /// <summary>
+    ///     Recomputes the locked-id set from a snapshot. Returns whether any previously locked
+    ///     displayed manga released its lock — the trigger for reloading the table, because a
+    ///     finished rename/delete/merge changed the rows underneath.
+    /// </summary>
+    private bool ApplyLockSnapshot(TaskResourceSnapshot snapshot)
+    {
+        HashSet<int> locked = _displayedMangaIds
+            .Where(id => snapshot.HasMangaMutationLock(id))
+            .ToHashSet();
+        HashSet<int> deleteLocked = _displayedMangaIds
+            .Where(id =>
+                snapshot
+                    .EntriesFor(TaskResourceKey.Manga(id))
+                    .Any(entry =>
+                        entry.IsLocking && entry.TaskTypeName == nameof(DeleteMangaTask)
+                    )
+            )
+            .ToHashSet();
+        bool released = _lockedMangaIds.Any(id => !locked.Contains(id));
+        _lockedMangaIds = locked;
+        _deleteLockedMangaIds = deleteLocked;
+        return released;
+    }
+
+    private async Task RequestCoalescedTableReloadAsync()
+    {
+        if (_tableReloadInFlight)
+        {
+            // A reload is already running: remember the request so it runs once more afterwards
+            // instead of stacking concurrent reloads. Every caller is marshalled onto the
+            // circuit context, so the flags need no lock.
+            _tableReloadRequested = true;
+            return;
+        }
+
+        _tableReloadInFlight = true;
+        try
+        {
+            do
+            {
+                _tableReloadRequested = false;
+                await ReloadTableAsync();
+            }
+            while (_tableReloadRequested);
+        }
+        finally
+        {
+            _tableReloadInFlight = false;
+        }
+    }
+
     private async Task OnMergeSelected()
     {
-        if (_isProcessing || selectedMangas == null || !selectedMangas.Any()) return;
+        if (_isProcessing || selectedMangas == null || !selectedMangas.Any() || AnySelectedLocked)
+            return;
         _isProcessing = true;
         try
         {
@@ -399,7 +665,7 @@
 
     private async Task OnMoveSelectedToNewLibrary()
     {
-        if (_isProcessing || !selectedMangas.Any()) return;
+        if (_isProcessing || !selectedMangas.Any() || AnySelectedLocked) return;
         _isProcessing = true;
         try
         {
@@ -431,12 +697,12 @@
 
     private async Task OnDeleteSelected()
     {
-        if (_isProcessing || !selectedMangas.Any()) return;
+        if (_isProcessing || !selectedMangas.Any() || AnySelectedLocked) return;
         _isProcessing = true;
         try
         {
-            // Snapshot the selection: the dialog reconciles/prunes rows while it runs, and iterating
-            // a live selection set could otherwise see rows removed mid-batch.
+            // Snapshot the selection: the dialog enqueues the delete tasks while it runs, and
+            // iterating a live selection set could otherwise see it change mid-batch.
             var parameters = new DialogParameters<DeleteMangasDialog>
             {
                 { x => x.Mangas, selectedMangas.ToList() }
@@ -450,8 +716,9 @@
 
             if (result is { Canceled: false })
             {
+                // The deletions run as background tasks; the rows stay until each task
+                // completes, which the lock subscription reloads the table for.
                 await table.ReloadServerData();
-                await PruneDetachedSelectionAsync();
             }
         }
         catch (Exception e)
@@ -468,7 +735,7 @@
 
     private async Task OnDeleteSpecific(Manga manga)
     {
-        if (_isProcessing) return;
+        if (_isProcessing || IsMangaLocked(manga.Id)) return;
         _isProcessing = true;
         try
         {
@@ -483,7 +750,6 @@
             if (result is { Canceled: false })
             {
                 await table.ReloadServerData();
-                await PruneDetachedSelectionAsync();
             }
         }
         catch (Exception e)
@@ -498,19 +764,14 @@
         }
     }
 
-    private Task PruneDetachedSelectionAsync() =>
-        _dbGate.RunAsync(() =>
-        {
-            // The delete dialog detaches the manga rows it deleted from this circuit's context;
-            // drop them from the selection so later bulk actions cannot reference deleted rows.
-            // Entry() reads the shared change tracker, so this runs through the context gate.
-            selectedMangas.RemoveWhere(manga => DbContext.Entry(manga).State == EntityState.Detached);
-            return Task.CompletedTask;
-        });
-
     private async Task OnUpscaleSpecific(Manga manga)
     {
-        if (_isProcessing || manga.EffectiveUpscalerProfile == null) return;
+        if (
+            _isProcessing
+            || manga.EffectiveUpscalerProfile == null
+            || IsMangaDeleteLocked(manga.Id)
+        )
+            return;
         _isProcessing = true;
         try
         {
@@ -625,14 +886,6 @@
                 state.PropertyVersions.TryGetValue(propertyName, out int version)
                 && version > baselineVersion
             );
-    }
-
-    private void RecordRowTitleCommit(int mangaId)
-    {
-        lock (_rowEditLock)
-        {
-            RecordRowTitleCommitLocked(mangaId);
-        }
     }
 
     private void RecordRowFullSave(int mangaId)
@@ -1137,44 +1390,66 @@
         RowEditSession? session = GetRowEditSession(manga);
         try
         {
-            RenameResult? collisionResolution = null;
-            if (
-                !_isProcessing
-                && session != null
-                && manga.PrimaryTitle != session.Snapshot.PrimaryTitle
-            )
-            {
-                // Resolve the title-collision prompt before taking the circuit-wide gate: awaiting the
-                // user while holding it would block every other gated operation on the circuit. The
-                // service revalidates the title inside the gate before applying the rename.
-                collisionResolution = await MangaMetadataChanger.ResolveTitleCollisionAsync(
-                    manga.Id,
-                    manga.PrimaryTitle.Trim(),
-                    CancellationToken.None
-                );
-            }
-
-            bool reload = false;
-            await _dbGate.RunAsync(async () =>
-            {
-                reload = await OnCommitEditCore(m, collisionResolution, session);
-            });
-
-            if (!reload)
+            if (session is null)
             {
                 return;
+            }
+
+            // Capture the draft title before the pre-save puts the tracked title back to the
+            // persisted old value: the collision prompt and the queued rename task need it.
+            string? draftTitle =
+                manga.PrimaryTitle != session.Snapshot.PrimaryTitle
+                    ? manga.PrimaryTitle.Trim()
+                    : null;
+
+            // Persist the row's other edits first, under the circuit gate, with the title kept at
+            // the persisted old value: the rename runs as a background task and must not write
+            // the title inline. Saved non-title edits then survive a declined merge, a failed
+            // prompt or a rejected enqueue. A failed save must not queue the rename at all.
+            RowCommitPreSaveOutcome preSave = await _dbGate.RunAsync(() =>
+                OnCommitEditPreSaveAsync(manga, session, draftTitle)
+            );
+            if (preSave != RowCommitPreSaveOutcome.Saved)
+            {
+                // Locked/busy row (snapshot restored, nothing saved) or a failed save (error
+                // shown, tracked state reconciled): reload so the row shows persisted state.
+                await ReloadTableAsync();
+                return;
+            }
+
+            if (draftTitle is not null)
+            {
+                // Resolve the title collision outside the gate: awaiting the user while holding
+                // it would block every other gated operation on the circuit. The queued rename
+                // task revalidates the title when it runs.
+                RenameResult? collisionResolution =
+                    await MangaMetadataChanger.ResolveTitleCollisionAsync(
+                        manga.Id,
+                        draftTitle,
+                        CancellationToken.None
+                    );
+
+                switch (collisionResolution)
+                {
+                    case RenameResult.Merged:
+                        // The resolver already queued the merge task. The non-title edits were
+                        // saved by the pre-save and the tracked title is back at the persisted
+                        // old value, so nothing else needs to change.
+                        Snackbar.Add(Loc["Rename_Merged"], Severity.Info);
+                        break;
+                    case RenameResult.Cancelled:
+                        Snackbar.Add(Loc["Rename_Cancelled"], Severity.Warning);
+                        break;
+                    default:
+                        await EnqueueRenameTaskAsync(manga.Id, draftTitle);
+                        break;
+                }
             }
 
             // Reload outside the gate: ReloadServerData re-enters GetMangas, which takes the gate, so
             // it must not run while this handler still holds it (the gate is not re-entrant).
             // RowEditCommit is Action<object?>, so this runs fire-and-forget; catches handle disposal
             // on navigation.
-            await ReloadTableAsync();
-        }
-        catch (OperationCanceledException)
-        {
-            await CleanupFailedRowEditAsync(session);
-            Snackbar.Add(RenameLoc["Rename_Cancelled"], Severity.Warning);
             await ReloadTableAsync();
         }
         catch (Exception e)
@@ -1227,138 +1502,41 @@
         catch (InvalidOperationException) { }
     }
 
-    private async Task<bool> OnCommitEditCore(
-        object m,
-        RenameResult? collisionResolution,
-        RowEditSession? session
+    private enum RowCommitPreSaveOutcome
+    {
+        Saved,
+        Aborted,
+        SaveFailed,
+    }
+
+    private async Task<RowCommitPreSaveOutcome> OnCommitEditPreSaveAsync(
+        Manga manga,
+        RowEditSession session,
+        string? draftTitle
     )
     {
-        if (session == null)
-        {
-            return false;
-        }
-
-        if (_isProcessing)
+        if (_isProcessing || IsMangaLocked(manga.Id))
         {
             // Do not discard the row edit's pre-edit state when another operation owns the
-            // component; restore it so the row does not remain dirty without recovery.
+            // component or an external mutation lock appeared after the editor opened: restore
+            // it so the row does not remain dirty without recovery, and never save or rename
+            // under the lock.
             RestoreRowEditFromSnapshot(session);
-            return true;
+            return RowCommitPreSaveOutcome.Aborted;
         }
 
         _isProcessing = true;
-        string? committedTitle = null;
         try
         {
             await RefreshAsync();
 
-            Manga manga = (Manga)m;
-            // if the primary title was changed, change it back and then use the metadata changer.
-            if (manga.PrimaryTitle != session.Snapshot.PrimaryTitle)
+            if (draftTitle is not null)
             {
-                if (collisionResolution is not null)
-                {
-                    // Restoring only the title left the other row-edit fields (ShouldUpscale)
-                    // tracked as modified; restore every row-edit field and its flags from the
-                    // pre-edit snapshot so a later unrelated save cannot persist the cancelled row
-                    // edit. Restore before rewriting PrimaryTitle so a newer same-row session's
-                    // title is preserved rather than clobbered with the old snapshot.
-                    RestoreRowEditFromSnapshot(session);
-
-                    switch (collisionResolution)
-                    {
-                        case RenameResult.Merged:
-                            Snackbar.Add(Loc["Rename_Merged"], Severity.Info);
-                            break;
-                        case RenameResult.Cancelled:
-                            Snackbar.Add(RenameLoc["Rename_Cancelled"], Severity.Warning);
-                            break;
-                    }
-
-                    return true;
-                }
-
-                await DbContext.Entry(manga).Collection(x => x.OtherTitles).LoadAsync();
-                var newTitle = manga.PrimaryTitle.Trim();
+                // The rename itself runs as a background task: keep the tracked title at the
+                // persisted old value so SaveChanges cannot persist the editor's title over the
+                // row, and save the row's other edits (e.g. ShouldUpscale) first so they survive
+                // a declined merge, a failed prompt or a rejected enqueue.
                 manga.PrimaryTitle = session.Snapshot.PrimaryTitle;
-
-                Rename.BeginRename(string.Format(RenameLoc["Rename_Started"], newTitle));
-                // Render the progress bar, status and cancel button before awaiting the changer:
-                // it can block on the library mutation gate / index for a long time, and without
-                // this render nothing appears until the first progress callback arrives.
-                await RefreshAsync();
-
-                CancellationToken renameToken = Rename.BeginCancellation();
-                var renameProgress = Rename.CreateProgress();
-
-                var stopwatch = Stopwatch.StartNew();
-                try
-                {
-                    var renameResult = await MangaMetadataChanger.ChangeMangaTitle(
-                        manga,
-                        newTitle,
-                        cancellationToken: renameToken,
-                        progress: renameProgress
-                    );
-                    stopwatch.Stop();
-
-                    switch (renameResult)
-                    {
-                        case RenameResult.Ok:
-                            committedTitle = newTitle;
-                            RecordRowTitleCommit(manga.Id);
-                            Snackbar.Add(
-                                string.Format(
-                                    Loc["Rename_Success"],
-                                    newTitle,
-                                    stopwatch.Elapsed.TotalSeconds.ToString("0.0", CultureInfo.CurrentCulture)
-                                ),
-                                Severity.Success
-                            );
-                            break;
-                        case RenameResult.Merged:
-                            Snackbar.Add(Loc["Rename_Merged"], Severity.Info);
-                            break;
-                        case RenameResult.Cancelled:
-                            Snackbar.Add(RenameLoc["Rename_Cancelled"], Severity.Warning);
-                            break;
-                    }
-
-                    if (renameResult is not RenameResult.Ok)
-                    {
-                        await ReconcileRowEditWithPersistedStateAsync(session);
-                        return true;
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    stopwatch.Stop();
-                    // The title transaction may already be committed when cancellation escapes
-                    // from the file-move phase; reconcile with the stored row instead of restoring
-                    // the pre-edit title over a committed rename.
-                    await ReconcileRowEditWithPersistedStateAsync(
-                        session,
-                        committedTitle: newTitle
-                    );
-                    Snackbar.Add(RenameLoc["Rename_Cancelled"], Severity.Warning);
-                    return true;
-                }
-                catch (Exception e)
-                {
-                    stopwatch.Stop();
-                    await ReconcileRowEditWithPersistedStateAsync(
-                        session,
-                        committedTitle: newTitle
-                    );
-                    Snackbar.Add($"Error: {e.Message}", Severity.Error);
-                    Logger.LogError(e, Loc["Error_ChangingTitle"], manga.Id, newTitle);
-                    return true;
-                }
-                finally
-                {
-                    Rename.EndRename();
-                    await RefreshAsync();
-                }
             }
 
             try
@@ -1370,22 +1548,23 @@
             {
                 Snackbar.Add($"Error: {e.Message}", Severity.Error);
                 Logger.LogError(e, Loc["Error_Saving"], manga.Id);
+                // A failed save must not queue the rename: reconcile the tracked state against
+                // the persisted row so no dirty mutation from this edit is left behind.
+                await ReconcileRowEditWithPersistedStateAsync(session);
+                return RowCommitPreSaveOutcome.SaveFailed;
             }
 
             if (!IsCurrentRowEditSession(session) && HasActiveRowEditSession(manga.Id))
             {
-                // A new edit began on the same row while this commit was awaiting preflight or
-                // the changer: move that session's baseline onto the committed persisted state
-                // without discarding edits the user made in the newer editor.
-                await ReconcileRowEditWithPersistedStateAsync(
-                    session,
-                    committedTitle: committedTitle
-                );
+                // A new edit began on the same row while this commit was saving: move that
+                // session's baseline onto the committed persisted state without discarding
+                // edits the user made in the newer editor.
+                await ReconcileRowEditWithPersistedStateAsync(session);
             }
 
-            // The caller reloads the table after the gate is released so the table reflects saved
-            // state.
-            return true;
+            // The caller reloads the table after the gate is released so the table reflects
+            // saved state.
+            return RowCommitPreSaveOutcome.Saved;
         }
         finally
         {
@@ -1394,10 +1573,35 @@
         }
     }
 
+    private async Task EnqueueRenameTaskAsync(int mangaId, string newTitle)
+    {
+        try
+        {
+            await TaskQueue.EnqueueAsync(
+                new RenameMangaTask(
+                    mangaId,
+                    newTitle,
+                    addOldTitleToOtherTitles: true,
+                    Guid.NewGuid().ToString()
+                )
+            );
+            Snackbar.Add(string.Format(Loc["Rename_Queued"], newTitle), Severity.Info);
+        }
+        catch (Exception e)
+        {
+            // Most likely the queue refused the task because another mutation task
+            // already locks this manga (or a deletion is in progress).
+            Snackbar.Add(string.Format(Loc["Error_QueuingRename"], e.Message), Severity.Error);
+            Logger.LogError(e, Loc["Error_ChangingTitle"], mangaId, newTitle);
+        }
+    }
+
     public void Dispose()
     {
+        _disposed = true;
         NavigationManager.LocationChanged -= OnLocationChanged;
         disposables.Dispose();
+        _lockSubscription?.Dispose();
     }
 
 }

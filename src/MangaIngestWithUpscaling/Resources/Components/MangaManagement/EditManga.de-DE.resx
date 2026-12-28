@@ -193,4 +193,55 @@
   <data name="Error_RenameStateRefresh" xml:space="preserve">
     <value>Die Umbenennung wurde abgebrochen, aber der Manga konnte nicht neu geladen werden. Laden Sie die Seite neu, bevor Sie speichern.</value>
   </data>
+  <data name="Rename_Queued" xml:space="preserve">
+    <value>Umbenennung zu "{0}" in die Task-Warteschlange eingestellt.</value>
+  </data>
+  <data name="Rename_Merged" xml:space="preserve">
+    <value>Ein Manga mit diesem Titel existiert bereits. Zusammenführung wurde in die Warteschlange eingereiht.</value>
+  </data>
+  <data name="Rename_Cancelled" xml:space="preserve">
+    <value>Umbenennung abgebrochen</value>
+  </data>
+  <data name="Text_MangaLocked" xml:space="preserve">
+    <value>Eine Hintergrund-Aufgabe ändert diese Manga gerade.</value>
+  </data>
+  <data name="Button_CancelQueuedTask" xml:space="preserve">
+    <value>Wartende Aufgabe abbrechen</value>
+  </data>
+  <data name="Warning_TitleQueuedRename" xml:space="preserve">
+    <value>Beim Speichern wird eine Hintergrundaufgabe eingereiht, die Dateien verschiebt und die Metadaten aktualisiert. Der Titel bleibt bis zum Abschluss dieser Aufgabe unverändert.</value>
+  </data>
+  <data name="CancelPending_Removed" xml:space="preserve">
+    <value>Ausstehende Aufgabe abgebrochen und aus der Warteschlange entfernt</value>
+  </data>
+  <data name="CancelPending_NotPending" xml:space="preserve">
+    <value>Die Aufgabe ist nicht mehr ausstehend; sie hat möglicherweise bereits begonnen oder ist schon beendet. Die Manga bleibt bis zu ihrem Abschluss gesperrt.</value>
+  </data>
+  <data name="CancelPending_NotCancellable" xml:space="preserve">
+    <value>Diese Aufgabe kann im ausstehenden Zustand nicht abgebrochen werden</value>
+  </data>
+  <data name="CancelPending_NotFound" xml:space="preserve">
+    <value>Die Aufgabe existiert nicht mehr in der Warteschlange</value>
+  </data>
+  <data name="Button_CancelRunningTask" xml:space="preserve">
+    <value>Laufenden Task abbrechen</value>
+  </data>
+  <data name="Text_TaskCancelling" xml:space="preserve">
+    <value>Wird abgebrochen…</value>
+  </data>
+  <data name="Text_TaskFinalizing" xml:space="preserve">
+    <value>Wird abgeschlossen…</value>
+  </data>
+  <data name="CancelRunning_Requested" xml:space="preserve">
+    <value>Abbruch des laufenden Tasks angefordert</value>
+  </data>
+  <data name="CancelRunning_NotProcessing" xml:space="preserve">
+    <value>Der Task läuft nicht mehr</value>
+  </data>
+  <data name="CancelRunning_NotCancellable" xml:space="preserve">
+    <value>Dieser Task kann während der Ausführung nicht abgebrochen werden</value>
+  </data>
+  <data name="CancelRunning_NotFound" xml:space="preserve">
+    <value>Der Task existiert nicht mehr in der Warteschlange</value>
+  </data>
 </root>

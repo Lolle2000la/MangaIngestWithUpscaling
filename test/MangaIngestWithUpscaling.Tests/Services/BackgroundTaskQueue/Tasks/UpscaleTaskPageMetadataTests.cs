@@ -4,6 +4,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Services.Upscaling;
@@ -84,6 +85,9 @@ public sealed class UpscaleTaskPageMetadataTests : IAsyncDisposable
         services.AddSingleton(Substitute.For<IChapterChangedNotifier>());
         services.AddSingleton(_taskQueue);
         services.AddSingleton(Substitute.For<IStringLocalizer<UpscaleTask>>());
+        // UpscaleTask.ProcessAsync resolves IDeletionMarkerQuery unconditionally; a fresh
+        // DeletionMarkerService starts with no markers, matching a non-deleted chapter at runtime.
+        services.AddSingleton<IDeletionMarkerQuery>(new DeletionMarkerService());
         // The post-compute persistence resolves the real metadata/sync services so the rows are
         // asserted for real against the test database.
         services.AddScoped<IChapterUpscaleMetadataService>(sp => new ChapterUpscaleMetadataService(

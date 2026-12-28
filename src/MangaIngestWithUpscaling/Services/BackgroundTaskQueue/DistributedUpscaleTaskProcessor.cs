@@ -90,12 +90,18 @@ public class DistributedUpscaleTaskProcessor(
     public event Func<PersistedTask, Task>? StatusChanged;
 
     /// <summary>
-    /// Cancels the current task if it matches the given task.
+    /// Cancels the current task if it matches the given task and the task accepts cancellation.
     /// The task is necessary to prevent canceling another if the task has already been processed.
     /// Otherwise, consistency issues may arise.
     /// </summary>
     /// <param name="checkAgainst">The task to check against if it is still the current task. Does so by using the Id.</param>
-    public virtual async Task CancelCurrent(PersistedTask checkAgainst)
+    /// <returns>
+    ///     <c>true</c> when the guarded cancel was requested for a tracked task; <c>false</c> when
+    ///     the task is not tracked, its type refuses running cancellation, it is in its
+    ///     non-cancellable phase, or the persistence of the cancel failed. A refused or failed
+    ///     cancel neither persists a status nor severs tracking.
+    /// </returns>
+    public virtual async Task<bool> CancelCurrent(PersistedTask checkAgainst)
     {
         PersistedTask? currentTask;
         using (_lock.EnterScope())
@@ -105,7 +111,24 @@ public class DistributedUpscaleTaskProcessor(
                 || currentTask.Id != checkAgainst.Id
             )
             {
-                return;
+                return false;
+            }
+        }
+
+        // Cooperative gate: never persist a cancel or drop tracking for a task that refuses it.
+        // The payload is captured in a local so the null check cannot mark the payload path as
+        // maybe-null for the snapshot assignment further down.
+        BaseTask? trackedData = currentTask.Data;
+        if (trackedData is not null)
+        {
+            if (!TaskLockingPolicy.CanCancelRunning(currentTask))
+            {
+                return false;
+            }
+
+            if (!trackedData.Progress.TryRequestCancellation())
+            {
+                return false;
             }
         }
 
@@ -117,7 +140,11 @@ public class DistributedUpscaleTaskProcessor(
         catch (Exception ex)
         {
             logger.LogError(ex, "Failed to cancel task {TaskId}.", checkAgainst.Id);
-            return;
+            // The request was accepted on the gate but never persisted: clear it so the UI does
+            // not stay stuck on "Cancelling" and a second cancel can be requested. A finalizing
+            // gate refuses the abort and is left untouched.
+            trackedData?.Progress.TryAbortCancellationRequest();
+            return false;
         }
 
         PersistedTask? canceled = null;
@@ -170,12 +197,23 @@ public class DistributedUpscaleTaskProcessor(
         // of deleting it.
         DropPageSpool(checkAgainst.Id, PageSpoolState.Interrupted, logger);
 
+        if (affected == 0)
+        {
+            // The guarded write affected no row: the task already reached a terminal state, so
+            // nothing was canceled and no Canceled status may be raised. Clear the gate's cancel
+            // request so a stale "Cancelling" state cannot survive the refusal.
+            trackedData?.Progress.TryAbortCancellationRequest();
+            return false;
+        }
+
         // Raise the event after releasing _lock: a subscriber that re-enters the processor (e.g. to
         // query running state) must never be able to deadlock the processor by calling back in.
         if (canceled != null)
         {
             _ = StatusChanged?.Invoke(canceled);
         }
+
+        return true;
     }
 
     private Task OnTaskRemoved(PersistedTask task)
@@ -2440,6 +2478,12 @@ public class DistributedUpscaleTaskProcessor(
             return;
         }
 
+        // Back to Pending: the next run starts from a clean cancellation gate.
+        if (persistedTask.Data is not null)
+        {
+            persistedTask.Data.Progress.ResetRuntimeState(persistedTask.Data.CanCancelRunning);
+        }
+
         persistedTask.Status = PersistedTaskStatus.Pending;
         _ = StatusChanged?.Invoke(persistedTask);
         DeferUpscaleTask(persistedTask, logger);
@@ -2495,6 +2539,12 @@ public class DistributedUpscaleTaskProcessor(
         {
             // The row is already terminal or was removed; do not resurrect it.
             return true;
+        }
+
+        // Back to Pending: the next run starts from a clean cancellation gate.
+        if (persistedTask.Data is not null)
+        {
+            persistedTask.Data.Progress.ResetRuntimeState(persistedTask.Data.CanCancelRunning);
         }
 
         persistedTask.Status = PersistedTaskStatus.Pending;

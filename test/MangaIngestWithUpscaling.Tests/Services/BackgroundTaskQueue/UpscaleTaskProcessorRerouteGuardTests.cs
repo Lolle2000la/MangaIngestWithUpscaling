@@ -2,6 +2,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Services.QuietHours;
 using Microsoft.EntityFrameworkCore;
@@ -29,6 +30,16 @@ public class UpscaleTaskProcessorRerouteGuardTests
         );
         services.AddSingleton(Substitute.For<ITaskPersistenceService>());
 
+        // Register the in-memory marker service (mirrors ServiceRegistration) so task
+        // ProcessAsync implementations processed through this provider can resolve the marker
+        // query instead of failing on a missing registration.
+        services.AddSingleton<DeletionMarkerService>();
+        services.AddSingleton<IDeletionMarkerManager>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
+        services.AddSingleton<IDeletionMarkerQuery>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
         using ServiceProvider provider = services.BuildServiceProvider();
         var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
         var processor = new ExposedUpscaleTaskProcessor(
@@ -76,6 +87,16 @@ public class UpscaleTaskProcessorRerouteGuardTests
             .Returns(Task.FromResult(1));
         services.AddSingleton(persistence);
 
+        // Register the in-memory marker service (mirrors ServiceRegistration) so task
+        // ProcessAsync implementations processed through this provider can resolve the marker
+        // query instead of failing on a missing registration.
+        services.AddSingleton<DeletionMarkerService>();
+        services.AddSingleton<IDeletionMarkerManager>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
+        services.AddSingleton<IDeletionMarkerQuery>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
         using ServiceProvider provider = services.BuildServiceProvider();
         var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
         var processor = new ExposedUpscaleTaskProcessor(
@@ -124,6 +145,16 @@ public class UpscaleTaskProcessorRerouteGuardTests
             .Returns(1);
         services.AddSingleton(persistence);
 
+        // Register the in-memory marker service (mirrors ServiceRegistration) so task
+        // ProcessAsync implementations processed through this provider can resolve the marker
+        // query instead of failing on a missing registration.
+        services.AddSingleton<DeletionMarkerService>();
+        services.AddSingleton<IDeletionMarkerManager>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
+        services.AddSingleton<IDeletionMarkerQuery>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
         using ServiceProvider provider = services.BuildServiceProvider();
         var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
         var processor = new ExposedUpscaleTaskProcessor(
@@ -168,6 +199,16 @@ public class UpscaleTaskProcessorRerouteGuardTests
         );
         services.AddSingleton(Substitute.For<ITaskPersistenceService>());
 
+        // Register the in-memory marker service (mirrors ServiceRegistration) so task
+        // ProcessAsync implementations processed through this provider can resolve the marker
+        // query instead of failing on a missing registration.
+        services.AddSingleton<DeletionMarkerService>();
+        services.AddSingleton<IDeletionMarkerManager>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
+        services.AddSingleton<IDeletionMarkerQuery>(sp =>
+            sp.GetRequiredService<DeletionMarkerService>()
+        );
         using ServiceProvider provider = services.BuildServiceProvider();
         var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
         using (var seedScope = scopeFactory.CreateScope())

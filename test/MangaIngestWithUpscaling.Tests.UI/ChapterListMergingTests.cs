@@ -2612,11 +2612,24 @@ public class ChapterListMergingTests : BunitContext
         IElement row = GetChapterRow(component);
         IReadOnlyList<IElement> rowButtons = row.QuerySelectorAll("button").ToList();
         Assert.NotEmpty(rowButtons);
-        Assert.All(rowButtons, button =>
+
+        // The rename/merge lock (Disabled) gates mutation and structural actions, but upscale
+        // enqueue stays enabled: only UpscaleDisabled (the delete lock) may disable it.
+        IElement upscaleButton = rowButtons.First(button =>
+            button.GetAttribute("title") == "Upscale"
+        );
+        Assert.All(rowButtons.Where(button => button != upscaleButton), button =>
             Assert.True(
                 button.HasAttribute("disabled") || button.ClassList.Contains("mud-disabled"),
-                "Row action buttons must be disabled while ChapterList.Disabled is true"
+                "Non-upscale row action buttons must be disabled while ChapterList.Disabled "
+                    + "is true"
             )
+        );
+        Assert.False(
+            upscaleButton.HasAttribute("disabled")
+                || upscaleButton.ClassList.Contains("mud-disabled"),
+            "The Upscale button must stay enabled under the rename/merge lock; only "
+                + "UpscaleDisabled may disable it"
         );
 
         // The pager's rows-per-page select renders one MudInput; entering row edit mode adds the

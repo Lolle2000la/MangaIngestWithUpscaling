@@ -12,6 +12,7 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.Integrations;
@@ -93,6 +94,7 @@ public class EditMangaConcurrencyTests : BunitContext
         Services.AddSingleton(_metadataHandler);
         Services.AddSingleton(_chapterDeletion);
         Services.AddSingleton(_taskQueue);
+        Services.AddSingleton(TaskQueueUiTestSupport.CreateInertTaskRegistry());
         Services.AddSingleton(_dialogService);
         Services.AddSingleton(_fileSystem);
         Services.AddSingleton(_chapterChangedNotifier);
@@ -187,28 +189,26 @@ public class EditMangaConcurrencyTests : BunitContext
     }
 
     [Fact]
-    public async Task EditManga_SaveDoubleClick_InvokesRenameOnceAndDisablesSaveWhileBusy()
+    public async Task EditManga_SaveDoubleClick_EnqueuesRenameOnceAndDisablesSaveWhileBusy()
     {
         await SeedMangaAsync("Old Title");
 
-        var started = new TaskCompletionSource<bool>(
+        var promptStarted = new TaskCompletionSource<bool>(
             TaskCreationOptions.RunContinuationsAsynchronously
         );
-        var release = new TaskCompletionSource<RenameResult>(
+        var promptRelease = new TaskCompletionSource<RenameResult?>(
             TaskCreationOptions.RunContinuationsAsynchronously
         );
         _metadataChanger
-            .ChangeMangaTitle(
-                Arg.Any<Manga>(),
+            .ResolveTitleCollisionAsync(
+                Arg.Any<int>(),
                 Arg.Any<string>(),
-                Arg.Any<bool>(),
-                Arg.Any<CancellationToken>(),
-                Arg.Any<IProgress<MangaRenameProgress>>()
+                Arg.Any<CancellationToken>()
             )
             .Returns(call =>
             {
-                started.TrySetResult(true);
-                return release.Task;
+                promptStarted.TrySetResult(true);
+                return promptRelease.Task;
             });
 
         IRenderedComponent<EditManga> component = RenderEditManga();
@@ -225,7 +225,7 @@ public class EditMangaConcurrencyTests : BunitContext
 
         try
         {
-            await started.Task.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
+            await promptStarted.Task.WaitAsync(TimeSpan.FromSeconds(10), CancellationToken.None);
             component.WaitForAssertion(
                 () =>
                 {
@@ -236,37 +236,28 @@ public class EditMangaConcurrencyTests : BunitContext
                         save.HasAttribute("disabled") || save.ClassList.Contains("mud-disabled"),
                         "Save must be disabled while the rename is in flight."
                     );
+                    // The busy flag is set before the first await, so the second click of the
+                    // double click must not start a second save/preflight.
                     _metadataChanger
                         .Received(1)
-                        .ChangeMangaTitle(
-                            Arg.Any<Manga>(),
-                            "New Title",
-                            Arg.Any<bool>(),
-                            Arg.Any<CancellationToken>(),
-                            Arg.Any<IProgress<MangaRenameProgress>>()
-                        );
+                        .ResolveTitleCollisionAsync(1, "New Title", Arg.Any<CancellationToken>());
                 },
                 TimeSpan.FromSeconds(10)
             );
 
-            release.TrySetResult(RenameResult.Ok);
+            promptRelease.TrySetResult(null);
             component.WaitForAssertion(
-                () => _snackbar.Received(1).Add("Manga updated successfully.", Severity.Success),
+                () =>
+                    _snackbar
+                        .Received(1)
+                        .Add("Rename to \"New Title\" added to the task queue.", Severity.Info),
                 TimeSpan.FromSeconds(10)
             );
-            _ = _metadataChanger
-                .Received(1)
-                .ChangeMangaTitle(
-                    Arg.Any<Manga>(),
-                    "New Title",
-                    Arg.Any<bool>(),
-                    Arg.Any<CancellationToken>(),
-                    Arg.Any<IProgress<MangaRenameProgress>>()
-                );
+            _ = _taskQueue.Received(1).EnqueueAsync(Arg.Any<RenameMangaTask>());
         }
         finally
         {
-            release.TrySetResult(RenameResult.Ok);
+            promptRelease.TrySetResult(null);
         }
     }
 
@@ -309,20 +300,18 @@ public class EditMangaConcurrencyTests : BunitContext
     }
 
     [Fact]
-    public async Task EditManga_Save_WhenRenameThrows_RestoresTrackedSnapshotAndLeavesContextClean()
+    public async Task EditManga_Save_WhenTitlePreflightThrows_KeepsSavedNonTitleDraftsAndRestoresTitleDraft()
     {
         await SeedMangaAsync("Old Title");
 
         _metadataChanger
-            .ChangeMangaTitle(
-                Arg.Any<Manga>(),
+            .ResolveTitleCollisionAsync(
+                Arg.Any<int>(),
                 Arg.Any<string>(),
-                Arg.Any<bool>(),
-                Arg.Any<CancellationToken>(),
-                Arg.Any<IProgress<MangaRenameProgress>>()
+                Arg.Any<CancellationToken>()
             )
             .Returns(call =>
-                Task.FromException<RenameResult>(new InvalidOperationException("rename boom"))
+                Task.FromException<RenameResult?>(new InvalidOperationException("rename boom"))
             );
 
         IRenderedComponent<EditManga> component = RenderEditManga();
@@ -340,13 +329,18 @@ public class EditMangaConcurrencyTests : BunitContext
             entry.Level == LogLevel.Error && entry.Message == "Error saving manga 1"
         );
 
+        // The non-title drafts were saved before the preflight ran and stay persisted; the
+        // failure reloads the persisted state (title draft resets to the old title) and the
+        // page stays on the details view without queuing anything.
         Manga trackedManga = _dbContext.MangaSeries.Local.Single(m => m.Id == 1);
         Assert.Equal("Old Title", trackedManga.PrimaryTitle);
-        Assert.Equal(EntityState.Unchanged, _dbContext.Entry(trackedManga).State);
-        Assert.DoesNotContain(_dbContext.ChangeTracker.Entries<MangaAlternativeTitle>(), entry =>
-            entry.State != EntityState.Unchanged
-        );
+        Assert.Contains(trackedManga.OtherTitles, title => title.Title == "New Alt");
         Assert.False(_dbContext.ChangeTracker.HasChanges());
+
+        _ = _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<RenameMangaTask>());
+
+        NavigationManager navigation = Services.GetRequiredService<NavigationManager>();
+        Assert.DoesNotContain("/mangas", navigation.Uri);
 
         await using ApplicationDbContext verify = _testDb.CreateContext();
         Manga persisted = await verify
@@ -354,23 +348,21 @@ public class EditMangaConcurrencyTests : BunitContext
             .Include(m => m.OtherTitles)
             .SingleAsync(m => m.Id == 1, CancellationToken.None);
         Assert.Equal("Old Title", persisted.PrimaryTitle);
-        Assert.Empty(persisted.OtherTitles);
+        Assert.Equal(["New Alt"], persisted.OtherTitles.Select(t => t.Title).ToArray());
     }
 
     [Fact]
-    public async Task EditManga_Save_WhenRenameReturnsCancelled_RestoresRemovedAlternativeTitleAndLeavesContextClean()
+    public async Task EditManga_Save_WhenPromptCancels_KeepsSavedNonTitleDraftsAndWarns()
     {
         await SeedMangaAsync("Old Title", "Remove Me");
 
         _metadataChanger
-            .ChangeMangaTitle(
-                Arg.Any<Manga>(),
+            .ResolveTitleCollisionAsync(
+                Arg.Any<int>(),
                 Arg.Any<string>(),
-                Arg.Any<bool>(),
-                Arg.Any<CancellationToken>(),
-                Arg.Any<IProgress<MangaRenameProgress>>()
+                Arg.Any<CancellationToken>()
             )
-            .Returns(call => Task.FromResult(RenameResult.Cancelled));
+            .Returns(call => Task.FromResult<RenameResult?>(RenameResult.Cancelled));
 
         IRenderedComponent<EditManga> component = RenderEditManga();
         await SetPrimaryTitleAsync(component, "New Title");
@@ -383,15 +375,19 @@ public class EditMangaConcurrencyTests : BunitContext
 
         await InvokeSaveAndAwaitAsync(component);
 
+        // The prompt cancelled the rename, but the non-title drafts were already saved before
+        // it ran: the removed alternative title stays removed, the title stays unchanged and
+        // nothing is queued.
         component.WaitForAssertion(
-            () => _snackbar.Received(1).Add("Failed to change manga title.", Severity.Error),
+            () => _snackbar.Received(1).Add("Rename cancelled", Severity.Warning),
             TimeSpan.FromSeconds(10)
         );
+        _ = _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<RenameMangaTask>());
         _ = _metadataChanger
-            .Received(1)
+            .DidNotReceive()
             .ChangeMangaTitle(
                 Arg.Any<Manga>(),
-                "New Title",
+                Arg.Any<string>(),
                 Arg.Any<bool>(),
                 Arg.Any<CancellationToken>(),
                 Arg.Any<IProgress<MangaRenameProgress>>()
@@ -399,19 +395,7 @@ public class EditMangaConcurrencyTests : BunitContext
 
         Manga trackedManga = _dbContext.MangaSeries.Local.Single(m => m.Id == 1);
         Assert.Equal("Old Title", trackedManga.PrimaryTitle);
-        MangaAlternativeTitle restored = Assert.Single(trackedManga.OtherTitles, title =>
-            title.Title == "Remove Me"
-        );
-        Assert.Equal(EntityState.Unchanged, _dbContext.Entry(restored).State);
-        Assert.Equal(EntityState.Unchanged, _dbContext.Entry(trackedManga).State);
-        Assert.DoesNotContain(_dbContext.ChangeTracker.Entries<MangaAlternativeTitle>(), entry =>
-            entry.State != EntityState.Unchanged
-        );
-        Assert.DoesNotContain(_dbContext.ChangeTracker.Entries(), entry =>
-            entry.State == EntityState.Added
-            || entry.State == EntityState.Deleted
-            || entry.State == EntityState.Modified
-        );
+        Assert.DoesNotContain(trackedManga.OtherTitles, title => title.Title == "Remove Me");
         Assert.False(_dbContext.ChangeTracker.HasChanges());
 
         await using ApplicationDbContext verify = _testDb.CreateContext();
@@ -420,13 +404,13 @@ public class EditMangaConcurrencyTests : BunitContext
             .Include(m => m.OtherTitles)
             .SingleAsync(m => m.Id == 1, CancellationToken.None);
         Assert.Equal("Old Title", persisted.PrimaryTitle);
-        Assert.Equal(["Remove Me"], persisted.OtherTitles.Select(t => t.Title).ToArray());
+        Assert.Empty(persisted.OtherTitles);
     }
 
     [Theory]
     [InlineData(RenameResult.Merged)]
     [InlineData(RenameResult.Cancelled)]
-    public async Task EditManga_Save_TitleCollisionPromptRunsOutsideCircuitGateAndDoesNotApplyDrafts(
+    public async Task EditManga_Save_TitleCollisionPromptRunsOutsideCircuitGateAndKeepsSavedNonTitleDrafts(
         RenameResult collisionResolution
     )
     {
@@ -475,11 +459,21 @@ public class EditMangaConcurrencyTests : BunitContext
 
             promptRelease.TrySetResult(collisionResolution);
 
+            string expectedMessage = collisionResolution switch
+            {
+                RenameResult.Merged => "A manga with this title already exists; merge queued",
+                _ => "Rename cancelled",
+            };
+            Severity expectedSeverity =
+                collisionResolution == RenameResult.Merged ? Severity.Info : Severity.Warning;
             component.WaitForAssertion(
-                () => _snackbar.Received(1).Add("Failed to change manga title.", Severity.Error),
+                () => _snackbar.Received(1).Add(expectedMessage, expectedSeverity),
                 TimeSpan.FromSeconds(10)
             );
 
+            // The prompt resolved the rename itself (queued the merge or cancelled), so no
+            // rename task is enqueued by the page and the inline changer never runs.
+            _ = _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<RenameMangaTask>());
             _ = _metadataChanger
                 .DidNotReceive()
                 .ChangeMangaTitle(
@@ -490,10 +484,28 @@ public class EditMangaConcurrencyTests : BunitContext
                     Arg.Any<IProgress<MangaRenameProgress>>()
                 );
 
-            // Drafts were never applied to the tracked graph or persisted.
-            Manga trackedManga = _dbContext.MangaSeries.Local.Single(m => m.Id == 1);
-            Assert.Equal("Old Title", trackedManga.PrimaryTitle);
+            // The non-title drafts were saved before the prompt ran; the title stays
+            // unchanged and the page stays on the details view. The save flow reloads the
+            // persisted state after the prompt resolves (detach + re-query). The re-query
+            // runs as a split query, so the reloaded row can enter the change tracker before
+            // its OtherTitles fix-up lands: poll until the tracked graph fully matches the
+            // persisted state, not merely until the row is tracked again.
+            component.WaitForAssertion(
+                () =>
+                {
+                    Manga? trackedManga = _dbContext.MangaSeries.Local.SingleOrDefault(m =>
+                        m.Id == 1
+                    );
+                    Assert.NotNull(trackedManga);
+                    Assert.Equal("Old Title", trackedManga.PrimaryTitle);
+                    Assert.Contains(trackedManga.OtherTitles, title => title.Title == "New Alt");
+                },
+                TimeSpan.FromSeconds(10)
+            );
             Assert.False(_dbContext.ChangeTracker.HasChanges());
+
+            NavigationManager navigation = Services.GetRequiredService<NavigationManager>();
+            Assert.DoesNotContain("/mangas", navigation.Uri);
 
             await using ApplicationDbContext verify = _testDb.CreateContext();
             Manga persisted = await verify
@@ -501,7 +513,7 @@ public class EditMangaConcurrencyTests : BunitContext
                 .Include(m => m.OtherTitles)
                 .SingleAsync(m => m.Id == 1, CancellationToken.None);
             Assert.Equal("Old Title", persisted.PrimaryTitle);
-            Assert.Empty(persisted.OtherTitles);
+            Assert.Equal(["New Alt"], persisted.OtherTitles.Select(t => t.Title).ToArray());
         }
         finally
         {

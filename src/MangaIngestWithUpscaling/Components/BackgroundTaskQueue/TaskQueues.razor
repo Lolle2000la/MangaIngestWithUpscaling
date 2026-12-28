@@ -8,9 +8,6 @@
 @inject ISnackbar Snackbar
 
 @inject TaskQueue TaskQueue
-@inject StandardTaskProcessor StandardTaskProcessor
-@inject UpscaleTaskProcessor UpscaleTaskProcessor
-@inject DistributedUpscaleTaskProcessor DistributedUpscaleTaskProcessor
 @inject TaskRegistry TaskRegistry
 @inject IQuietHoursGate QuietHours
 @inject TimeProvider TimeProvider
@@ -35,12 +32,12 @@
     <MudItem lg="6" xs="12">
         <TaskTable @key="@("standard-tasks")" Upscale="false" Title="@Loc["StandardTasks"]" OnClearCompleted="OnClearCompletedStandardTasks"
             OnClearFailed="OnClearFailedStandardTasks" OnRetryFailed="OnRetryFailed" OnDelete="OnDelete"
-            OnCancel="OnCancelStandardTask" OnRunNow="OnRunNow" />
+            OnCancel="OnCancelRunningTask" OnCancelPending="OnCancelPendingTask" OnRunNow="OnRunNow" />
     </MudItem>
     <MudItem lg="6" xs="12">
         <TaskTable @key="@("upscale-tasks")" Upscale="true" Title="@Loc["UpscalingTasks"]" OnClearCompleted="OnClearCompletedUpscaleTasks"
             OnClearFailed="OnClearFailedUpscaleTasks" OnRetryFailed="OnRetryFailed" OnDelete="OnDelete"
-            OnCancel="OnCancelUpscaleTask" OnRunNow="OnRunNow" />
+            OnCancel="OnCancelRunningTask" OnCancelPending="OnCancelPendingTask" OnRunNow="OnRunNow" />
     </MudItem>
 </MudGrid>
 
@@ -133,7 +130,11 @@
         try
         {
             var failedTasks = standardTasks.Where(x => x.Status == PersistedTaskStatus.Failed).ToList();
-            await TaskQueue.RemoveTasksAsync(failedTasks);
+            // Only rows the removal policy allows may go: a retryable Failed row will run again
+            // and must stay in the queue (and keep its resource lock).
+            var removableTasks = failedTasks.Where(x => TaskLockingPolicy.CanRemove(x)).ToList();
+            await TaskQueue.RemoveTasksAsync(removableTasks);
+            ShowSkippedRetryableWarning(failedTasks.Count - removableTasks.Count);
         }
         catch (Exception ex)
         {
@@ -163,7 +164,9 @@
         try
         {
             var failedTasks = upscaleTasks.Where(x => x.Status == PersistedTaskStatus.Failed).ToList();
-            await TaskQueue.RemoveTasksAsync(failedTasks);
+            var removableTasks = failedTasks.Where(x => TaskLockingPolicy.CanRemove(x)).ToList();
+            await TaskQueue.RemoveTasksAsync(removableTasks);
+            ShowSkippedRetryableWarning(failedTasks.Count - removableTasks.Count);
         }
         catch (Exception ex)
         {
@@ -171,6 +174,21 @@
             Snackbar.Add("Failed to clear failed tasks: " + ex.Message, Severity.Error);
             StateHasChanged();
         }
+    }
+
+    /// <summary>
+    ///     Tells the user how many failed rows Clear Failed left behind: a retryable Failed task
+    ///     will run again, so removing it would silently drop work that is still owed.
+    /// </summary>
+    private void ShowSkippedRetryableWarning(int skippedCount)
+    {
+        if (skippedCount <= 0)
+        {
+            return;
+        }
+
+        Snackbar.Add(string.Format(Loc["ClearFailed_SkippedRetryable"], skippedCount), Severity.Warning);
+        StateHasChanged();
     }
 
     private async Task OnRetryFailed(PersistedTask task)
@@ -201,11 +219,21 @@
         }
     }
 
-    private Task OnCancelStandardTask(PersistedTask task)
+    private async Task OnCancelRunningTask(PersistedTask task)
     {
         try
         {
-            StandardTaskProcessor.CancelCurrent(task);
+            // The queue freshly validates the Processing status and the live progress gate and
+            // dispatches to the owning processor (local or remote for upscale tasks); this page
+            // must never call processor internals or unlock locally. Requested means the cancel
+            // was accepted and the registry status updates follow; any other outcome is a race
+            // or a refusal and must not pass silently.
+            RunningCancelOutcome outcome = await TaskQueue.TryCancelRunningAsync(task.Id);
+            if (outcome != RunningCancelOutcome.Requested)
+            {
+                Snackbar.Add(Loc["Error_CancelRunning"], Severity.Warning);
+                StateHasChanged();
+            }
         }
         catch (Exception ex)
         {
@@ -213,21 +241,36 @@
             Snackbar.Add("Failed to cancel task: " + ex.Message, Severity.Error);
             StateHasChanged();
         }
-
-        return Task.CompletedTask;
     }
 
-    private async Task OnCancelUpscaleTask(PersistedTask task)
+    private async Task OnCancelPendingTask(PersistedTask task)
     {
         try
         {
-            UpscaleTaskProcessor.CancelCurrent(task);
-            await DistributedUpscaleTaskProcessor.CancelCurrent(task);
+            PendingCancelOutcome outcome = await TaskQueue.TryCancelPendingAsync(task.Id);
+            switch (outcome)
+            {
+                case PendingCancelOutcome.Removed:
+                    // The row is gone; the registry's removal event reloads the table.
+                    Snackbar.Add(Loc["CancelPending_Removed"], Severity.Success);
+                    break;
+                case PendingCancelOutcome.NotPending:
+                    Snackbar.Add(Loc["CancelPending_NotPending"], Severity.Warning);
+                    break;
+                case PendingCancelOutcome.NotFound:
+                    Snackbar.Add(Loc["CancelPending_NotFound"], Severity.Warning);
+                    break;
+                case PendingCancelOutcome.NotCancellable:
+                    Snackbar.Add(Loc["CancelPending_NotCancellable"], Severity.Warning);
+                    break;
+            }
+
+            StateHasChanged();
         }
         catch (Exception ex)
         {
-            Logger.LogError(ex, "Failed to cancel task {TaskId}", task.Id);
-            Snackbar.Add("Failed to cancel task: " + ex.Message, Severity.Error);
+            Logger.LogError(ex, "Failed to cancel pending task {TaskId}", task.Id);
+            Snackbar.Add(string.Format(Loc["Error_CancelPending"], ex.Message), Severity.Error);
             StateHasChanged();
         }
     }

@@ -79,4 +79,13 @@
   <data name="Error_Unexpected" xml:space="preserve">
     <value>Error: the deletion failed: {0}</value>
   </data>
+  <data name="Queued_Multiple" xml:space="preserve">
+    <value>Added the deletion of {0} mangas to the task queue.</value>
+  </data>
+  <data name="Queued_Single" xml:space="preserve">
+    <value>Added the deletion of manga '{0}' to the task queue.</value>
+  </data>
+  <data name="Error_Queuing" xml:space="preserve">
+    <value>Error: the deletion could not be queued: {0}</value>
+  </data>
 </root>

@@ -92,6 +92,15 @@ public sealed class PageSpoolAttempt : IDisposable
 
     internal bool Closed { get; set; }
 
+    /// <summary>
+    ///     Test seam: invoked by <see cref="Close" /> immediately before its best-effort STATE
+    ///     write, inside the try that treats that write as best effort, so a hook throwing
+    ///     <see cref="UnauthorizedAccessException" /> proves the close survives a failed STATE
+    ///     write (the lock is still released and the handle still ends up closed). Null in
+    ///     production.
+    /// </summary>
+    internal Action? BeforeStateWriteForTests { get; set; }
+
     public string PagesDirectory => Path.Combine(Directory, "pages");
 
     public string JournalPath => Path.Combine(Directory, "journal.jsonl");
@@ -110,7 +119,11 @@ public sealed class PageSpoolAttempt : IDisposable
 
     /// <summary>
     ///     Records <paramref name="state"/> in the STATE file, then releases the attempt lock and
-    ///     marks the handle closed. Idempotent: a second call is a no-op.
+    ///     marks the handle closed. Idempotent: a second call is a no-op. The handle is marked
+    ///     closed and its lock reference cleared before any I/O, so the STATE write is best
+    ///     effort: an ordinary filesystem failure is ignored and the lock is still released. A
+    ///     lock dispose that throws propagates after that cleanup, with the handle already closed
+    ///     and its lock reference already cleared.
     /// </summary>
     public void Close(PageSpoolState state)
     {
@@ -121,26 +134,44 @@ public sealed class PageSpoolAttempt : IDisposable
                 return;
             }
 
+            // Mark the handle closed and record the terminal state before any I/O: a STATE write
+            // or lock dispose that fails must still leave a closed handle with no lock reference,
+            // so no other owner ever sees a half-closed attempt.
+            Closed = true;
             State = state;
+            LastTouchedUtc = DateTime.UtcNow;
+
+            PageSpoolAttemptLock? attemptLock = AttemptLock;
+            AttemptLock = null;
+
             try
             {
+                BeforeStateWriteForTests?.Invoke();
                 PageSpoolFileIo.WriteAllTextAtomic(StatePath, state.ToString());
             }
-            catch (IOException)
+            catch (Exception ex)
+                when (ex
+                        is IOException
+                            or UnauthorizedAccessException
+                            or System.Security.SecurityException
+                )
             {
                 // The state file is best effort: the lock release below is what other owners key on.
             }
-
-            Closed = true;
-            AttemptLock?.Dispose();
-            AttemptLock = null;
-            LastTouchedUtc = DateTime.UtcNow;
+            finally
+            {
+                // Dispose may throw (e.g. a flush failure); the exception propagates, but the
+                // handle is already marked closed and its lock reference already cleared.
+                attemptLock?.Dispose();
+            }
         }
     }
 
     /// <summary>
     ///     Releases the attempt lock without recording a state, for callers that only drop the handle
-    ///     (the state file keeps whatever the store last wrote).
+    ///     (the state file keeps whatever the store last wrote). The handle is marked closed and its
+    ///     lock reference cleared before the dispose runs, so a dispose that throws still leaves a
+    ///     closed handle with no lock reference.
     /// </summary>
     public void Dispose()
     {
@@ -152,8 +183,9 @@ public sealed class PageSpoolAttempt : IDisposable
             }
 
             Closed = true;
-            AttemptLock?.Dispose();
+            PageSpoolAttemptLock? attemptLock = AttemptLock;
             AttemptLock = null;
+            attemptLock?.Dispose();
         }
     }
 }
