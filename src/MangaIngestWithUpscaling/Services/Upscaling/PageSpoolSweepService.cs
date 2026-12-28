@@ -13,6 +13,16 @@ public sealed class PageSpoolSweepService(
     private static readonly TimeSpan Interval = TimeSpan.FromHours(1);
     private static readonly TimeSpan Retention = TimeSpan.FromHours(24);
 
+    private readonly TaskCompletionSource _startupSweepCompleted = new(
+        TaskCreationOptions.RunContinuationsAsynchronously
+    );
+
+    /// <summary>
+    ///     Completes once the startup sweep has finished, so tests can await the sweep's
+    ///     completion deterministically instead of polling for its effect.
+    /// </summary>
+    internal Task StartupSweepCompleted => _startupSweepCompleted.Task;
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         // Yield before sweeping so the sweep is not part of startup: the first await is what the host
@@ -21,8 +31,16 @@ public sealed class PageSpoolSweepService(
         await Task.Yield();
 
         // Sweep once at startup so attempts left by a previous process are interrupted and stale
-        // ones reclaimed promptly, not an hour later.
-        Sweep();
+        // ones reclaimed promptly, not an hour later. The completion signal is set even if the
+        // sweep throws unexpectedly, so a waiter can never hang on it.
+        try
+        {
+            Sweep();
+        }
+        finally
+        {
+            _startupSweepCompleted.TrySetResult();
+        }
 
         try
         {

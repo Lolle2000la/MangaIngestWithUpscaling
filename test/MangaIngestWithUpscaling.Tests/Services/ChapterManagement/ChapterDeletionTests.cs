@@ -1,9 +1,11 @@
 using System.Collections.Concurrent;
 using System.Data.Common;
 using MangaIngestWithUpscaling.Data;
+using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Helpers;
@@ -1062,6 +1064,97 @@ public class ChapterDeletionTests : IAsyncDisposable
         Assert.False(File.Exists(renamed2));
         Assert.False(await _dbContext.Chapters.AnyAsync(c => c.MangaId == manga.Id, ct));
         Assert.False(await _dbContext.MangaSeries.AnyAsync(m => m.Id == manga.Id, ct));
+        Assert.Equal(
+            beforeNotUpscaled + 1,
+            MutationGateTestSupport.Version(library.NotUpscaledLibraryPath)
+        );
+        Assert.Equal(
+            beforeUpscaled + 1,
+            MutationGateTestSupport.Version(library.UpscaledLibraryPath)
+        );
+        Assert.False(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
+        Assert.False(LibraryArchiveMutationGate.IsTracked(library.UpscaledLibraryPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task DeleteUpscaledFileAsync_WhenLibraryGateIsHeld_ReloadsFreshUnderGateAndDeletesRenamedPath()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library library = CreateLibrary("gate-fresh-upscaled", upscaledAliasOfNotUpscaled: false);
+        const string mangaTitle = "Test Manga";
+        (_, Chapter chapter) = await SeedMangaAndChapterAsync(
+            library,
+            mangaTitle,
+            "chapter1.cbz",
+            isUpscaled: true
+        );
+        string upscaledPath = Path.Combine(library.UpscaledLibraryPath!, chapter.RelativePath);
+        await WriteFileAsync(upscaledPath, "upscaled-bytes");
+        string renamedPath = Path.Combine(library.UpscaledLibraryPath!, mangaTitle, "moved.cbz");
+        string?[] roots = [library.NotUpscaledLibraryPath, library.UpscaledLibraryPath];
+        long beforeNotUpscaled = MutationGateTestSupport.Version(library.NotUpscaledLibraryPath);
+        long beforeUpscaled = MutationGateTestSupport.Version(library.UpscaledLibraryPath);
+
+        LibraryMutationBatch holder = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
+        Task<UpscaledFileDeletionResult> deletionTask;
+        try
+        {
+            deletionTask = _deletion.DeleteUpscaledFileAsync(chapter, ct);
+            // Wait until the deletion blocks on the gate acquisition: its pre-load (the only read
+            // before the gate) has already run, so the rename below lands between the pre-load and
+            // the fresh reload under the gate.
+            await MutationGateTestSupport
+                .WaitForGateWaiterAsync(library.NotUpscaledLibraryPath, expectedReferences: 2, ct)
+                .WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            Assert.False(deletionTask.IsCompleted);
+            // Nothing may be deleted or version-bumped while the gate is held.
+            Assert.True(File.Exists(upscaledPath));
+            Assert.Equal(
+                beforeNotUpscaled,
+                MutationGateTestSupport.Version(library.NotUpscaledLibraryPath)
+            );
+            Assert.Equal(
+                beforeUpscaled,
+                MutationGateTestSupport.Version(library.UpscaledLibraryPath)
+            );
+
+            // A concurrent rename commits while the deletion waits for the gate: the chapter
+            // moves to a new relative path and its upscaled file moves with it.
+            await using (ApplicationDbContext renameDb = await _database.CreateContextAsync(ct))
+            {
+                Chapter chapterRow = await renameDb.Chapters.SingleAsync(
+                    c => c.Id == chapter.Id,
+                    ct
+                );
+                chapterRow.RelativePath = Path.Combine(mangaTitle, "moved.cbz");
+                await renameDb.SaveChangesAsync(ct);
+            }
+
+            File.Move(upscaledPath, renamedPath);
+        }
+        finally
+        {
+            holder.Dispose();
+        }
+
+        UpscaledFileDeletionResult result = await deletionTask.WaitAsync(
+            TimeSpan.FromSeconds(30),
+            ct
+        );
+
+        Assert.True(result.Succeeded);
+        Assert.True(result.IsUpscaledCleared);
+        Assert.Equal(ChapterFileDeletionStatus.Deleted, result.Status);
+        // The deletion must target the path the fresh under-gate reload saw (the renamed path): a
+        // flow that kept using the pre-gate snapshot would target the stale original path and
+        // leave the renamed file behind.
+        Assert.False(File.Exists(renamedPath));
+        Chapter stored = await _dbContext
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.Id == chapter.Id, ct);
+        Assert.False(stored.IsUpscaled);
         Assert.Equal(
             beforeNotUpscaled + 1,
             MutationGateTestSupport.Version(library.NotUpscaledLibraryPath)
@@ -2504,6 +2597,336 @@ public class ChapterDeletionTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task DeleteUpscaledFileAsync_OpensTransientChapterMarkerScopeAndDisposesIt()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library library = CreateLibrary("upscaled_marker_scope", upscaledAliasOfNotUpscaled: false);
+        (Manga manga, Chapter chapter) = await SeedMangaAndChapterAsync(
+            library,
+            "Test Manga",
+            "chapter1.cbz",
+            isUpscaled: true
+        );
+        string upscaledPath = Path.Combine(library.UpscaledLibraryPath!, chapter.RelativePath);
+        await WriteFileAsync(upscaledPath, "upscaled-bytes");
+
+        // The scope must OPEN while the archive is still on disk (the file deletion happens
+        // inside the scope) and DISPOSE while the library gate is still held (the session
+        // releases it in the finally AFTER the scope), so the publish/rename/merge guards see
+        // the deletion for the whole mutation and the marker never outlives the gate.
+        RecordingDeletionMarkerManager recorder = new(_markers)
+        {
+            OnScopeBeginning = (_, _, _) =>
+            {
+                Assert.True(File.Exists(upscaledPath));
+            },
+            OnScopeDisposing = (_, _, _) =>
+            {
+                Assert.True(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
+                Assert.True(LibraryArchiveMutationGate.IsTracked(library.UpscaledLibraryPath));
+                Assert.True(_markers.IsChapterMarkedForDeletion(chapter.Id));
+                Assert.True(_markers.IsMangaMarkedForDeletion(manga.Id));
+            },
+        };
+
+        // Observe every SaveChanges the deletion runs: the flag-clear save must happen while the
+        // markers are live and the gate is held, i.e. the whole file+metadata mutation stays
+        // inside the marker scope and under the held gate.
+        SaveObservationInterceptor interceptor = new(
+            _markers,
+            library.NotUpscaledLibraryPath,
+            library.UpscaledLibraryPath
+        );
+        ChapterDeletion deletion = new(
+            new TestDbContextFactory(_database, interceptor),
+            recorder,
+            _coordinator,
+            NullLogger<ChapterDeletion>.Instance
+        );
+
+        UpscaledFileDeletionResult result = await deletion.DeleteUpscaledFileAsync(chapter, ct);
+
+        Assert.True(result.Succeeded);
+        // The scope was opened before the file work, with the chapter's manga/chapter/library
+        // identity, and the marker (the chapter and its parent manga) was live for its duration.
+        (int MangaId, int ChapterId, int LibraryId, bool ChapterMarked, bool MangaMarked) begin =
+            Assert.Single(recorder.Begins);
+        Assert.Equal(manga.Id, begin.MangaId);
+        Assert.Equal(chapter.Id, begin.ChapterId);
+        Assert.Equal(library.Id, begin.LibraryId);
+        Assert.True(begin.ChapterMarked);
+        Assert.True(begin.MangaMarked);
+
+        // The flag-clear save is the flow's only SaveChanges, and it ran with the flag already
+        // cleared in the tracker, the markers live and the gate held.
+        SaveObservation flagClear = Assert.Single(interceptor.Observations);
+        Assert.Equal(chapter.Id, flagClear.ChapterId);
+        Assert.False(flagClear.ChapterIsUpscaled);
+        Assert.True(flagClear.ChapterMarked);
+        Assert.True(flagClear.MangaMarked);
+        Assert.True(flagClear.GateHeld);
+
+        // Unlike DeleteChapter, this flow keeps the chapter row (it stays upscaled-eligible), so
+        // the transient scope is disposed exactly once on success instead of being retained — and
+        // it would be disposed on a refusal or failure too, never retained.
+        (int MangaId, int ChapterId, int LibraryId) disposed = Assert.Single(
+            recorder.DisposedScopes
+        );
+        Assert.Equal(manga.Id, disposed.MangaId);
+        Assert.Equal(chapter.Id, disposed.ChapterId);
+        Assert.Equal(library.Id, disposed.LibraryId);
+
+        // Disposed: no stale in-memory marker survives the operation.
+        Assert.False(_markers.IsChapterMarkedForDeletion(chapter.Id));
+        Assert.False(_markers.IsMangaMarkedForDeletion(manga.Id));
+        Assert.False(_markers.HasAnyActiveMarker);
+
+        // A refused attempt (alias roots) refuses before the scope is opened and leaves no
+        // lingering marker: nothing stays blocked for a chapter that remains upscaled-eligible.
+        Library aliasLibrary = CreateLibrary(
+            "upscaled_marker_refused",
+            upscaledAliasOfNotUpscaled: true
+        );
+        (_, Chapter refusedChapter) = await SeedMangaAndChapterAsync(
+            aliasLibrary,
+            "Refused Manga",
+            "chapter1.cbz",
+            isUpscaled: true
+        );
+        string archivePath = Path.Combine(
+            aliasLibrary.NotUpscaledLibraryPath,
+            refusedChapter.RelativePath
+        );
+        await WriteFileAsync(archivePath, "original-bytes");
+
+        RecordingDeletionMarkerManager refusedRecorder = new(_markers);
+        ChapterDeletion refusedDeletion = new(
+            _factory,
+            refusedRecorder,
+            _coordinator,
+            NullLogger<ChapterDeletion>.Instance
+        );
+
+        UpscaledFileDeletionResult refusedResult = await refusedDeletion.DeleteUpscaledFileAsync(
+            refusedChapter,
+            ct
+        );
+
+        Assert.Equal(ChapterFileDeletionStatus.PreservedRefused, refusedResult.Status);
+        Assert.Empty(refusedRecorder.Begins);
+        Assert.Empty(refusedRecorder.DisposedScopes);
+        Assert.False(_markers.IsChapterMarkedForDeletion(refusedChapter.Id));
+        Assert.False(_markers.HasAnyActiveMarker);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task DeleteUpscaledFileAsync_CancelsPendingChapterTasksBeforeDeleting()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library library = CreateLibrary("task_cancel_upscaled", upscaledAliasOfNotUpscaled: false);
+        (_, Chapter chapter) = await SeedMangaAndChapterAsync(
+            library,
+            "Test Manga",
+            "chapter1.cbz",
+            isUpscaled: true
+        );
+        string upscaledPath = Path.Combine(library.UpscaledLibraryPath!, chapter.RelativePath);
+        await WriteFileAsync(upscaledPath, "upscaled-bytes");
+
+        // A pending upscale task for the deleted chapter and one for another chapter: the
+        // deletion's pre-gate coordination must remove only the target chapter's row.
+        PersistedTask targetTask = new()
+        {
+            Data = new UpscaleTask { ChapterId = chapter.Id, UpscalerProfileId = 1 },
+            Status = PersistedTaskStatus.Pending,
+            Order = 1,
+        };
+        PersistedTask otherTask = new()
+        {
+            Data = new UpscaleTask { ChapterId = chapter.Id + 1000, UpscalerProfileId = 1 },
+            Status = PersistedTaskStatus.Pending,
+            Order = 2,
+        };
+        _dbContext.PersistedTasks.AddRange(targetTask, otherTask);
+        await _dbContext.SaveChangesAsync(ct);
+        string?[] roots = [library.NotUpscaledLibraryPath, library.UpscaledLibraryPath];
+        long beforeNotUpscaled = MutationGateTestSupport.Version(library.NotUpscaledLibraryPath);
+        long beforeUpscaled = MutationGateTestSupport.Version(library.UpscaledLibraryPath);
+
+        // Hold the library gate while the deletion runs: the task coordination happens BEFORE
+        // the gate acquisition, so the target chapter's pending task must already be gone while
+        // the deletion waits for the gate, and nothing (file, flag, versions) may change until
+        // the gate is released and the deletion proceeds under it.
+        LibraryMutationBatch holder = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
+        Task<UpscaledFileDeletionResult> deletionTask;
+        try
+        {
+            deletionTask = _deletion.DeleteUpscaledFileAsync(chapter, ct);
+            await MutationGateTestSupport
+                .WaitForGateWaiterAsync(library.NotUpscaledLibraryPath, expectedReferences: 2, ct)
+                .WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            Assert.False(deletionTask.IsCompleted);
+            // The pre-gate coordination already removed the target chapter's pending task; the
+            // other chapter's task is untouched.
+            List<int> remainingTaskIds = await _dbContext
+                .PersistedTasks.AsNoTracking()
+                .Select(t => t.Id)
+                .ToListAsync(ct);
+            Assert.Equal(new[] { otherTask.Id }, remainingTaskIds);
+            // Nothing was deleted or version-bumped while the gate is held.
+            Assert.True(File.Exists(upscaledPath));
+            Chapter stored = await _dbContext
+                .Chapters.AsNoTracking()
+                .SingleAsync(c => c.Id == chapter.Id, ct);
+            Assert.True(stored.IsUpscaled);
+            Assert.Equal(
+                beforeNotUpscaled,
+                MutationGateTestSupport.Version(library.NotUpscaledLibraryPath)
+            );
+            Assert.Equal(
+                beforeUpscaled,
+                MutationGateTestSupport.Version(library.UpscaledLibraryPath)
+            );
+        }
+        finally
+        {
+            holder.Dispose();
+        }
+
+        UpscaledFileDeletionResult result = await deletionTask.WaitAsync(
+            TimeSpan.FromSeconds(30),
+            ct
+        );
+
+        Assert.True(result.Succeeded);
+        Assert.Equal(ChapterFileDeletionStatus.Deleted, result.Status);
+        Assert.True(result.IsUpscaledCleared);
+        Assert.False(File.Exists(upscaledPath));
+        Chapter cleared = await _dbContext
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.Id == chapter.Id, ct);
+        Assert.False(cleared.IsUpscaled);
+        // The deleted chapter's pending task was removed through the queue's conditional cancel;
+        // the other chapter's task is untouched.
+        List<int> finalTaskIds = await _dbContext
+            .PersistedTasks.AsNoTracking()
+            .Select(t => t.Id)
+            .ToListAsync(ct);
+        Assert.Equal(new[] { otherTask.Id }, finalTaskIds);
+        Assert.Equal(
+            beforeNotUpscaled + 1,
+            MutationGateTestSupport.Version(library.NotUpscaledLibraryPath)
+        );
+        Assert.Equal(
+            beforeUpscaled + 1,
+            MutationGateTestSupport.Version(library.UpscaledLibraryPath)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task DeleteUpscaledFileAsync_WhenLibraryChangesWhileWaitingForGate_RefusesAndPreservesFile()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Library library = CreateLibrary("stale_roots_gate_wait", upscaledAliasOfNotUpscaled: false);
+        (Manga manga, Chapter chapter) = await SeedMangaAndChapterAsync(
+            library,
+            "Test Manga",
+            "chapter1.cbz",
+            isUpscaled: true
+        );
+        string upscaledPath = Path.Combine(library.UpscaledLibraryPath!, chapter.RelativePath);
+        await WriteFileAsync(upscaledPath, "upscaled-bytes");
+
+        // A second library with its own roots: the chapter moves into it while the deletion
+        // waits for the gate, so the fresh under-gate reload sees roots the waiting session
+        // never acquired.
+        Library otherLibrary = CreateLibrary(
+            "stale_roots_gate_wait_other",
+            upscaledAliasOfNotUpscaled: false
+        );
+        var otherManga = new Manga
+        {
+            PrimaryTitle = "Other Manga",
+            Library = otherLibrary,
+            OtherTitles = [],
+            Chapters = [],
+        };
+        _dbContext.Libraries.Add(otherLibrary);
+        _dbContext.MangaSeries.Add(otherManga);
+        await _dbContext.SaveChangesAsync(ct);
+
+        string?[] roots = [library.NotUpscaledLibraryPath, library.UpscaledLibraryPath];
+        long beforeNotUpscaled = MutationGateTestSupport.Version(library.NotUpscaledLibraryPath);
+        long beforeUpscaled = MutationGateTestSupport.Version(library.UpscaledLibraryPath);
+
+        RecordingDeletionMarkerManager recorder = new(_markers);
+        ChapterDeletion deletion = new(
+            _factory,
+            recorder,
+            _coordinator,
+            NullLogger<ChapterDeletion>.Instance
+        );
+
+        LibraryMutationBatch holder = await LibraryArchiveMutationGate.AcquireBatchAsync(roots, ct);
+        Task<UpscaledFileDeletionResult> deletionTask;
+        try
+        {
+            deletionTask = deletion.DeleteUpscaledFileAsync(chapter, ct);
+            await MutationGateTestSupport
+                .WaitForGateWaiterAsync(library.NotUpscaledLibraryPath, expectedReferences: 2, ct)
+                .WaitAsync(TimeSpan.FromSeconds(5), ct);
+
+            Assert.False(deletionTask.IsCompleted);
+            // Move the chapter to the other library while the deletion waits for the gate.
+            await using (ApplicationDbContext moveDb = await _database.CreateContextAsync(ct))
+            {
+                Chapter chapterRow = await moveDb.Chapters.SingleAsync(c => c.Id == chapter.Id, ct);
+                chapterRow.MangaId = otherManga.Id;
+                await moveDb.SaveChangesAsync(ct);
+            }
+        }
+        finally
+        {
+            holder.Dispose();
+        }
+
+        UpscaledFileDeletionResult result = await deletionTask.WaitAsync(
+            TimeSpan.FromSeconds(30),
+            ct
+        );
+
+        // Fail closed: the session's batch covers the pre-wait roots only, so instead of
+        // deleting under roots the held gate does not cover, the deletion refuses.
+        Assert.Equal(ChapterFileDeletionStatus.PreservedRefused, result.Status);
+        Assert.True(result.Preserved);
+        Assert.False(result.IsUpscaledCleared);
+        Assert.NotNull(result.Reason);
+        Assert.Contains("changed", result.Reason, StringComparison.Ordinal);
+        Assert.Contains("roots", result.Reason, StringComparison.Ordinal);
+        // The file and the flag are untouched, and the move itself committed.
+        Assert.True(File.Exists(upscaledPath));
+        Chapter stored = await _dbContext
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.Id == chapter.Id, ct);
+        Assert.True(stored.IsUpscaled);
+        Assert.Equal(otherManga.Id, stored.MangaId);
+        // The refusal happens before the marker scope opens: nothing stays blocked.
+        Assert.Empty(recorder.Begins);
+        Assert.Empty(recorder.DisposedScopes);
+        Assert.False(_markers.HasAnyActiveMarker);
+        // Nothing was mutated: no version was published for either root.
+        Assert.Equal(
+            beforeNotUpscaled,
+            MutationGateTestSupport.Version(library.NotUpscaledLibraryPath)
+        );
+        Assert.Equal(beforeUpscaled, MutationGateTestSupport.Version(library.UpscaledLibraryPath));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task DeleteChapterAsync_LoaderInSaveGap_ObservesCommittedRemovalAndIsInvalidatedByPublish()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
@@ -3255,11 +3678,75 @@ public class ChapterDeletionTests : IAsyncDisposable
     }
 
     /// <summary>
+    ///     One observed <c>SaveChanges</c>: the tracked chapter's id and IsUpscaled value at save
+    ///     time, whether the deletion markers were live and whether the library gate was held.
+    /// </summary>
+    /// <param name="ChapterId">Id of the modified chapter entry, when one was tracked.</param>
+    /// <param name="ChapterIsUpscaled">
+    ///     The chapter's IsUpscaled value as tracked at save time — the flag clear must already be
+    ///     reflected here for the flag-clear save.
+    /// </param>
+    /// <param name="ChapterMarked">True when the chapter had a live deletion marker.</param>
+    /// <param name="MangaMarked">True when the chapter's manga had a live deletion marker.</param>
+    /// <param name="GateHeld">
+    ///     True when both library roots were gate-tracked (a mutation session held the gate).
+    /// </param>
+    private sealed record SaveObservation(
+        int? ChapterId,
+        bool? ChapterIsUpscaled,
+        bool ChapterMarked,
+        bool MangaMarked,
+        bool GateHeld
+    );
+
+    /// <summary>
+    ///     Records a <see cref="SaveObservation" /> for every <c>SaveChanges</c> the deletion
+    ///     service runs, so a test can pin WHEN the flag-clear save happens relative to the
+    ///     deletion marker scope and the library mutation gate: it must run while the markers are
+    ///     live and the gate is held, i.e. the whole file+metadata mutation stays inside both.
+    /// </summary>
+    private sealed class SaveObservationInterceptor(
+        DeletionMarkerService markers,
+        string? notUpscaledRoot,
+        string? upscaledRoot
+    ) : SaveChangesInterceptor
+    {
+        public List<SaveObservation> Observations { get; } = [];
+
+        public override async ValueTask<InterceptionResult<int>> SavingChangesAsync(
+            DbContextEventData eventData,
+            InterceptionResult<int> result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            Chapter? modified = eventData
+                .Context?.ChangeTracker.Entries<Chapter>()
+                .Where(entry => entry.State == EntityState.Modified)
+                .Select(entry => entry.Entity)
+                .SingleOrDefault();
+            int mangaId = modified?.Manga?.Id ?? -1;
+            Observations.Add(
+                new SaveObservation(
+                    modified?.Id,
+                    modified?.IsUpscaled,
+                    markers.IsChapterMarkedForDeletion(modified?.Id ?? -1),
+                    markers.IsMangaMarkedForDeletion(mangaId),
+                    LibraryArchiveMutationGate.IsTracked(notUpscaledRoot)
+                        && LibraryArchiveMutationGate.IsTracked(upscaledRoot)
+                )
+            );
+            return await base.SavingChangesAsync(eventData, result, cancellationToken);
+        }
+    }
+
+    /// <summary>
     ///     An <see cref="IDeletionMarkerManager" /> that delegates to a real
     ///     <see cref="DeletionMarkerService" /> while recording the arguments (and the marker
     ///     visibility right after opening) of every <see cref="BeginChapterDeletion" /> call and
     ///     the identity of every scope disposal, so a test can assert the inline chapter-deletion
-    ///     scope was opened with the right identity and either disposed again or retained.
+    ///     scope was opened with the right identity and either disposed again or retained. The
+    ///     optional lifecycle hooks let a test observe the live state (markers, library gate,
+    ///     files) at the exact moment the scope opens and at the moment it starts disposing.
     /// </summary>
     private sealed class RecordingDeletionMarkerManager(DeletionMarkerService inner)
         : IDeletionMarkerManager
@@ -3277,6 +3764,19 @@ public class ChapterDeletionTests : IAsyncDisposable
         ///     incomplete deletion) never appears here; a scope disposed twice appears twice.
         /// </summary>
         public List<(int MangaId, int ChapterId, int LibraryId)> DisposedScopes { get; } = [];
+
+        /// <summary>
+        ///     Invoked right after a marker scope was opened, while the markers it activated are
+        ///     still live, so a test can observe the surrounding state at scope-open time.
+        /// </summary>
+        public Action<int, int, int>? OnScopeBeginning { get; set; }
+
+        /// <summary>
+        ///     Invoked at the start of every scope disposal, BEFORE the inner marker is removed,
+        ///     so a test can observe the still-live markers and the surrounding state (e.g. the
+        ///     library gate still held) at scope-dispose time.
+        /// </summary>
+        public Action<int, int, int>? OnScopeDisposing { get; set; }
 
         public void MarkMangaForDeletion(
             int taskId,
@@ -3302,7 +3802,8 @@ public class ChapterDeletionTests : IAsyncDisposable
                     inner.IsMangaMarkedForDeletion(mangaId)
                 )
             );
-            return new RecordingScope(scope, mangaId, chapterId, libraryId, DisposedScopes);
+            OnScopeBeginning?.Invoke(mangaId, chapterId, libraryId);
+            return new RecordingScope(scope, mangaId, chapterId, libraryId, DisposedScopes, this);
         }
 
         public void Clear() => inner.Clear();
@@ -3310,20 +3811,23 @@ public class ChapterDeletionTests : IAsyncDisposable
         /// <summary>
         ///     Records the scope identity on every disposal and disposes the inner scope exactly
         ///     once, so a double disposal stays visible in <see cref="DisposedScopes" /> while the
-        ///     inner marker removal is never repeated.
+        ///     inner marker removal is never repeated. <see cref="OnScopeDisposing" /> fires at
+        ///     the start of every disposal, before the inner marker is removed.
         /// </summary>
         private sealed class RecordingScope(
             IDisposable inner,
             int mangaId,
             int chapterId,
             int libraryId,
-            List<(int MangaId, int ChapterId, int LibraryId)> disposedScopes
+            List<(int MangaId, int ChapterId, int LibraryId)> disposedScopes,
+            RecordingDeletionMarkerManager owner
         ) : IDisposable
         {
             private int _disposed;
 
             public void Dispose()
             {
+                owner.OnScopeDisposing?.Invoke(mangaId, chapterId, libraryId);
                 disposedScopes.Add((mangaId, chapterId, libraryId));
                 if (Interlocked.Exchange(ref _disposed, 1) == 0)
                 {

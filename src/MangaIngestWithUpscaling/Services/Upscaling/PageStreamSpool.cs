@@ -87,6 +87,21 @@ public sealed class PageStreamSpool : IPageSpoolStore
     private readonly long _maxTaskBytes;
 
     /// <summary>
+    ///     Number of striped locks serializing the lifecycle operations (open/replace, seal, detach,
+    ///     remove, sweep, shutdown) of one task. Tasks sharing a stripe serialize unnecessarily — the
+    ///     count is a bound on memory, not a correctness knob; two operations on different tasks must
+    ///     never interleave a lifecycle mutation of the same on-disk attempt.
+    /// </summary>
+    private const int TaskGateStripeCount = 256;
+
+    private readonly object[] _taskGates = Enumerable
+        .Range(0, TaskGateStripeCount)
+        .Select(_ => new object())
+        .ToArray();
+
+    private object TaskGateFor(int taskId) => _taskGates[(uint)taskId % TaskGateStripeCount];
+
+    /// <summary>
     ///     Source fingerprints per task, so a repeat manifest stats the source instead of re-hashing
     ///     it. An entry is only reused while its path, size and write time are unchanged.
     /// </summary>
@@ -189,11 +204,43 @@ public sealed class PageStreamSpool : IPageSpoolStore
     }
 
     /// <summary>
-    /// Opens (or adopts) the attempt for the request and reconciles it with the in-memory session
-    /// map. The store call happens before the session map is touched, so a rejected open (contention,
-    /// capacity, shutdown) never leaves a half-replaced session behind.
+    ///     Serializes every lifecycle operation of one task (open/replace, seal, detach, remove,
+    ///     sweep) on the task's gate stripe, so a manifest can never interleave with a finalizer of
+    ///     the same task and observe a session whose terminal STATE write is still pending. Lock
+    ///     order is strictly task gate → <see cref="PageStreamSession.Gate"/>; the gate is never
+    ///     taken while a session gate is held.
     /// </summary>
     private PageStreamSession OpenSession(
+        int taskId,
+        string identity,
+        string engineIdentity,
+        IReadOnlyList<SpoolPageDescriptor> pages,
+        string? sourcePath,
+        string? destinationIdentity,
+        string sourceFingerprint
+    )
+    {
+        lock (TaskGateFor(taskId))
+        {
+            return OpenSessionCore(
+                taskId,
+                identity,
+                engineIdentity,
+                pages,
+                sourcePath,
+                destinationIdentity,
+                sourceFingerprint
+            );
+        }
+    }
+
+    /// <summary>
+    /// Opens (or adopts) the attempt for the request and reconciles it with the in-memory session
+    /// map. The store call happens before the session map is touched, so a rejected open (contention,
+    /// capacity, shutdown) never leaves a half-replaced session behind. Must be called under the
+    /// task gate (see <see cref="OpenSession"/>).
+    /// </summary>
+    private PageStreamSession OpenSessionCore(
         int taskId,
         string identity,
         string engineIdentity,
@@ -842,55 +889,67 @@ public sealed class PageStreamSpool : IPageSpoolStore
     }
 
     /// <summary>
-    /// Finalizes one specific session under its gate. The session is marked finalized and its held
-    /// attempt is detached from the store before the session is compare-and-removed from the map, so
-    /// a concurrent manifest either still observes the session (and, once it takes the gate, sees
-    /// <see cref="PageStreamSession.Finalized"/>) or observes none and opens through the store,
-    /// where the attempt is already detached and therefore seen as locked or terminal rather than
-    /// handed back as the held handle this finalization is about to close. When
-    /// <paramref name="closeState"/> is given, the detached attempt is closed — recording its
-    /// terminal STATE and releasing its lock — under this same gate, so a concurrent finalizer that
-    /// waits on the gate observes the closed attempt and its STATE, not a close still pending off
-    /// the gate. Returns false when another owner already finalized the session.
+    ///     Finalizes one specific session under the task gate and its session gate. The session is
+    ///     marked finalized and its held attempt is closed with the terminal STATE (recording the
+    ///     state and releasing the attempt lock) before the session is compare-and-removed from the
+    ///     map and before the post-removal test hook runs, so a caller that observes the session as
+    ///     gone also observes the terminal STATE on disk and the released attempt lock — never a
+    ///     close still pending off the gate. When <paramref name="closeState"/> is given the attempt
+    ///     is closed under both gates; without one the attempt is merely detached from the store.
+    ///     Returns false when another owner already finalized the session.
     /// </summary>
     private bool TryFinalizeSession(PageStreamSession session, PageSpoolState? closeState = null)
     {
-        lock (session.Gate)
+        // Task gate first, session gate second (the strict lock order): a concurrent manifest of the
+        // same task blocks here instead of racing the close.
+        lock (TaskGateFor(session.TaskId))
         {
-            if (session.Finalized)
+            lock (session.Gate)
             {
-                return false;
-            }
-
-            session.Finalized = true;
-            _store.DetachAttempt(session.Attempt);
-            // The attempt is detached before the session leaves the map, so a manifest that sees no
-            // session can no longer obtain the held handle. The compare-and-remove still guards
-            // against a concurrent replacement; if it no longer matches, the session is already
-            // unobservable and the caller still closes the detached attempt.
-            _sessions.TryRemove(new KeyValuePair<int, PageStreamSession>(session.TaskId, session));
-            AfterSessionRemovedForTests?.Invoke();
-            // Close while still holding the gate (after the post-removal window): a racing caller
-            // that finds the session finalized only gets the gate once the STATE write and lock
-            // release are done, so it never returns to a worker before the terminal state is on
-            // disk. Keep the attempt lock held until after the window so a manifest sees contention
-            // rather than wrapping the handle being closed.
-            if (closeState is { } state)
-            {
-                // Hook in place of the real close, under the session gate as production does, so a
-                // test can hold one finalizer inside CloseAttempt and prove a concurrent finalizer
-                // waits on the gate and observes the closed attempt/STATE rather than racing it.
-                if (CloseAttemptForTests is { } closeAttemptForTests)
+                if (session.Finalized)
                 {
-                    closeAttemptForTests(session.Attempt, state);
+                    return false;
+                }
+
+                session.Finalized = true;
+
+                if (closeState is { } state)
+                {
+                    // Close before the session becomes unobservable: the terminal STATE is on disk
+                    // and the attempt lock released while both gates are still held, so a manifest
+                    // that waits on the task gate observes the closed attempt rather than a close
+                    // still pending off the gate. The test hook stands in for the real close under
+                    // the same gates production uses; DetachAttempt after it is idempotent (the real
+                    // close already detached) and covers a hook that only closed.
+                    if (CloseAttemptForTests is { } closeAttemptForTests)
+                    {
+                        closeAttemptForTests(session.Attempt, state);
+                    }
+                    else
+                    {
+                        _store.CloseAttempt(session.Attempt, state);
+                    }
+
+                    _store.DetachAttempt(session.Attempt);
                 }
                 else
                 {
-                    _store.CloseAttempt(session.Attempt, state);
+                    // No terminal state to record: detach the held handle so a concurrent opener
+                    // cannot pick it up, without closing the attempt.
+                    _store.DetachAttempt(session.Attempt);
                 }
-            }
 
-            return true;
+                // The attempt is closed/detached before the session leaves the map, so a manifest
+                // that sees no session can no longer obtain the held handle. The compare-and-remove
+                // still guards against a concurrent replacement; if it no longer matches, the session
+                // is already unobservable and the caller still closed/detached the attempt.
+                _sessions.TryRemove(
+                    new KeyValuePair<int, PageStreamSession>(session.TaskId, session)
+                );
+                AfterSessionRemovedForTests?.Invoke();
+
+                return true;
+            }
         }
     }
 
@@ -947,31 +1006,35 @@ public sealed class PageStreamSpool : IPageSpoolStore
         foreach ((int taskId, PageStreamSession session) in _sessions)
         {
             bool interrupted;
-            lock (session.Gate)
+            // Task gate first, session gate second (the strict lock order): the sweep must not race
+            // a manifest/finalizer lifecycle operation of the same task.
+            lock (TaskGateFor(taskId))
             {
-                // Check, close and remove atomically under the gate: a manifest/upload that
+                // Check, close and remove atomically under the gates: a manifest/upload that
                 // refreshed LastTouchedUtc, or a finalize/reset that replaced the session, must not
                 // be swept. The compare-and-remove overload removes only this exact instance, so a
                 // newer live session is left alone.
-                if (session.LastTouchedUtc >= cutoff || session.Assembling || session.Finalized)
+                lock (session.Gate)
                 {
-                    continue;
-                }
+                    if (session.LastTouchedUtc >= cutoff || session.Assembling || session.Finalized)
+                    {
+                        continue;
+                    }
 
-                // Close the attempt before the session becomes unobservable: a caller that sees
-                // the session gone must also observe the Interrupted STATE on disk, not a still
-                // Active attempt whose close is still pending off the gate. Detaching first keeps
-                // a racing manifest from grabbing the held handle; closing here releases the
-                // attempt lock so the manifest sees it as adoptable (Interrupted) or absent rather
-                // than wrapping an attempt about to close. SweepStale already checked !Assembling
-                // under the gate, and setting Finalized stops new writes/assembly.
-                session.Finalized = true;
-                _store.DetachAttempt(session.Attempt);
-                _store.CloseAttempt(session.Attempt, PageSpoolState.Interrupted);
-                interrupted = _sessions.TryRemove(
-                    new KeyValuePair<int, PageStreamSession>(taskId, session)
-                );
-                AfterSessionRemovedForTests?.Invoke();
+                    // Close the attempt before the session becomes unobservable: a caller that sees
+                    // the session gone must also observe the Interrupted STATE on disk and the
+                    // released attempt lock, not a still-Active attempt whose close is pending off
+                    // the gate. Closing releases the attempt lock so the manifest sees it as
+                    // adoptable (Interrupted) or absent rather than wrapping an attempt about to
+                    // close. SweepStale already checked !Assembling under the gate, and setting
+                    // Finalized stops new writes/assembly.
+                    session.Finalized = true;
+                    _store.CloseAttempt(session.Attempt, PageSpoolState.Interrupted);
+                    interrupted = _sessions.TryRemove(
+                        new KeyValuePair<int, PageStreamSession>(taskId, session)
+                    );
+                    AfterSessionRemovedForTests?.Invoke();
+                }
             }
 
             if (interrupted)
@@ -982,6 +1045,7 @@ public sealed class PageStreamSpool : IPageSpoolStore
 
         try
         {
+            // Outside all task/session gates: the store sweep takes the spool root lock itself.
             _store.Sweep(retention);
         }
         catch (Exception ex)
@@ -1000,9 +1064,14 @@ public sealed class PageStreamSpool : IPageSpoolStore
     {
         foreach (PageStreamSession session in _sessions.Values.ToArray())
         {
-            lock (session.Gate)
+            // Task gate first, session gate second (the strict lock order); marking Finalized only —
+            // no attempt close and no deletion here, the store's shutdown closes every open attempt.
+            lock (TaskGateFor(session.TaskId))
             {
-                session.Finalized = true;
+                lock (session.Gate)
+                {
+                    session.Finalized = true;
+                }
             }
         }
 
@@ -1075,16 +1144,18 @@ public sealed class PageStreamSpool : IPageSpoolStore
 
     /// <summary>
     /// Test hook invoked inside the session gate immediately after a finalized/swept session is
-    /// compare-and-removed from the map. Lets a test pause at the point where a concurrent caller
-    /// can first observe the session as absent and assert the attempt was detached/closed first.
+    /// compare-and-removed from the map — by which point the attempt's terminal STATE is already on
+    /// disk and its lock released. Lets a test pause at the point where a concurrent caller can
+    /// first observe the session as absent and assert the terminal state is already observable.
     /// </summary>
     internal Action? AfterSessionRemovedForTests { get; set; }
 
     /// <summary>
     /// Test seam invoked in place of <see cref="PageSpoolStore.CloseAttempt(PageSpoolAttempt, PageSpoolState)"/>
-    /// while the session gate is held (production leaves this null and calls the store directly).
-    /// Lets a test pause a finalizer inside the close and prove a concurrent finalizer blocks on
-    /// the gate until the terminal STATE is written and the attempt lock released.
+    /// while the task and session gates are held (production leaves this null and calls the store
+    /// directly). The hook is expected to close the attempt; the spool detaches it afterwards
+    /// regardless. Lets a test pause a finalizer inside the close and prove a concurrent finalizer
+    /// blocks on the gates until the terminal STATE is written and the attempt lock released.
     /// </summary>
     internal Action<PageSpoolAttempt, PageSpoolState>? CloseAttemptForTests { get; set; }
 

@@ -405,163 +405,229 @@ public class ChapterDeletion(
             .CreateDbContextAsync(cancellationToken)
             .ConfigureAwait(false);
 
-        Chapter? chapter = await db
-            .Chapters.Include(c => c.Manga)
+        // The pre-load only identifies the chapter and whether a library mutation session is
+        // needed; every row decision (the IsUpscaled flag, file paths, roots) is made against the
+        // fresh reload under the gate below, so a concurrent rename/merge cannot move the files
+        // out from under this flow between the pre-load and the gate acquisition.
+        Chapter? preloadedChapter = await db
+            .Chapters.AsNoTracking()
+            .Include(c => c.Manga)
                 .ThenInclude(m => m.Library)
             .FirstOrDefaultAsync(c => c.Id == chapterId, cancellationToken)
             .ConfigureAwait(false);
-        if (chapter is null)
+        if (preloadedChapter is null)
         {
-            const string reason =
-                "the chapter row no longer exists; the upscaled archive was preserved because it cannot be attributed to a live chapter row";
-            logger.LogWarning(
-                "Refusing to delete upscaled archive for chapter {ChapterId}: {Reason}",
-                chapterId,
-                reason
-            );
-            return new UpscaledFileDeletionResult(
-                chapterId,
-                null,
-                ChapterFileDeletionStatus.PreservedRefused,
-                false,
-                reason
-            );
+            return BuildAbsentUpscaledRowResult(chapterId);
         }
 
-        if (!chapter.IsUpscaled)
-        {
-            // A chapter that is not marked upscaled can still carry stale per-page rows or sync
-            // state (e.g. a transition that failed halfway through). There is no archive for this
-            // metadata to describe, so clear it here instead of leaving it behind. A cleanup
-            // failure must not fail the deletion: the rows self-heal on the chapter's next sync.
-            try
-            {
-                await ChapterUpscaleMetadataPersistence
-                    .ClearChapterRowsAsync(db, chapterId, cancellationToken)
-                    .ConfigureAwait(false);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(
-                    ex,
-                    "Chapter {ChapterId} is not marked as upscaled, but clearing its stale per-page metadata rows failed.",
-                    chapterId
-                );
-            }
+        Library? preloadedLibrary = preloadedChapter.Manga?.Library;
 
-            return new UpscaledFileDeletionResult(
-                chapterId,
-                null,
-                ChapterFileDeletionStatus.AlreadyAbsent,
-                true,
-                "the chapter is not marked as upscaled"
-            );
-        }
-
-        Library? library = chapter.Manga?.Library;
-        if (library is null)
-        {
-            logger.LogWarning(
-                "Refusing to delete upscaled archive for chapter {ChapterId}: the chapter has no library.",
-                chapterId
-            );
-            return new UpscaledFileDeletionResult(
-                chapterId,
-                null,
-                ChapterFileDeletionStatus.PreservedRefused,
-                false,
-                "the chapter has no library"
-            );
-        }
-
-        if (string.IsNullOrWhiteSpace(library.UpscaledLibraryPath))
-        {
-            return new UpscaledFileDeletionResult(
-                chapterId,
-                null,
-                ChapterFileDeletionStatus.PreservedRefused,
-                false,
-                "the upscaled library root is not configured"
-            );
-        }
-
-        string upscaledRoot = library.UpscaledLibraryPath;
-        ArchiveDecision rootDecision = await EvaluateRootAliasPolicyAsync(
-                library,
-                cancellationToken
-            )
+        // Coordinate chapter-scoped tasks before any file deletion or gate acquisition, the same
+        // as DeleteChapter/DeleteManga: a queued upscale writing this chapter's archive must not
+        // race the deletion. Best-effort: the coordinator never blocks the deletion.
+        await chapterTaskCoordinator
+            .CancelChapterTasksAsync([chapterId], cancellationToken)
             .ConfigureAwait(false);
-        if (rootDecision.Action != ArchiveMutationDecision.Proceed)
-        {
-            logger.LogError(
-                "Refusing to delete upscaled chapter archive for chapter {ChapterId}: {Reason}. The file was preserved.",
-                chapterId,
-                rootDecision.Reason
-            );
-            return new UpscaledFileDeletionResult(
-                chapterId,
-                null,
-                ChapterFileDeletionStatus.PreservedRefused,
-                false,
-                rootDecision.Reason
-            );
-        }
 
-        if (
-            !ChapterArchivePath.TryResolveForMutation(
-                chapter,
-                upscaledRoot,
-                out string upscaledPath,
-                out string pathError
-            )
-        )
-        {
-            logger.LogError(
-                "Refusing to delete upscaled chapter archive for chapter {ChapterId}: {Error}. The file was preserved.",
-                chapterId,
-                pathError
-            );
-            return new UpscaledFileDeletionResult(
-                chapterId,
-                null,
-                ChapterFileDeletionStatus.PreservedRefused,
-                false,
-                pathError
-            );
-        }
+        // Acquire the library gate FIRST when a library is known, so the fresh row reload and
+        // every decision (flag, paths, roots) run under the held gate. A publish/rename/merge
+        // (which need the same gate) therefore cannot slip between the guard and the deletion.
+        // Without a library there is nothing to gate; the fresh reload still runs so the
+        // decisions reflect the committed state.
+        LibraryMutationSession? session = preloadedLibrary is null
+            ? null
+            : await AcquireDeletionSessionAsync(db, preloadedLibrary, cancellationToken)
+                .ConfigureAwait(false);
 
-        string?[] roots = LibraryMutationValidation.ConfiguredRoots(library);
-        LibraryMutationSession? session = await AcquireDeletionSessionAsync(
-                db,
-                library,
-                cancellationToken
-            )
-            .ConfigureAwait(false);
-        if (session is null)
-        {
-            const string reason =
-                "a current complete versioned original archive index could not be loaded under the library mutation gate";
-            logger.LogError(
-                "Refusing to delete upscaled chapter archive {UpscaledPath} for chapter {ChapterId}: {Reason}. The file was preserved.",
-                upscaledPath,
-                chapterId,
-                reason
-            );
-            return new UpscaledFileDeletionResult(
-                chapterId,
-                upscaledPath,
-                ChapterFileDeletionStatus.PreservedRefused,
-                false,
-                reason
-            );
-        }
+        // Transient in-process deletion marker scope for the file deletion/flag clear below.
+        // Unlike full chapter deletion (which retains the marker on an incomplete attempt because
+        // the row is gone and there is no durable marker to recover through), this flow KEEPS the
+        // chapter row — it stays upscaled-eligible — so the marker is always disposed in the
+        // finally, including on refusal/failure, instead of being retained. The scope cannot
+        // fail: it is in-memory.
+        IDisposable? chapterMarkerScope = null;
 
         try
         {
+            // Fresh reload under the (possibly held) gate: tracked, so the flag clear below
+            // saves this entity. Even without a session the row is reloaded fresh so the
+            // decisions reflect the committed state.
+            Chapter? chapter = await db
+                .Chapters.Include(c => c.Manga)
+                    .ThenInclude(m => m.Library)
+                .FirstOrDefaultAsync(c => c.Id == chapterId, cancellationToken)
+                .ConfigureAwait(false);
+            if (chapter is null)
+            {
+                return BuildAbsentUpscaledRowResult(chapterId);
+            }
+
+            if (!chapter.IsUpscaled)
+            {
+                // A chapter that is not marked upscaled can still carry stale per-page rows or sync
+                // state (e.g. a transition that failed halfway through). There is no archive for this
+                // metadata to describe, so clear it here instead of leaving it behind. A cleanup
+                // failure must not fail the deletion: the rows self-heal on the chapter's next sync.
+                try
+                {
+                    await ChapterUpscaleMetadataPersistence
+                        .ClearChapterRowsAsync(db, chapterId, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(
+                        ex,
+                        "Chapter {ChapterId} is not marked as upscaled, but clearing its stale per-page metadata rows failed.",
+                        chapterId
+                    );
+                }
+
+                return new UpscaledFileDeletionResult(
+                    chapterId,
+                    null,
+                    ChapterFileDeletionStatus.AlreadyAbsent,
+                    true,
+                    "the chapter is not marked as upscaled"
+                );
+            }
+
+            Library? library = chapter.Manga?.Library;
+            if (library is null)
+            {
+                logger.LogWarning(
+                    "Refusing to delete upscaled archive for chapter {ChapterId}: the chapter has no library.",
+                    chapterId
+                );
+                return new UpscaledFileDeletionResult(
+                    chapterId,
+                    null,
+                    ChapterFileDeletionStatus.PreservedRefused,
+                    false,
+                    "the chapter has no library"
+                );
+            }
+
+            // Fail closed on a root-set change while the gate wait was pending: the session's
+            // batch covers the roots captured from the PRE-LOADED library, but the fresh reload
+            // above may have moved the chapter to a different library or the library's configured
+            // roots may have changed while this flow waited for the exclusive gate. Deleting
+            // under roots the held gate does not cover would mutate files outside the gated
+            // root set, so refuse and preserve instead.
+            if (
+                session is not null
+                && !LibraryMutationValidation.ConfiguredRoots(library).All(session.CoversRoot)
+            )
+            {
+                string reason =
+                    "the chapter's library or its configured roots changed while waiting for the library mutation gate; the held session does not cover the fresh roots";
+                logger.LogError(
+                    "Refusing to delete upscaled chapter archive for chapter {ChapterId}: {Reason}. The file was preserved.",
+                    chapterId,
+                    reason
+                );
+                return new UpscaledFileDeletionResult(
+                    chapterId,
+                    null,
+                    ChapterFileDeletionStatus.PreservedRefused,
+                    false,
+                    reason
+                );
+            }
+
+            if (string.IsNullOrWhiteSpace(library.UpscaledLibraryPath))
+            {
+                return new UpscaledFileDeletionResult(
+                    chapterId,
+                    null,
+                    ChapterFileDeletionStatus.PreservedRefused,
+                    false,
+                    "the upscaled library root is not configured"
+                );
+            }
+
+            string upscaledRoot = library.UpscaledLibraryPath;
+            ArchiveDecision rootDecision = await EvaluateRootAliasPolicyAsync(
+                    library,
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
+            if (rootDecision.Action != ArchiveMutationDecision.Proceed)
+            {
+                logger.LogError(
+                    "Refusing to delete upscaled chapter archive for chapter {ChapterId}: {Reason}. The file was preserved.",
+                    chapterId,
+                    rootDecision.Reason
+                );
+                return new UpscaledFileDeletionResult(
+                    chapterId,
+                    null,
+                    ChapterFileDeletionStatus.PreservedRefused,
+                    false,
+                    rootDecision.Reason
+                );
+            }
+
+            if (
+                !ChapterArchivePath.TryResolveForMutation(
+                    chapter,
+                    upscaledRoot,
+                    out string upscaledPath,
+                    out string pathError
+                )
+            )
+            {
+                logger.LogError(
+                    "Refusing to delete upscaled chapter archive for chapter {ChapterId}: {Error}. The file was preserved.",
+                    chapterId,
+                    pathError
+                );
+                return new UpscaledFileDeletionResult(
+                    chapterId,
+                    null,
+                    ChapterFileDeletionStatus.PreservedRefused,
+                    false,
+                    pathError
+                );
+            }
+
+            if (session is null)
+            {
+                const string reason =
+                    "a current complete versioned original archive index could not be loaded under the library mutation gate";
+                logger.LogError(
+                    "Refusing to delete upscaled chapter archive {UpscaledPath} for chapter {ChapterId}: {Reason}. The file was preserved.",
+                    upscaledPath,
+                    chapterId,
+                    reason
+                );
+                return new UpscaledFileDeletionResult(
+                    chapterId,
+                    upscaledPath,
+                    ChapterFileDeletionStatus.PreservedRefused,
+                    false,
+                    reason
+                );
+            }
+
+            // The fresh upscaled chapter with a library is about to be deleted: mark it with an
+            // in-process deletion marker scope while the gate is held, so the publish/rename/merge
+            // guards see the deletion for its duration. Single-process assumption: the marker
+            // lives in this process only. Unlike DeleteChapter, the finally below disposes the
+            // scope on EVERY outcome (success, refusal and failure alike) instead of retaining
+            // it: the chapter row is kept by this flow and stays upscaled-eligible, so there is
+            // no incomplete-deletion state to keep blocked.
+            chapterMarkerScope = deletionMarkers.BeginChapterDeletion(
+                chapter.Manga?.Id ?? chapter.MangaId,
+                chapterId,
+                library.Id
+            );
+
+            string?[] roots = LibraryMutationValidation.ConfiguredRoots(library);
             bool existed = File.Exists(upscaledPath);
             ArchiveDecision decision;
             try
@@ -709,8 +775,40 @@ public class ChapterDeletion(
         }
         finally
         {
-            await session.DisposeAsync().ConfigureAwait(false);
+            // The transient marker scope is disposed BEFORE the session is released, so the
+            // marker clears while the gate is still held (publish stays blocked until the gate
+            // itself is released). Unlike DeleteChapter, it is disposed on every outcome — the
+            // chapter row survives this flow and stays upscaled-eligible, so a refused or failed
+            // attempt must not keep the guards blocked.
+            chapterMarkerScope?.Dispose();
+
+            if (session is not null)
+            {
+                await session.DisposeAsync().ConfigureAwait(false);
+            }
         }
+    }
+
+    /// <summary>
+    ///     Builds the fail-closed result for an upscaled-archive deletion whose chapter row is
+    ///     absent: the archive is preserved because it cannot be attributed to a live chapter row.
+    /// </summary>
+    private UpscaledFileDeletionResult BuildAbsentUpscaledRowResult(int chapterId)
+    {
+        const string reason =
+            "the chapter row no longer exists; the upscaled archive was preserved because it cannot be attributed to a live chapter row";
+        logger.LogWarning(
+            "Refusing to delete upscaled archive for chapter {ChapterId}: {Reason}",
+            chapterId,
+            reason
+        );
+        return new UpscaledFileDeletionResult(
+            chapterId,
+            null,
+            ChapterFileDeletionStatus.PreservedRefused,
+            false,
+            reason
+        );
     }
 
     private async Task<MangaDeletionResult> DeleteMangaCoreAsync(

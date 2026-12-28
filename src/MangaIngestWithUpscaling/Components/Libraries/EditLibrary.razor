@@ -61,17 +61,30 @@
     private bool _isSubmitting;
     private List<UpscalerProfile> upscalerProfiles = new();
 
+    /// <summary>
+    /// The page's initial data load. UI tests await this to synchronize on the load completing
+    /// instead of polling the rendered markup inside a short timeout window.
+    /// </summary>
+    internal Task LoadingTask { get; private set; } = Task.CompletedTask;
+
     protected override async Task OnInitializedAsync()
     {
         // The form and its children must not render until this page has finished loading: they read
         // and mutate the tracked Library graph, and a child query while the load below is in flight
         // would fail on the circuit-scoped DbContext ("a second operation was started").
-        if (!LibraryId.HasValue)
+        if (LibraryId is not int libraryId)
         {
             _loading = false;
             return;
         }
 
+        LoadingTask = LoadAsync(libraryId);
+        await LoadingTask;
+        _loading = false;
+    }
+
+    private async Task LoadAsync(int libraryId)
+    {
         await _dbGate.RunAsync(async () =>
         {
             Library = await DbContext.Libraries
@@ -79,7 +92,7 @@
                 .Include(l => l.MangaSeries)
                 .Include(l => l.FilterRules)
                 .Include(l => l.RenameRules)
-                .FirstOrDefaultAsync(l => l.Id == LibraryId.Value);
+                .FirstOrDefaultAsync(l => l.Id == libraryId);
 
             if (Library is null)
             {
@@ -88,7 +101,6 @@
 
             upscalerProfiles = await DbContext.UpscalerProfiles.AsNoTracking().ToListAsync();
         });
-        _loading = false;
     }
 
     private async Task OnSaveLibrary()

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Data.Common;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using MangaIngestWithUpscaling.Components.FileSystem;
 using MangaIngestWithUpscaling.Components.Libraries;
@@ -141,16 +142,19 @@ public class EditLibraryPageTests : BunitContext
 
         try
         {
+            // Render has committed the initial loading render: OnInitializedAsync ran up to the
+            // first gated query and yielded, so the load task is in flight and the markup already
+            // shows the loading state. Assert that state directly - WaitForAssertion would poll
+            // within its one-second default window, which can expire before the load continuations
+            // run on a loaded machine. The gate waits are only failure safety bounds; the gate
+            // signals are what the test actually synchronizes on.
             await libraryGate.Started.WaitAsync(
                 TimeSpan.FromSeconds(10),
                 Xunit.TestContext.Current.CancellationToken
             );
-
-            component.WaitForAssertion(() =>
-            {
-                Assert.Empty(component.FindComponents<EditLibraryForm>());
-                Assert.Contains("Loading...", component.Markup);
-            });
+            Assert.False(component.Instance.LoadingTask.IsCompleted);
+            Assert.Empty(component.FindComponents<EditLibraryForm>());
+            Assert.Contains("Loading...", component.Markup);
             Assert.False(profilesGate.Started.IsCompleted);
 
             libraryGate.Release();
@@ -161,51 +165,86 @@ public class EditLibraryPageTests : BunitContext
 
             // The library query finished but the profiles query is still in flight: the form must
             // still be gated so nothing can touch the scoped context concurrently.
-            component.WaitForAssertion(() =>
-            {
-                Assert.Empty(component.FindComponents<EditLibraryForm>());
-                Assert.Contains("Loading...", component.Markup);
-            });
+            Assert.False(component.Instance.LoadingTask.IsCompleted);
+            Assert.Empty(component.FindComponents<EditLibraryForm>());
+            Assert.Contains("Loading...", component.Markup);
 
-            profilesGate.Release();
-
-            component.WaitForAssertion(() =>
+            // Releasing the profiles gate lets the load finish, which drives the remaining
+            // initialization continuations and ends with the page re-rendering the form. Wait for
+            // both pushed signals - the load task and the render it triggers - instead of polling
+            // the markup.
+            TaskCompletionSource<bool> formRendered = new(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            );
+            void OnFormRendered(object? sender, EventArgs args) => formRendered.TrySetResult(true);
+            component.OnAfterRender += OnFormRendered;
+            try
             {
-                IRenderedComponent<EditLibraryForm> form = Assert.Single(
-                    component.FindComponents<EditLibraryForm>()
+                profilesGate.Release();
+
+                await component.Instance.LoadingTask.WaitAsync(
+                    TimeSpan.FromSeconds(10),
+                    Xunit.TestContext.Current.CancellationToken
                 );
-                Assert.Equal(seed.LibraryId, form.Instance.Library.Id);
-                Assert.Equal(seed.LibraryName, form.Instance.Library.Name);
-                Assert.Contains(form.Instance.Library.IngestPaths, path =>
-                    path.Path == seed.IngestPath
+                await formRendered.Task.WaitAsync(
+                    TimeSpan.FromSeconds(10),
+                    Xunit.TestContext.Current.CancellationToken
                 );
-                Assert.Contains(form.Instance.UpscalerProfiles, profile =>
-                    profile.Id == seed.PrimaryProfileId && profile.Name == seed.PrimaryProfileName
-                );
-                Assert.Contains(form.Instance.UpscalerProfiles, profile =>
-                    profile.Name == seed.SecondaryProfileName
-                );
-                Assert.Contains(component.FindComponents<MudInput<string>>(), input =>
-                    input.Find("input").GetAttribute("value") == seed.LibraryName
-                );
-                Assert.Contains(component.FindComponents<FolderPicker>(), picker =>
-                    picker.Instance.SelectedPath == seed.IngestPath
-                );
-                Assert.DoesNotContain("Library not found.", component.Markup);
-            });
+            }
+            finally
+            {
+                component.OnAfterRender -= OnFormRendered;
+            }
+
+            // The form render is committed; assert the final state directly.
+            IRenderedComponent<EditLibraryForm> form = Assert.Single(
+                component.FindComponents<EditLibraryForm>()
+            );
+            Assert.Equal(seed.LibraryId, form.Instance.Library.Id);
+            Assert.Equal(seed.LibraryName, form.Instance.Library.Name);
+            Assert.Contains(form.Instance.Library.IngestPaths, path =>
+                path.Path == seed.IngestPath
+            );
+            Assert.Contains(form.Instance.UpscalerProfiles, profile =>
+                profile.Id == seed.PrimaryProfileId && profile.Name == seed.PrimaryProfileName
+            );
+            Assert.Contains(form.Instance.UpscalerProfiles, profile =>
+                profile.Name == seed.SecondaryProfileName
+            );
+            // Query the committed render tree through the page's own markup: a descendant
+            // component's cached markup may lag the batch that first rendered it.
+            Assert.Contains(component.FindAll("input"), input =>
+                input.GetAttribute("value") == seed.LibraryName
+            );
+            Assert.Contains(component.FindComponents<FolderPicker>(), picker =>
+                picker.Instance.SelectedPath == seed.IngestPath
+            );
+            Assert.DoesNotContain("Library not found.", component.Markup);
 
             // Upscaling is not the active tab, so its MudSelectItem children only exist once the
             // tab content is initialized. Visit it and verify the profile options are bound by id.
             IRenderedComponent<MudTabs> tabs = component.FindComponent<MudTabs>();
-            await component.InvokeAsync(() => tabs.Instance.ActivatePanelAsync(2));
-            component.WaitForAssertion(() =>
+            TaskCompletionSource<bool> tabRendered = new(
+                TaskCreationOptions.RunContinuationsAsynchronously
+            );
+            void OnTabRendered(object? sender, EventArgs args) => tabRendered.TrySetResult(true);
+            component.OnAfterRender += OnTabRendered;
+            try
             {
-                var profileItems = component.FindComponents<MudSelectItem<int?>>();
-                Assert.Contains(profileItems, item => item.Instance.Value == seed.PrimaryProfileId);
-                Assert.Contains(profileItems, item =>
-                    item.Instance.Value == seed.SecondaryProfileId
+                await component.InvokeAsync(() => tabs.Instance.ActivatePanelAsync(2));
+                await tabRendered.Task.WaitAsync(
+                    TimeSpan.FromSeconds(10),
+                    Xunit.TestContext.Current.CancellationToken
                 );
-            });
+            }
+            finally
+            {
+                component.OnAfterRender -= OnTabRendered;
+            }
+
+            var profileItems = component.FindComponents<MudSelectItem<int?>>();
+            Assert.Contains(profileItems, item => item.Instance.Value == seed.PrimaryProfileId);
+            Assert.Contains(profileItems, item => item.Instance.Value == seed.SecondaryProfileId);
         }
         finally
         {

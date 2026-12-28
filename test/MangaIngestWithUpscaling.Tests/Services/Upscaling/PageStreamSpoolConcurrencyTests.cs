@@ -531,13 +531,21 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
 
             for (int iteration = 0; iteration < 50; iteration++)
             {
-                PageStreamSession session = OpenSessionRetryingContention(
-                    _spool,
-                    taskId,
-                    Identity,
-                    Engine,
-                    pageCount
-                );
+                PageStreamSession session;
+                try
+                {
+                    session = _spool.GetOrCreateSession(taskId, Identity, Engine, pageCount);
+                }
+                catch (PageSpoolContentionException ex)
+                {
+                    // The task gate serializes Remove/Open on one instance: a same-instance manifest
+                    // racing a removal must never surface retryable contention.
+                    violations.Add(
+                        $"same-instance manifest hit contention during removal churn: {ex.Message}"
+                    );
+                    continue;
+                }
+
                 int index = iteration % pageCount;
                 byte[] payload = new byte[] { (byte)(iteration + 1) };
 
@@ -659,8 +667,8 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
         };
 
         // Hold the gate the way an in-flight assembly does; the sealer must wait before it removes
-        // the current session, and a concurrent manifest must block rather than observe a missing
-        // session and wrap the still-open attempt.
+        // the current session, and a concurrent manifest must block on the task gate rather than
+        // observe a missing session and wrap the still-open attempt.
         using (session.Gate.EnterScope())
         {
             sealer.Start();
@@ -678,33 +686,28 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
             Assert.Same(session, _spool.TryGetSession(taskId));
 
             manifester.Start();
-            Assert.False(
-                manifestFinished.Wait(
-                    TimeSpan.FromMilliseconds(250),
-                    TestContext.Current.CancellationToken
+            // Deterministic blocking observation: the manifest waits on the task gate the sealer
+            // holds (it never reaches the session gate), so it is alive and blocked — not merely
+            // "has not finished within some timeout".
+            Assert.True(
+                SpinWait.SpinUntil(
+                    () => (manifester.ThreadState & ThreadState.WaitSleepJoin) != 0,
+                    TimeSpan.FromSeconds(10)
                 ),
-                "A manifest completed while the assembly gate was held."
+                "The manifest did not block while the assembly gate was held."
             );
+            Assert.True(manifester.IsAlive);
+            Assert.False(manifestFinished.IsSet);
         }
 
         Assert.True(sealer.Join(TimeSpan.FromSeconds(10)));
         Assert.True(manifester.Join(TimeSpan.FromSeconds(10)));
         Assert.Null(sealError);
         Assert.True(sealResult);
-        // A manifest racing the seal may surface retryable contention instead of a session; either
-        // way it must never receive a session wrapping the attempt that was just closed.
-        Assert.True(
-            manifestError is null or PageSpoolContentionException,
-            manifestError?.ToString()
-        );
-        if (manifested is null || ReferenceEquals(manifested, session))
-        {
-            // The manifest either hit contention or won the gate during assembly and got the old
-            // in-progress session (which the finalizer then sealed). Asking again after the seal
-            // completed must return a fresh, usable session.
-            manifested = _spool.GetOrCreateSession(taskId, Identity, Engine, 1);
-        }
-
+        // The task gate serializes the manifest behind the seal: by the time the manifest takes the
+        // gate the sealed session is gone and its attempt closed (Published, lock released), so it
+        // deterministically opens a fresh attempt — no retryable contention, never the sealed one.
+        Assert.Null(manifestError);
         Assert.NotNull(manifested);
         Assert.NotSame(session, manifested);
         Assert.False(_spool.IsFinalized(manifested!));
@@ -752,12 +755,14 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
             Name = "spool-seal-removed-hook",
         };
 
+        using var manifestEntered = new ManualResetEventSlim(false);
         PageStreamSession? manifested = null;
         Exception? manifestError = null;
         var manifester = new Thread(() =>
         {
             try
             {
+                manifestEntered.Set();
                 manifested = _spool.GetOrCreateSession(taskId, Identity, Engine, 1);
             }
             catch (Exception ex)
@@ -781,16 +786,33 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
                 "SealSession did not reach the post-removal window."
             );
 
-            // The session is already unobservable, but its attempt is not closed yet. A manifest
-            // starting in this window must not obtain the held handle being closed: the attempt was
-            // detached before the removal, so the store reports contention instead.
+            // The finalize closes the attempt (terminal STATE on disk, lock released) BEFORE the
+            // session becomes unobservable: in this paused window the session is already gone, but
+            // the terminal STATE must already be observable. This deterministically fails the old
+            // ordering, which wrote the STATE only after this hook.
             Assert.Null(_spool.TryGetSession(taskId));
+            Assert.Equal("Published", File.ReadAllText(session.Attempt.StatePath).Trim());
+            Assert.True(Directory.Exists(session.Directory));
+
+            // A manifest starting in this window blocks on the task gate the finalizer still holds:
+            // it can neither wrap the attempt being closed nor race its terminal STATE.
             manifester.Start();
             manifesterStarted = true;
             Assert.True(
-                manifester.Join(TimeSpan.FromSeconds(10)),
-                "A manifest blocked behind the finalize although the session was already absent."
+                manifestEntered.Wait(
+                    TimeSpan.FromSeconds(10),
+                    TestContext.Current.CancellationToken
+                ),
+                "The manifester did not start."
             );
+            Assert.True(
+                SpinWait.SpinUntil(
+                    () => (manifester.ThreadState & ThreadState.WaitSleepJoin) != 0,
+                    TimeSpan.FromSeconds(10)
+                ),
+                "The manifest did not block on the task gate behind the finalize."
+            );
+            Assert.True(manifester.IsAlive);
         }
         finally
         {
@@ -809,17 +831,27 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
 
         Assert.Null(sealError);
         Assert.True(sealResult);
-        Assert.Null(manifested);
-        Assert.IsType<PageSpoolContentionException>(manifestError);
+        // With the task gate the manifest waits out the finalize and then opens fresh: no contention,
+        // never the same or sealed session, and a usable attempt.
+        Assert.Null(manifestError);
+        Assert.NotNull(manifested);
+        Assert.NotSame(session, manifested);
+        Assert.False(_spool.IsFinalized(manifested!));
+        Assert.NotEqual(session.Directory, manifested!.Directory);
         Assert.True(session.Finalized);
         Assert.Equal("Published", File.ReadAllText(session.Attempt.StatePath).Trim());
+        Assert.Equal(
+            CommitPageResult.Committed,
+            WritePage(manifested, Identity, Engine, 0, new byte[] { 1, 2, 3 })
+        );
+        Assert.True(File.Exists(manifested.PagePath(0)));
     }
 
     [Fact]
     [Trait("Category", "Unit")]
     public void SealSession_ConcurrentFinalizer_WaitsForCloseUnderTheGate()
     {
-        // cfd4adb8 moved the detached attempt's CloseAttempt under the session gate, so a second
+        // The first finalizer's CloseAttempt runs under the task and session gates, so a second
         // finalizer that waits on the gate observes the closed attempt and its terminal STATE.
         // This holds the first finalizer inside CloseAttempt and proves the second cannot return
         // until the close (STATE write + lock release) is complete.
@@ -898,10 +930,17 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
 
                 second.Start();
                 secondStarted = true;
-                Assert.False(
-                    second.Join(TimeSpan.FromMilliseconds(200)),
-                    "A concurrent finalizer returned while the first was still inside CloseAttempt."
+                // Deterministic blocking observation: the second finalizer waits on the task gate
+                // the first holds inside CloseAttempt — alive and blocked on the lock, not merely
+                // "has not finished within some fixed timeout".
+                Assert.True(
+                    SpinWait.SpinUntil(
+                        () => (second.ThreadState & ThreadState.WaitSleepJoin) != 0,
+                        TimeSpan.FromSeconds(10)
+                    ),
+                    "The concurrent finalizer did not block behind the first finalizer."
                 );
+                Assert.True(second.IsAlive);
 
                 release.Set();
                 Assert.True(
@@ -1129,14 +1168,106 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
     public void Remove_ReclaimsTheDetachedAttemptUnderTheRootLock()
     {
         const int taskId = 217;
-        PageStreamSession session = _spool.GetOrCreateSession(taskId, Identity, Engine, 1);
-        string attemptDirectory = session.Directory;
-        string taskDirectory = Path.GetDirectoryName(attemptDirectory)!;
+        // An explicit store so the test can observe the delete genuinely waiting on the spool root
+        // lock (the RootLockContendedForTests seam) instead of a timed negative check.
+        var config = Options.Create(new UpscalerConfig { SpoolDirectory = _spoolDirectory });
+        var store = new PageSpoolStore(config, Substitute.For<ILogger<PageSpoolStore>>());
+        var spool = new PageStreamSpool(Substitute.For<ILogger<PageStreamSpool>>(), config, store);
+        try
+        {
+            PageStreamSession session = spool.GetOrCreateSession(taskId, Identity, Engine, 1);
+            string attemptDirectory = session.Directory;
+            string taskDirectory = Path.GetDirectoryName(attemptDirectory)!;
 
-        PageSpoolRootLock rootLock = PageSpoolRootLock.Acquire(_spool.SpoolParent);
+            // Hold the root lock for the whole test: the delete must wait on it until released.
+            using PageSpoolRootLock rootLock = PageSpoolRootLock.Acquire(spool.SpoolParent);
+            using var contended = new ManualResetEventSlim(false);
+            store.RootLockContendedForTests = contended.Set;
+            using var removeFinished = new ManualResetEventSlim(false);
+            Exception? removeError = null;
+            var remover = new Thread(() =>
+            {
+                try
+                {
+                    spool.Remove(taskId);
+                }
+                catch (Exception ex)
+                {
+                    removeError = ex;
+                }
+                finally
+                {
+                    removeFinished.Set();
+                }
+            })
+            {
+                IsBackground = true,
+                Name = "spool-remove-root-lock",
+            };
+
+            bool started = false;
+            try
+            {
+                remover.Start();
+                started = true;
+                Assert.True(
+                    contended.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken),
+                    "Remove did not wait on the contended spool root lock."
+                );
+
+                // While the root lock is held the delete must not rename or delete anything: the
+                // attempt directory is intact (no deleting-* sibling), the session is already
+                // finalized, and its attempt already carries its terminal STATE (written by the
+                // detach before the delete reached the lock).
+                Assert.True(Directory.Exists(attemptDirectory));
+                Assert.Empty(Directory.GetDirectories(taskDirectory, "deleting-*"));
+                Assert.True(session.Finalized);
+                Assert.Equal(
+                    "Abandoned",
+                    File.ReadAllText(Path.Combine(attemptDirectory, "STATE")).Trim()
+                );
+                Assert.False(removeFinished.IsSet);
+            }
+            finally
+            {
+                store.RootLockContendedForTests = null;
+                rootLock.Dispose();
+                if (started && remover.IsAlive)
+                {
+                    Assert.True(remover.Join(TimeSpan.FromSeconds(10)));
+                }
+            }
+
+            Assert.True(removeFinished.IsSet);
+            Assert.Null(removeError);
+            Assert.False(Directory.Exists(attemptDirectory));
+            Assert.Empty(Directory.GetDirectories(taskDirectory, "deleting-*"));
+        }
+        finally
+        {
+            spool.ShutdownGracefully();
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void ConcurrentManifestDuringRemove_WaitsAndReturnsFreshSession()
+    {
+        // Remove finalizes (closing the attempt with its terminal STATE) before the session becomes
+        // unobservable. A manifest arriving in that paused post-removal window blocks on the task
+        // gate the remover holds, then deterministically opens a fresh attempt: no contention, and
+        // the terminal STATE is already on disk the moment the session is gone.
+        const int taskId = 218;
+        PageStreamSession session = _spool.GetOrCreateSession(taskId, Identity, Engine, 1);
+
         using var removed = new ManualResetEventSlim(false);
-        using var removeFinished = new ManualResetEventSlim(false);
-        _spool.AfterSessionRemovedForTests = removed.Set;
+        using var release = new ManualResetEventSlim(false);
+        _spool.AfterSessionRemovedForTests = () =>
+        {
+            removed.Set();
+            release.Wait();
+        };
+
         Exception? removeError = null;
         var remover = new Thread(() =>
         {
@@ -1148,52 +1279,98 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
             {
                 removeError = ex;
             }
-            finally
+        })
+        {
+            IsBackground = true,
+            Name = "spool-remove-paused-hook",
+        };
+
+        using var manifestEntered = new ManualResetEventSlim(false);
+        PageStreamSession? manifested = null;
+        Exception? manifestError = null;
+        var manifester = new Thread(() =>
+        {
+            try
             {
-                removeFinished.Set();
+                manifestEntered.Set();
+                manifested = _spool.GetOrCreateSession(taskId, Identity, Engine, 1);
+            }
+            catch (Exception ex)
+            {
+                manifestError = ex;
             }
         })
         {
             IsBackground = true,
-            Name = "spool-remove-root-lock",
+            Name = "spool-manifest-during-remove",
         };
-        bool started = false;
+
+        bool removerStarted = false;
+        bool manifesterStarted = false;
         try
         {
             remover.Start();
-            started = true;
+            removerStarted = true;
             Assert.True(
                 removed.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken),
-                "Remove did not finalize the session."
+                "Remove did not reach the post-removal window."
             );
 
-            // The finalizer must wait for the structural lock before renaming/deleting: while an
-            // opener can still scan the attempt-* entry, a half-deleted attempt must not become
-            // visible or vanish mid-scan.
-            Assert.False(
-                removeFinished.Wait(
-                    TimeSpan.FromMilliseconds(250),
+            // In the paused window the session is already unobservable, but its attempt already
+            // carries the terminal STATE (Remove detaches as Abandoned before the window) and the
+            // directory is still in place for the delete that follows.
+            Assert.Null(_spool.TryGetSession(taskId));
+            Assert.Equal("Abandoned", File.ReadAllText(session.Attempt.StatePath).Trim());
+            Assert.True(Directory.Exists(session.Directory));
+
+            // The manifest blocks on the task gate the remover holds: it waits instead of wrapping
+            // the attempt about to be reclaimed.
+            manifester.Start();
+            manifesterStarted = true;
+            Assert.True(
+                manifestEntered.Wait(
+                    TimeSpan.FromSeconds(10),
                     TestContext.Current.CancellationToken
                 ),
-                "Remove deleted the attempt directory without the spool root lock."
+                "The manifester did not start."
             );
-            Assert.True(Directory.Exists(attemptDirectory));
-            Assert.True(session.Finalized);
+            Assert.True(
+                SpinWait.SpinUntil(
+                    () => (manifester.ThreadState & ThreadState.WaitSleepJoin) != 0,
+                    TimeSpan.FromSeconds(10)
+                ),
+                "The manifest did not block on the task gate behind the remove."
+            );
+            Assert.True(manifester.IsAlive);
         }
         finally
         {
             _spool.AfterSessionRemovedForTests = null;
-            rootLock.Dispose();
-            if (started && remover.IsAlive)
+            release.Set();
+            if (removerStarted && remover.IsAlive)
             {
                 Assert.True(remover.Join(TimeSpan.FromSeconds(10)));
             }
+
+            if (manifesterStarted && manifester.IsAlive)
+            {
+                Assert.True(manifester.Join(TimeSpan.FromSeconds(10)));
+            }
         }
 
-        Assert.True(removeFinished.IsSet);
         Assert.Null(removeError);
-        Assert.False(Directory.Exists(attemptDirectory));
-        Assert.Empty(Directory.GetDirectories(taskDirectory, "deleting-*"));
+        Assert.Null(manifestError);
+        Assert.NotNull(manifested);
+        Assert.NotSame(session, manifested);
+        Assert.False(_spool.IsFinalized(manifested!));
+        Assert.NotEqual(session.Directory, manifested!.Directory);
+        Assert.True(session.Finalized);
+        // The fresh session is fully usable.
+        Assert.Equal(
+            CommitPageResult.Committed,
+            WritePage(manifested, Identity, Engine, 0, new byte[] { 4, 5 })
+        );
+        Assert.True(File.Exists(manifested.PagePath(0)));
     }
 
     /// <summary>
@@ -1228,38 +1405,6 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
         }
 
         return result;
-    }
-
-    /// <summary>
-    /// Opens a session, retrying the documented retryable contention: a manifest racing a
-    /// removal/seal can observe the detached attempt while its terminal STATE is still being
-    /// written under the session gate.
-    /// </summary>
-    private static PageStreamSession OpenSessionRetryingContention(
-        PageStreamSpool spool,
-        int taskId,
-        string identity,
-        string engineIdentity,
-        int pageCount
-    )
-    {
-        const int maxContentionAttempts = 2000;
-        for (int attempt = 0; ; attempt++)
-        {
-            try
-            {
-                return spool.GetOrCreateSession(taskId, identity, engineIdentity, pageCount);
-            }
-            catch (PageSpoolContentionException) when (attempt < maxContentionAttempts)
-            {
-                // A manifest racing a removal can observe the detached attempt while its terminal
-                // STATE is still being written under the session gate; contention is the documented
-                // retryable manifest outcome (see IPageSpoolStore) and the production handler retries
-                // it. The brief sleep lets the bounded retry outlast a slow STATE fsync under load,
-                // while a genuinely stuck lock still fails within ~2 s once attempts are exhausted.
-                Thread.Sleep(TimeSpan.FromMilliseconds(1));
-            }
-        }
     }
 
     /// <summary>

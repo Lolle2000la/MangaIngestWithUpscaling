@@ -204,6 +204,14 @@ public sealed class PageSpoolStore
                                 return heldByThisStore;
                             }
 
+                            // The lock may be held by an owner that already wrote its terminal STATE
+                            // and is about to release the lock: that is a close in progress, not
+                            // contention to surface.
+                            if (IsTerminalAdoptionState(ReadState(attemptDir)))
+                            {
+                                continue;
+                            }
+
                             // The attempt may have been a held handle this store was closing for a
                             // concurrent request: its lock is released while the handle leaves the
                             // held set, so the re-check above can miss it just before the lock is
@@ -216,6 +224,15 @@ public sealed class PageSpoolStore
                                 )
                             )
                             {
+                                // Re-read the STATE after the failed re-probe: an owner closing the
+                                // attempt writes the terminal STATE before releasing the lock, so a
+                                // close that raced the first read is observed here and the candidate
+                                // is skipped instead of surfacing retryable contention.
+                                if (IsTerminalAdoptionState(ReadState(attemptDir)))
+                                {
+                                    continue;
+                                }
+
                                 throw new PageSpoolContentionException(
                                     $"Attempt '{name}' for task key '{safeKey}' is locked by another owner."
                                 );
@@ -687,22 +704,22 @@ public sealed class PageSpoolStore
     }
 
     /// <summary>
-    ///     Marks the attempt's state, releases its lock and detaches it from this store. Idempotent;
-    ///     the directory is left on disk for the sweep. The store stops handing out the handle before
-    ///     the lock is released, so a concurrent open cannot wrap an attempt that is being closed.
+    ///     Marks the attempt's state, releases its lock and detaches it from this store, in that
+    ///     order: the terminal STATE is on disk and the lock released before the store stops handing
+    ///     out the handle. The close is idempotent, and a same-store opener that finds a closed
+    ///     handle removes it. The directory is left on disk for the sweep.
     /// </summary>
     public void CloseAttempt(PageSpoolAttempt attempt, PageSpoolState state)
     {
-        DetachAttempt(attempt);
         attempt.Close(state);
+        DetachAttempt(attempt);
     }
 
     /// <summary>
-    ///     Removes a held attempt from this store's open set without closing it. Used by a spool that
-    ///     finalizes a session under its own gate and then releases the attempt lock off that gate:
-    ///     once detached, a concurrent opener cannot pick up the held handle and wrap it while the
-    ///     close is about to happen; it either sees the still-held lock as contention or adopts /
-    ///     creates a fresh attempt after the terminal state is written.
+    ///     Removes a held attempt from this store's open set without closing it: the attempt keeps
+    ///     its lock and STATE until a caller closes it. A concurrent opener cannot pick up the
+    ///     detached handle and wrap it; it either sees the still-held lock as contention or observes
+    ///     the terminal STATE once the close writes it.
     /// </summary>
     public void DetachAttempt(PageSpoolAttempt attempt)
     {
@@ -729,7 +746,7 @@ public sealed class PageSpoolStore
         }
 
         var renamedForDeletion = new List<string>();
-        using (PageSpoolRootLock.Acquire(SpoolParent))
+        using (PageSpoolRootLock.Acquire(SpoolParent, timeout: null, RootLockContendedForTests))
         {
             if (!Directory.Exists(directory))
             {
@@ -1278,6 +1295,14 @@ public sealed class PageSpoolStore
             // TryAcquire reports any IO failure as null; skip a vanished directory like any other
             // unusable candidate instead of surfacing contention for a path that no longer exists.
             if (!Directory.Exists(attemptDir))
+            {
+                return null;
+            }
+
+            // The lock may be held by an owner that already wrote its terminal STATE and is
+            // releasing it: another owner closed the attempt, so skip it instead of raising
+            // retryable contention for a candidate that is already dead to adoption.
+            if (IsTerminalAdoptionState(ReadState(attemptDir)))
             {
                 return null;
             }
@@ -1960,6 +1985,14 @@ public sealed class PageSpoolStore
             // mtime touching is a hint for the sweep, not a durability requirement.
         }
     }
+
+    /// <summary>
+    ///     Test seam: invoked by <see cref="DeleteAttemptDirectory"/> each time its attempt to take
+    ///     the spool root lock fails, before the retry delay, so a test can deterministically prove
+    ///     the delete waits on the root lock instead of observing a timed negative wait. Null in
+    ///     production.
+    /// </summary>
+    internal Action? RootLockContendedForTests { get; set; }
 
     /// <summary>
     ///     Test seam: makes the named directory's rename-for-deletion fail deterministically so a

@@ -25,7 +25,44 @@ public sealed class PageSpoolRootLock : IDisposable
     ///     another owner still holds it: contention means busy, never broken, so the caller must not
     ///     work around it.
     /// </summary>
-    public static PageSpoolRootLock Acquire(string spoolParent, TimeSpan? timeout = null)
+    public static PageSpoolRootLock Acquire(string spoolParent, TimeSpan? timeout = null) =>
+        Acquire(spoolParent, timeout, onContended: null);
+
+    /// <summary>
+    ///     Attempts the root lock once with no retry or sleep and returns <see langword="null"/> when
+    ///     another owner holds it. Unlike <see cref="Acquire"/> this never blocks or throws on
+    ///     contention; use it for a deterministic contention probe.
+    /// </summary>
+    public static PageSpoolRootLock? TryAcquire(string spoolParent)
+    {
+        try
+        {
+            Directory.CreateDirectory(spoolParent);
+            return new PageSpoolRootLock(
+                new FileStream(
+                    Path.Combine(spoolParent, LockFileName),
+                    FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite,
+                    FileShare.None
+                )
+            );
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>
+    ///     The retrying acquire, with an optional contention callback invoked on every failed attempt
+    ///     before the retry delay (production passes <see langword="null"/>; a test uses it to observe
+    ///     that a caller is genuinely waiting on a contended lock).
+    /// </summary>
+    internal static PageSpoolRootLock Acquire(
+        string spoolParent,
+        TimeSpan? timeout,
+        Action? onContended
+    )
     {
         Directory.CreateDirectory(spoolParent);
         string path = Path.Combine(spoolParent, LockFileName);
@@ -47,6 +84,7 @@ public sealed class PageSpoolRootLock : IDisposable
             }
             catch (IOException)
             {
+                onContended?.Invoke();
                 if (DateTime.UtcNow >= deadline)
                 {
                     throw new PageSpoolContentionException(

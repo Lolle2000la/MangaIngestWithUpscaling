@@ -56,18 +56,34 @@ public interface IChapterDeletion
     ///     distinct/safe or the snapshot cannot be validated. A chapter that is already not marked
     ///     upscaled is a successful no-op: <see cref="UpscaledFileDeletionResult.Succeeded" /> and
     ///     <see cref="UpscaledFileDeletionResult.IsUpscaledCleared" /> are both true and no flag or
-    ///     version is changed.
+    ///     version is changed. The chapter row itself is never removed: it remains upscaled-eligible
+    ///     later.
     ///     <para>
-    ///         The chapter is reloaded by <see cref="Chapter.Id" /> in a short-lived context owned by
-    ///         this call (never the caller's context or tracked graph), and the fresh row's
-    ///         <see cref="Chapter.IsUpscaled" />, path and library decide the operation. When the
-    ///         row is already absent at that load the call fails closed: no file is deleted, the
-    ///         result is <see cref="ChapterFileDeletionStatus.PreservedRefused" /> with
+    ///         Before any file deletion or gate acquisition the chapter's queued chapter-scoped
+    ///         tasks are coordinated (cancelled) like <see cref="DeleteChapterAsync" />, so a
+    ///         queued upscale cannot race the deletion. The library mutation gate is then acquired
+    ///         for the chapter's library, and the chapter is reloaded by <see cref="Chapter.Id" />
+    ///         in a short-lived context owned by this call (never the caller's context or tracked
+    ///         graph) under that held gate: the fresh row's <see cref="Chapter.IsUpscaled" />,
+    ///         path and library decide the operation, so a concurrent rename/merge cannot move the
+    ///         files out from under the flow. When the row is already absent at that load the call
+    ///         fails closed: no file is deleted, the result is
+    ///         <see cref="ChapterFileDeletionStatus.PreservedRefused" /> with
     ///         <see cref="UpscaledFileDeletionResult.IsUpscaledCleared" /> false, and no flag or
     ///         version is touched. If the row is removed concurrently while the flag is being
     ///         cleared, the row is verified absent and the clear is treated as complete (the
     ///         chapter is no longer marked upscaled) while the reported file outcome stays the one
     ///         actually observed.
+    ///     </para>
+    ///     <para>
+    ///         While the deletion runs, an in-process chapter deletion marker scope
+    ///         (<see cref="IDeletionMarkerManager.BeginChapterDeletion" />) makes the publish/rename/
+    ///         merge guards see the deletion. Unlike <see cref="DeleteChapterAsync" />, the scope
+    ///         is transient and always disposed when the call finishes — success, refusal or
+    ///         failure alike — because the chapter row is kept and stays upscaled-eligible, so an
+    ///         incomplete attempt must not keep the guards blocked. Single-process assumption: the
+    ///         deletion markers and the library mutation gate live in this process only and are not
+    ///         coordinated across multiple app replicas.
     ///     </para>
     /// </summary>
     Task<UpscaledFileDeletionResult> DeleteUpscaledFileAsync(
