@@ -712,6 +712,44 @@ public sealed class PageSpoolStore
     }
 
     /// <summary>
+    ///     Reclaims a detached attempt directory with the same root-lock protocol the sweep and
+    ///     prune use: under the spool root lock the directory is renamed to a unique
+    ///     <c>deleting-*</c> sibling, and the recursive delete runs outside the lock. Renaming
+    ///     under the lock is what keeps a concurrent open scan (which also holds the root lock)
+    ///     from ever observing a half-deleted attempt: it sees either the terminal attempt
+    ///     (skipped) or the <c>deleting-*</c> entry (ignored by open scans). A crash between the
+    ///     rename and the delete leaves a <c>deleting-*</c> directory for the sweep to reclaim.
+    ///     Best-effort: a rename that fails leaves the directory for the sweep.
+    /// </summary>
+    public void DeleteAttemptDirectory(string directory)
+    {
+        if (Path.GetDirectoryName(directory) is null)
+        {
+            return;
+        }
+
+        var renamedForDeletion = new List<string>();
+        using (PageSpoolRootLock.Acquire(SpoolParent))
+        {
+            if (!Directory.Exists(directory))
+            {
+                return;
+            }
+
+            if (!TryRenameForDeletion(directory, renamedForDeletion))
+            {
+                _logger.LogDebug(
+                    "Failed to rename spool attempt directory {Directory} for deletion; leaving it for the sweep.",
+                    directory
+                );
+                return;
+            }
+        }
+
+        DeleteRenamedDirectories(renamedForDeletion);
+    }
+
+    /// <summary>
     ///     Marks every open attempt Interrupted and releases its locks so a later store instance can
     ///     adopt the completed pages. No directory is deleted. Idempotent; new opens raise
     ///     <see cref="PageSpoolException"/> afterwards.
@@ -1233,7 +1271,23 @@ public sealed class PageSpoolStore
     )
     {
         BeforeAdoptAttemptLockForTests?.Invoke(attemptDir);
-        PageSpoolAttemptLock attemptLock = PageSpoolAttemptLock.Acquire(attemptDir);
+        PageSpoolAttemptLock? acquired = PageSpoolAttemptLock.TryAcquire(attemptDir);
+        if (acquired is null)
+        {
+            // A candidate can vanish between the scan and acquisition (e.g. concurrent reclaim) and
+            // TryAcquire reports any IO failure as null; skip a vanished directory like any other
+            // unusable candidate instead of surfacing contention for a path that no longer exists.
+            if (!Directory.Exists(attemptDir))
+            {
+                return null;
+            }
+
+            throw new PageSpoolContentionException(
+                $"Attempt '{attemptDir}' is locked by another owner."
+            );
+        }
+
+        PageSpoolAttemptLock attemptLock = acquired;
         try
         {
             // Re-check the state under the lock: an owner that sealed/abandoned the attempt may

@@ -531,7 +531,8 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
 
             for (int iteration = 0; iteration < 50; iteration++)
             {
-                PageStreamSession session = _spool.GetOrCreateSession(
+                PageStreamSession session = OpenSessionRetryingContention(
+                    _spool,
                     taskId,
                     Identity,
                     Engine,
@@ -1123,6 +1124,78 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
         Assert.Equal("Interrupted", File.ReadAllText(idle.Attempt.StatePath).Trim());
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void Remove_ReclaimsTheDetachedAttemptUnderTheRootLock()
+    {
+        const int taskId = 217;
+        PageStreamSession session = _spool.GetOrCreateSession(taskId, Identity, Engine, 1);
+        string attemptDirectory = session.Directory;
+        string taskDirectory = Path.GetDirectoryName(attemptDirectory)!;
+
+        PageSpoolRootLock rootLock = PageSpoolRootLock.Acquire(_spool.SpoolParent);
+        using var removed = new ManualResetEventSlim(false);
+        using var removeFinished = new ManualResetEventSlim(false);
+        _spool.AfterSessionRemovedForTests = removed.Set;
+        Exception? removeError = null;
+        var remover = new Thread(() =>
+        {
+            try
+            {
+                _spool.Remove(taskId);
+            }
+            catch (Exception ex)
+            {
+                removeError = ex;
+            }
+            finally
+            {
+                removeFinished.Set();
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "spool-remove-root-lock",
+        };
+        bool started = false;
+        try
+        {
+            remover.Start();
+            started = true;
+            Assert.True(
+                removed.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken),
+                "Remove did not finalize the session."
+            );
+
+            // The finalizer must wait for the structural lock before renaming/deleting: while an
+            // opener can still scan the attempt-* entry, a half-deleted attempt must not become
+            // visible or vanish mid-scan.
+            Assert.False(
+                removeFinished.Wait(
+                    TimeSpan.FromMilliseconds(250),
+                    TestContext.Current.CancellationToken
+                ),
+                "Remove deleted the attempt directory without the spool root lock."
+            );
+            Assert.True(Directory.Exists(attemptDirectory));
+            Assert.True(session.Finalized);
+        }
+        finally
+        {
+            _spool.AfterSessionRemovedForTests = null;
+            rootLock.Dispose();
+            if (started && remover.IsAlive)
+            {
+                Assert.True(remover.Join(TimeSpan.FromSeconds(10)));
+            }
+        }
+
+        Assert.True(removeFinished.IsSet);
+        Assert.Null(removeError);
+        Assert.False(Directory.Exists(attemptDirectory));
+        Assert.Empty(Directory.GetDirectories(taskDirectory, "deleting-*"));
+    }
+
     /// <summary>
     /// Writes and commits one page the way the server's upload handler does: stream to a temp file,
     /// then commit under the identity resolved from the manifest, cleaning up on rejection.
@@ -1155,6 +1228,38 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
         }
 
         return result;
+    }
+
+    /// <summary>
+    /// Opens a session, retrying the documented retryable contention: a manifest racing a
+    /// removal/seal can observe the detached attempt while its terminal STATE is still being
+    /// written under the session gate.
+    /// </summary>
+    private static PageStreamSession OpenSessionRetryingContention(
+        PageStreamSpool spool,
+        int taskId,
+        string identity,
+        string engineIdentity,
+        int pageCount
+    )
+    {
+        const int maxContentionAttempts = 200;
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return spool.GetOrCreateSession(taskId, identity, engineIdentity, pageCount);
+            }
+            catch (PageSpoolContentionException) when (attempt < maxContentionAttempts)
+            {
+                // A manifest racing a removal can observe the detached attempt while its terminal
+                // STATE is still being written under the session gate; contention is the documented
+                // retryable manifest outcome (see IPageSpoolStore) and the production handler retries
+                // it. Retry instead of treating retryable busy as an unusable session; a genuinely
+                // stuck lock still fails when the bounded attempts are exhausted.
+                Thread.Yield();
+            }
+        }
     }
 
     /// <summary>

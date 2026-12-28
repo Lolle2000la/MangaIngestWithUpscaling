@@ -215,6 +215,11 @@ public interface IPageSpoolStore
     /// </summary>
     bool SealSession(PageStreamSession session, PageSpoolState state);
 
-    /// <summary>Deletes a detached session's directory. Best-effort.</summary>
+    /// <summary>
+    /// Deletes a detached session's directory. Best-effort: the store renames the detached attempt
+    /// out of the manifest-scan namespace under the spool's structural lock before recursively
+    /// deleting it outside the lock, so a concurrent manifest can never observe a half-deleted
+    /// attempt.
+    /// </summary>
     void DeleteDirectory(string directory);
 }

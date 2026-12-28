@@ -904,15 +904,17 @@ public sealed class PageStreamSpool : IPageSpoolStore
     public bool SealSession(PageStreamSession session, PageSpoolState state) =>
         TryFinalizeSession(session, state);
 
-    /// <summary>Deletes a detached session's directory. Best-effort.</summary>
+    /// <summary>
+    /// Deletes a detached session's directory. Best-effort: the store reclaims the detached
+    /// attempt under the spool root lock (renaming it to a <c>deleting-*</c> sibling) so a
+    /// concurrent manifest scan can never observe a half-deleted attempt; the recursive delete
+    /// runs outside the lock. Failures are best-effort and logged.
+    /// </summary>
     public void DeleteDirectory(string directory)
     {
         try
         {
-            if (Directory.Exists(directory))
-            {
-                Directory.Delete(directory, recursive: true);
-            }
+            _store.DeleteAttemptDirectory(directory);
         }
         catch (Exception ex)
         {
@@ -920,6 +922,10 @@ public sealed class PageStreamSpool : IPageSpoolStore
         }
     }
 
+    /// <summary>
+    /// Detaches and finalizes the session, then deletes the detached attempt directory through the
+    /// root-lock-synchronized delete path.
+    /// </summary>
     public void Remove(int taskId)
     {
         string? directory = Detach(taskId);

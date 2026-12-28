@@ -147,6 +147,40 @@ public class PageSpoolStoreTests
     }
 
     [Fact]
+    public void OpenOrAdopt_CandidateVanishesBeforeAdoptLock_CreatesFreshAttemptInsteadOfContention()
+    {
+        using var env = new SpoolTestEnvironment();
+        PageSpoolOpenRequest request = SpoolTestEnvironment.Request();
+
+        // An unlocked Active attempt a crashed owner left behind: the scan probes it as a candidate.
+        string taskDir = Path.Combine(env.SpoolDirectory, "k-task-1");
+        string attemptDir = Path.Combine(taskDir, "attempt-1");
+        Directory.CreateDirectory(Path.Combine(attemptDir, "pages"));
+        WriteManifest(attemptDir, schemaVersion: 1);
+        File.WriteAllText(Path.Combine(attemptDir, "STATE"), "Active");
+
+        // Delete it after the probe released the lock, in the window before adoption acquires it.
+        bool vanished = false;
+        env.Store.BeforeAdoptAttemptLockForTests = directory =>
+        {
+            if (string.Equals(directory, attemptDir, StringComparison.Ordinal))
+            {
+                Directory.Delete(attemptDir, recursive: true);
+                vanished = true;
+            }
+        };
+
+        PageSpoolAttempt opened = env.Store.OpenOrAdopt(request);
+
+        Assert.True(vanished);
+        Assert.False(opened.Adopted);
+        Assert.NotEqual(attemptDir, opened.Directory);
+        Assert.Equal(PageSpoolState.Active, opened.State);
+        Assert.False(Directory.Exists(attemptDir));
+        Assert.Equal("Active", File.ReadAllText(Path.Combine(opened.Directory, "STATE")).Trim());
+    }
+
+    [Fact]
     public void ShutdownGracefully_PreservesDirectoryInterruptsStateAndLetsANewStoreAdopt()
     {
         using var env = new SpoolTestEnvironment();
