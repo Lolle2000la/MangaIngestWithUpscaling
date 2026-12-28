@@ -85,21 +85,6 @@ public class TaskQueuesJobsUiTests : BunitContext
 
         var queue = new TaskQueue(scopeFactory, NullLogger<TaskQueue>.Instance, scheduler);
         var persistence = new TaskPersistenceService(scopeFactory);
-        var std = new StandardTaskProcessor(
-            queue,
-            scopeFactory,
-            NullLogger<StandardTaskProcessor>.Instance,
-            persistence
-        );
-        var up = new UpscaleTaskProcessor(
-            queue,
-            scopeFactory,
-            Options.Create(new UpscalerConfig()),
-            NullLogger<UpscaleTaskProcessor>.Instance,
-            persistence,
-            new PreprocessedInputCache(),
-            Substitute.For<IQuietHoursGate>()
-        );
         var dist = new DistributedUpscaleTaskProcessor(
             queue,
             scopeFactory,
@@ -111,11 +96,9 @@ public class TaskQueuesJobsUiTests : BunitContext
         using var registry = new TaskRegistry(
             scopeFactory,
             queue,
-            std,
-            up,
             dist,
-            NullLogger<TaskRegistry>.Instance,
-            scheduler
+            scheduler,
+            NullLogger<TaskRegistry>.Instance
         );
         await registry.StartAsync(ct);
 
@@ -179,21 +162,6 @@ public class TaskQueuesJobsUiTests : BunitContext
         );
         var queue = new TaskQueue(scopeFactory, NullLogger<TaskQueue>.Instance, scheduler);
         var persistence = new TaskPersistenceService(scopeFactory);
-        var std = new StandardTaskProcessor(
-            queue,
-            scopeFactory,
-            NullLogger<StandardTaskProcessor>.Instance,
-            persistence
-        );
-        var up = new UpscaleTaskProcessor(
-            queue,
-            scopeFactory,
-            Options.Create(new UpscalerConfig()),
-            NullLogger<UpscaleTaskProcessor>.Instance,
-            persistence,
-            new PreprocessedInputCache(),
-            Substitute.For<IQuietHoursGate>()
-        );
         var dist = new DistributedUpscaleTaskProcessor(
             queue,
             scopeFactory,
@@ -205,11 +173,9 @@ public class TaskQueuesJobsUiTests : BunitContext
         using var registry = new TaskRegistry(
             scopeFactory,
             queue,
-            std,
-            up,
             dist,
-            NullLogger<TaskRegistry>.Instance,
-            scheduler
+            scheduler,
+            NullLogger<TaskRegistry>.Instance
         );
         await registry.StartAsync(ct);
 

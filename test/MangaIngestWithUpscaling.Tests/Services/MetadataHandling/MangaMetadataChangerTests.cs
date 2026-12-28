@@ -16,6 +16,7 @@ using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Testing;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
 using MudBlazor;
@@ -33,6 +34,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
     private readonly ILogger<MangaMetadataChanger> _mockLogger;
     private readonly IMetadataHandlingService _mockMetadataHandling;
     private readonly ITaskQueue _mockTaskQueue;
+    private readonly ServiceProvider _serviceProvider;
     private readonly string _tempDir;
     private readonly TestDatabaseHelper.TestDbContext _testDb;
     private readonly IStringLocalizer<MangaMetadataChanger> _mockLocalizer;
@@ -92,6 +94,11 @@ public class MangaMetadataChangerTests : IAsyncDisposable
         _tempDir = Path.Combine(Path.GetTempPath(), $"metadata_test_{Guid.NewGuid()}");
         Directory.CreateDirectory(_tempDir);
 
+        var services = new ServiceCollection();
+        services.AddSingleton(_dbContext);
+        services.AddTestUnifiedTaskScheduler();
+        _serviceProvider = services.BuildServiceProvider();
+
         _metadataChanger = new MangaMetadataChanger(
             _mockMetadataHandling,
             _dbContext,
@@ -100,12 +107,14 @@ public class MangaMetadataChangerTests : IAsyncDisposable
             _mockTaskQueue,
             _mockFileSystem,
             _mockChapterChangedNotifier,
-            _mockLocalizer
+            _mockLocalizer,
+            TestSchedulerFactory.Create(_serviceProvider)
         );
     }
 
     public async ValueTask DisposeAsync()
     {
+        await _serviceProvider.DisposeAsync();
         await _testDb.DisposeAsync();
         if (Directory.Exists(_tempDir))
         {
@@ -653,9 +662,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
 #pragma warning restore CS4014 // Because this call is not awaited, execution of the current method continues before the call is completed
                 Arg.Is<ExtractedMetadata>(m => m.Series == newTitle)
             );
-        await _mockTaskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, TestContext.Current.CancellationToken);
     }
 
     [Fact]
@@ -789,9 +796,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
         // Verify no file operations were performed due to missing source
         _mockFileSystem.DidNotReceive().CreateDirectory(Arg.Any<string>());
         _mockFileSystem.DidNotReceive().Move(Arg.Any<string>(), Arg.Any<string>());
-        await _mockTaskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, TestContext.Current.CancellationToken);
     }
 
     [Fact]
@@ -1345,9 +1350,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
             .DidNotReceive()
             .PagesEqualAsync(Arg.Any<string?>(), Arg.Any<string?>());
         await _mockChapterChangedNotifier.DidNotReceive().Notify(chapter, true);
-        await _mockTaskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, TestContext.Current.CancellationToken);
 
         _dbContext.ChangeTracker.Clear();
         Chapter? reloaded = await _dbContext.Chapters.FirstOrDefaultAsync(
@@ -1489,9 +1492,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
             await File.ReadAllTextAsync(newChapterPath, TestContext.Current.CancellationToken)
         );
         _mockFileSystem.DidNotReceive().Move(Arg.Any<string>(), Arg.Any<string>());
-        await _mockTaskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, TestContext.Current.CancellationToken);
     }
 
     [Fact]
@@ -1648,9 +1649,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
         await _mockMetadataHandling
             .DidNotReceive()
             .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
-        await _mockTaskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, TestContext.Current.CancellationToken);
     }
 
     [Fact]
@@ -1725,9 +1724,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
             .DidNotReceive()
             .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
         _mockFileSystem.DidNotReceive().Move(Arg.Any<string>(), Arg.Any<string>());
-        await _mockTaskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, TestContext.Current.CancellationToken);
     }
 
     [Fact]
@@ -1869,9 +1866,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
             .DidNotReceive()
             .WriteComicInfoAsync(newUpscaledPath, Arg.Any<ExtractedMetadata>());
         _mockFileSystem.DidNotReceive().Move(currentUpscaledPath, Arg.Any<string>());
-        await _mockTaskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, TestContext.Current.CancellationToken);
     }
 
     [Fact]
@@ -1923,9 +1918,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
         Assert.Equal(originalRelative, chapter.RelativePath);
         Assert.True(File.Exists(chapterPath));
         Assert.False(File.Exists(newChapterPath));
-        await _mockTaskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, TestContext.Current.CancellationToken);
     }
 
     [Fact]
@@ -1978,9 +1971,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
         Assert.False(File.Exists(chapterPath));
         Assert.False(File.Exists(newChapterPath));
         _mockFileSystem.DidNotReceive().Move(Arg.Any<string>(), Arg.Any<string>());
-        await _mockTaskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, TestContext.Current.CancellationToken);
     }
 
     [Fact]
@@ -2055,9 +2046,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
         await _mockMetadataHandling
             .DidNotReceive()
             .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
-        await _mockTaskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, TestContext.Current.CancellationToken);
     }
 
     [Fact]
@@ -2146,9 +2135,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
         await _mockMetadataHandling
             .DidNotReceive()
             .WriteComicInfoAsync(upscaledPath, Arg.Any<ExtractedMetadata>());
-        await _mockTaskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, TestContext.Current.CancellationToken);
     }
 
     [Fact]
@@ -2226,9 +2213,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
         await _mockMetadataHandling
             .DidNotReceive()
             .WriteComicInfoAsync(upscaledPath, Arg.Any<ExtractedMetadata>());
-        await _mockTaskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, TestContext.Current.CancellationToken);
 
         _dbContext.ChangeTracker.Clear();
         Chapter? reloaded = await _dbContext.Chapters.FirstOrDefaultAsync(
@@ -2301,9 +2286,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
             "upscaled-bytes",
             await File.ReadAllTextAsync(upscaledPath, TestContext.Current.CancellationToken)
         );
-        await _mockTaskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, TestContext.Current.CancellationToken);
     }
 
     [Fact]
@@ -2793,9 +2776,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
         await _mockMetadataHandling
             .DidNotReceive()
             .WriteComicInfoAsync(Arg.Any<string>(), Arg.Any<ExtractedMetadata>());
-        await _mockTaskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, TestContext.Current.CancellationToken);
         Assert.False(chapter.IsUpscaled);
     }
 
@@ -2945,9 +2926,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
         );
         Assert.Equal(Path.Combine("Old Title", chapter.FileName), reloaded!.RelativePath);
 
-        await _mockTaskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, TestContext.Current.CancellationToken);
     }
 
     [Fact]
@@ -3172,31 +3151,19 @@ public class MangaMetadataChangerTests : IAsyncDisposable
             .GetSeriesAndTitleFromComicInfoAsync(targetPath)
             .Returns(Task.FromResult(new ExtractedMetadata("Old Title", "Chapter 1", "1")));
 
-        Chapter? rowSeenByEnqueue = null;
-        _mockTaskQueue
-            .EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>())
-            .Returns(async _ =>
-            {
-                rowSeenByEnqueue = await _dbContext
-                    .Chapters.AsNoTracking()
-                    .FirstOrDefaultAsync(
-                        c => c.Id == chapter.Id,
-                        TestContext.Current.CancellationToken
-                    );
-            });
-
         var changer = CreateMetadataChanger(new GenericFileSystem());
 
         await changer.ApplyMangaTitleToUpscaledAsync(chapter, newTitle, sourcePath);
 
-        Assert.NotNull(rowSeenByEnqueue);
-        Assert.Equal(Path.Combine("Old Title", chapter.FileName), rowSeenByEnqueue!.RelativePath);
-        Assert.NotEqual(canonicalRelative, rowSeenByEnqueue.RelativePath);
+        Chapter? storedChapter = await _dbContext
+            .Chapters.AsNoTracking()
+            .FirstOrDefaultAsync(c => c.Id == chapter.Id, TestContext.Current.CancellationToken);
+        Assert.NotNull(storedChapter);
+        Assert.Equal(Path.Combine("Old Title", chapter.FileName), storedChapter!.RelativePath);
+        Assert.NotEqual(canonicalRelative, storedChapter.RelativePath);
         Assert.True(File.Exists(sourcePath));
         Assert.True(File.Exists(targetPath));
-        await _mockTaskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, TestContext.Current.CancellationToken);
     }
 
     [Fact]
@@ -3621,9 +3588,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
                 Arg.Is<ExtractedMetadata>(m => m.Series == "New Title")
             );
         await _mockChapterChangedNotifier.Received(1).Notify(chapter, false);
-        await _mockTaskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, TestContext.Current.CancellationToken);
     }
 
     [Fact]
@@ -3719,9 +3684,7 @@ public class MangaMetadataChangerTests : IAsyncDisposable
                 Arg.Is<ExtractedMetadata>(m => m.Series == "New Title")
             );
         await _mockChapterChangedNotifier.Received(1).Notify(chapter, false);
-        await _mockTaskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, TestContext.Current.CancellationToken);
     }
 
     private Library CreateLibraryWithRoots(string name)
@@ -4127,8 +4090,28 @@ public class MangaMetadataChangerTests : IAsyncDisposable
             _mockTaskQueue,
             fileSystem,
             _mockChapterChangedNotifier,
-            _mockLocalizer
+            _mockLocalizer,
+            TestSchedulerFactory.Create(_serviceProvider)
         );
+
+    private async Task AssertPendingRecoveryCountAsync(
+        int libraryId,
+        int expectedCount,
+        CancellationToken ct
+    )
+    {
+        List<PersistedTask> pending = await _dbContext
+            .PersistedTasks.AsNoTracking()
+            .Where(t =>
+                t.TaskType == nameof(LibraryIntegrityCheckTask)
+                && t.Status == PersistedTaskStatus.Pending
+            )
+            .ToListAsync(ct);
+        int count = pending.Count(t =>
+            t.Data is LibraryIntegrityCheckTask task && task.LibraryId == libraryId
+        );
+        Assert.Equal(expectedCount, count);
+    }
 
     private const string ValidUpscalerJson =
         "{\"name\":\"MangaJaNai 2x\",\"upscalerMethod\":0,\"scalingFactor\":2,\"compressionFormat\":1,\"quality\":90}";

@@ -25,15 +25,12 @@ public class SplitApplicationService(
     ApplicationDbContext dbContext,
     ISplitProcessingCoordinator splitProcessingCoordinator,
     ISplitApplier splitApplier,
-    ITaskQueue taskQueue,
     IFileSystem fileSystem,
     ILogger<SplitApplicationService> logger,
     IStringLocalizer<SplitApplicationService> localizer,
-    IServiceProvider? services = null
+    UnifiedTaskScheduler taskScheduler
 ) : ISplitApplicationService
 {
-    private UnifiedTaskScheduler? Scheduler => services?.GetService<UnifiedTaskScheduler>();
-
     public async Task ApplySplitsAsync(
         int chapterId,
         int detectorVersion,
@@ -356,21 +353,13 @@ public class SplitApplicationService(
                         "Enqueuing a repair of the split pages of upscaled chapter {ChapterId}.",
                         chapterId
                     );
-                    var repairTask = new RepairUpscaleTask(chapter, effectiveProfile);
-                    if (Scheduler is { } scheduler)
-                    {
-                        await scheduler.EnqueueRepairJobAsync(
-                            repairTask.ChapterId,
-                            repairTask.UpscalerProfileId,
-                            repairTask.FriendlyEntryName,
-                            origin: "SplitApplication",
-                            cancellationToken: cancellationToken
-                        );
-                    }
-                    else
-                    {
-                        await taskQueue.EnqueueAsync(repairTask);
-                    }
+                    await taskScheduler.EnqueueRepairJobAsync(
+                        chapter.Id,
+                        effectiveProfile.Id,
+                        chapter.FileName,
+                        origin: "SplitApplication",
+                        cancellationToken: cancellationToken
+                    );
                 }
             }
 

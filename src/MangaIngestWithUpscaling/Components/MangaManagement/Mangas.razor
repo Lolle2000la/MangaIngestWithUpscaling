@@ -19,7 +19,7 @@
 @inject NavigationManager NavigationManager
 @inject IMangaMetadataChanger MangaMetadataChanger
 @inject ITaskQueue TaskQueue
-@inject IServiceProvider Services
+@inject UnifiedTaskScheduler TaskScheduler
 @inject TaskRegistry TaskRegistry
 @inject ISnackbar Snackbar
 @inject ILogger<Mangas> Logger
@@ -781,21 +781,15 @@
                 .Where(chapter => !chapter.IsUpscaled || (chapter.IsUpscaled && chapter.UpscalerProfileId !=
                 manga.Library.UpscalerProfileId)))
             {
-                var upscaleTask = new UpscaleTask(chapter);
-                if (Services.GetService<UnifiedTaskScheduler>() is { } scheduler)
-                {
-                    await scheduler.EnqueueUpscaleJobAsync(
-                        upscaleTask.ChapterId,
-                        upscaleTask.UpscalerProfileId,
-                        upscaleTask.UpdateIfProfileNew,
-                        upscaleTask.FriendlyEntryName,
-                        origin: "MangasUI"
-                    );
-                }
-                else
-                {
-                    await TaskQueue.EnqueueAsync(upscaleTask);
-                }
+                var effectiveProfile =
+                    chapter.UpscalerProfile ?? manga.EffectiveUpscalerProfile!;
+                await TaskScheduler.EnqueueUpscaleJobAsync(
+                    chapter.Id,
+                    effectiveProfile.Id,
+                    updateIfProfileNew: false,
+                    friendlyEntryName: chapter.FileName,
+                    origin: "MangasUI"
+                );
             }
         }
         catch (Exception e)

@@ -5,6 +5,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -37,10 +38,6 @@ public class TaskQueueRemovalConcurrencyTests : IAsyncDisposable
             options.UseSqlite($"Data Source={_dbFile}").AddInterceptors(_interceptor)
         );
 
-        var cleanup = Substitute.For<IQueueCleanup>();
-        cleanup.CleanupAsync().Returns(Task.FromResult<IReadOnlyList<int>>(Array.Empty<int>()));
-        services.AddScoped<IQueueCleanup>(_ => cleanup);
-
         _provider = services.BuildServiceProvider();
         using (var scope = _provider.CreateScope())
         {
@@ -48,9 +45,11 @@ public class TaskQueueRemovalConcurrencyTests : IAsyncDisposable
             db.Database.EnsureCreated();
         }
 
+        IServiceScopeFactory scopeFactory = _provider.GetRequiredService<IServiceScopeFactory>();
         _taskQueue = new TaskQueue(
-            _provider.GetRequiredService<IServiceScopeFactory>(),
-            _provider.GetRequiredService<ILogger<TaskQueue>>()
+            scopeFactory,
+            _provider.GetRequiredService<ILogger<TaskQueue>>(),
+            TestSchedulerFactory.Create(scopeFactory)
         );
     }
 
@@ -443,7 +442,7 @@ public class TaskQueueRemovalConcurrencyTests : IAsyncDisposable
                         await using DbCommand race = connection.CreateCommand();
                         race.CommandText =
                             Mode == RaceMode.Claim
-                                ? "UPDATE PersistedTasks SET Status = 1 WHERE Id = $id"
+                                ? "UPDATE PersistedTasks SET Status = 'Processing' WHERE Id = $id"
                                 : "DELETE FROM PersistedTasks WHERE Id = $id";
                         DbParameter parameter = race.CreateParameter();
                         parameter.ParameterName = "$id";

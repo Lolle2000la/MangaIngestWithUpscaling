@@ -9,12 +9,15 @@ using MangaIngestWithUpscaling.Data.Analysis;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
 using Xunit;
@@ -26,7 +29,8 @@ public class SplitProcessingServiceTests : IAsyncDisposable
     private readonly TestDatabaseHelper.TestDbContext _testDb;
     private readonly ApplicationDbContext _dbContext;
     private readonly ILogger<SplitProcessingService> _logger;
-    private readonly ITaskQueue _taskQueue;
+    private readonly UnifiedTaskScheduler _taskScheduler;
+    private readonly ServiceProvider _serviceProvider;
     private readonly IFileSystem _fileSystem;
     private readonly ISplitProcessingStateManager _stateManager;
     private readonly ILogger<SplitProcessingStateManager> _stateManagerLogger;
@@ -39,25 +43,31 @@ public class SplitProcessingServiceTests : IAsyncDisposable
         _dbContext = _testDb.Context;
 
         _logger = Substitute.For<ILogger<SplitProcessingService>>();
-        _taskQueue = Substitute.For<ITaskQueue>();
+        var factory = _testDb.CreateFactory();
+        var services = new ServiceCollection();
+        services.AddSingleton<IDbContextFactory<ApplicationDbContext>>(factory);
+        services.AddScoped(sp =>
+            sp.GetRequiredService<IDbContextFactory<ApplicationDbContext>>().CreateDbContext()
+        );
+        services.AddTestUnifiedTaskScheduler();
+        _serviceProvider = services.BuildServiceProvider();
+        _taskScheduler = TestSchedulerFactory.Create(_serviceProvider);
         _fileSystem = Substitute.For<IFileSystem>();
         _stateManagerLogger = Substitute.For<ILogger<SplitProcessingStateManager>>();
-        _stateManager = new SplitProcessingStateManager(
-            _testDb.CreateFactory(),
-            _stateManagerLogger
-        );
+        _stateManager = new SplitProcessingStateManager(factory, _stateManagerLogger);
 
         _service = new SplitProcessingService(
-            _testDb.CreateFactory(),
+            factory,
             _logger,
-            _taskQueue,
             _fileSystem,
-            _stateManager
+            _stateManager,
+            _taskScheduler
         );
     }
 
     public async ValueTask DisposeAsync()
     {
+        await _serviceProvider.DisposeAsync();
         await _testDb.DisposeAsync();
 
         foreach (var directory in _tempDirectories)
@@ -213,7 +223,10 @@ public class SplitProcessingServiceTests : IAsyncDisposable
         );
 
         // Assert
-        await _taskQueue.Received(1).EnqueueAsync(Arg.Any<ApplySplitsTask>());
+        var tasks = await _dbContext.PersistedTasks.ToListAsync(
+            TestContext.Current.CancellationToken
+        );
+        Assert.Single(tasks, t => t.Data is ApplySplitsTask);
 
         var state = await _dbContext.ChapterSplitProcessingStates.FirstOrDefaultAsync(
             s => s.ChapterId == chapter.Id,
@@ -278,7 +291,10 @@ public class SplitProcessingServiceTests : IAsyncDisposable
 
         // Assert
         // ApplySplitsTask should NOT be enqueued
-        await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<ApplySplitsTask>());
+        var tasks = await _dbContext.PersistedTasks.ToListAsync(
+            TestContext.Current.CancellationToken
+        );
+        Assert.DoesNotContain(tasks, t => t.Data is ApplySplitsTask);
 
         // But UpscaleTask might be enqueued if upscaling is configured
         var state = await _dbContext.ChapterSplitProcessingStates.FirstOrDefaultAsync(
@@ -357,10 +373,13 @@ public class SplitProcessingServiceTests : IAsyncDisposable
 
         // Assert
         // ApplySplitsTask should NOT be enqueued
-        await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<ApplySplitsTask>());
+        var tasks = await _dbContext.PersistedTasks.ToListAsync(
+            TestContext.Current.CancellationToken
+        );
+        Assert.DoesNotContain(tasks, t => t.Data is ApplySplitsTask);
 
         // UpscaleTask should be enqueued since upscaling is enabled
-        await _taskQueue.Received(1).EnqueueAsync(Arg.Any<UpscaleTask>());
+        Assert.Single(tasks, t => t.Data is UpscalePagesTask);
     }
 
     [Fact]
@@ -431,7 +450,10 @@ public class SplitProcessingServiceTests : IAsyncDisposable
         Assert.Empty(findings);
 
         // Ensure UpscaleTask was NOT enqueued
-        await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<UpscaleTask>());
+        var tasks = await _dbContext.PersistedTasks.ToListAsync(
+            TestContext.Current.CancellationToken
+        );
+        Assert.DoesNotContain(tasks, t => t.Data is UpscaleTask);
     }
 
     [Fact]
@@ -500,7 +522,10 @@ public class SplitProcessingServiceTests : IAsyncDisposable
         Assert.Empty(findings);
 
         // No UpscalerProfile is configured, so proceeding with upscaling enqueues nothing.
-        await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<UpscaleTask>());
+        var tasks = await _dbContext.PersistedTasks.ToListAsync(
+            TestContext.Current.CancellationToken
+        );
+        Assert.DoesNotContain(tasks, t => t.Data is UpscaleTask);
     }
 
     [Fact]
@@ -683,9 +708,9 @@ public class SplitProcessingServiceTests : IAsyncDisposable
         var service = new SplitProcessingService(
             factory,
             _logger,
-            _taskQueue,
             _fileSystem,
-            _stateManager
+            _stateManager,
+            _taskScheduler
         );
         await using ApplicationDbContext observer = _testDb.CreateContext();
 
@@ -779,9 +804,9 @@ public class SplitProcessingServiceTests : IAsyncDisposable
         var service = new SplitProcessingService(
             factory,
             _logger,
-            _taskQueue,
             _fileSystem,
-            _stateManager
+            _stateManager,
+            _taskScheduler
         );
 
         List<StripSplitFinding> findings = await service.GetSplitFindingsAsync(chapter.Id, ct);

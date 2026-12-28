@@ -449,7 +449,8 @@ public class ChapterMergeCoordinatorPublishTests : IDisposable
             fileSystem,
             Substitute.For<ISplitProcessingCoordinator>(),
             Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
-            Substitute.For<ILogger<ChapterMergeCoordinator>>()
+            Substitute.For<ILogger<ChapterMergeCoordinator>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
     [Fact]

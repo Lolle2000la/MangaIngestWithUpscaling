@@ -364,31 +364,18 @@ public class UnifiedTaskWorkflowTests
         await using ServiceProvider provider = services.BuildServiceProvider();
         var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
 
-        var queue = new TaskQueue(scopeFactory, NullLogger<TaskQueue>.Instance);
+        var scheduler = TestSchedulerFactory.Create(scopeFactory);
+        var queue = new TaskQueue(scopeFactory, NullLogger<TaskQueue>.Instance, scheduler);
         var persistence = new TaskPersistenceService(scopeFactory);
-        var std = new StandardTaskProcessor(
-            queue,
-            scopeFactory,
-            NullLogger<StandardTaskProcessor>.Instance,
-            persistence
-        );
-        var up = new UpscaleTaskProcessor(
-            queue,
-            scopeFactory,
-            Options.Create(new UpscalerConfig()),
-            NullLogger<UpscaleTaskProcessor>.Instance,
-            persistence,
-            new PreprocessedInputCache(),
-            NSubstitute.Substitute.For<MangaIngestWithUpscaling.Shared.Services.QuietHours.IQuietHoursGate>()
-        );
         var dist = new DistributedUpscaleTaskProcessor(
             queue,
             scopeFactory,
             Options.Create(new UpscalerConfig()),
             NullLogger<DistributedUpscaleTaskProcessor>.Instance,
-            persistence
+            persistence,
+            scheduler
         );
-        using var registry = new TaskRegistry(scopeFactory, queue, std, up, dist);
+        using var registry = new TaskRegistry(scopeFactory, queue, dist, scheduler);
 
         var (page1, totalAll) = await registry.QueryTerminalJobsAsync(0, 50, null, ct);
         Assert.Equal(125, totalAll);

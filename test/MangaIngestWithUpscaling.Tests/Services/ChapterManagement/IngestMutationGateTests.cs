@@ -10,6 +10,7 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
@@ -2134,15 +2135,33 @@ public class IngestMutationGateTests : IAsyncDisposable
                 concurrent.SaveChanges();
             },
         };
-        var hangingQueue = Substitute.For<ITaskQueue>();
-        var pendingEnqueue = new TaskCompletionSource<object?>(
+        var hangingServices = new ServiceCollection();
+        hangingServices.AddDbContext<ApplicationDbContext>(options => _database.Configure(options));
+        using ServiceProvider hangingProvider = hangingServices.BuildServiceProvider();
+        var hangingScheduler = Substitute.For<UnifiedTaskScheduler>(
+            hangingProvider.GetRequiredService<IServiceScopeFactory>(),
+            new TaskDefinitionCatalog(),
+            new TaskHandlerRegistry(),
+            new SpoolAdmissionController(() => 0L, () => long.MaxValue),
+            NullLogger<UnifiedTaskScheduler>.Instance,
+            null,
+            null,
+            null
+        );
+        var pendingEnqueue = new TaskCompletionSource<(bool, PersistedTask?)>(
             TaskCreationOptions.RunContinuationsAsynchronously
         );
         var enqueueEntered = new TaskCompletionSource<bool>(
             TaskCreationOptions.RunContinuationsAsynchronously
         );
-        hangingQueue
-            .EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>())
+        hangingScheduler
+            .TryEnqueueDedupAsync(
+                Arg.Any<LibraryIntegrityCheckTask>(),
+                Arg.Any<string>(),
+                Arg.Any<int?>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<bool>()
+            )
             .Returns(_ =>
             {
                 enqueueEntered.TrySetResult(true);
@@ -2156,7 +2175,7 @@ public class IngestMutationGateTests : IAsyncDisposable
             upscaledRoot: library.IngestPaths.Single().Path,
             isUpscaled: true,
             fileSystem,
-            taskQueue: hangingQueue
+            schedulerOverride: hangingScheduler
         );
         try
         {
@@ -2171,7 +2190,15 @@ public class IngestMutationGateTests : IAsyncDisposable
                 enqueueEntered.Task.IsCompletedSuccessfully,
                 "The non-cancellation recovery enqueue must have been attempted before timing out."
             );
-            await hangingQueue.Received(1).EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
+            await hangingScheduler
+                .Received(1)
+                .TryEnqueueDedupAsync(
+                    Arg.Any<LibraryIntegrityCheckTask>(),
+                    Arg.Any<string>(),
+                    Arg.Any<int?>(),
+                    Arg.Any<CancellationToken>(),
+                    Arg.Any<bool>()
+                );
             Assert.Contains(setup.Logger.Entries, entry =>
                 entry.Level == LogLevel.Warning
                 && entry.Message.Contains(
@@ -2192,7 +2219,7 @@ public class IngestMutationGateTests : IAsyncDisposable
         }
         finally
         {
-            pendingEnqueue.TrySetResult(null);
+            pendingEnqueue.TrySetResult((false, null));
             LibraryIntegrityRecoveryScheduler.ForgetLibrary(library.Id);
         }
     }
@@ -2232,15 +2259,33 @@ public class IngestMutationGateTests : IAsyncDisposable
                 }
             },
         };
-        var hangingQueue = Substitute.For<ITaskQueue>();
-        var pendingEnqueue = new TaskCompletionSource<object?>(
+        var hangingServices = new ServiceCollection();
+        hangingServices.AddDbContext<ApplicationDbContext>(options => _database.Configure(options));
+        using ServiceProvider hangingProvider = hangingServices.BuildServiceProvider();
+        var hangingScheduler = Substitute.For<UnifiedTaskScheduler>(
+            hangingProvider.GetRequiredService<IServiceScopeFactory>(),
+            new TaskDefinitionCatalog(),
+            new TaskHandlerRegistry(),
+            new SpoolAdmissionController(() => 0L, () => long.MaxValue),
+            NullLogger<UnifiedTaskScheduler>.Instance,
+            null,
+            null,
+            null
+        );
+        var pendingEnqueue = new TaskCompletionSource<(bool, PersistedTask?)>(
             TaskCreationOptions.RunContinuationsAsynchronously
         );
         var enqueueEntered = new TaskCompletionSource<bool>(
             TaskCreationOptions.RunContinuationsAsynchronously
         );
-        hangingQueue
-            .EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>())
+        hangingScheduler
+            .TryEnqueueDedupAsync(
+                Arg.Any<LibraryIntegrityCheckTask>(),
+                Arg.Any<string>(),
+                Arg.Any<int?>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<bool>()
+            )
             .Returns(_ =>
             {
                 enqueueEntered.TrySetResult(true);
@@ -2254,7 +2299,7 @@ public class IngestMutationGateTests : IAsyncDisposable
             upscaledRoot: library.IngestPaths.Single().Path,
             isUpscaled: true,
             fileSystem,
-            taskQueue: hangingQueue
+            schedulerOverride: hangingScheduler
         );
         try
         {
@@ -2269,7 +2314,15 @@ public class IngestMutationGateTests : IAsyncDisposable
                 enqueueEntered.Task.IsCompletedSuccessfully,
                 "The recovery enqueue must have been entered before the grace-period timeout."
             );
-            await hangingQueue.Received(1).EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
+            await hangingScheduler
+                .Received(1)
+                .TryEnqueueDedupAsync(
+                    Arg.Any<LibraryIntegrityCheckTask>(),
+                    Arg.Any<string>(),
+                    Arg.Any<int?>(),
+                    Arg.Any<CancellationToken>(),
+                    Arg.Any<bool>()
+                );
             Assert.Contains(setup.Logger.Entries, entry =>
                 entry.Level == LogLevel.Warning
                 && entry.Message.Contains(
@@ -2290,7 +2343,7 @@ public class IngestMutationGateTests : IAsyncDisposable
         }
         finally
         {
-            pendingEnqueue.TrySetResult(null);
+            pendingEnqueue.TrySetResult((false, null));
             LibraryIntegrityRecoveryScheduler.ForgetLibrary(library.Id);
         }
     }
@@ -2722,15 +2775,33 @@ public class IngestMutationGateTests : IAsyncDisposable
             .MangaSeries.Include(m => m.Library)
             .Include(m => m.Chapters)
             .FirstAsync(m => m.Id == manga.Id, ct);
-        var hangingQueue = Substitute.For<ITaskQueue>();
-        var pendingEnqueue = new TaskCompletionSource<object?>(
+        var hangingServices = new ServiceCollection();
+        hangingServices.AddDbContext<ApplicationDbContext>(options => _database.Configure(options));
+        using ServiceProvider hangingProvider = hangingServices.BuildServiceProvider();
+        var hangingScheduler = Substitute.For<UnifiedTaskScheduler>(
+            hangingProvider.GetRequiredService<IServiceScopeFactory>(),
+            new TaskDefinitionCatalog(),
+            new TaskHandlerRegistry(),
+            new SpoolAdmissionController(() => 0L, () => long.MaxValue),
+            NullLogger<UnifiedTaskScheduler>.Instance,
+            null,
+            null,
+            null
+        );
+        var pendingEnqueue = new TaskCompletionSource<(bool, PersistedTask?)>(
             TaskCreationOptions.RunContinuationsAsynchronously
         );
         var enqueueEntered = new TaskCompletionSource<bool>(
             TaskCreationOptions.RunContinuationsAsynchronously
         );
-        hangingQueue
-            .EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>())
+        hangingScheduler
+            .TryEnqueueDedupAsync(
+                Arg.Any<LibraryIntegrityCheckTask>(),
+                Arg.Any<string>(),
+                Arg.Any<int?>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<bool>()
+            )
             .Returns(_ =>
             {
                 enqueueEntered.TrySetResult(true);
@@ -2744,7 +2815,7 @@ public class IngestMutationGateTests : IAsyncDisposable
             upscaledRoot: null,
             isUpscaled: false,
             new HookedFileSystem(),
-            taskQueue: hangingQueue
+            schedulerOverride: hangingScheduler
         );
         failure.Enabled = true;
         try
@@ -2764,7 +2835,15 @@ public class IngestMutationGateTests : IAsyncDisposable
                 enqueueEntered.Task.IsCompletedSuccessfully,
                 "The non-cancellation recovery enqueue must have been attempted before timing out."
             );
-            await hangingQueue.Received(1).EnqueueAsync(Arg.Any<LibraryIntegrityCheckTask>());
+            await hangingScheduler
+                .Received(1)
+                .TryEnqueueDedupAsync(
+                    Arg.Any<LibraryIntegrityCheckTask>(),
+                    Arg.Any<string>(),
+                    Arg.Any<int?>(),
+                    Arg.Any<CancellationToken>(),
+                    Arg.Any<bool>()
+                );
             Assert.Contains(setup.Logger.Entries, entry =>
                 entry.Level == LogLevel.Warning
                 && entry.Message.Contains(
@@ -2785,7 +2864,7 @@ public class IngestMutationGateTests : IAsyncDisposable
         }
         finally
         {
-            pendingEnqueue.TrySetResult(null);
+            pendingEnqueue.TrySetResult((false, null));
             LibraryIntegrityRecoveryScheduler.ForgetLibrary(library.Id);
         }
     }
@@ -6040,6 +6119,14 @@ public class IngestMutationGateTests : IAsyncDisposable
             .Libraries.AsNoTracking()
             .Include(l => l.IngestPaths)
             .SingleAsync(l => l.Id == library.Id, ct);
+        var schedulerServices = new ServiceCollection();
+        schedulerServices.AddDbContext<ApplicationDbContext>(options =>
+            _database.Configure(options)
+        );
+        await using ServiceProvider schedulerProvider = schedulerServices.BuildServiceProvider();
+        var sharedScheduler = TestSchedulerFactory.Create(
+            schedulerProvider.GetRequiredService<IServiceScopeFactory>()
+        );
         IngestSetup setup1 = BuildIngestProcessor(
             db1,
             lib1,
@@ -6048,7 +6135,8 @@ public class IngestMutationGateTests : IAsyncDisposable
             upscaledRoot: null,
             isUpscaled: false,
             new HookedFileSystem(),
-            chapterRecognitionService: recognition
+            chapterRecognitionService: recognition,
+            schedulerOverride: sharedScheduler
         );
         IngestSetup setup2 = BuildIngestProcessor(
             db2,
@@ -6058,7 +6146,8 @@ public class IngestMutationGateTests : IAsyncDisposable
             upscaledRoot: null,
             isUpscaled: false,
             new HookedFileSystem(),
-            chapterRecognitionService: recognition
+            chapterRecognitionService: recognition,
+            schedulerOverride: sharedScheduler
         );
 
         Task first = setup1.Processor.ProcessAsync(lib1, ct);
@@ -6118,6 +6207,14 @@ public class IngestMutationGateTests : IAsyncDisposable
             .Libraries.AsNoTracking()
             .Include(l => l.IngestPaths)
             .SingleAsync(l => l.Id == library.Id, ct);
+        var schedulerServices = new ServiceCollection();
+        schedulerServices.AddDbContext<ApplicationDbContext>(options =>
+            _database.Configure(options)
+        );
+        await using ServiceProvider schedulerProvider = schedulerServices.BuildServiceProvider();
+        var sharedScheduler = TestSchedulerFactory.Create(
+            schedulerProvider.GetRequiredService<IServiceScopeFactory>()
+        );
         IngestSetup setup1 = BuildIngestProcessor(
             db1,
             lib1,
@@ -6126,7 +6223,8 @@ public class IngestMutationGateTests : IAsyncDisposable
             upscaledRoot: null,
             isUpscaled: false,
             new HookedFileSystem(),
-            chapterRecognitionService: recognition
+            chapterRecognitionService: recognition,
+            schedulerOverride: sharedScheduler
         );
         IngestSetup setup2 = BuildIngestProcessor(
             db2,
@@ -6136,7 +6234,8 @@ public class IngestMutationGateTests : IAsyncDisposable
             upscaledRoot: null,
             isUpscaled: false,
             new HookedFileSystem(),
-            chapterRecognitionService: recognition
+            chapterRecognitionService: recognition,
+            schedulerOverride: sharedScheduler
         );
 
         Task first = setup1.Processor.ProcessAsync(lib1, ct);
@@ -6249,7 +6348,8 @@ public class IngestMutationGateTests : IAsyncDisposable
         IChapterInIngestRecognitionService? chapterRecognitionService = null,
         IChapterProcessingService? chapterProcessingService = null,
         ITaskQueue? taskQueue = null,
-        IChapterPartMerger? chapterPartMergerOverride = null
+        IChapterPartMerger? chapterPartMergerOverride = null,
+        UnifiedTaskScheduler? schedulerOverride = null
     )
     {
         var chapterRecognition = chapterRecognitionService
@@ -6290,27 +6390,15 @@ public class IngestMutationGateTests : IAsyncDisposable
         // (e.g. integrity recovery from a post-publish error handler) cannot persist the ingest
         // processor's pending chapter/profile rows behind the work-unit save's back.
         services.AddScoped<ApplicationDbContext>(_ => CreateTaskQueueContext(db));
-        services.AddScoped<IQueueCleanup, QueueCleanup>();
         ServiceProvider provider = services.BuildServiceProvider();
         var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
-        var realTaskQueue = new TaskQueue(scopeFactory, Substitute.For<ILogger<TaskQueue>>());
+        var scheduler = schedulerOverride ?? TestSchedulerFactory.Create(scopeFactory);
+        var realTaskQueue = new TaskQueue(
+            scopeFactory,
+            Substitute.For<ILogger<TaskQueue>>(),
+            scheduler
+        );
         ITaskQueue ingestTaskQueue = taskQueue ?? realTaskQueue;
-        var upscaleProcessor = new UpscaleTaskProcessor(
-            realTaskQueue,
-            scopeFactory,
-            Options.Create(new UpscalerConfig { RemoteOnly = true }),
-            Substitute.For<ILogger<UpscaleTaskProcessor>>(),
-            Substitute.For<ITaskPersistenceService>(),
-            new PreprocessedInputCache(),
-            Substitute.For<IQuietHoursGate>()
-        );
-        var distributedProcessor = Substitute.For<DistributedUpscaleTaskProcessor>(
-            realTaskQueue,
-            scopeFactory,
-            Options.Create(new UpscalerConfig { RemoteOnly = true }),
-            Substitute.For<ILogger<DistributedUpscaleTaskProcessor>>(),
-            Substitute.For<ITaskPersistenceService>()
-        );
 
         var ingest = new IngestProcessor(
             db,
@@ -6324,12 +6412,11 @@ public class IngestMutationGateTests : IAsyncDisposable
             changedNotifier,
             chapterPartMerger,
             mergeCoordinator,
-            upscaleProcessor,
-            distributedProcessor,
             imageFilter,
             chapterProcessing,
             splitCoordinator,
-            Substitute.For<IStringLocalizer<IngestProcessor>>()
+            Substitute.For<IStringLocalizer<IngestProcessor>>(),
+            scheduler
         );
 
         if (chapterRecognitionService is null)

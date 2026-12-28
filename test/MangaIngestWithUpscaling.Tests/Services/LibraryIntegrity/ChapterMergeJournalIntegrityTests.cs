@@ -1039,7 +1039,8 @@ public class ChapterMergeJournalIntegrityTests : IAsyncDisposable
                 new TestDbContextFactory(_database),
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
     private sealed class TestDbContextFactory(TestDatabase database)

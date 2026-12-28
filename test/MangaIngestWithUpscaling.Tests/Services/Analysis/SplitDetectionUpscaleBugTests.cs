@@ -3,12 +3,15 @@ using MangaIngestWithUpscaling.Data.Analysis;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
 using Xunit;
@@ -20,7 +23,8 @@ public class SplitDetectionUpscaleBugTests : IAsyncDisposable
     private readonly TestDatabaseHelper.TestDbContext _testDb;
     private readonly ApplicationDbContext _dbContext;
     private readonly ILogger<SplitProcessingService> _logger;
-    private readonly ITaskQueue _taskQueue;
+    private readonly UnifiedTaskScheduler _taskScheduler;
+    private readonly ServiceProvider _serviceProvider;
     private readonly IFileSystem _fileSystem;
     private readonly ISplitProcessingStateManager _stateManager;
     private readonly ILogger<SplitProcessingStateManager> _stateManagerLogger;
@@ -32,25 +36,31 @@ public class SplitDetectionUpscaleBugTests : IAsyncDisposable
         _dbContext = _testDb.Context;
 
         _logger = Substitute.For<ILogger<SplitProcessingService>>();
-        _taskQueue = Substitute.For<ITaskQueue>();
+        var factory = _testDb.CreateFactory();
+        var services = new ServiceCollection();
+        services.AddSingleton<IDbContextFactory<ApplicationDbContext>>(factory);
+        services.AddScoped(sp =>
+            sp.GetRequiredService<IDbContextFactory<ApplicationDbContext>>().CreateDbContext()
+        );
+        services.AddTestUnifiedTaskScheduler();
+        _serviceProvider = services.BuildServiceProvider();
+        _taskScheduler = TestSchedulerFactory.Create(_serviceProvider);
         _fileSystem = Substitute.For<IFileSystem>();
         _stateManagerLogger = Substitute.For<ILogger<SplitProcessingStateManager>>();
-        _stateManager = new SplitProcessingStateManager(
-            _testDb.CreateFactory(),
-            _stateManagerLogger
-        );
+        _stateManager = new SplitProcessingStateManager(factory, _stateManagerLogger);
 
         _service = new SplitProcessingService(
-            _testDb.CreateFactory(),
+            factory,
             _logger,
-            _taskQueue,
             _fileSystem,
-            _stateManager
+            _stateManager,
+            _taskScheduler
         );
     }
 
     public async ValueTask DisposeAsync()
     {
+        await _serviceProvider.DisposeAsync();
         await _testDb.DisposeAsync();
     }
 
@@ -126,10 +136,13 @@ public class SplitDetectionUpscaleBugTests : IAsyncDisposable
 
         // Assert
         // ApplySplitsTask should be enqueued
-        await _taskQueue.Received(1).EnqueueAsync(Arg.Any<ApplySplitsTask>());
+        var tasks = await _dbContext.PersistedTasks.ToListAsync(
+            TestContext.Current.CancellationToken
+        );
+        Assert.Single(tasks, t => t.Data is ApplySplitsTask);
 
         // But NO UpscaleTask should be enqueued yet (it will be enqueued after ApplySplitsTask completes)
-        await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<UpscaleTask>());
+        Assert.DoesNotContain(tasks, t => t.Data is UpscaleTask);
 
         // The upscale task will be enqueued when OnSplitsAppliedAsync is called after ApplySplitsTask completes
         // This is the expected behavior - the upscale happens AFTER the splits are applied
@@ -206,9 +219,12 @@ public class SplitDetectionUpscaleBugTests : IAsyncDisposable
 
         // Assert
         // ApplySplitsTask should NOT be enqueued (DetectOnly mode)
-        await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<ApplySplitsTask>());
+        var tasks = await _dbContext.PersistedTasks.ToListAsync(
+            TestContext.Current.CancellationToken
+        );
+        Assert.DoesNotContain(tasks, t => t.Data is ApplySplitsTask);
 
         // UpscaleTask SHOULD be enqueued because splits detected + DetectOnly mode + UpscaleOnIngest
-        await _taskQueue.Received(1).EnqueueAsync(Arg.Any<UpscaleTask>());
+        Assert.Single(tasks, t => t.Data is UpscalePagesTask);
     }
 }

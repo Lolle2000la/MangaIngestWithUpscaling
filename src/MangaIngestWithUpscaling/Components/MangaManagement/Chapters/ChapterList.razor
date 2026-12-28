@@ -31,7 +31,7 @@
 @inject IMangaMetadataChanger MangaMetadataChanger
 @inject IChapterDeletion ChapterDeletion
 @inject ITaskQueue TaskQueue
-@inject IServiceProvider Services
+@inject UnifiedTaskScheduler TaskScheduler
 @inject ILogger<ChapterList> Logger
 @inject IDialogService DialogService
 @inject ISnackbar Snackbar
@@ -932,21 +932,15 @@
             return;
         }
 
-        var upscaleTask = new UpscaleTask(chapter);
-        if (Services.GetService<UnifiedTaskScheduler>() is { } scheduler)
-        {
-            await scheduler.EnqueueUpscaleJobAsync(
-                upscaleTask.ChapterId,
-                upscaleTask.UpscalerProfileId,
-                upscaleTask.UpdateIfProfileNew,
-                upscaleTask.FriendlyEntryName,
-                origin: "ChapterListUI"
-            );
-        }
-        else
-        {
-            await TaskQueue.EnqueueAsync(upscaleTask);
-        }
+        var effectiveProfile =
+            chapter.UpscalerProfile ?? Manga.EffectiveUpscalerProfile;
+        await TaskScheduler.EnqueueUpscaleJobAsync(
+            chapter.Id,
+            effectiveProfile.Id,
+            updateIfProfileNew: false,
+            friendlyEntryName: chapter.FileName,
+            origin: "ChapterListUI"
+        );
     }
 
     private async Task DeleteUpscaledConfirm(Chapter chapter)

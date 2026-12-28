@@ -1984,11 +1984,8 @@ public partial class UpscalingDistributionService
             );
 
         bool intentionalReupscale =
-            (pageContext.Task.Data is UpscaleTask upscaleTask && upscaleTask.UpdateIfProfileNew)
-            || (
-                pageContext.Task.Data is UpscalePagesTask upscalePagesTask
-                && upscalePagesTask.UpdateIfProfileNew
-            );
+            pageContext.Task.Data is UpscalePagesTask upscalePagesTask
+            && upscalePagesTask.UpdateIfProfileNew;
         string expectedSeries = chapter.Manga?.PrimaryTitle ?? string.Empty;
 
         async Task<ArchivePublishTargetDecision> ClassifyExistingTargetAsync(
@@ -2796,17 +2793,10 @@ public partial class UpscalingDistributionService
 
         try
         {
-            if (
-                task.Data is UpscaleTask upscaleTask
-                || task.Data is UpscalePagesTask { IsRepair: false }
-            )
+            if (task.Data is UpscalePagesTask { IsRepair: false } upscalePagesTask)
             {
-                int chapterId = task.Data is UpscaleTask u
-                    ? u.ChapterId
-                    : ((UpscalePagesTask)task.Data).ChapterId;
-                int profileId = task.Data is UpscaleTask up
-                    ? up.UpscalerProfileId
-                    : ((UpscalePagesTask)task.Data).UpscalerProfileId;
+                int chapterId = upscalePagesTask.ChapterId;
+                int profileId = upscalePagesTask.UpscalerProfileId;
                 Chapter? chapter = await LoadChapterAsync(chapterId, ct);
                 if (chapter?.UpscaledFullPath is null)
                 {
@@ -2855,17 +2845,10 @@ public partial class UpscalingDistributionService
                 );
             }
 
-            if (
-                task.Data is RepairUpscaleTask repairTask
-                || task.Data is UpscalePagesTask { IsRepair: true }
-            )
+            if (task.Data is UpscalePagesTask { IsRepair: true } repairPagesTask)
             {
-                int chapterId = task.Data is RepairUpscaleTask r
-                    ? r.ChapterId
-                    : ((UpscalePagesTask)task.Data).ChapterId;
-                int profileId = task.Data is RepairUpscaleTask rp
-                    ? rp.UpscalerProfileId
-                    : ((UpscalePagesTask)task.Data).UpscalerProfileId;
+                int chapterId = repairPagesTask.ChapterId;
+                int profileId = repairPagesTask.UpscalerProfileId;
                 Chapter? chapter = await LoadChapterAsync(chapterId, ct);
                 if (chapter?.UpscaledFullPath is null || !File.Exists(chapter.UpscaledFullPath))
                 {
@@ -3164,7 +3147,6 @@ public partial class UpscalingDistributionService
         string? destination = null;
         if (
             pageContext.Task.Data is UpscalePagesTask { IsRepair: true }
-            && jobStagingStore is not null
             && !string.IsNullOrWhiteSpace(pageContext.Task.Job?.StagingKey)
         )
         {
@@ -3173,11 +3155,6 @@ public partial class UpscalingDistributionService
                 cancellationToken
             );
             destination = manifest?.UpscaledMissingCbz;
-        }
-        else
-        {
-            var repairState = taskProcessor.GetRemoteRepairState(pageContext.Task.Id);
-            destination = repairState?.UpscaledMissingPagesCbzPath;
         }
 
         if (string.IsNullOrEmpty(destination))

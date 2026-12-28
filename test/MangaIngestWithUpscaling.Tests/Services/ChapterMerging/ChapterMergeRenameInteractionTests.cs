@@ -1397,7 +1397,8 @@ public class ChapterMergeRenameInteractionTests : IAsyncDisposable
             Substitute.For<ITaskQueue>(),
             new GenericFileSystem(),
             Substitute.For<IChapterChangedNotifier>(),
-            Substitute.For<IStringLocalizer<MangaMetadataChanger>>()
+            Substitute.For<IStringLocalizer<MangaMetadataChanger>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
     }
 
@@ -1434,7 +1435,8 @@ public class ChapterMergeRenameInteractionTests : IAsyncDisposable
             PublishingFileSystem.Create(),
             Substitute.For<ISplitProcessingCoordinator>(),
             Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
-            NullLogger<ChapterMergeCoordinator>.Instance
+            NullLogger<ChapterMergeCoordinator>.Instance,
+            TestSchedulerFactory.CreateSubstitute()
         );
     }
 
@@ -1456,7 +1458,8 @@ public class ChapterMergeRenameInteractionTests : IAsyncDisposable
             Substitute.For<IUpscalerJsonHandlingService>(),
             Substitute.For<ITaskQueue>(),
             Substitute.For<IStringLocalizer<ChapterMergeRevertService>>(),
-            NullLogger<ChapterMergeRevertService>.Instance
+            NullLogger<ChapterMergeRevertService>.Instance,
+            TestSchedulerFactory.CreateSubstitute()
         );
     }
 

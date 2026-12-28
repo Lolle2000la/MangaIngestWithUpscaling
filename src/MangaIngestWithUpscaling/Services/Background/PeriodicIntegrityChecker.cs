@@ -11,9 +11,16 @@ namespace MangaIngestWithUpscaling.Services.Background;
 public class PeriodicIntegrityChecker : BackgroundService
 {
     private readonly IServiceScopeFactory _serviceScopeFactory;
+    private readonly UnifiedTaskScheduler _taskScheduler;
 
-    public PeriodicIntegrityChecker(IServiceScopeFactory serviceScopeFactory) =>
+    public PeriodicIntegrityChecker(
+        IServiceScopeFactory serviceScopeFactory,
+        UnifiedTaskScheduler taskScheduler
+    )
+    {
         _serviceScopeFactory = serviceScopeFactory;
+        _taskScheduler = taskScheduler;
+    }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -26,32 +33,20 @@ public class PeriodicIntegrityChecker : BackgroundService
                 ILogger<PeriodicIntegrityChecker>
             >();
 
-            var scheduler = scope.ServiceProvider.GetService<UnifiedTaskScheduler>();
             try
             {
-                if (scheduler is not null)
+                var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+                List<Library> libraries = await dbContext
+                    .Libraries.AsNoTracking()
+                    .ToListAsync(stoppingToken);
+                foreach (Library library in libraries)
                 {
-                    var dbContext =
-                        scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-                    List<Library> libraries = await dbContext
-                        .Libraries.AsNoTracking()
-                        .ToListAsync(stoppingToken);
-                    foreach (Library library in libraries)
-                    {
-                        await scheduler.TryEnqueueDedupAsync(
-                            new LibraryIntegrityCheckTask(library),
-                            origin: "Periodic",
-                            priorityOverride: UnifiedTaskScheduler.PriorityMaintenance,
-                            cancellationToken: stoppingToken
-                        );
-                    }
-                }
-                else
-                {
-                    // Ensure the library integrity. This will at this point primarily check for missing files.
-                    var libraryIntegrityChecker =
-                        scope.ServiceProvider.GetRequiredService<ILibraryIntegrityChecker>();
-                    await libraryIntegrityChecker.CheckIntegrity(stoppingToken);
+                    await _taskScheduler.TryEnqueueDedupAsync(
+                        new LibraryIntegrityCheckTask(library),
+                        origin: "Periodic",
+                        priorityOverride: UnifiedTaskScheduler.PriorityMaintenance,
+                        cancellationToken: stoppingToken
+                    );
                 }
             }
             catch (OperationCanceledException)

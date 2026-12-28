@@ -28,11 +28,9 @@ public class TaskRegistry : IHostedService, IDisposable
     // never run under this lock.
     private readonly object _registryLock = new();
 
-    private readonly StandardTaskProcessor _standardProcessor;
     private readonly TaskQueue _taskQueue;
     private readonly SourceCache<PersistedTask, int> _tasks = new(x => x.Id);
-    private readonly UpscaleTaskProcessor _upscaleProcessor;
-    private readonly UnifiedTaskScheduler? _scheduler;
+    private readonly UnifiedTaskScheduler _scheduler;
     private readonly ILogger<TaskRegistry>? _logger;
     private readonly PendingTaskChanges _pending = new();
     private readonly CancellationTokenSource _cts = new();
@@ -49,43 +47,20 @@ public class TaskRegistry : IHostedService, IDisposable
     private Task? _flushTask;
     private int _disposed;
 
-    /// <summary>Legacy 6-argument constructor preserved for unit tests and proxy mocks.</summary>
-    public TaskRegistry(
-        IServiceScopeFactory scopeFactory,
-        TaskQueue taskQueue,
-        StandardTaskProcessor standardProcessor,
-        UpscaleTaskProcessor upscalerProcessor,
-        DistributedUpscaleTaskProcessor distributedUpscaleProcessor,
-        ILogger<TaskRegistry>? logger = null
-    )
-        : this(
-            scopeFactory,
-            taskQueue,
-            standardProcessor,
-            upscalerProcessor,
-            distributedUpscaleProcessor,
-            logger,
-            scheduler: null
-        ) { }
-
     [ActivatorUtilitiesConstructor]
     public TaskRegistry(
         IServiceScopeFactory scopeFactory,
         TaskQueue taskQueue,
-        StandardTaskProcessor standardProcessor,
-        UpscaleTaskProcessor upscalerProcessor,
         DistributedUpscaleTaskProcessor distributedUpscaleProcessor,
-        ILogger<TaskRegistry>? logger,
-        UnifiedTaskScheduler? scheduler
+        UnifiedTaskScheduler scheduler,
+        ILogger<TaskRegistry>? logger = null
     )
     {
         _scopeFactory = scopeFactory;
         _taskQueue = taskQueue;
-        _standardProcessor = standardProcessor;
-        _upscaleProcessor = upscalerProcessor;
         _distributedUpscaleProcessor = distributedUpscaleProcessor;
-        _logger = logger;
         _scheduler = scheduler;
+        _logger = logger;
 
         // Standard view: non-upscale tasks, sorted by status priority, then Order, then CreatedAt
         _tasks
@@ -153,17 +128,14 @@ public class TaskRegistry : IHostedService, IDisposable
 
     /// <summary>Returns connected worker snapshots from the unified scheduler.</summary>
     public IReadOnlyList<WorkerStatusSnapshot> GetWorkersSnapshot() =>
-        _scheduler?.GetWorkersSnapshot() ?? [];
+        _scheduler.GetWorkersSnapshot();
 
     /// <summary>Returns current spool pressure state from the unified scheduler.</summary>
-    public SpoolPressureLevel GetSpoolPressure() =>
-        _scheduler?.SpoolAdmission.GetPressureLevel() ?? SpoolPressureLevel.Normal;
+    public SpoolPressureLevel GetSpoolPressure() => _scheduler.SpoolAdmission.GetPressureLevel();
 
     /// <summary>Cancels all pending or running cancellable tasks belonging to <paramref name="jobId" />.</summary>
     public Task CancelJobAsync(int jobId, CancellationToken cancellationToken = default) =>
-        _scheduler is not null
-            ? _scheduler.CancelJobAsync(jobId, cancellationToken)
-            : Task.CompletedTask;
+        _scheduler.CancelJobAsync(jobId, cancellationToken);
 
     /// <summary>
     ///     Queries terminal jobs directly from the database with paging (no hardcoded 100-item
@@ -279,16 +251,11 @@ public class TaskRegistry : IHostedService, IDisposable
         // safe.
         _taskQueue.TaskEnqueuedOrChanged -= OnTaskChanged;
         _taskQueue.TaskRemoved -= OnTaskRemoved;
-        _standardProcessor.StatusChanged -= OnTaskChanged;
-        _upscaleProcessor.StatusChanged -= OnTaskChanged;
         _distributedUpscaleProcessor.StatusChanged -= OnTaskChanged;
-        if (_scheduler is not null)
-        {
-            _scheduler.TaskChanged -= OnTaskChanged;
-            _scheduler.TaskRemoved -= OnTaskRemoved;
-            _scheduler.JobChanged -= OnJobChanged;
-            _scheduler.WorkersChanged -= OnWorkersChanged;
-        }
+        _scheduler.TaskChanged -= OnTaskChanged;
+        _scheduler.TaskRemoved -= OnTaskRemoved;
+        _scheduler.JobChanged -= OnJobChanged;
+        _scheduler.WorkersChanged -= OnWorkersChanged;
 
         _cts.Cancel();
 
@@ -323,19 +290,13 @@ public class TaskRegistry : IHostedService, IDisposable
         _taskQueue.TaskEnqueuedOrChanged += OnTaskChanged;
         _taskQueue.TaskRemoved += OnTaskRemoved;
 
-        _standardProcessor.StatusChanged += OnTaskChanged;
-        _upscaleProcessor.StatusChanged += OnTaskChanged;
         _distributedUpscaleProcessor.StatusChanged += OnTaskChanged;
-        if (_scheduler is not null)
-        {
-            _scheduler.TaskChanged += OnTaskChanged;
-            _scheduler.TaskRemoved += OnTaskRemoved;
-            _scheduler.JobChanged += OnJobChanged;
-            _scheduler.WorkersChanged += OnWorkersChanged;
-        }
+        _scheduler.TaskChanged += OnTaskChanged;
+        _scheduler.TaskRemoved += OnTaskRemoved;
+        _scheduler.JobChanged += OnJobChanged;
+        _scheduler.WorkersChanged += OnWorkersChanged;
 
-        // Initial load of non-terminal tasks plus standalone legacy (JobId == null) rows for the
-        // legacy task tables; terminal DAG job history (JobId != null) is paged directly from the
+        // Initial load of non-terminal tasks; terminal DAG job history is paged directly from the
         // database via QueryTerminalJobsAsync.
         using IServiceScope scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
@@ -344,7 +305,6 @@ public class TaskRegistry : IHostedService, IDisposable
             .Where(t =>
                 t.Status == PersistedTaskStatus.Pending
                 || t.Status == PersistedTaskStatus.Processing
-                || t.JobId == null
             )
             .ToListAsync(cancellationToken);
 
@@ -398,16 +358,11 @@ public class TaskRegistry : IHostedService, IDisposable
 
         _taskQueue.TaskEnqueuedOrChanged -= OnTaskChanged;
         _taskQueue.TaskRemoved -= OnTaskRemoved;
-        _standardProcessor.StatusChanged -= OnTaskChanged;
-        _upscaleProcessor.StatusChanged -= OnTaskChanged;
         _distributedUpscaleProcessor.StatusChanged -= OnTaskChanged;
-        if (_scheduler is not null)
-        {
-            _scheduler.TaskChanged -= OnTaskChanged;
-            _scheduler.TaskRemoved -= OnTaskRemoved;
-            _scheduler.JobChanged -= OnJobChanged;
-            _scheduler.WorkersChanged -= OnWorkersChanged;
-        }
+        _scheduler.TaskChanged -= OnTaskChanged;
+        _scheduler.TaskRemoved -= OnTaskRemoved;
+        _scheduler.JobChanged -= OnJobChanged;
+        _scheduler.WorkersChanged -= OnWorkersChanged;
 
         try
         {

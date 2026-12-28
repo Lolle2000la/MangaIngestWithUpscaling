@@ -9,6 +9,7 @@ using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
@@ -16,6 +17,7 @@ using MangaIngestWithUpscaling.Shared.Services.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
 using Xunit;
@@ -26,7 +28,8 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
 {
     private readonly TestDatabaseHelper.TestDbContext _testDb;
     private readonly ApplicationDbContext _dbContext;
-    private readonly ITaskQueue _taskQueue;
+    private readonly UnifiedTaskScheduler _taskScheduler;
+    private readonly ServiceProvider _serviceProvider;
     private readonly IChapterChangedNotifier _chapterChangedNotifier;
     private readonly IFileSystem _fileSystem;
     private readonly ILogger<SplitProcessingCoordinator> _logger;
@@ -40,28 +43,34 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
         _testDb = TestDatabaseHelper.CreateDatabase();
         _dbContext = _testDb.Context;
 
-        _taskQueue = Substitute.For<ITaskQueue>();
+        var factory = _testDb.CreateFactory();
+        var services = new ServiceCollection();
+        services.AddSingleton<IDbContextFactory<ApplicationDbContext>>(factory);
+        services.AddScoped(sp =>
+            sp.GetRequiredService<IDbContextFactory<ApplicationDbContext>>().CreateDbContext()
+        );
+        services.AddTestUnifiedTaskScheduler();
+        _serviceProvider = services.BuildServiceProvider();
+        _taskScheduler = TestSchedulerFactory.Create(_serviceProvider);
         _chapterChangedNotifier = Substitute.For<IChapterChangedNotifier>();
         _fileSystem = Substitute.For<IFileSystem>();
         _logger = Substitute.For<ILogger<SplitProcessingCoordinator>>();
         _stateManagerLogger = Substitute.For<ILogger<SplitProcessingStateManager>>();
-        _stateManager = new SplitProcessingStateManager(
-            _testDb.CreateFactory(),
-            _stateManagerLogger
-        );
+        _stateManager = new SplitProcessingStateManager(factory, _stateManagerLogger);
 
         _coordinator = new SplitProcessingCoordinator(
-            _testDb.CreateFactory(),
-            _taskQueue,
+            factory,
             _chapterChangedNotifier,
             _fileSystem,
             _logger,
-            _stateManager
+            _stateManager,
+            _taskScheduler
         );
     }
 
     public async ValueTask DisposeAsync()
     {
+        await _serviceProvider.DisposeAsync();
         await _testDb.DisposeAsync();
 
         foreach (var directory in _tempDirectories)
@@ -155,14 +164,17 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         var (chapter, _) = await CreateChapterWithFileAsync();
-        var queue = new PersistingDelayTaskQueue(_dbContext, TimeSpan.FromMilliseconds(150));
+        var delayFactory = new DelayingScopeFactory(
+            _serviceProvider.GetRequiredService<IServiceScopeFactory>(),
+            TimeSpan.FromMilliseconds(150)
+        );
         var coordinator = new SplitProcessingCoordinator(
             _testDb.CreateFactory(),
-            queue,
             _chapterChangedNotifier,
             _fileSystem,
             _logger,
-            _stateManager
+            _stateManager,
+            TestSchedulerFactory.Create(delayFactory)
         );
         using var start = new ManualResetEventSlim(false);
         Task<bool> first = Task.Run(
@@ -192,7 +204,7 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
         bool[] results = await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(10), ct);
 
         Assert.Equal([true, true], results);
-        Assert.Equal(1, queue.Enqueued);
+        Assert.Equal(1, delayFactory.CreatedCount);
         Assert.Equal(
             1,
             await _dbContext.PersistedTasks.CountAsync(
@@ -625,14 +637,14 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
         );
 
         // Assert
-        await _taskQueue
-            .Received(1)
-            .EnqueueAsync(
-                Arg.Is<DetectSplitCandidatesTask>(t =>
-                    t.ChapterId == chapterId
-                    && t.DetectorVersion == SplitDetectionService.CURRENT_DETECTOR_VERSION
-                )
-            );
+        var tasks = await _dbContext.PersistedTasks.ToListAsync(
+            TestContext.Current.CancellationToken
+        );
+        Assert.Single(tasks, t =>
+            t.Data is DetectSplitCandidatesTask d
+            && d.ChapterId == chapterId
+            && d.DetectorVersion == SplitDetectionService.CURRENT_DETECTOR_VERSION
+        );
     }
 
     [Theory]
@@ -662,7 +674,6 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
         );
 
         Assert.True(enqueued);
-        await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<DetectSplitCandidatesTask>());
         Assert.Equal(
             1,
             await _dbContext.PersistedTasks.CountAsync(
@@ -683,14 +694,14 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
         );
 
         Assert.True(enqueued);
-        await _taskQueue
-            .Received(1)
-            .EnqueueAsync(
-                Arg.Is<DetectSplitCandidatesTask>(t =>
-                    t.ChapterId == chapter.Id
-                    && t.DetectorVersion == SplitDetectionService.CURRENT_DETECTOR_VERSION
-                )
-            );
+        var tasks = await _dbContext.PersistedTasks.ToListAsync(
+            TestContext.Current.CancellationToken
+        );
+        Assert.Single(tasks, t =>
+            t.Data is DetectSplitCandidatesTask d
+            && d.ChapterId == chapter.Id
+            && d.DetectorVersion == SplitDetectionService.CURRENT_DETECTOR_VERSION
+        );
     }
 
     [Fact]
@@ -723,14 +734,14 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
         );
 
         Assert.True(enqueued);
-        await _taskQueue
-            .Received(1)
-            .EnqueueAsync(
-                Arg.Is<DetectSplitCandidatesTask>(t =>
-                    t.ChapterId == chapter.Id
-                    && t.DetectorVersion == SplitDetectionService.CURRENT_DETECTOR_VERSION
-                )
-            );
+        var tasks = await _dbContext.PersistedTasks.ToListAsync(
+            TestContext.Current.CancellationToken
+        );
+        Assert.Single(tasks, t =>
+            t.Data is DetectSplitCandidatesTask d
+            && d.ChapterId == chapter.Id
+            && d.DetectorVersion == SplitDetectionService.CURRENT_DETECTOR_VERSION
+        );
     }
 
     [Fact]
@@ -738,17 +749,15 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         var (chapter, _) = await CreateChapterWithFileAsync();
-        var throwingQueue = Substitute.For<ITaskQueue>();
-        throwingQueue
-            .When(q => q.EnqueueAsync(Arg.Any<DetectSplitCandidatesTask>()))
-            .Do(_ => throw new IOException("queue down"));
+        var throwingScopeFactory = Substitute.For<IServiceScopeFactory>();
+        throwingScopeFactory.CreateScope().Returns(_ => throw new IOException("queue down"));
         var coordinator = new SplitProcessingCoordinator(
             _testDb.CreateFactory(),
-            throwingQueue,
             _chapterChangedNotifier,
             _fileSystem,
             _logger,
-            _stateManager
+            _stateManager,
+            TestSchedulerFactory.Create(throwingScopeFactory)
         );
 
         await Assert.ThrowsAsync<IOException>(() =>
@@ -757,9 +766,10 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
 
         Assert.Equal(0, SplitProcessingCoordinator.TrackedDetectionEnqueueGateCount);
         await _coordinator.EnqueueDetectionAsync(chapter.Id, cancellationToken: ct);
-        await _taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<DetectSplitCandidatesTask>(t => t.ChapterId == chapter.Id));
+        var tasks = await _dbContext.PersistedTasks.ToListAsync(ct);
+        Assert.Single(tasks, t =>
+            t.Data is DetectSplitCandidatesTask d && d.ChapterId == chapter.Id
+        );
         Assert.Equal(0, SplitProcessingCoordinator.TrackedDetectionEnqueueGateCount);
     }
 
@@ -768,17 +778,28 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         var (chapter, _) = await CreateChapterWithFileAsync();
-        var delayQueue = new PersistingDelayTaskQueue(_dbContext, TimeSpan.FromMilliseconds(300));
+        using var entered = new ManualResetEventSlim(false);
+        var delayFactory = new DelayingScopeFactory(
+            _serviceProvider.GetRequiredService<IServiceScopeFactory>(),
+            TimeSpan.FromMilliseconds(300),
+            onEnter: () => entered.Set()
+        );
         var coordinator = new SplitProcessingCoordinator(
             _testDb.CreateFactory(),
-            delayQueue,
             _chapterChangedNotifier,
             _fileSystem,
             _logger,
-            _stateManager
+            _stateManager,
+            TestSchedulerFactory.Create(delayFactory)
         );
 
-        Task first = coordinator.EnqueueDetectionAsync(chapter.Id, cancellationToken: ct);
+        // Run the first call on the thread pool so Thread.Sleep inside DelayingScopeFactory does
+        // not block the caller before the waiter starts and arms its cancellation timer.
+        Task first = Task.Run(
+            () => coordinator.EnqueueDetectionAsync(chapter.Id, cancellationToken: ct),
+            ct
+        );
+        Assert.True(entered.Wait(TimeSpan.FromSeconds(5), ct));
         using var waiterCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         waiterCts.CancelAfter(TimeSpan.FromMilliseconds(30));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
@@ -786,7 +807,7 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
         );
         await first.WaitAsync(TimeSpan.FromSeconds(10), ct);
 
-        Assert.Equal(1, delayQueue.Enqueued);
+        Assert.Equal(1, delayFactory.CreatedCount);
         Assert.Equal(0, SplitProcessingCoordinator.TrackedDetectionEnqueueGateCount);
     }
 
@@ -795,14 +816,17 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         var (chapter, _) = await CreateChapterWithFileAsync();
-        var delayQueue = new PersistingDelayTaskQueue(_dbContext, TimeSpan.FromMilliseconds(150));
+        var delayFactory = new DelayingScopeFactory(
+            _serviceProvider.GetRequiredService<IServiceScopeFactory>(),
+            TimeSpan.FromMilliseconds(150)
+        );
         var coordinator = new SplitProcessingCoordinator(
             _testDb.CreateFactory(),
-            delayQueue,
             _chapterChangedNotifier,
             _fileSystem,
             _logger,
-            _stateManager
+            _stateManager,
+            TestSchedulerFactory.Create(delayFactory)
         );
 
         await Task.WhenAll(
@@ -810,72 +834,31 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
             coordinator.EnqueueDetectionAsync(chapter.Id, cancellationToken: ct)
         );
 
-        Assert.Equal(1, delayQueue.Enqueued);
+        Assert.Equal(1, delayFactory.CreatedCount);
         Assert.Equal(0, SplitProcessingCoordinator.TrackedDetectionEnqueueGateCount);
     }
 
-    private sealed class PersistingDelayTaskQueue(ApplicationDbContext db, TimeSpan delay)
-        : ITaskQueue
+    private sealed class DelayingScopeFactory(
+        IServiceScopeFactory inner,
+        TimeSpan delay,
+        Action? onEnter = null
+    ) : IServiceScopeFactory
     {
-        private int _enqueued;
+        private int _createdCount;
 
-        public int Enqueued => Volatile.Read(ref _enqueued);
+        public int CreatedCount => Volatile.Read(ref _createdCount);
 
-        public async Task EnqueueAsync<T>(T taskData)
-            where T : BaseTask
+        public IServiceScope CreateScope()
         {
-            Interlocked.Increment(ref _enqueued);
+            Interlocked.Increment(ref _createdCount);
+            onEnter?.Invoke();
             if (delay > TimeSpan.Zero)
             {
-                await Task.Delay(delay);
+                Thread.Sleep(delay);
             }
 
-            if (taskData is DetectSplitCandidatesTask detect)
-            {
-                db.PersistedTasks.Add(
-                    new PersistedTask
-                    {
-                        Data = detect,
-                        Status = PersistedTaskStatus.Pending,
-                        Order = 1,
-                    }
-                );
-                await db.SaveChangesAsync();
-            }
+            return inner.CreateScope();
         }
-
-        public Task RetryAsync(PersistedTask task) => throw new NotSupportedException();
-
-        public Task ReorderTaskAsync(PersistedTask task, int newOrder) =>
-            throw new NotSupportedException();
-
-        public Task RemoveTaskAsync(PersistedTask task) => throw new NotSupportedException();
-
-        public Task RemoveTasksAsync(IEnumerable<PersistedTask> tasks) =>
-            throw new NotSupportedException();
-
-        // The coordinator never cancels pending tasks; report "no such row" rather than throwing so
-        // a future call site cannot be bricked by this fake.
-        public Task<PendingCancelOutcome> TryCancelPendingAsync(int taskId) =>
-            Task.FromResult(PendingCancelOutcome.NotFound);
-
-        // Same reasoning for running cancellation: the coordinator never touches running tasks.
-        public Task<RunningCancelOutcome> TryCancelRunningAsync(int taskId) =>
-            Task.FromResult(RunningCancelOutcome.NotFound);
-
-        public Task ReplayPendingOrFailed(CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
-
-        public IReadOnlyList<PersistedTask> GetStandardSnapshot() =>
-            throw new NotSupportedException();
-
-        public IReadOnlyList<PersistedTask> GetUpscaleSnapshot() =>
-            throw new NotSupportedException();
-
-        public Task MoveToFrontAsync(
-            PersistedTask task,
-            CancellationToken cancellationToken = default
-        ) => throw new NotSupportedException();
     }
 
     [Fact]
@@ -886,11 +869,11 @@ public class SplitProcessingCoordinatorTests : IAsyncDisposable
         var factory = _testDb.CreateFactory();
         var coordinator = new SplitProcessingCoordinator(
             factory,
-            _taskQueue,
             _chapterChangedNotifier,
             _fileSystem,
             _logger,
-            _stateManager
+            _stateManager,
+            _taskScheduler
         );
         await using ApplicationDbContext supplied = _testDb.CreateContext();
         await using ApplicationDbContext observer = _testDb.CreateContext();

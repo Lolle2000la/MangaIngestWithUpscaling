@@ -80,7 +80,8 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             _mockLogger,
             _dbContext,
             _mockTaskQueue,
-            _mockFileSystem
+            _mockFileSystem,
+            TestSchedulerFactory.CreateSubstitute()
         );
     }
 
@@ -788,7 +789,8 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             Substitute.For<ILogger<MangaLibraryMover>>(),
             _dbContext,
             Substitute.For<ITaskQueue>(),
-            failingFileSystem
+            failingFileSystem,
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
@@ -882,7 +884,8 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             Substitute.For<ILogger<MangaLibraryMover>>(),
             db,
             Substitute.For<ITaskQueue>(),
-            new GenericFileSystem()
+            new GenericFileSystem(),
+            TestSchedulerFactory.CreateSubstitute()
         );
         long beforeSourceNot = MutationGateTestSupport.Version(
             sourceLibrary.NotUpscaledLibraryPath
@@ -985,7 +988,8 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             moveLogger,
             db,
             Substitute.For<ITaskQueue>(),
-            new GenericFileSystem()
+            new GenericFileSystem(),
+            TestSchedulerFactory.CreateSubstitute()
         );
         long beforeSourceNot = MutationGateTestSupport.Version(
             sourceLibrary.NotUpscaledLibraryPath
@@ -1106,7 +1110,13 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             });
         var moveLogger = Substitute.For<ILogger<MangaLibraryMover>>();
         var taskQueue = Substitute.For<ITaskQueue>();
-        var mover = new MangaLibraryMover(moveLogger, db, taskQueue, fileSystem);
+        var mover = new MangaLibraryMover(
+            moveLogger,
+            db,
+            taskQueue,
+            fileSystem,
+            TestSchedulerFactory.CreateSubstitute()
+        );
 
         interceptor.Enabled = true;
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
@@ -1203,7 +1213,8 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             Substitute.For<ILogger<MangaLibraryMover>>(),
             db,
             Substitute.For<ITaskQueue>(),
-            new GenericFileSystem()
+            new GenericFileSystem(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         interceptor.Enabled = true;
@@ -1301,7 +1312,8 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             moveLogger,
             db,
             Substitute.For<ITaskQueue>(),
-            new GenericFileSystem()
+            new GenericFileSystem(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         interceptor.Enabled = true;
@@ -1377,7 +1389,8 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             Substitute.For<ILogger<MangaLibraryMover>>(),
             db,
             Substitute.For<ITaskQueue>(),
-            new GenericFileSystem()
+            new GenericFileSystem(),
+            TestSchedulerFactory.CreateSubstitute()
         );
         Manga trackedManga = await db
             .MangaSeries.Include(m => m.Library)
@@ -1493,7 +1506,13 @@ public class MangaLibraryMoverTests : IAsyncDisposable
         var moveLogger = Substitute.For<ILogger<MangaLibraryMover>>();
         var taskQueue = Substitute.For<ITaskQueue>();
         var fileSystem = Substitute.For<IFileSystem>();
-        var mover = new MangaLibraryMover(moveLogger, db, taskQueue, fileSystem);
+        var mover = new MangaLibraryMover(
+            moveLogger,
+            db,
+            taskQueue,
+            fileSystem,
+            TestSchedulerFactory.CreateSubstitute()
+        );
 
         interceptor.Enabled = true;
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
@@ -1598,7 +1617,13 @@ public class MangaLibraryMoverTests : IAsyncDisposable
         var moveLogger = Substitute.For<ILogger<MangaLibraryMover>>();
         var taskQueue = Substitute.For<ITaskQueue>();
         var fileSystem = Substitute.For<IFileSystem>();
-        var mover = new MangaLibraryMover(moveLogger, db, taskQueue, fileSystem);
+        var mover = new MangaLibraryMover(
+            moveLogger,
+            db,
+            taskQueue,
+            fileSystem,
+            TestSchedulerFactory.CreateSubstitute()
+        );
 
         interceptor.Enabled = true;
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
@@ -1703,7 +1728,13 @@ public class MangaLibraryMoverTests : IAsyncDisposable
         var moveLogger = Substitute.For<ILogger<MangaLibraryMover>>();
         var taskQueue = Substitute.For<ITaskQueue>();
         var fileSystem = Substitute.For<IFileSystem>();
-        var mover = new MangaLibraryMover(moveLogger, db, taskQueue, fileSystem);
+        var mover = new MangaLibraryMover(
+            moveLogger,
+            db,
+            taskQueue,
+            fileSystem,
+            TestSchedulerFactory.CreateSubstitute()
+        );
 
         interceptor.Enabled = true;
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
@@ -1886,7 +1917,8 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             Substitute.For<ILogger<MangaLibraryMover>>(),
             db,
             Substitute.For<ITaskQueue>(),
-            new GenericFileSystem()
+            new GenericFileSystem(),
+            TestSchedulerFactory.CreateSubstitute()
         );
         long beforeTarget = MutationGateTestSupport.Version(targetLibrary.NotUpscaledLibraryPath);
         long beforeSource = MutationGateTestSupport.Version(sourceLibrary.NotUpscaledLibraryPath);
@@ -2008,7 +2040,8 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             Substitute.For<ILogger<MangaLibraryMover>>(),
             db,
             Substitute.For<ITaskQueue>(),
-            new GenericFileSystem()
+            new GenericFileSystem(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await mover.MoveMangaAsync(manga, targetLibrary, ct);
@@ -2234,7 +2267,8 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             Substitute.For<ILogger<MangaLibraryMover>>(),
             db,
             Substitute.For<ITaskQueue>(),
-            new GenericFileSystem()
+            new GenericFileSystem(),
+            TestSchedulerFactory.CreateSubstitute()
         );
         long versionAtSeam = -1;
         mover.BeforeDatabaseMutationForTests = async token =>
@@ -2360,7 +2394,8 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             Substitute.For<ILogger<MangaLibraryMover>>(),
             db,
             Substitute.For<ITaskQueue>(),
-            new GenericFileSystem()
+            new GenericFileSystem(),
+            TestSchedulerFactory.CreateSubstitute()
         );
         long versionAtInterceptorFailure = -1;
         saveInterceptor.OnSavingChanges = () =>
@@ -2446,7 +2481,8 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             Substitute.For<ILogger<MangaLibraryMover>>(),
             db,
             Substitute.For<ITaskQueue>(),
-            new GenericFileSystem()
+            new GenericFileSystem(),
+            TestSchedulerFactory.CreateSubstitute()
         );
         long versionBefore = MutationGateTestSupport.Version(targetLibrary.NotUpscaledLibraryPath);
 
@@ -2534,7 +2570,8 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             Substitute.For<ILogger<MangaLibraryMover>>(),
             db,
             Substitute.For<ITaskQueue>(),
-            new GenericFileSystem()
+            new GenericFileSystem(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await mover.MoveMangaAsync(trackedManga, trackedTarget, ct);
@@ -2602,7 +2639,8 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             Substitute.For<ILogger<MangaLibraryMover>>(),
             db,
             Substitute.For<ITaskQueue>(),
-            new GenericFileSystem()
+            new GenericFileSystem(),
+            TestSchedulerFactory.CreateSubstitute()
         );
         // Apply pending edits on the moved entities after the preflight reload (which refreshes
         // tracked scalars) and before the database save, so the post-commit mapping is what must
@@ -2691,7 +2729,8 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             Substitute.For<ILogger<MangaLibraryMover>>(),
             db,
             Substitute.For<ITaskQueue>(),
-            new GenericFileSystem()
+            new GenericFileSystem(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await mover.MoveMangaAsync(trackedManga, trackedTarget, ct);
@@ -2777,7 +2816,8 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             Substitute.For<ILogger<MangaLibraryMover>>(),
             db,
             Substitute.For<ITaskQueue>(),
-            new GenericFileSystem()
+            new GenericFileSystem(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await mover.MoveMangaAsync(trackedManga, trackedTarget, ct);
@@ -2842,7 +2882,8 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             Substitute.For<ILogger<MangaLibraryMover>>(),
             db,
             Substitute.For<ITaskQueue>(),
-            new GenericFileSystem()
+            new GenericFileSystem(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await mover.MoveMangaAsync(trackedManga, trackedTarget, ct);

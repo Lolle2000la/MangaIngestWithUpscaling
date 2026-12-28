@@ -4,6 +4,7 @@ using MangaIngestWithUpscaling.Data.Analysis;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.LibraryIntegrity;
@@ -2523,14 +2524,8 @@ public class UpscaleTask : BaseTask, IChapterTask
     )
     {
         Library? library = chapter.Manga?.Library;
-        ApplicationDbContext dbContext = services.GetRequiredService<ApplicationDbContext>();
-        ITaskQueue? taskQueue = services.GetService<ITaskQueue>();
-        await LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(
-            dbContext,
-            taskQueue,
-            library,
-            logger
-        );
+        UnifiedTaskScheduler taskScheduler = services.GetRequiredService<UnifiedTaskScheduler>();
+        await LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(taskScheduler, library, logger);
     }
 
     /// <summary>

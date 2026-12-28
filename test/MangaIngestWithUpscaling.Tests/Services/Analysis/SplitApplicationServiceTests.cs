@@ -10,7 +10,9 @@ using MangaIngestWithUpscaling.Data.Analysis;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
@@ -36,7 +38,8 @@ public class SplitApplicationServiceTests : IAsyncDisposable
     private readonly ISplitProcessingCoordinator _coordinator;
     private readonly ISplitApplier _splitApplier;
     private readonly IUpscaler _upscaler;
-    private readonly ITaskQueue _taskQueue;
+    private readonly UnifiedTaskScheduler _taskScheduler;
+    private readonly ServiceProvider _serviceProvider;
     private readonly ILogger<SplitApplicationService> _logger;
     private readonly SplitApplicationService _service;
     private readonly string _tempDir;
@@ -49,7 +52,15 @@ public class SplitApplicationServiceTests : IAsyncDisposable
         _coordinator = Substitute.For<ISplitProcessingCoordinator>();
         _splitApplier = Substitute.For<ISplitApplier>();
         _upscaler = Substitute.For<IUpscaler>();
-        _taskQueue = Substitute.For<ITaskQueue>();
+        var factory = _testDb.CreateFactory();
+        var services = new ServiceCollection();
+        services.AddSingleton<IDbContextFactory<ApplicationDbContext>>(factory);
+        services.AddScoped(sp =>
+            sp.GetRequiredService<IDbContextFactory<ApplicationDbContext>>().CreateDbContext()
+        );
+        services.AddTestUnifiedTaskScheduler();
+        _serviceProvider = services.BuildServiceProvider();
+        _taskScheduler = TestSchedulerFactory.Create(_serviceProvider);
         _logger = Substitute.For<ILogger<SplitApplicationService>>();
 
         _service = CreateService();
@@ -58,15 +69,15 @@ public class SplitApplicationServiceTests : IAsyncDisposable
         Directory.CreateDirectory(_tempDir);
     }
 
-    private SplitApplicationService CreateService() =>
+    private SplitApplicationService CreateService(UnifiedTaskScheduler? scheduler = null) =>
         new(
             _dbContext,
             _coordinator,
             _splitApplier,
-            _taskQueue,
             new GenericFileSystem(),
             _logger,
-            Substitute.For<IStringLocalizer<SplitApplicationService>>()
+            Substitute.For<IStringLocalizer<SplitApplicationService>>(),
+            scheduler ?? _taskScheduler
         );
 
     /// <summary>
@@ -82,7 +93,7 @@ public class SplitApplicationServiceTests : IAsyncDisposable
         services.AddSingleton(_coordinator);
         services.AddSingleton(_splitApplier);
         services.AddSingleton<IUpscaler>(_upscaler);
-        services.AddSingleton(_taskQueue);
+        services.AddSingleton(_taskScheduler);
         services.AddSingleton<IFileSystem>(new GenericFileSystem());
         services.AddSingleton(_logger);
         services.AddSingleton(Substitute.For<IStringLocalizer<SplitApplicationService>>());
@@ -97,6 +108,7 @@ public class SplitApplicationServiceTests : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        await _serviceProvider.DisposeAsync();
         await _testDb.DisposeAsync();
 
         if (Directory.Exists(_tempDir))
@@ -213,13 +225,15 @@ public class SplitApplicationServiceTests : IAsyncDisposable
                 Arg.Any<UpscalerProfile>(),
                 Arg.Any<CancellationToken>()
             );
-        await _taskQueue
-            .Received(1)
-            .EnqueueAsync(
-                Arg.Is<RepairUpscaleTask>(t =>
-                    t.ChapterId == chapter.Id && t.UpscalerProfileId == profile.Id
-                )
-            );
+        var jobs = await _dbContext
+            .TaskJobs.Include(j => j.Tasks)
+            .ToListAsync(TestContext.Current.CancellationToken);
+        var repairJob = Assert.Single(jobs, j => j.Kind == "RepairUpscale");
+        Assert.Contains(repairJob.Tasks, t =>
+            t.Data is PrepareRepairTask p
+            && p.ChapterId == chapter.Id
+            && p.UpscalerProfileId == profile.Id
+        );
 
         // The upscaled archive is left to the repair, byte for byte.
         Assert.Equal(
@@ -340,12 +354,14 @@ public class SplitApplicationServiceTests : IAsyncDisposable
                 File.WriteAllText(part2, "dummy part2");
                 return new List<string> { part1, part2 };
             });
-        _taskQueue
-            .EnqueueAsync(Arg.Any<RepairUpscaleTask>())
-            .Returns(Task.FromException(new InvalidOperationException("queue unavailable")));
+        var failingScopeFactory = Substitute.For<IServiceScopeFactory>();
+        failingScopeFactory
+            .CreateScope()
+            .Returns(_ => throw new InvalidOperationException("queue unavailable"));
+        var failingService = CreateService(TestSchedulerFactory.Create(failingScopeFactory));
 
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
-            _service.ApplySplitsAsync(chapter.Id, 1, TestContext.Current.CancellationToken)
+            failingService.ApplySplitsAsync(chapter.Id, 1, TestContext.Current.CancellationToken)
         );
 
         // The original did get the split result, so the repair that follows can see the new pages.
@@ -481,7 +497,8 @@ public class SplitApplicationServiceTests : IAsyncDisposable
                 Arg.Any<UpscalerProfile>(),
                 Arg.Any<CancellationToken>()
             );
-        await _taskQueue.Received(1).EnqueueAsync(Arg.Any<RepairUpscaleTask>());
+        var jobs = await _dbContext.TaskJobs.ToListAsync(TestContext.Current.CancellationToken);
+        Assert.Single(jobs, j => j.Kind == "RepairUpscale");
         Assert.Equal(
             upscaledBefore,
             await File.ReadAllBytesAsync(upscaledCbzPath, TestContext.Current.CancellationToken)
@@ -588,13 +605,15 @@ public class SplitApplicationServiceTests : IAsyncDisposable
         await service.ApplySplitsAsync(chapter.Id, 1, TestContext.Current.CancellationToken);
 
         // Assert: the inherited profile is resolved and a repair is enqueued.
-        await _taskQueue
-            .Received(1)
-            .EnqueueAsync(
-                Arg.Is<RepairUpscaleTask>(t =>
-                    t.ChapterId == chapter.Id && t.UpscalerProfileId == profile.Id
-                )
-            );
+        var jobs = await _dbContext
+            .TaskJobs.Include(j => j.Tasks)
+            .ToListAsync(TestContext.Current.CancellationToken);
+        var repairJob = Assert.Single(jobs, j => j.Kind == "RepairUpscale");
+        Assert.Contains(repairJob.Tasks, t =>
+            t.Data is PrepareRepairTask p
+            && p.ChapterId == chapter.Id
+            && p.UpscalerProfileId == profile.Id
+        );
     }
 
     [Fact]

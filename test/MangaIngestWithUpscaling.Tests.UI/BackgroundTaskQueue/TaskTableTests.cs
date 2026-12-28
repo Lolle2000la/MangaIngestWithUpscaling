@@ -33,25 +33,25 @@ public class TaskTableTests : BunitContext
 
         // A registry substitute returns empty snapshots, so any rendered row must have come from
         // the caller-supplied Tasks collection.
-        var queue = Substitute.For<TaskQueue>(
-            Substitute.For<IServiceScopeFactory>(),
-            Substitute.For<ILogger<TaskQueue>>()
-        );
-        var distributed = Substitute.For<DistributedUpscaleTaskProcessor>(
-            queue,
-            Substitute.For<IServiceScopeFactory>(),
-            Options.Create(new UpscalerConfig()),
-            Substitute.For<ILogger<DistributedUpscaleTaskProcessor>>(),
-            Substitute.For<ITaskPersistenceService>()
-        );
+        var scheduler =
+            MangaIngestWithUpscaling.Tests.UI.Helpers.TaskQueueUiTestSupport.CreateSchedulerSubstitute();
+        var queue =
+            MangaIngestWithUpscaling.Tests.UI.Helpers.TaskQueueUiTestSupport.CreateQueueSubstitute(
+                scheduler
+            );
+        var distributed =
+            MangaIngestWithUpscaling.Tests.UI.Helpers.TaskQueueUiTestSupport.CreateDistributedProcessorSubstitute(
+                queue,
+                scheduler
+            );
+        Services.AddSingleton(scheduler);
         Services.AddSingleton(distributed);
         Services.AddSingleton(
             Substitute.For<TaskRegistry>(
                 Substitute.For<IServiceScopeFactory>(),
                 queue,
-                null!,
-                null!,
                 distributed,
+                scheduler,
                 null!
             )
         );

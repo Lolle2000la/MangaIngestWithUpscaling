@@ -5,7 +5,9 @@ using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.RepairServices;
@@ -16,6 +18,7 @@ using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -38,6 +41,7 @@ public sealed class UpscalingDistributionServiceClaimTests : IAsyncDisposable
     private readonly IServiceScope _serviceScope;
     private readonly ApplicationDbContext _serviceDbContext;
     private readonly TaskQueue _taskQueue;
+    private readonly UnifiedTaskScheduler _scheduler;
     private readonly DistributedUpscaleTaskProcessor _processor;
     private readonly string _root;
     private readonly int _chapterId;
@@ -50,9 +54,6 @@ public sealed class UpscalingDistributionServiceClaimTests : IAsyncDisposable
         using (ApplicationDbContext schema = _database.CreateContext()) { }
         services.AddDbContext<ApplicationDbContext>(options => _database.Configure(options));
 
-        var cleanup = Substitute.For<IQueueCleanup>();
-        cleanup.CleanupAsync().Returns(Task.FromResult<IReadOnlyList<int>>(Array.Empty<int>()));
-        services.AddScoped<IQueueCleanup>(_ => cleanup);
         services.AddSingleton<IOptions<UpscalerConfig>>(
             Options.Create(new UpscalerConfig { RemoteOnly = true })
         );
@@ -100,16 +101,25 @@ public sealed class UpscalingDistributionServiceClaimTests : IAsyncDisposable
         }
 
         var scopeFactory = _provider.GetRequiredService<IServiceScopeFactory>();
+        _scheduler = new UnifiedTaskScheduler(
+            scopeFactory,
+            new TaskDefinitionCatalog(),
+            new TaskHandlerRegistry(),
+            new SpoolAdmissionController(() => 0, () => 0),
+            _provider.GetRequiredService<ILogger<UnifiedTaskScheduler>>()
+        );
         _taskQueue = new TaskQueue(
             scopeFactory,
-            _provider.GetRequiredService<ILogger<TaskQueue>>()
+            _provider.GetRequiredService<ILogger<TaskQueue>>(),
+            _scheduler
         );
         _processor = new DistributedUpscaleTaskProcessor(
             _taskQueue,
             scopeFactory,
             _provider.GetRequiredService<IOptions<UpscalerConfig>>(),
             _provider.GetRequiredService<ILogger<DistributedUpscaleTaskProcessor>>(),
-            new TaskPersistenceService(scopeFactory)
+            new TaskPersistenceService(scopeFactory),
+            _scheduler
         );
 
         _serviceScope = _provider.CreateScope();
@@ -143,7 +153,12 @@ public sealed class UpscalingDistributionServiceClaimTests : IAsyncDisposable
         // never surfaced. The service must fail the claimed task instead.
         var serviceCts = new CancellationTokenSource();
         await _taskQueue.EnqueueAsync(
-            new UpscaleTask { ChapterId = _chapterId, UpscalerProfileId = 999_999 }
+            new UpscalePagesTask
+            {
+                ChapterId = _chapterId,
+                UpscalerProfileId = 999_999,
+                RetryFor = 0,
+            }
         );
         int taskId = _taskQueue.GetUpscaleSnapshot().Single().Id;
 
@@ -153,7 +168,7 @@ public sealed class UpscalingDistributionServiceClaimTests : IAsyncDisposable
             UpscalingDistributionService service = CreateService();
 
             UpscaleTaskDelegationResponse response = await service.RequestUpscaleTaskWithHint(
-                new RequestTaskRequest(),
+                new RequestTaskRequest { WorkerId = "test-worker" },
                 Substitute.For<ServerCallContext>()
             );
 
@@ -184,7 +199,15 @@ public sealed class UpscalingDistributionServiceClaimTests : IAsyncDisposable
             _provider.GetRequiredService<IOptions<UpscalerConfig>>(),
             Substitute.For<IChapterUpscaleMetadataService>(),
             Substitute.For<IChapterUpscaleSyncService>(),
-            Substitute.For<ILogger<UpscalingDistributionService>>()
+            Substitute.For<ILogger<UpscalingDistributionService>>(),
+            _scheduler,
+            new JobStagingStore(
+                new PageSpoolStore(
+                    _provider.GetRequiredService<IOptions<UpscalerConfig>>(),
+                    Substitute.For<ILogger<PageSpoolStore>>()
+                ),
+                Substitute.For<ILogger<JobStagingStore>>()
+            )
         );
 
     private async Task<PersistedTaskStatus?> GetStatusAsync(int id)

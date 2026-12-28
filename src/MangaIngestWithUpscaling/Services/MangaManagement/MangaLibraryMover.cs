@@ -24,9 +24,9 @@ public class MangaLibraryMover(
     ApplicationDbContext dbContext,
     ITaskQueue taskQueue,
     IFileSystem fileSystem,
+    UnifiedTaskScheduler taskScheduler,
     IChapterMergePostCommitRecoveryService? postCommitRecoveryService = null,
-    IDbContextFactory<ApplicationDbContext>? dbContextFactory = null,
-    UnifiedTaskScheduler? taskScheduler = null
+    IDbContextFactory<ApplicationDbContext>? dbContextFactory = null
 ) : IMangaLibraryMover
 {
     /// <summary>
@@ -113,15 +113,13 @@ public class MangaLibraryMover(
             return;
         }
 
-        // Preempt cancellable tasks overlapping this manga when the unified scheduler is
-        // available. Existing DB/filesystem gates remain the authoritative barrier.
-        using IDisposable? schedulerLease = taskScheduler is not null
-            ? await taskScheduler.AcquireExclusiveOrPreemptAsync(
-                [TaskLockRequest.Manga(manga.Id, TaskLockMode.Exclusive)],
-                $"Moving manga {manga.Id} to library {targetLibrary.Id}",
-                cancellationToken: cancellationToken
-            )
-            : null;
+        // Preempt cancellable tasks overlapping this manga. Existing DB/filesystem gates remain the
+        // authoritative barrier.
+        using IDisposable? schedulerLease = await taskScheduler.AcquireExclusiveOrPreemptAsync(
+            [TaskLockRequest.Manga(manga.Id, TaskLockMode.Exclusive)],
+            $"Moving manga {manga.Id} to library {targetLibrary.Id}",
+            cancellationToken: cancellationToken
+        );
 
         // first, let's load the chapters and the library if they are not already loaded.
         if (!dbContext.Entry(manga).Collection(m => m.Chapters).IsLoaded)

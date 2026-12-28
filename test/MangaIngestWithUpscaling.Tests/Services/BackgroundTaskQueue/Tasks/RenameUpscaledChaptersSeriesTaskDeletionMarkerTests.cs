@@ -124,7 +124,8 @@ public class RenameUpscaledChaptersSeriesTaskDeletionMarkerTests : IAsyncDisposa
             Substitute.For<ITaskQueue>(),
             provider.GetRequiredService<IFileSystem>(),
             Substitute.For<IChapterChangedNotifier>(),
-            Substitute.For<IStringLocalizer<MangaMetadataChanger>>()
+            Substitute.For<IStringLocalizer<MangaMetadataChanger>>(),
+            TestSchedulerFactory.CreateSubstitute()
         ));
         return services.BuildServiceProvider();
     }

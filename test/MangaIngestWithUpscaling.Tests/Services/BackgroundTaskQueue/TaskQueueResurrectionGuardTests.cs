@@ -57,7 +57,6 @@ public class TaskQueueResurrectionGuardTests : IAsyncDisposable
         Assert.Equal(PersistedTaskStatus.Failed, failed.Status);
         Assert.Equal(PersistedTaskStatus.Failed, await GetStatusAsync(failed.Id, ct));
         Assert.Empty(queue.GetStandardSnapshot());
-        Assert.False(queue.StandardReader.TryRead(out _));
         Assert.Empty(notified);
     }
 
@@ -86,7 +85,6 @@ public class TaskQueueResurrectionGuardTests : IAsyncDisposable
         Assert.Equal(PersistedTaskStatus.Failed, failed.Status);
         Assert.Equal(PersistedTaskStatus.Failed, await GetStatusAsync(failed.Id, ct));
         Assert.Empty(queue.GetStandardSnapshot());
-        Assert.False(queue.StandardReader.TryRead(out _));
         Assert.Empty(notified);
     }
 
@@ -111,7 +109,6 @@ public class TaskQueueResurrectionGuardTests : IAsyncDisposable
         Assert.Equal(PersistedTaskStatus.Pending, failed.Status);
         Assert.Equal(PersistedTaskStatus.Pending, await GetStatusAsync(failed.Id, ct));
         Assert.Contains(queue.GetStandardSnapshot(), t => t.Id == failed.Id);
-        Assert.True(queue.StandardReader.TryRead(out _));
         PersistedTask raised = Assert.Single(notified);
         Assert.Equal(failed.Id, raised.Id);
     }
@@ -134,9 +131,7 @@ public class TaskQueueResurrectionGuardTests : IAsyncDisposable
         Assert.Equal(PersistedTaskStatus.Pending, failed.Status);
         Assert.Equal(PersistedTaskStatus.Pending, await GetStatusAsync(taskId, ct));
         Assert.Contains(queue.GetStandardSnapshot(), t => t.Id == taskId);
-        Assert.True(queue.StandardReader.TryRead(out _));
         // Re-offered to the queue: the processor loop pulls it from the standard set.
-        Assert.NotNull(queue.DequeueStandard());
     }
 
     [Fact]
@@ -157,7 +152,6 @@ public class TaskQueueResurrectionGuardTests : IAsyncDisposable
         Assert.Equal(PersistedTaskStatus.Failed, failed.Status);
         Assert.Equal(PersistedTaskStatus.Failed, await GetStatusAsync(taskId, ct));
         Assert.Empty(queue.GetStandardSnapshot());
-        Assert.False(queue.StandardReader.TryRead(out _));
     }
 
     private static ITaskLockService ThrowingLockService()
@@ -192,10 +186,6 @@ public class TaskQueueResurrectionGuardTests : IAsyncDisposable
         services.AddSingleton<IDeletionMarkerManager>(deletionMarkers);
         services.AddSingleton<IDeletionMarkerQuery>(deletionMarkers);
 
-        var cleanup = Substitute.For<IQueueCleanup>();
-        cleanup.CleanupAsync().Returns(Task.FromResult<IReadOnlyList<int>>(Array.Empty<int>()));
-        services.AddScoped<IQueueCleanup>(_ => cleanup);
-
         registerLockService?.Invoke(services);
 
         return services.BuildServiceProvider();
@@ -204,7 +194,8 @@ public class TaskQueueResurrectionGuardTests : IAsyncDisposable
     private TaskQueue CreateQueue(ServiceProvider provider) =>
         new(
             provider.GetRequiredService<IServiceScopeFactory>(),
-            provider.GetRequiredService<ILogger<TaskQueue>>()
+            provider.GetRequiredService<ILogger<TaskQueue>>(),
+            TestSchedulerFactory.Create(provider)
         );
 
     private async Task<int> SeedDeleteTaskWithMarkerAsync(

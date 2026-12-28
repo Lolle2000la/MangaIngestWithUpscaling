@@ -29,10 +29,9 @@ public class MangaMerger(
     ILogger<MangaMerger> logger,
     IFileSystem fileSystem,
     IChapterChangedNotifier chapterChangedNotifier,
+    UnifiedTaskScheduler taskScheduler,
     IDbContextFactory<ApplicationDbContext>? dbContextFactory = null,
-    ITaskQueue? taskQueue = null,
-    IDeletionMarkerQuery? deletionMarkers = null,
-    UnifiedTaskScheduler? taskScheduler = null
+    IDeletionMarkerQuery? deletionMarkers = null
 ) : IMangaMerger
 {
     /// <summary>
@@ -115,8 +114,7 @@ public class MangaMerger(
             )
             {
                 await LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(
-                    recoveryContext,
-                    taskQueue,
+                    taskScheduler,
                     library,
                     logger,
                     CancellationToken.None
@@ -197,20 +195,18 @@ public class MangaMerger(
 
         List<Manga> sourceCandidates = mergedInto.ToList();
 
-        // Preempt cancellable tasks overlapping the primary or source mangas when the unified
-        // scheduler is available. Existing DB/filesystem gates remain the authoritative barrier.
-        using IDisposable? schedulerLease = taskScheduler is not null
-            ? await taskScheduler.AcquireExclusiveOrPreemptAsync(
-                sourceCandidates
-                    .Select(m => m.Id)
-                    .Append(primary.Id)
-                    .Distinct()
-                    .Select(id => TaskLockRequest.Manga(id, TaskLockMode.Exclusive))
-                    .ToArray(),
-                $"Merging {sourceCandidates.Count} manga(s) into {primary.Id}",
-                cancellationToken: cancellationToken
-            )
-            : null;
+        // Preempt cancellable tasks overlapping the primary or source mangas. Existing
+        // DB/filesystem gates remain the authoritative barrier.
+        using IDisposable? schedulerLease = await taskScheduler.AcquireExclusiveOrPreemptAsync(
+            sourceCandidates
+                .Select(m => m.Id)
+                .Append(primary.Id)
+                .Distinct()
+                .Select(id => TaskLockRequest.Manga(id, TaskLockMode.Exclusive))
+                .ToArray(),
+            $"Merging {sourceCandidates.Count} manga(s) into {primary.Id}",
+            cancellationToken: cancellationToken
+        );
 
         List<Manga> activeSourceMangas = [];
         List<int> missingSourceMangas = [];

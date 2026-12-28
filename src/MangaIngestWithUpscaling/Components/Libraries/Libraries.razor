@@ -14,7 +14,7 @@
 @inject IDialogService DialogService
 @inject ISnackbar Snackbar
 @inject TaskQueue TaskQueue
-@inject IServiceProvider Services
+@inject UnifiedTaskScheduler TaskScheduler
 @inject IStringLocalizer<Libraries> Loc
 @inject IStringLocalizer<SharedResource> SharedLoc
 @inject ILogger<Libraries> Logger
@@ -344,21 +344,17 @@
                     continue;
                 }
 
-                var upscaleTask = new UpscaleTask(chapter);
-                if (Services.GetService<UnifiedTaskScheduler>() is { } scheduler)
-                {
-                    await scheduler.EnqueueUpscaleJobAsync(
-                        upscaleTask.ChapterId,
-                        upscaleTask.UpscalerProfileId,
-                        upscaleTask.UpdateIfProfileNew,
-                        upscaleTask.FriendlyEntryName,
-                        origin: "LibrariesUI"
-                    );
-                }
-                else
-                {
-                    await TaskQueue.EnqueueAsync(upscaleTask);
-                }
+                var effectiveProfile =
+                    chapter.UpscalerProfile
+                    ?? chapter.Manga?.EffectiveUpscalerProfile
+                    ?? library.UpscalerProfile;
+                await TaskScheduler.EnqueueUpscaleJobAsync(
+                    chapter.Id,
+                    effectiveProfile.Id,
+                    updateIfProfileNew: false,
+                    friendlyEntryName: chapter.FileName,
+                    origin: "LibrariesUI"
+                );
             }
         }
     }

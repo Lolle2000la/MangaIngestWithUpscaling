@@ -3,6 +3,7 @@ using System.IO.Compression;
 using System.Text;
 using System.Text.RegularExpressions;
 using MangaIngestWithUpscaling.Data;
+using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
@@ -55,6 +56,7 @@ public class RepairUpscaleTaskTests : IAsyncDisposable
         _taskQueue = Substitute.For<ITaskQueue>();
         services.AddSingleton(_metadataChanger);
         services.AddSingleton(_taskQueue);
+        services.AddTestUnifiedTaskScheduler();
         services.AddSingleton(Substitute.For<IChapterChangedNotifier>());
         services.AddSingleton(Substitute.For<IUpscaler>());
         // The real analysis and merge services: these tests are about what the task does to the
@@ -483,9 +485,18 @@ public class RepairUpscaleTaskTests : IAsyncDisposable
                 Assert.Equal(new[] { "a.png" }, repaired.Entries.Select(e => e.FullName).ToArray());
             }
 
-            await _taskQueue
-                .Received(1)
-                .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == libraryId));
+            await using (var verify = _provider.CreateAsyncScope())
+            {
+                var verifyDb = verify.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+                List<PersistedTask> checks = (
+                    await verifyDb.PersistedTasks.AsNoTracking().ToListAsync(ct)
+                )
+                    .Where(t =>
+                        t.Data is LibraryIntegrityCheckTask check && check.LibraryId == libraryId
+                    )
+                    .ToList();
+                Assert.Single(checks);
+            }
         }
         finally
         {

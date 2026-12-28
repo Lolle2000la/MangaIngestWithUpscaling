@@ -6,7 +6,9 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.ChapterRecognition;
@@ -2744,12 +2746,19 @@ public class IngestMergeReliabilityTests : IAsyncDisposable
             .PersistedTasks.Where(t => t.Status == PersistedTaskStatus.Pending)
             .ToListAsync(ct);
         List<PersistedTask> targetTasks = tasks
-            .Where(t => t.Data is UpscaleTask upscale && upscale.ChapterId == target.Id)
+            .Where(t => t.Data is UpscalePagesTask upscale && upscale.ChapterId == target.Id)
             .ToList();
         Assert.Equal(expectedTasks, targetTasks.Count);
-        Assert.Equal(expectedTasks, tasks.Count);
+        // EnqueueUpscaleJobAsync creates a 2-step DAG (UpscalePagesTask -> FinalizeUpscaleTask).
+        Assert.Equal(
+            expectedTasks,
+            tasks.Count(t =>
+                t.Data is FinalizeUpscaleTask finalize && finalize.ChapterId == target.Id
+            )
+        );
+        Assert.Equal(expectedTasks * 2, tasks.Count);
         Assert.DoesNotContain(tasks, task =>
-            task.Data is UpscaleTask upscale
+            task.Data is UpscalePagesTask upscale
             && (upscale.ChapterId == part1Row.Id || upscale.ChapterId == part2Row.Id)
         );
         Assert.False(
@@ -2922,10 +2931,17 @@ public class IngestMergeReliabilityTests : IAsyncDisposable
             )
         );
         List<PersistedTask> upscaleTasks = tasks
-            .Where(t => t.Data is UpscaleTask upscale && upscale.ChapterId == target.Id)
+            .Where(t => t.Data is UpscalePagesTask upscale && upscale.ChapterId == target.Id)
             .ToList();
         Assert.Equal(expectedUpscaleTasks, upscaleTasks.Count);
-        Assert.Equal(expectedDetectionTasks + expectedUpscaleTasks, tasks.Count);
+        // EnqueueUpscaleJobAsync creates a 2-step DAG (UpscalePagesTask -> FinalizeUpscaleTask).
+        Assert.Equal(
+            expectedUpscaleTasks,
+            tasks.Count(t =>
+                t.Data is FinalizeUpscaleTask finalize && finalize.ChapterId == target.Id
+            )
+        );
+        Assert.Equal(expectedDetectionTasks + expectedUpscaleTasks * 2, tasks.Count);
         Assert.Empty(ChapterMergeJournal.EnumerateJournalFiles(_root));
         Assert.False(File.Exists(Path.Combine(ingestSeriesDir, "Chapter 20.3.cbz")));
         string mergedPath = Path.Combine(seriesDir, "Chapter 20.cbz");
@@ -3153,28 +3169,16 @@ public class IngestMergeReliabilityTests : IAsyncDisposable
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSingleton(db);
-        services.AddScoped<IQueueCleanup, QueueCleanup>();
         ServiceProvider provider = services.BuildServiceProvider();
         var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
-        var taskQueue = new TaskQueue(scopeFactory, Substitute.For<ILogger<TaskQueue>>());
-        var upscaleProcessor = new UpscaleTaskProcessor(
-            taskQueue,
+        var scheduler = TestSchedulerFactory.Create(scopeFactory);
+        var taskQueue = new TaskQueue(
             scopeFactory,
-            Options.Create(new UpscalerConfig { RemoteOnly = true }),
-            Substitute.For<ILogger<UpscaleTaskProcessor>>(),
-            Substitute.For<ITaskPersistenceService>(),
-            new PreprocessedInputCache(),
-            Substitute.For<IQuietHoursGate>()
-        );
-        var distributedProcessor = Substitute.For<DistributedUpscaleTaskProcessor>(
-            taskQueue,
-            scopeFactory,
-            Options.Create(new UpscalerConfig { RemoteOnly = true }),
-            Substitute.For<ILogger<DistributedUpscaleTaskProcessor>>(),
-            Substitute.For<ITaskPersistenceService>()
+            Substitute.For<ILogger<TaskQueue>>(),
+            scheduler
         );
         var upscaleManager = wireProductionUpscalePipeline
-            ? CreateRealUpscaleTaskManager(db, taskQueue, splitCoordinatorOverride)
+            ? CreateRealUpscaleTaskManager(db, taskQueue, scheduler, splitCoordinatorOverride)
             : Substitute.For<IChapterMergeUpscaleTaskManager>();
         ISplitProcessingCoordinator coordinatorSplitCoordinator = splitCoordinatorOverride
             ?? Substitute.For<ISplitProcessingCoordinator>();
@@ -3184,7 +3188,8 @@ public class IngestMergeReliabilityTests : IAsyncDisposable
                     db,
                     upscaleManager,
                     taskQueue,
-                    Substitute.For<IUpscalerJsonHandlingService>()
+                    Substitute.For<IUpscalerJsonHandlingService>(),
+                    scheduler
                 )
                 : null;
         var coordinator = new ChapterMergeCoordinator(
@@ -3197,6 +3202,7 @@ public class IngestMergeReliabilityTests : IAsyncDisposable
             coordinatorSplitCoordinator,
             Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
             NullLogger<ChapterMergeCoordinator>.Instance,
+            scheduler,
             sharedPostCommitRecovery
         );
 
@@ -3279,12 +3285,11 @@ public class IngestMergeReliabilityTests : IAsyncDisposable
             notifier,
             merger,
             coordinator,
-            upscaleProcessor,
-            distributedProcessor,
             Substitute.For<IImageFilterService>(),
             processing,
             splitCoordinatorOverride ?? Substitute.For<ISplitProcessingCoordinator>(),
-            Substitute.For<IStringLocalizer<IngestProcessor>>()
+            Substitute.For<IStringLocalizer<IngestProcessor>>(),
+            scheduler
         );
 
         return new IngestHarness(processor, library, coordinator, taskQueue);
@@ -3293,46 +3298,16 @@ public class IngestMergeReliabilityTests : IAsyncDisposable
     private ChapterMergeUpscaleTaskManager CreateRealUpscaleTaskManager(
         ApplicationDbContext db,
         ITaskQueue taskQueue,
+        UnifiedTaskScheduler scheduler,
         ISplitProcessingCoordinator? splitCoordinatorOverride = null
     )
     {
-        var services = new ServiceCollection();
-        services.AddLogging();
-        services.AddSingleton(db);
-        using ServiceProvider provider = services.BuildServiceProvider();
-        var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
-        var processorQueue = new TaskQueue(scopeFactory, NullLogger<TaskQueue>.Instance);
-        ITaskPersistenceService persistence = Substitute.For<ITaskPersistenceService>();
-        var upscaleProcessor = Substitute.For<UpscaleTaskProcessor>(
-            processorQueue,
-            scopeFactory,
-            Options.Create(new UpscalerConfig()),
-            NullLogger<UpscaleTaskProcessor>.Instance,
-            persistence,
-            new PreprocessedInputCache(),
-            Substitute.For<IQuietHoursGate>()
-        );
-        var standardProcessor = Substitute.For<StandardTaskProcessor>(
-            processorQueue,
-            scopeFactory,
-            NullLogger<StandardTaskProcessor>.Instance,
-            persistence
-        );
-        var distributedProcessor = Substitute.For<DistributedUpscaleTaskProcessor>(
-            processorQueue,
-            scopeFactory,
-            Options.Create(new UpscalerConfig()),
-            NullLogger<DistributedUpscaleTaskProcessor>.Instance,
-            persistence
-        );
         return new ChapterMergeUpscaleTaskManager(
             db,
             taskQueue,
-            upscaleProcessor,
-            distributedProcessor,
-            standardProcessor,
             splitCoordinatorOverride ?? Substitute.For<ISplitProcessingCoordinator>(),
-            NullLogger<ChapterMergeUpscaleTaskManager>.Instance
+            NullLogger<ChapterMergeUpscaleTaskManager>.Instance,
+            scheduler
         );
     }
 

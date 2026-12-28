@@ -67,16 +67,20 @@ public class TaskTableCancelPolicyTests : BunitContext
 
         // A registry substitute returns empty snapshots, so any rendered row must have come from
         // the caller-supplied Tasks collection.
-        var queue = TaskQueueUiTestSupport.CreateQueueSubstitute();
-        var distributed = TaskQueueUiTestSupport.CreateDistributedProcessorSubstitute(queue);
+        var scheduler = TaskQueueUiTestSupport.CreateSchedulerSubstitute();
+        var queue = TaskQueueUiTestSupport.CreateQueueSubstitute(scheduler);
+        var distributed = TaskQueueUiTestSupport.CreateDistributedProcessorSubstitute(
+            queue,
+            scheduler
+        );
+        Services.AddSingleton(scheduler);
         Services.AddSingleton(distributed);
         Services.AddSingleton(
             Substitute.For<TaskRegistry>(
                 Substitute.For<IServiceScopeFactory>(),
                 queue,
-                null!,
-                null!,
                 distributed,
+                scheduler,
                 null!
             )
         );
@@ -701,10 +705,10 @@ public class TaskQueuesCancelPolicyTests : BunitContext
 
     // ─────────────────────────── clear filters ───────────────────────────
 
-    private async Task SeedMixedQueueAsync()
+    private async Task<(PersistedTask Completed, PersistedTask Failed)> SeedMixedQueueAsync()
     {
         CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
-        await _host.SeedTaskAsync(
+        PersistedTask completed = await _host.SeedTaskAsync(
             new RenameMangaTask(1, "Done Title", true, "done"),
             PersistedTaskStatus.Completed,
             ct
@@ -717,6 +721,7 @@ public class TaskQueuesCancelPolicyTests : BunitContext
         // DeleteMangaTask's retry budget is 5: exhaust it so the failed row is removable. A
         // retryable Failed row is kept by Clear Failed (see the skipped-retryable test).
         await SetRetryCountAsync(failedDeletion.Id, 5, ct);
+        failedDeletion.RetryCount = 5;
         await _host.SeedTaskAsync(
             new RenameMangaTask(1, "Pend Title", true, "pend"),
             PersistedTaskStatus.Pending,
@@ -727,6 +732,22 @@ public class TaskQueuesCancelPolicyTests : BunitContext
             PersistedTaskStatus.Processing,
             ct
         );
+        return (completed, failedDeletion);
+    }
+
+    /// <summary>
+    ///     Publishes terminal rows into the registry after <c>StartAsync</c>: startup only loads
+    ///     <see cref="PersistedTaskStatus.Pending" /> and <see cref="PersistedTaskStatus.Processing" />
+    ///     rows, while terminal tasks completed during the session remain visible in the table until
+    ///     cleared or deleted.
+    /// </summary>
+    private async Task NotifyTerminalTasksAsync(params PersistedTask[] tasks)
+    {
+        foreach (PersistedTask task in tasks)
+        {
+            await TaskQueueUiTestSupport.NotifyTaskChangedAsync(_host.Registry, task);
+        }
+        TaskQueueUiTestSupport.FlushRegistry(_host.Registry);
     }
 
     private async Task SetRetryCountAsync(int taskId, int retryCount, CancellationToken ct)
@@ -744,8 +765,9 @@ public class TaskQueuesCancelPolicyTests : BunitContext
     [Fact]
     public async Task TasksPage_ClearFailed_RemovesOnlyTheFailedRow()
     {
-        await SeedMixedQueueAsync();
+        (PersistedTask completed, PersistedTask failed) = await SeedMixedQueueAsync();
         IRenderedComponent<TaskQueues> page = await RenderPageAsync();
+        await NotifyTerminalTasksAsync(completed, failed);
         WaitForRow(page, "Rename:done");
         WaitForRow(page, "DeleteMangaTask");
         WaitForRow(page, "Rename:pend");
@@ -777,6 +799,7 @@ public class TaskQueuesCancelPolicyTests : BunitContext
             ct
         );
         IRenderedComponent<TaskQueues> page = await RenderPageAsync();
+        await NotifyTerminalTasksAsync(seeded);
         WaitForRow(page, "Rename:retry");
 
         await page.InvokeAsync(() =>
@@ -797,8 +820,9 @@ public class TaskQueuesCancelPolicyTests : BunitContext
     [Fact]
     public async Task TasksPage_ClearCompleted_RemovesOnlyTheCompletedRow()
     {
-        await SeedMixedQueueAsync();
+        (PersistedTask completed, PersistedTask failed) = await SeedMixedQueueAsync();
         IRenderedComponent<TaskQueues> page = await RenderPageAsync();
+        await NotifyTerminalTasksAsync(completed, failed);
         WaitForRow(page, "Rename:done");
         WaitForRow(page, "DeleteMangaTask");
         WaitForRow(page, "Rename:pend");
@@ -826,6 +850,7 @@ public class TaskQueuesCancelPolicyTests : BunitContext
             ct
         );
         IRenderedComponent<TaskQueues> page = await RenderPageAsync();
+        await NotifyTerminalTasksAsync(seeded);
         WaitForRow(page, "Rename:done");
 
         IElement deleteButton = FindRow(page, "Rename:done")

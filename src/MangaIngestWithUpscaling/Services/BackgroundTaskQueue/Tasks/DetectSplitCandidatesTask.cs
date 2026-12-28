@@ -177,7 +177,136 @@ public sealed class DetectSplitCandidatesHandler(IServiceProvider services)
         CancellationToken cancellationToken
     )
     {
-        await payload.ProcessAsync(services, cancellationToken).ConfigureAwait(false);
-        return TaskOutcome.Completed();
+        var dbContext = services.GetRequiredService<ApplicationDbContext>();
+        var splitDetectionService = services.GetRequiredService<ISplitDetectionService>();
+        var splitProcessingService = services.GetRequiredService<ISplitProcessingService>();
+        var logger = services.GetRequiredService<ILogger<DetectSplitCandidatesTask>>();
+        var localizer = services.GetRequiredService<IStringLocalizer<DetectSplitCandidatesTask>>();
+
+        var chapter = await dbContext
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .FirstOrDefaultAsync(c => c.Id == payload.ChapterId, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (chapter == null)
+        {
+            throw new InvalidOperationException(
+                localizer["Error_ChapterNotFound", payload.ChapterId]
+            );
+        }
+
+        var libraryPath = chapter.Manga.Library.NotUpscaledLibraryPath;
+        var chapterPath = Path.Combine(libraryPath, chapter.RelativePath);
+
+        var tempDir = Path.Combine(
+            Path.GetTempPath(),
+            "mangaingest_split_detection",
+            Guid.NewGuid().ToString()
+        );
+        DirectoryPermissions.CreateDirectoryRestricted(tempDir, logger);
+        bool isTempDir = true;
+
+        try
+        {
+            if (File.Exists(chapterPath))
+            {
+                logger.LogInformation(
+                    "Extracting chapter {ChapterPath} to {TempDir}",
+                    chapterPath,
+                    tempDir
+                );
+                using var archive = ZipFile.OpenRead(chapterPath);
+                foreach (var entry in archive.Entries)
+                {
+                    if (
+                        ImageConstants.SupportedImageExtensions.Contains(
+                            Path.GetExtension(entry.Name)
+                        )
+                    )
+                    {
+                        var destPath = Path.Combine(tempDir, entry.Name);
+                        var destDir = Path.GetDirectoryName(destPath);
+                        if (destDir != null)
+                        {
+                            Directory.CreateDirectory(destDir);
+                        }
+                        entry.ExtractToFile(destPath);
+                    }
+                }
+            }
+            else if (Directory.Exists(chapterPath))
+            {
+                if (Directory.GetFiles(tempDir).Length == 0)
+                {
+                    Directory.Delete(tempDir);
+                    tempDir = chapterPath;
+                    isTempDir = false;
+                }
+            }
+            else
+            {
+                throw new FileNotFoundException(
+                    localizer["Error_ChapterFileOrFolderNotFound", chapterPath]
+                );
+            }
+
+            var progressReporter = new Progress<UpscaleProgress>(p =>
+            {
+                if (p.Total.HasValue)
+                {
+                    payload.Progress.Total = p.Total.Value;
+                }
+                if (p.Current.HasValue)
+                {
+                    payload.Progress.Current = p.Current.Value;
+                }
+            });
+
+            var results = await splitDetectionService
+                .DetectSplitsAsync(tempDir, progressReporter, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (splitProcessingService is SplitProcessingService concrete)
+            {
+                IReadOnlyList<NewTaskSpec> followUps = await concrete
+                    .ProcessDetectionResultsAndPlanFollowUpsAsync(
+                        payload.ChapterId,
+                        results,
+                        payload.DetectorVersion,
+                        cancellationToken
+                    )
+                    .ConfigureAwait(false);
+
+                return followUps.Count > 0
+                    ? TaskOutcome.ExpandAndComplete(followUps)
+                    : TaskOutcome.Completed();
+            }
+
+            await splitProcessingService
+                .ProcessDetectionResultsAsync(
+                    payload.ChapterId,
+                    results,
+                    payload.DetectorVersion,
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
+
+            return TaskOutcome.Completed();
+        }
+        finally
+        {
+            if (isTempDir && Directory.Exists(tempDir))
+            {
+                try
+                {
+                    Directory.Delete(tempDir, true);
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "Failed to delete temp directory {TempDir}", tempDir);
+                }
+            }
+        }
     }
 }

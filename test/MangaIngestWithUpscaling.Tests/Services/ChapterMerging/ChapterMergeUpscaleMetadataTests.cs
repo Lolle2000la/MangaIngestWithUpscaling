@@ -989,6 +989,7 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
             Substitute.For<ISplitProcessingCoordinator>(),
             Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
             new CapturingLogger(_capturedErrors),
+            TestSchedulerFactory.CreateSubstitute(),
             postCommitRecoveryService: null,
             upscalerJsonHandlingService: markerService,
             chapterUpscaleSyncService: new ChapterUpscaleSyncService(
@@ -1024,6 +1025,7 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
             Substitute.For<ITaskQueue>(),
             Substitute.For<IStringLocalizer<ChapterMergeRevertService>>(),
             NullLogger<ChapterMergeRevertService>.Instance,
+            TestSchedulerFactory.CreateSubstitute(),
             postCommitRecoveryService: null,
             chapterUpscaleSyncService: syncService,
             pageMetadataService: pageMetadataService

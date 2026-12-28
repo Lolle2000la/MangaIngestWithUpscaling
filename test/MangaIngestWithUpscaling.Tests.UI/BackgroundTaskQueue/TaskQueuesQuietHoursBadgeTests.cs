@@ -4,6 +4,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using MangaIngestWithUpscaling.Components.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Shared.Configuration;
@@ -188,37 +189,33 @@ internal static class TaskQueuesPageTestHost
             sp.GetRequiredService<TimeProvider>()
         ));
 
+        var scheduler = Substitute.For<UnifiedTaskScheduler>(
+            Substitute.For<IServiceScopeFactory>(),
+            new TaskDefinitionCatalog(),
+            new TaskHandlerRegistry(),
+            new SpoolAdmissionController(() => 0, () => 0),
+            Substitute.For<ILogger<UnifiedTaskScheduler>>(),
+            null,
+            null,
+            null
+        );
+        services.AddSingleton(scheduler);
+
         var queue = Substitute.For<TaskQueue>(
             Substitute.For<IServiceScopeFactory>(),
-            Substitute.For<ILogger<TaskQueue>>()
+            Substitute.For<ILogger<TaskQueue>>(),
+            scheduler
         );
         services.AddSingleton(queue);
-        var standard = Substitute.For<StandardTaskProcessor>(
-            queue,
-            Substitute.For<IServiceScopeFactory>(),
-            Substitute.For<ILogger<StandardTaskProcessor>>(),
-            Substitute.For<ITaskPersistenceService>()
-        );
-        services.AddSingleton(standard);
         var distributed = Substitute.For<DistributedUpscaleTaskProcessor>(
             queue,
             Substitute.For<IServiceScopeFactory>(),
             Options.Create(new UpscalerConfig()),
             Substitute.For<ILogger<DistributedUpscaleTaskProcessor>>(),
-            Substitute.For<ITaskPersistenceService>()
+            Substitute.For<ITaskPersistenceService>(),
+            scheduler
         );
         services.AddSingleton(distributed);
-        services.AddSingleton(
-            Substitute.For<UpscaleTaskProcessor>(
-                queue,
-                Substitute.For<IServiceScopeFactory>(),
-                Options.Create(new UpscalerConfig()),
-                Substitute.For<ILogger<UpscaleTaskProcessor>>(),
-                Substitute.For<ITaskPersistenceService>(),
-                new PreprocessedInputCache(),
-                Substitute.For<IQuietHoursGate>()
-            )
-        );
 
         // A registry substitute returns empty snapshots, so both task tables render their empty state.
         var describer = Substitute.For<ITaskDescriber<BaseTask>>();
@@ -230,9 +227,8 @@ internal static class TaskQueuesPageTestHost
             Substitute.For<TaskRegistry>(
                 Substitute.For<IServiceScopeFactory>(),
                 queue,
-                standard,
-                null!,
                 distributed,
+                scheduler,
                 null!
             )
         );

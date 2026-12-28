@@ -4,8 +4,10 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
+using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -192,9 +194,12 @@ public class DeletionMarkerTaskSyncTests : IAsyncDisposable
         _dbFiles.Add(racingDbFile);
         EnsureCreated(racingProvider);
 
+        IServiceScopeFactory racingScopeFactory =
+            racingProvider.GetRequiredService<IServiceScopeFactory>();
         TaskQueue racingQueue = new(
-            racingProvider.GetRequiredService<IServiceScopeFactory>(),
-            NullLogger<TaskQueue>.Instance
+            racingScopeFactory,
+            NullLogger<TaskQueue>.Instance,
+            CreateScheduler(racingScopeFactory)
         );
         PersistedTask seeded = await EnqueueLastAsync(
             racingProvider,
@@ -363,131 +368,6 @@ public class DeletionMarkerTaskSyncTests : IAsyncDisposable
         Assert.DoesNotContain(snapshot, t => t.Id == completedId);
         PersistedTask? failedRowAfter = await FindTaskAsync(_provider, failedId, ct);
         Assert.Equal(PersistedTaskStatus.Pending, failedRowAfter!.Status);
-    }
-
-    [Fact]
-    [Trait("Category", "Unit")]
-    public async Task ProcessTaskAsync_DeleteMangaSuccess_MarksBeforeWorkAndClearsAfterCompletion()
-    {
-        (MarkerSyncProcessor processor, ITaskPersistenceService persistence) = CreateProcessor();
-        ProbeDeleteMangaTask data = new(mangaId: 4242, _markers);
-        PersistedTask task = new()
-        {
-            Id = 77,
-            Data = data,
-            Status = PersistedTaskStatus.Pending,
-            Order = 1,
-        };
-
-        await processor.ProcessTaskForTest(task, CancellationToken.None);
-
-        await persistence.Received(1).CompleteTaskAsync(77, Arg.Any<CancellationToken>());
-        // The marker is active before the deletion work starts ...
-        Assert.Equal(true, data.MarkerActiveAtStart);
-        // ... and cleared once the deletion completed cleanly.
-        Assert.False(_markers.IsMangaMarkedForDeletion(4242));
-        Assert.False(_markers.HasAnyActiveMarker);
-        Assert.Equal(PersistedTaskStatus.Completed, task.Status);
-    }
-
-    [Fact]
-    [Trait("Category", "Unit")]
-    public async Task ProcessTaskAsync_DeleteMangaFailure_KeepsMarkerActive()
-    {
-        (MarkerSyncProcessor processor, ITaskPersistenceService persistence) = CreateProcessor();
-        ProbeDeleteMangaTask data = new(mangaId: 4242, _markers);
-        data.Behavior = ProbeBehavior.Throw;
-        PersistedTask task = new()
-        {
-            Id = 77,
-            Data = data,
-            Status = PersistedTaskStatus.Pending,
-            Order = 1,
-        };
-
-        await processor.ProcessTaskForTest(task, CancellationToken.None);
-
-        await persistence.Received(1).FailTaskAsync(77, Arg.Any<CancellationToken>());
-        Assert.Equal(true, data.MarkerActiveAtStart);
-        // A failed deletion deliberately keeps its marker: the row is retryable and a
-        // partially-run deletion must stay marked until it completes cleanly.
-        Assert.True(_markers.IsMangaMarkedForDeletion(4242));
-        Assert.Equal(PersistedTaskStatus.Failed, task.Status);
-        Assert.Equal(1, task.RetryCount);
-    }
-
-    [Fact]
-    [Trait("Category", "Unit")]
-    public async Task ProcessTaskAsync_DeleteMangaCanceledWithoutRequeue_ClearsMarker()
-    {
-        (MarkerSyncProcessor processor, ITaskPersistenceService persistence) = CreateProcessor();
-        ProbeDeleteMangaTask data = new(mangaId: 4242, _markers);
-        data.Behavior = ProbeBehavior.Cancel;
-        PersistedTask task = new()
-        {
-            Id = 77,
-            Data = data,
-            Status = PersistedTaskStatus.Pending,
-            Order = 1,
-        };
-
-        // serviceStoppingToken was never wired by a host run: the default token is not
-        // cancelled, so the cancel is a plain Canceled outcome (no requeue).
-        await processor.ProcessTaskForTest(task, CancellationToken.None);
-
-        await persistence.Received(1).CancelTaskAsync(77, false, Arg.Any<CancellationToken>());
-        Assert.Equal(true, data.MarkerActiveAtStart);
-        Assert.False(_markers.IsMangaMarkedForDeletion(4242));
-        Assert.Equal(PersistedTaskStatus.Canceled, task.Status);
-    }
-
-    [Fact]
-    [Trait("Category", "Unit")]
-    public async Task ProcessTaskAsync_DeleteMangaRequeuedOnShutdown_KeepsMarkerActive()
-    {
-        (MarkerSyncProcessor processor, ITaskPersistenceService persistence) = CreateProcessor();
-        ProbeDeleteMangaTask data = new(mangaId: 4242, _markers);
-        data.Behavior = ProbeBehavior.Cancel;
-        PersistedTask task = new()
-        {
-            Id = 77,
-            Data = data,
-            Status = PersistedTaskStatus.Pending,
-            Order = 1,
-        };
-
-        // Shutdown is not a task failure: the cancelled run is requeued as Pending and the
-        // deletion stays marked for the next attempt.
-        typeof(BackgroundTaskProcessorBase)
-            .GetField("serviceStoppingToken", BindingFlags.Instance | BindingFlags.NonPublic)!
-            .SetValue(processor, new CancellationToken(canceled: true));
-
-        await processor.ProcessTaskForTest(task, CancellationToken.None);
-
-        await persistence.Received(1).CancelTaskAsync(77, true, Arg.Any<CancellationToken>());
-        Assert.Equal(true, data.MarkerActiveAtStart);
-        Assert.True(_markers.IsMangaMarkedForDeletion(4242));
-        Assert.Equal(PersistedTaskStatus.Pending, task.Status);
-    }
-
-    [Fact]
-    [Trait("Category", "Unit")]
-    public async Task ProcessTaskAsync_NonDeletePayload_NeverTouchesTheMarkers()
-    {
-        (MarkerSyncProcessor processor, ITaskPersistenceService persistence) = CreateProcessor();
-        PersistedTask task = new()
-        {
-            Id = 78,
-            Data = new ProbeLoggingTask { Message = "x" },
-            Status = PersistedTaskStatus.Pending,
-            Order = 1,
-        };
-
-        await processor.ProcessTaskForTest(task, CancellationToken.None);
-
-        await persistence.Received(1).CompleteTaskAsync(78, Arg.Any<CancellationToken>());
-        Assert.False(_markers.HasAnyActiveMarker);
-        Assert.Equal(PersistedTaskStatus.Completed, task.Status);
     }
 
     [Fact]
@@ -918,6 +798,7 @@ public class DeletionMarkerTaskSyncTests : IAsyncDisposable
 
         // Inert lock guard: no other locking task exists in these tests.
         services.AddSingleton(Substitute.For<ITaskLockService>());
+        services.AddSingleton(sp => CreateScheduler(sp.GetRequiredService<IServiceScopeFactory>()));
 
         if (persistenceOverride is not null)
         {
@@ -1072,22 +953,30 @@ public class DeletionMarkerTaskSyncTests : IAsyncDisposable
             }
         });
 
-        var cleanup = Substitute.For<IQueueCleanup>();
-        cleanup.CleanupAsync().Returns(Task.FromResult<IReadOnlyList<int>>(Array.Empty<int>()));
-        services.AddScoped<IQueueCleanup>(_ => cleanup);
-
         // The queue marks/unmarks deletion markers through the singleton service; registering
         // the same instance for both interfaces keeps every provider built here in sync.
         services.AddSingleton<IDeletionMarkerManager>(_markers);
         services.AddSingleton<IDeletionMarkerQuery>(_markers);
 
         ServiceProvider provider = services.BuildServiceProvider();
+        IServiceScopeFactory scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
         TaskQueue queue = new(
-            provider.GetRequiredService<IServiceScopeFactory>(),
-            provider.GetRequiredService<ILogger<TaskQueue>>()
+            scopeFactory,
+            provider.GetRequiredService<ILogger<TaskQueue>>(),
+            CreateScheduler(scopeFactory)
         );
         return (provider, queue);
     }
+
+    private UnifiedTaskScheduler CreateScheduler(IServiceScopeFactory scopeFactory) =>
+        new(
+            scopeFactory,
+            new TaskDefinitionCatalog(),
+            new TaskHandlerRegistry(),
+            new SpoolAdmissionController(() => 0L, () => long.MaxValue),
+            NullLogger<UnifiedTaskScheduler>.Instance,
+            deletionMarkers: _markers
+        );
 
     private static void EnsureCreated(ServiceProvider provider)
     {
@@ -1169,30 +1058,6 @@ public class DeletionMarkerTaskSyncTests : IAsyncDisposable
         using IServiceScope scope = provider.CreateScope();
         ApplicationDbContext db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         return await db.PersistedTasks.AsNoTracking().FirstOrDefaultAsync(t => t.Id == id, ct);
-    }
-
-    private (MarkerSyncProcessor Processor, ITaskPersistenceService Persistence) CreateProcessor()
-    {
-        ITaskPersistenceService persistence = Substitute.For<ITaskPersistenceService>();
-        persistence.CompleteTaskAsync(Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(1);
-        persistence
-            .CancelTaskAsync(Arg.Any<int>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
-            .Returns(1);
-        persistence.FailTaskAsync(Arg.Any<int>(), Arg.Any<CancellationToken>()).Returns(1);
-
-        // SyncDeletionMarker resolves the marker manager from a fresh scope: a bare provider
-        // registering the shared singleton under the write interface is enough.
-        ServiceCollection services = new();
-        services.AddSingleton<IDeletionMarkerManager>(_markers);
-        ServiceProvider provider = services.BuildServiceProvider();
-        _markerProviders.Add(provider);
-
-        MarkerSyncProcessor processor = new(
-            new TaskQueue(Substitute.For<IServiceScopeFactory>(), NullLogger<TaskQueue>.Instance),
-            provider.GetRequiredService<IServiceScopeFactory>(),
-            persistence
-        );
-        return (processor, persistence);
     }
 
     /// <summary>
@@ -1283,36 +1148,5 @@ public class DeletionMarkerTaskSyncTests : IAsyncDisposable
             IServiceProvider services,
             CancellationToken cancellationToken
         ) => Task.CompletedTask;
-    }
-
-    /// <summary>
-    ///     The shared base processor flow with the acquisition step stubbed out, so
-    ///     ProcessTaskAsync's marker sync branches can be driven directly.
-    /// </summary>
-    private sealed class MarkerSyncProcessor(
-        TaskQueue taskQueue,
-        IServiceScopeFactory scopeFactory,
-        ITaskPersistenceService taskPersistenceService
-    )
-        : BackgroundTaskProcessorBase(
-            taskQueue,
-            scopeFactory,
-            NullLogger<MarkerSyncProcessor>.Instance,
-            taskPersistenceService
-        )
-    {
-        public bool AcquireResult { get; set; } = true;
-
-        protected override string ProcessingFailedLogMessage => "test failure {TaskId}";
-
-        protected override Task RunAsync(CancellationToken stoppingToken) => Task.CompletedTask;
-
-        protected override Task<bool> TryAcquireTaskAsync(
-            PersistedTask task,
-            CancellationToken stoppingToken
-        ) => Task.FromResult(AcquireResult);
-
-        public Task ProcessTaskForTest(PersistedTask task, CancellationToken stoppingToken) =>
-            ProcessTaskAsync(task, stoppingToken);
     }
 }

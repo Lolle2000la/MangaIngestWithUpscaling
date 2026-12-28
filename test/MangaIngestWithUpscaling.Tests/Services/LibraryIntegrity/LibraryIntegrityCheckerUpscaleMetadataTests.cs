@@ -226,6 +226,7 @@ public class LibraryIntegrityCheckerUpscaleMetadataTests : IAsyncDisposable
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            TestSchedulerFactory.CreateSubstitute(),
             null,
             null,
             sync,

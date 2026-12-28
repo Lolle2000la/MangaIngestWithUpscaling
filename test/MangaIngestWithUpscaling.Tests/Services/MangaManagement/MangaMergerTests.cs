@@ -4,9 +4,11 @@ using System.IO.Compression;
 using System.Text;
 using System.Xml.Linq;
 using MangaIngestWithUpscaling.Data;
+using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.Integrations;
@@ -18,6 +20,7 @@ using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
 using MudBlazor;
@@ -101,7 +104,8 @@ public class MangaMergerTests : IAsyncDisposable
             _mockMetadataChanger,
             _mockLogger,
             _mockFileSystem,
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
     }
 
@@ -735,7 +739,8 @@ public class MangaMergerTests : IAsyncDisposable
             Substitute.For<ITaskQueue>(),
             new GenericFileSystem(),
             _mockChapterChangedNotifier,
-            Substitute.For<IStringLocalizer<MangaMetadataChanger>>()
+            Substitute.For<IStringLocalizer<MangaMetadataChanger>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
         var merger = new MangaMerger(
             _dbContext,
@@ -743,7 +748,8 @@ public class MangaMergerTests : IAsyncDisposable
             realMetadataChanger,
             _mockLogger,
             new GenericFileSystem(),
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await merger.MergeAsync(primaryManga, [mergedManga], ct);
@@ -820,7 +826,8 @@ public class MangaMergerTests : IAsyncDisposable
             _mockMetadataChanger,
             _mockLogger,
             new GenericFileSystem(),
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
         long beforeNotUpscaled = MutationGateTestSupport.Version(library.NotUpscaledLibraryPath);
         long beforeUpscaled = MutationGateTestSupport.Version(library.UpscaledLibraryPath);
@@ -894,7 +901,8 @@ public class MangaMergerTests : IAsyncDisposable
             _mockMetadataChanger,
             _mockLogger,
             new GenericFileSystem(),
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
         long beforeNotUpscaled = MutationGateTestSupport.Version(library.NotUpscaledLibraryPath);
         long beforeUpscaled = MutationGateTestSupport.Version(library.UpscaledLibraryPath);
@@ -992,7 +1000,8 @@ public class MangaMergerTests : IAsyncDisposable
             _mockMetadataChanger,
             _mockLogger,
             _mockFileSystem,
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         interceptor.Enabled = true;
@@ -1102,7 +1111,8 @@ public class MangaMergerTests : IAsyncDisposable
             _mockMetadataChanger,
             _mockLogger,
             _mockFileSystem,
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         interceptor.Enabled = true;
@@ -1201,7 +1211,8 @@ public class MangaMergerTests : IAsyncDisposable
             _mockMetadataChanger,
             _mockLogger,
             _mockFileSystem,
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         interceptor.Enabled = true;
@@ -1365,7 +1376,8 @@ public class MangaMergerTests : IAsyncDisposable
             _mockMetadataChanger,
             _mockLogger,
             _mockFileSystem,
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
         long versionBefore = MutationGateTestSupport.Version(
             library.NotUpscaledLibraryPath,
@@ -1447,7 +1459,8 @@ public class MangaMergerTests : IAsyncDisposable
             _mockMetadataChanger,
             _mockLogger,
             _mockFileSystem,
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
         long versionBefore = MutationGateTestSupport.Version(
             library.NotUpscaledLibraryPath,
@@ -1546,7 +1559,8 @@ public class MangaMergerTests : IAsyncDisposable
             _mockMetadataChanger,
             _mockLogger,
             _mockFileSystem,
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
         merger.BeforeDatabaseMutationForTests = async token =>
         {
@@ -1678,6 +1692,7 @@ public class MangaMergerTests : IAsyncDisposable
             _mockLogger,
             _mockFileSystem,
             _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute(),
             deletionMarkers: markers
         );
         long versionBefore = MutationGateTestSupport.Version(
@@ -1772,7 +1787,8 @@ public class MangaMergerTests : IAsyncDisposable
             _mockMetadataChanger,
             _mockLogger,
             _mockFileSystem,
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await merger.MergeAsync(trackedPrimary, [trackedSource], ct);
@@ -1872,7 +1888,8 @@ public class MangaMergerTests : IAsyncDisposable
             _mockMetadataChanger,
             _mockLogger,
             _mockFileSystem,
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
         long versionBefore = MutationGateTestSupport.Version(library.NotUpscaledLibraryPath);
         long versionAtReadBackFailure = -1;
@@ -1987,7 +2004,8 @@ public class MangaMergerTests : IAsyncDisposable
             _mockMetadataChanger,
             _mockLogger,
             _mockFileSystem,
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await merger.MergeAsync(trackedPrimary, [trackedMerged], ct);
@@ -2069,7 +2087,8 @@ public class MangaMergerTests : IAsyncDisposable
             _mockMetadataChanger,
             _mockLogger,
             _mockFileSystem,
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await merger.MergeAsync(trackedPrimary, [trackedMerged], ct);
@@ -2148,7 +2167,8 @@ public class MangaMergerTests : IAsyncDisposable
             _mockMetadataChanger,
             _mockLogger,
             _mockFileSystem,
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await merger.MergeAsync(trackedPrimary, [trackedMerged], ct);
@@ -2249,7 +2269,8 @@ public class MangaMergerTests : IAsyncDisposable
             _mockMetadataChanger,
             _mockLogger,
             _mockFileSystem,
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await merger.MergeAsync(trackedPrimary, [trackedMerged], ct);
@@ -2362,7 +2383,8 @@ public class MangaMergerTests : IAsyncDisposable
             _mockMetadataChanger,
             _mockLogger,
             _mockFileSystem,
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await merger.MergeAsync(primaryManga, [mergedManga], ct);
@@ -2481,7 +2503,8 @@ public class MangaMergerTests : IAsyncDisposable
             _mockMetadataChanger,
             _mockLogger,
             _mockFileSystem,
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
         var observedOperations =
             new List<(
@@ -2595,7 +2618,8 @@ public class MangaMergerTests : IAsyncDisposable
             _mockMetadataChanger,
             _mockLogger,
             _mockFileSystem,
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await merger.MergeAsync(primaryManga, [mergedManga], ct);
@@ -2710,7 +2734,8 @@ public class MangaMergerTests : IAsyncDisposable
             Substitute.For<ITaskQueue>(),
             new GenericFileSystem(),
             _mockChapterChangedNotifier,
-            Substitute.For<IStringLocalizer<MangaMetadataChanger>>()
+            Substitute.For<IStringLocalizer<MangaMetadataChanger>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
         var merger = new MangaMerger(
             db,
@@ -2718,7 +2743,8 @@ public class MangaMergerTests : IAsyncDisposable
             metadataChanger,
             _mockLogger,
             new GenericFileSystem(),
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await merger.MergeAsync(primaryManga, [mergedManga], ct);
@@ -2855,7 +2881,8 @@ public class MangaMergerTests : IAsyncDisposable
             Substitute.For<ITaskQueue>(),
             new GenericFileSystem(),
             _mockChapterChangedNotifier,
-            Substitute.For<IStringLocalizer<MangaMetadataChanger>>()
+            Substitute.For<IStringLocalizer<MangaMetadataChanger>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
         var merger = new MangaMerger(
             db,
@@ -2863,7 +2890,8 @@ public class MangaMergerTests : IAsyncDisposable
             metadataChanger,
             _mockLogger,
             new GenericFileSystem(),
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await merger.MergeAsync(primaryManga, [mergedManga], ct);
@@ -2960,7 +2988,8 @@ public class MangaMergerTests : IAsyncDisposable
             _mockMetadataChanger,
             _mockLogger,
             _mockFileSystem,
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await merger.MergeAsync(primaryManga, [mergedManga], ct);
@@ -3179,7 +3208,8 @@ public class MangaMergerTests : IAsyncDisposable
             _mockMetadataChanger,
             _mockLogger,
             _mockFileSystem,
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await merger.MergeAsync(trackedPrimary, [trackedMerged], ct);
@@ -3235,7 +3265,8 @@ public class MangaMergerTests : IAsyncDisposable
             _mockMetadataChanger,
             _mockLogger,
             _mockFileSystem,
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
         merger.AfterDatabaseCommitForTests = _ =>
             Task.FromException(new InvalidOperationException("injected read-back failure"));
@@ -3334,7 +3365,8 @@ public class MangaMergerTests : IAsyncDisposable
             Substitute.For<ITaskQueue>(),
             new GenericFileSystem(),
             _mockChapterChangedNotifier,
-            Substitute.For<IStringLocalizer<MangaMetadataChanger>>()
+            Substitute.For<IStringLocalizer<MangaMetadataChanger>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
         var merger = new MangaMerger(
             db,
@@ -3342,7 +3374,8 @@ public class MangaMergerTests : IAsyncDisposable
             metadataChanger,
             _mockLogger,
             new GenericFileSystem(),
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await merger.MergeAsync(trackedPrimary, [trackedMerged], ct);
@@ -3418,7 +3451,8 @@ public class MangaMergerTests : IAsyncDisposable
             _mockMetadataChanger,
             _mockLogger,
             _mockFileSystem,
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await merger.MergeAsync(trackedPrimary, [trackedMerged], ct);
@@ -3479,8 +3513,14 @@ public class MangaMergerTests : IAsyncDisposable
             taskQueue,
             new GenericFileSystem(),
             _mockChapterChangedNotifier,
-            Substitute.For<IStringLocalizer<MangaMetadataChanger>>()
+            Substitute.For<IStringLocalizer<MangaMetadataChanger>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
+        var schedulerServices = new ServiceCollection();
+        schedulerServices.AddSingleton(_dbContext);
+        schedulerServices.AddTestUnifiedTaskScheduler();
+        using ServiceProvider schedulerProvider = schedulerServices.BuildServiceProvider();
+        UnifiedTaskScheduler mergerScheduler = TestSchedulerFactory.Create(schedulerProvider);
         var merger = new MangaMerger(
             _dbContext,
             realMetadataHandling,
@@ -3488,7 +3528,7 @@ public class MangaMergerTests : IAsyncDisposable
             _mockLogger,
             new GenericFileSystem(),
             _mockChapterChangedNotifier,
-            taskQueue: taskQueue
+            mergerScheduler
         );
         merger.BeforeMapCommittedMergeToCallerGraphForTests = () =>
             throw new InvalidOperationException("injected committed graph mapping failure");
@@ -3504,11 +3544,16 @@ public class MangaMergerTests : IAsyncDisposable
         );
         Assert.True(movedMetadata.HasComicInfo);
         Assert.Equal("Primary Manga", movedMetadata.Metadata.Series);
-        await taskQueue
-            .Received()
-            .EnqueueAsync(
-                Arg.Is<LibraryIntegrityCheckTask>(task => task.LibraryId == primaryLibrary.Id)
-            );
+        Assert.True(
+            await _dbContext
+                .PersistedTasks.AsNoTracking()
+                .AnyAsync(
+                    t =>
+                        t.TaskType == nameof(LibraryIntegrityCheckTask)
+                        && t.Status == PersistedTaskStatus.Pending,
+                    ct
+                )
+        );
     }
 
     [Fact]
@@ -3560,7 +3605,8 @@ public class MangaMergerTests : IAsyncDisposable
             _mockMetadataChanger,
             _mockLogger,
             _mockFileSystem,
-            _mockChapterChangedNotifier
+            _mockChapterChangedNotifier,
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await merger.MergeAsync(trackedPrimary, [trackedMerged], ct);

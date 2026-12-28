@@ -101,6 +101,7 @@ public class EditMangaRenameTests : BunitContext
         Services.AddSingleton(_chapterDeletion);
         Services.AddSingleton(_taskQueue);
         Services.AddSingleton(_taskRegistry);
+        Services.AddSingleton(TaskQueueUiTestSupport.CreateSchedulerSubstitute());
         Services.AddSingleton(_dialogService);
         Services.AddSingleton(_fileSystem);
         Services.AddSingleton(_chapterChangedNotifier);

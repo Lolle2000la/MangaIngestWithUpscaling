@@ -874,6 +874,7 @@ public class MangaMutationTaskContractTests : IAsyncDisposable
         // A test that needs to observe or enforce locking passes its own instance, which is
         // registered after this one and therefore wins.
         collection.AddSingleton<ITaskLockService>(Substitute.For<ITaskLockService>());
+        collection.AddTestUnifiedTaskScheduler();
         // Default in-memory deletion markers: the merge task resolves IDeletionMarkerQuery with
         // GetRequiredService at execution time, so every provider carries the singleton (both
         // interfaces forward the same instance, like the production root container).

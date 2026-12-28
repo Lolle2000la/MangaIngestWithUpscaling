@@ -80,7 +80,7 @@ public sealed record WorkerStatusSnapshot(
 ///     reserved drain headroom, DAG dependencies, job-pinned spool admission control, unified
 ///     cancellation/preemption, and durable lease heartbeats.
 /// </summary>
-public sealed class UnifiedTaskScheduler : IDisposable
+public class UnifiedTaskScheduler : IDisposable
 {
     public const int PriorityMaintenance = -10;
     public const int PriorityNormal = 0;
@@ -502,11 +502,12 @@ public sealed class UnifiedTaskScheduler : IDisposable
         );
     }
 
-    public async Task<(bool Enqueued, PersistedTask? Task)> TryEnqueueDedupAsync<T>(
+    public virtual async Task<(bool Enqueued, PersistedTask? Task)> TryEnqueueDedupAsync<T>(
         T taskData,
         string origin = "Manual",
         int? priorityOverride = null,
-        CancellationToken cancellationToken = default
+        CancellationToken cancellationToken = default,
+        bool allowFollowUpWhileProcessing = false
     )
         where T : BaseTask
     {
@@ -528,7 +529,10 @@ public sealed class UnifiedTaskScheduler : IDisposable
                             t.DedupKey == dedupKey
                             && (
                                 t.Status == PersistedTaskStatus.Pending
-                                || t.Status == PersistedTaskStatus.Processing
+                                || (
+                                    !allowFollowUpWhileProcessing
+                                    && t.Status == PersistedTaskStatus.Processing
+                                )
                             ),
                         cancellationToken
                     )
@@ -1387,7 +1391,7 @@ public sealed class UnifiedTaskScheduler : IDisposable
         }
     }
 
-    public async Task<PendingCancelOutcome> TryCancelPendingAsync(
+    public virtual async Task<PendingCancelOutcome> TryCancelPendingAsync(
         int taskId,
         CancellationToken cancellationToken = default
     )
@@ -1437,7 +1441,7 @@ public sealed class UnifiedTaskScheduler : IDisposable
         return PendingCancelOutcome.Removed;
     }
 
-    public async Task<RunningCancelOutcome> TryCancelRunningAsync(
+    public virtual async Task<RunningCancelOutcome> TryCancelRunningAsync(
         int taskId,
         CancellationToken cancellationToken = default
     )
@@ -1551,7 +1555,7 @@ public sealed class UnifiedTaskScheduler : IDisposable
     ///     Cancels cancellable active tasks overlapping <paramref name="scopes" /> and waits until
     ///     their leases actually release (replacing <c>Task.Delay(50–100ms)</c> polling).
     /// </summary>
-    public async Task<IDisposable?> AcquireExclusiveOrPreemptAsync(
+    public virtual async Task<IDisposable?> AcquireExclusiveOrPreemptAsync(
         IReadOnlyCollection<TaskLockRequest> scopes,
         string reason,
         TimeSpan? waitTimeout = null,
@@ -1702,11 +1706,42 @@ public sealed class UnifiedTaskScheduler : IDisposable
             return;
         }
 
+        if (_taskLockService is not null)
+        {
+            // Allow retrying a DeleteMangaTask even when its own marker is active; block other
+            // resurrections refused by the task lock service.
+            bool isOwnDelete = row.Data is DeleteMangaTask;
+            if (!isOwnDelete)
+            {
+                try
+                {
+                    await _taskLockService
+                        .EnsureCanEnqueueAsync(row.Data, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+                catch (InvalidOperationException ex)
+                {
+                    _logger.LogInformation(
+                        ex,
+                        "Refusing retry for task {TaskId} ({TaskType}) due to task lock policy.",
+                        row.Id,
+                        row.Data.GetType().Name
+                    );
+                    return;
+                }
+            }
+        }
+
         row.Status = PersistedTaskStatus.Pending;
         row.NotBeforeUtc = null;
         row.ErrorSummary = null;
         row.AssignedWorkerId = null;
         await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+
+        task.Status = PersistedTaskStatus.Pending;
+        task.NotBeforeUtc = null;
+        task.ErrorSummary = null;
+        task.AssignedWorkerId = null;
 
         if (row.JobId is int jobId)
         {
@@ -1794,24 +1829,86 @@ public sealed class UnifiedTaskScheduler : IDisposable
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
 
+        var foundIds = rows.Select(r => r.Id).ToHashSet();
+        var missingTasks = tasks.Where(t => !foundIds.Contains(t.Id)).ToList();
+
         var removable = rows.Where(TaskLockingPolicy.CanRemove).ToList();
-        if (removable.Count == 0)
+        var actuallyRemoved = new List<PersistedTask>();
+        if (removable.Count > 0)
         {
-            return;
+            var removableIds = removable.Select(r => r.Id).ToList();
+            List<PersistedTaskDependency> deps = await dbContext
+                .PersistedTaskDependencies.Where(d =>
+                    removableIds.Contains(d.TaskId) || removableIds.Contains(d.DependsOnTaskId)
+                )
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            if (dbContext.Database.IsRelational())
+            {
+                if (deps.Count > 0)
+                {
+                    dbContext.PersistedTaskDependencies.RemoveRange(deps);
+                    await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                // Conditional delete so a concurrent Pending -> Processing claim wins cleanly.
+                foreach (PersistedTask candidate in removable)
+                {
+                    int deleted;
+                    try
+                    {
+                        deleted = await dbContext
+                            .PersistedTasks.Where(t =>
+                                t.Id == candidate.Id && t.Status == candidate.Status
+                            )
+                            .ExecuteDeleteAsync(cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                        when (cancellationToken.IsCancellationRequested)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(
+                            ex,
+                            "Failed to delete task {TaskId} during batch removal; leaving it in place.",
+                            candidate.Id
+                        );
+                        continue;
+                    }
+
+                    if (deleted > 0)
+                    {
+                        actuallyRemoved.Add(candidate);
+                    }
+                    else
+                    {
+                        // Re-check whether the row was concurrently deleted (still notify removed)
+                        // or claimed into Processing (keep it tracked).
+                        PersistedTask? after = await dbContext
+                            .PersistedTasks.AsNoTracking()
+                            .FirstOrDefaultAsync(t => t.Id == candidate.Id, cancellationToken)
+                            .ConfigureAwait(false);
+                        if (after is null)
+                        {
+                            missingTasks.Add(candidate);
+                        }
+                    }
+                }
+            }
+            else
+            {
+                dbContext.PersistedTaskDependencies.RemoveRange(deps);
+                dbContext.PersistedTasks.RemoveRange(removable);
+                await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                actuallyRemoved.AddRange(removable);
+            }
         }
 
-        var removableIds = removable.Select(r => r.Id).ToHashSet();
-        List<PersistedTaskDependency> deps = await dbContext
-            .PersistedTaskDependencies.Where(d =>
-                removableIds.Contains(d.TaskId) || removableIds.Contains(d.DependsOnTaskId)
-            )
-            .ToListAsync(cancellationToken)
-            .ConfigureAwait(false);
-        dbContext.PersistedTaskDependencies.RemoveRange(deps);
-        dbContext.PersistedTasks.RemoveRange(removable);
-        await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-
-        var touchedJobs = removable
+        var touchedJobs = actuallyRemoved
             .Where(r => r.JobId.HasValue)
             .Select(r => r.JobId!.Value)
             .Distinct()
@@ -1822,7 +1919,7 @@ public sealed class UnifiedTaskScheduler : IDisposable
                 .ConfigureAwait(false);
         }
 
-        foreach (PersistedTask row in removable)
+        foreach (PersistedTask row in actuallyRemoved)
         {
             if (row.Data is DeleteMangaTask)
             {
@@ -1830,6 +1927,11 @@ public sealed class UnifiedTaskScheduler : IDisposable
             }
 
             await NotifyTaskRemovedAsync(row).ConfigureAwait(false);
+        }
+
+        foreach (PersistedTask missing in missingTasks)
+        {
+            await NotifyTaskRemovedAsync(missing).ConfigureAwait(false);
         }
     }
 

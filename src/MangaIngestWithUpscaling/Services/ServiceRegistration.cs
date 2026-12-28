@@ -98,8 +98,6 @@ public static class ServiceRegistration
 
         services.AddSingleton<TaskQueue>();
         services.AddSingleton<ITaskQueue>(sp => sp.GetRequiredService<TaskQueue>());
-        services.AddSingleton<StandardTaskProcessor>();
-        services.AddSingleton<UpscaleTaskProcessor>();
         services.AddSingleton<DistributedUpscaleTaskProcessor>();
         services.AddHostedService(sp => sp.GetRequiredService<DistributedUpscaleTaskProcessor>());
         services.AddSingleton<PeriodicIngestWatcher>();

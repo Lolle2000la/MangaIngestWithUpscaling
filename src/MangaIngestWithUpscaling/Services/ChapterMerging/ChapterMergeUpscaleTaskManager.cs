@@ -15,33 +15,18 @@ namespace MangaIngestWithUpscaling.Services.ChapterMerging;
 public class ChapterMergeUpscaleTaskManager(
     ApplicationDbContext dbContext,
     ITaskQueue taskQueue,
-    UpscaleTaskProcessor upscaleTaskProcessor,
-    DistributedUpscaleTaskProcessor distributedUpscaleTaskProcessor,
-    StandardTaskProcessor standardTaskProcessor,
     ISplitProcessingCoordinator splitProcessingCoordinator,
     ILogger<ChapterMergeUpscaleTaskManager> logger,
-    UnifiedTaskScheduler? taskScheduler = null
+    UnifiedTaskScheduler taskScheduler
 ) : IChapterMergeUpscaleTaskManager
 {
     /// <summary>
-    ///     Cancels a running chapter-scoped task on whichever processor owns its queue.
-    ///     <see cref="ApplySplitsTask"/> is no longer an upscale-family task, so it runs on the standard
-    ///     processor: asking the upscale processor to cancel it did nothing at all, which let a live
-    ///     apply keep rewriting the chapter this merge was manipulating. A genuine upscale is owned by
-    ///     the distributed processor in RemoteOnly (the local upscale processor only drains rerouted
-    ///     tasks there), so an upscale-family task is cancelled on both.
+    ///     Cancels a running chapter-scoped task via <see cref="UnifiedTaskScheduler.TryCancelRunningAsync" />,
+    ///     which covers both local and remote running tasks.
     /// </summary>
     private async Task CancelRunningTaskAsync(PersistedTask task)
     {
-        if (TaskQueue.IsUpscaleTask(task.Data))
-        {
-            upscaleTaskProcessor.CancelCurrent(task);
-            await distributedUpscaleTaskProcessor.CancelCurrent(task);
-        }
-        else
-        {
-            standardTaskProcessor.CancelCurrent(task);
-        }
+        await taskScheduler.TryCancelRunningAsync(task.Id);
     }
 
     public async Task HandleUpscaleTaskManagementAsync(
@@ -54,10 +39,10 @@ public class ChapterMergeUpscaleTaskManager(
     {
         List<int> chapterIds = originalChapters.Select(c => c.Id).ToList();
 
-        // Preempt cancellable tasks overlapping the chapters being merged when the unified
-        // scheduler is available. Existing cancellation/removal logic stays intact as the barrier.
+        // Preempt cancellable tasks overlapping the chapters being merged. Existing
+        // cancellation/removal logic stays intact as the barrier.
         using IDisposable? schedulerLease =
-            taskScheduler is not null && chapterIds.Count > 0
+            chapterIds.Count > 0
                 ? await taskScheduler.AcquireExclusiveOrPreemptAsync(
                     chapterIds
                         .Select(id => TaskLockRequest.Chapter(id, TaskLockMode.Exclusive))
@@ -325,24 +310,13 @@ public class ChapterMergeUpscaleTaskManager(
             if (upscaledMergeResult?.IsPartialMerge == true)
             {
                 // Queue a repair task to handle the missing pages
-                if (taskScheduler is not null)
-                {
-                    await taskScheduler.EnqueueRepairJobAsync(
-                        primaryChapter.Id,
-                        primaryChapter.Manga.Library.UpscalerProfile!.Id,
-                        primaryChapter.FileName,
-                        origin: "ChapterMerge",
-                        cancellationToken: cancellationToken
-                    );
-                }
-                else
-                {
-                    var repairTask = new RepairUpscaleTask(
-                        primaryChapter,
-                        primaryChapter.Manga.Library.UpscalerProfile!
-                    );
-                    await taskQueue.EnqueueAsync(repairTask);
-                }
+                await taskScheduler.EnqueueRepairJobAsync(
+                    primaryChapter.Id,
+                    primaryChapter.Manga.Library.UpscalerProfile!.Id,
+                    primaryChapter.FileName,
+                    origin: "ChapterMerge",
+                    cancellationToken: cancellationToken
+                );
 
                 logger.LogInformation(
                     "Queued repair upscale task for partially merged chapter {FileName} (Chapter ID: {ChapterId}) "
@@ -364,22 +338,14 @@ public class ChapterMergeUpscaleTaskManager(
             else
             {
                 // Queue a full upscale task for normal scenarios (no existing upscaled content)
-                if (taskScheduler is not null)
-                {
-                    await taskScheduler.EnqueueUpscaleJobAsync(
-                        primaryChapter.Id,
-                        primaryChapter.Manga.Library.UpscalerProfile!.Id,
-                        updateIfProfileNew: false,
-                        friendlyEntryName: primaryChapter.FileName,
-                        origin: "ChapterMerge",
-                        cancellationToken: cancellationToken
-                    );
-                }
-                else
-                {
-                    var upscaleTask = new UpscaleTask(primaryChapter);
-                    await taskQueue.EnqueueAsync(upscaleTask);
-                }
+                await taskScheduler.EnqueueUpscaleJobAsync(
+                    primaryChapter.Id,
+                    primaryChapter.Manga.Library.UpscalerProfile!.Id,
+                    updateIfProfileNew: false,
+                    friendlyEntryName: primaryChapter.FileName,
+                    origin: "ChapterMerge",
+                    cancellationToken: cancellationToken
+                );
 
                 logger.LogInformation(
                     "Queued full upscale task for merged chapter {FileName} (Chapter ID: {ChapterId})",

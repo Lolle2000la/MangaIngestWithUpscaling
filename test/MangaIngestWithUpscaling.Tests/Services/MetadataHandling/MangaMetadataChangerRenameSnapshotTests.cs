@@ -14,6 +14,7 @@ using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
 using MudBlazor;
@@ -252,9 +253,7 @@ public class MangaMetadataChangerRenameSnapshotTests : IAsyncDisposable
             );
         }
 
-        await taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(task => task.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, ct);
         Assert.False(LibraryArchiveMutationGate.IsTracked(notUpscaledRoot));
     }
 
@@ -467,9 +466,7 @@ public class MangaMetadataChangerRenameSnapshotTests : IAsyncDisposable
                 .WaitAsync(TimeSpan.FromSeconds(30), ct)
         );
 
-        await taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(task => task.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, ct);
         Assert.True(File.Exists(oldPath));
         Assert.False(File.Exists(newPath));
         Assert.True(MutationGateTestSupport.Version(roots) > versionBefore);
@@ -935,9 +932,7 @@ public class MangaMetadataChangerRenameSnapshotTests : IAsyncDisposable
 
         Assert.True(commit.Committed);
         Assert.True(cancel.Triggered);
-        await taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(task => task.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, ct);
         Assert.True(MutationGateTestSupport.Version(roots) > versionBefore);
         Assert.False(LibraryArchiveMutationGate.IsTracked(root));
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
@@ -1031,9 +1026,7 @@ public class MangaMetadataChangerRenameSnapshotTests : IAsyncDisposable
             }
         }
 
-        await taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(task => task.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, ct);
     }
 
     [Fact]
@@ -1094,9 +1087,7 @@ public class MangaMetadataChangerRenameSnapshotTests : IAsyncDisposable
 
         Assert.Contains(originalPath, writtenPaths);
         Assert.DoesNotContain(upscaledPath, writtenPaths);
-        await taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(task => task.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, ct);
         Assert.False(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
         Assert.False(LibraryArchiveMutationGate.IsTracked(library.UpscaledLibraryPath));
     }
@@ -1432,8 +1423,12 @@ public class MangaMetadataChangerRenameSnapshotTests : IAsyncDisposable
         IMetadataHandlingService metadata,
         ITaskQueue? taskQueue = null,
         IFileSystem? fileSystem = null
-    ) =>
-        new(
+    )
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton(db);
+        services.AddTestUnifiedTaskScheduler();
+        return new MangaMetadataChanger(
             metadata,
             db,
             Substitute.For<IDialogService>(),
@@ -1441,8 +1436,30 @@ public class MangaMetadataChangerRenameSnapshotTests : IAsyncDisposable
             taskQueue ?? Substitute.For<ITaskQueue>(),
             fileSystem ?? new GenericFileSystem(),
             Substitute.For<IChapterChangedNotifier>(),
-            Substitute.For<IStringLocalizer<MangaMetadataChanger>>()
+            Substitute.For<IStringLocalizer<MangaMetadataChanger>>(),
+            TestSchedulerFactory.Create(services.BuildServiceProvider())
         );
+    }
+
+    private async Task AssertPendingRecoveryCountAsync(
+        int libraryId,
+        int expectedCount,
+        CancellationToken ct
+    )
+    {
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        List<PersistedTask> pending = await verify
+            .PersistedTasks.AsNoTracking()
+            .Where(t =>
+                t.TaskType == nameof(LibraryIntegrityCheckTask)
+                && t.Status == PersistedTaskStatus.Pending
+            )
+            .ToListAsync(ct);
+        int count = pending.Count(t =>
+            t.Data is LibraryIntegrityCheckTask task && task.LibraryId == libraryId
+        );
+        Assert.Equal(expectedCount, count);
+    }
 
     private static bool PathsEqual(string first, string second) =>
         string.Equals(

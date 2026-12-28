@@ -42,7 +42,11 @@ public class PeriodicIngestWatcherTests
         scopeFactory.CreateScope().Returns(scope);
 
         var logger = Substitute.For<ILogger<PeriodicIngestWatcher>>();
-        var watcher = new PeriodicIngestWatcher(scopeFactory, logger);
+        var watcher = new PeriodicIngestWatcher(
+            scopeFactory,
+            TestSchedulerFactory.CreateSubstitute(),
+            logger
+        );
 
         // A transient failure must not escape RunOnceAsync: under the default StopHost behavior an
         // escaping exception would take the whole web host down. It is logged instead, with the
@@ -75,6 +79,7 @@ public class PeriodicIngestWatcherTests
 
         var watcher = new PeriodicIngestWatcher(
             scopeFactory,
+            TestSchedulerFactory.CreateSubstitute(),
             NullLogger<PeriodicIngestWatcher>.Instance
         );
 
@@ -120,6 +125,7 @@ public class PeriodicIngestWatcherTests
 
         var watcher = new PeriodicIngestWatcher(
             provider.GetRequiredService<IServiceScopeFactory>(),
+            TestSchedulerFactory.CreateSubstitute(),
             NullLogger<PeriodicIngestWatcher>.Instance
         );
 

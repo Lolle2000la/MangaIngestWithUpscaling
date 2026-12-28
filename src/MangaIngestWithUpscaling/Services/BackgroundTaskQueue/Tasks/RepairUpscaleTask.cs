@@ -2,6 +2,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.LibraryIntegrity;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
@@ -359,10 +360,10 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
             );
             try
             {
-                ITaskQueue? taskQueue = services.GetService<ITaskQueue>();
+                UnifiedTaskScheduler taskScheduler =
+                    services.GetRequiredService<UnifiedTaskScheduler>();
                 await LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(
-                    dbContext,
-                    taskQueue,
+                    taskScheduler,
                     chapter.Manga.Library,
                     logger
                 );

@@ -159,6 +159,7 @@ public class ChapterMergePartDeletionGateTests : IAsyncDisposable
             Substitute.For<IFileSystem>(),
             Substitute.For<ISplitProcessingCoordinator>(),
             Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
-            Substitute.For<ILogger<ChapterMergeCoordinator>>()
+            Substitute.For<ILogger<ChapterMergeCoordinator>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 }

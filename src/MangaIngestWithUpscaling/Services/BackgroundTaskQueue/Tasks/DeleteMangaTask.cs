@@ -77,14 +77,12 @@ public class DeleteMangaTask : BaseTask
         // Cooperatively preempt any cancellable tasks overlapping this manga and hold an exclusive
         // scheduler lease for the non-cancellable deletion. CancellationToken.None preserves the
         // non-cancellable contract end to end.
-        UnifiedTaskScheduler? taskScheduler = services.GetService<UnifiedTaskScheduler>();
-        using IDisposable? schedulerLease = taskScheduler is not null
-            ? await taskScheduler.AcquireExclusiveOrPreemptAsync(
-                [TaskLockRequest.Manga(MangaId, TaskLockMode.Exclusive)],
-                $"Deleting manga {MangaId}",
-                cancellationToken: CancellationToken.None
-            )
-            : null;
+        UnifiedTaskScheduler taskScheduler = services.GetRequiredService<UnifiedTaskScheduler>();
+        using IDisposable? schedulerLease = await taskScheduler.AcquireExclusiveOrPreemptAsync(
+            [TaskLockRequest.Manga(MangaId, TaskLockMode.Exclusive)],
+            $"Deleting manga {MangaId}",
+            cancellationToken: CancellationToken.None
+        );
 
         // Optional collaborators: bare test containers may not register them.
         IDbContextFactory<ApplicationDbContext>? dbContextFactory = services.GetService<

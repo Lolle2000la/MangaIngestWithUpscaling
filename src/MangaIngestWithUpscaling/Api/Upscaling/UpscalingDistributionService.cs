@@ -44,8 +44,8 @@ public partial class UpscalingDistributionService(
     IChapterUpscaleMetadataService chapterUpscaleMetadataService,
     IChapterUpscaleSyncService chapterUpscaleSyncService,
     ILogger<UpscalingDistributionService> logger,
-    UnifiedTaskScheduler? taskScheduler = null,
-    JobStagingStore? jobStagingStore = null
+    UnifiedTaskScheduler taskScheduler,
+    JobStagingStore jobStagingStore
 ) : UpscalingService.UpscalingServiceBase
 {
     private readonly ILogger<UpscalingDistributionService> _logger = logger;
@@ -93,11 +93,7 @@ public partial class UpscalingDistributionService(
         }
 
         // Register worker metadata & fine-grained capabilities when advertised.
-        if (
-            taskScheduler is not null
-            && request.HasWorkerId
-            && !string.IsNullOrWhiteSpace(request.WorkerId)
-        )
+        if (request.HasWorkerId && !string.IsNullOrWhiteSpace(request.WorkerId))
         {
             RegisterRemoteWorker(
                 taskScheduler,
@@ -151,63 +147,36 @@ public partial class UpscalingDistributionService(
             _logger.LogDebug("RequestUpscaleTaskWithHint called with prefetch=true");
         }
 
-        if (
-            taskScheduler is not null
-            && request.HasWorkerId
-            && !string.IsNullOrWhiteSpace(request.WorkerId)
-        )
+        if (string.IsNullOrWhiteSpace(request.WorkerId))
         {
-            RegisterRemoteWorker(
-                taskScheduler,
-                request.WorkerId,
-                request.HasGroupId ? request.GroupId : null,
-                request.Capabilities,
-                request.HasEngineIdentity ? request.EngineIdentity : null,
-                request.HasSlotCount ? request.SlotCount : 1
-            );
+            context.Status = new Status(StatusCode.InvalidArgument, "WorkerId is required.");
+            return new UpscaleTaskDelegationResponse { TaskId = -1, UpscalerProfile = null };
         }
 
-        PersistedTask? task;
-        if (
-            taskScheduler is not null
-            && request.HasWorkerId
-            && !string.IsNullOrWhiteSpace(request.WorkerId)
-        )
-        {
-            task = await taskProcessor.GetTaskForWorkerAsync(
-                request.WorkerId,
-                context.CancellationToken
-            );
-        }
-        else if (taskScheduler is not null)
-        {
-            string fallbackId = $"remote-legacy-{context.Peer}";
-            RegisterRemoteWorker(taskScheduler, fallbackId, null, [], null, 1);
-            task = await taskProcessor.GetTaskForWorkerAsync(fallbackId, context.CancellationToken);
-        }
-        else
-        {
-            task = await taskProcessor.GetTask(context.CancellationToken);
-        }
+        RegisterRemoteWorker(
+            taskScheduler,
+            request.WorkerId,
+            request.HasGroupId ? request.GroupId : null,
+            request.Capabilities,
+            request.HasEngineIdentity ? request.EngineIdentity : null,
+            request.HasSlotCount ? request.SlotCount : 1
+        );
+
+        PersistedTask? task = await taskProcessor.GetTaskForWorkerAsync(
+            request.WorkerId,
+            context.CancellationToken
+        );
         if (task == null)
         {
             context.Status = new Status(StatusCode.NotFound, "No tasks available");
             return new UpscaleTaskDelegationResponse { TaskId = -1, UpscalerProfile = null };
         }
 
-        // Handle UpscaleTask, UpscalePagesTask, and RepairUpscaleTask
+        // Handle UpscalePagesTask and DetectSplitCandidatesTask
         int upscalerProfileId;
-        if (task.Data is UpscaleTask upscaleTask)
-        {
-            upscalerProfileId = upscaleTask.UpscalerProfileId;
-        }
-        else if (task.Data is UpscalePagesTask upscalePagesTask)
+        if (task.Data is UpscalePagesTask upscalePagesTask)
         {
             upscalerProfileId = upscalePagesTask.UpscalerProfileId;
-        }
-        else if (task.Data is RepairUpscaleTask repairTask)
-        {
-            upscalerProfileId = repairTask.UpscalerProfileId;
         }
         else if (task.Data is DetectSplitCandidatesTask)
         {

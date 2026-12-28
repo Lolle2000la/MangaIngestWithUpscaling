@@ -2,9 +2,12 @@ using System.Text.Json;
 using AutoRegisterInject;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.Analysis;
+using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
@@ -17,14 +20,11 @@ namespace MangaIngestWithUpscaling.Services.Analysis;
 public class SplitProcessingService(
     IDbContextFactory<ApplicationDbContext> dbContextFactory,
     ILogger<SplitProcessingService> logger,
-    ITaskQueue taskQueue,
     IFileSystem fileSystem,
     ISplitProcessingStateManager stateManager,
-    IServiceProvider? services = null
+    UnifiedTaskScheduler taskScheduler
 ) : ISplitProcessingService
 {
-    private UnifiedTaskScheduler? Scheduler => services?.GetService<UnifiedTaskScheduler>();
-
     public async Task ProcessDetectionResultAsync(
         int chapterId,
         SplitDetectionResult result,
@@ -38,6 +38,36 @@ public class SplitProcessingService(
     }
 
     public async Task ProcessDetectionResultsAsync(
+        int chapterId,
+        IEnumerable<SplitDetectionResult> results,
+        int detectorVersion,
+        CancellationToken cancellationToken
+    )
+    {
+        IReadOnlyList<NewTaskSpec> followUps = await ProcessDetectionResultsAndPlanFollowUpsAsync(
+            chapterId,
+            results,
+            detectorVersion,
+            cancellationToken
+        );
+
+        if (followUps.Count > 0)
+        {
+            await taskScheduler.EnqueueJobAsync(
+                kind: followUps[0].Payload is ApplySplitsTask ? "ApplySplits" : "SplitFollowUp",
+                origin: "SplitDetection",
+                steps: followUps,
+                cancellationToken: cancellationToken
+            );
+        }
+    }
+
+    /// <summary>
+    ///     Persists split detection results and returns any follow-up DAG task specs to run next
+    ///     without enqueueing them, so scheduler handlers can return
+    ///     <see cref="TaskOutcome.ExpandAndComplete" />.
+    /// </summary>
+    public async Task<IReadOnlyList<NewTaskSpec>> ProcessDetectionResultsAndPlanFollowUpsAsync(
         int chapterId,
         IEnumerable<SplitDetectionResult> results,
         int detectorVersion,
@@ -179,7 +209,6 @@ public class SplitProcessingService(
                     "Auto-applying splits for chapter {ChapterId} based on library settings.",
                     chapterId
                 );
-                await taskQueue.EnqueueAsync(new ApplySplitsTask(chapter, detectorVersion));
 
                 // Update status to Processing immediately to reflect the queued task
                 await stateManager.SetProcessingAsync(
@@ -188,8 +217,11 @@ public class SplitProcessingService(
                     db,
                     cancellationToken
                 );
+
+                return [new NewTaskSpec(new ApplySplitsTask(chapter, detectorVersion))];
             }
-            else if (
+
+            if (
                 chapter != null
                 && chapter.Manga?.Library?.StripDetectionMode == StripDetectionMode.DetectOnly
                 && chapter.Manga.Library.UpscaleOnIngest
@@ -197,49 +229,7 @@ public class SplitProcessingService(
                 && chapter.Manga.Library.UpscalerProfileId != null
             )
             {
-                if (
-                    chapter.IsUpscaled
-                    || (
-                        chapter.UpscaledFullPath != null
-                        && fileSystem.FileExists(chapter.UpscaledFullPath)
-                    )
-                )
-                {
-                    var repairTask = new RepairUpscaleTask(chapter);
-                    if (Scheduler is { } scheduler)
-                    {
-                        await scheduler.EnqueueRepairJobAsync(
-                            repairTask.ChapterId,
-                            repairTask.UpscalerProfileId,
-                            repairTask.FriendlyEntryName,
-                            origin: "SplitDetection",
-                            cancellationToken: cancellationToken
-                        );
-                    }
-                    else
-                    {
-                        await taskQueue.EnqueueAsync(repairTask);
-                    }
-                }
-                else
-                {
-                    var upscaleTask = new UpscaleTask(chapter);
-                    if (Scheduler is { } scheduler)
-                    {
-                        await scheduler.EnqueueUpscaleJobAsync(
-                            upscaleTask.ChapterId,
-                            upscaleTask.UpscalerProfileId,
-                            upscaleTask.UpdateIfProfileNew,
-                            upscaleTask.FriendlyEntryName,
-                            origin: "SplitDetection",
-                            cancellationToken: cancellationToken
-                        );
-                    }
-                    else
-                    {
-                        await taskQueue.EnqueueAsync(upscaleTask);
-                    }
-                }
+                return BuildUpscaleOrRepairFollowUpSpecs(chapter);
             }
         }
         else if (resultsToProcess.Any())
@@ -261,87 +251,77 @@ public class SplitProcessingService(
                 && chapter.Manga.Library.UpscalerProfileId != null
             )
             {
-                if (
-                    chapter.IsUpscaled
-                    || (
-                        chapter.UpscaledFullPath != null
-                        && fileSystem.FileExists(chapter.UpscaledFullPath)
-                    )
-                )
-                {
-                    var repairTask = new RepairUpscaleTask(chapter);
-                    if (Scheduler is { } scheduler)
-                    {
-                        await scheduler.EnqueueRepairJobAsync(
-                            repairTask.ChapterId,
-                            repairTask.UpscalerProfileId,
-                            repairTask.FriendlyEntryName,
-                            origin: "SplitDetection",
-                            cancellationToken: cancellationToken
-                        );
-                    }
-                    else
-                    {
-                        await taskQueue.EnqueueAsync(repairTask);
-                    }
-                }
-                else
-                {
-                    var upscaleTask = new UpscaleTask(chapter);
-                    if (Scheduler is { } scheduler)
-                    {
-                        await scheduler.EnqueueUpscaleJobAsync(
-                            upscaleTask.ChapterId,
-                            upscaleTask.UpscalerProfileId,
-                            upscaleTask.UpdateIfProfileNew,
-                            upscaleTask.FriendlyEntryName,
-                            origin: "SplitDetection",
-                            cancellationToken: cancellationToken
-                        );
-                    }
-                    else
-                    {
-                        await taskQueue.EnqueueAsync(upscaleTask);
-                    }
-                }
+                return BuildUpscaleOrRepairFollowUpSpecs(chapter);
             }
         }
+
+        return [];
+    }
+
+    private IReadOnlyList<NewTaskSpec> BuildUpscaleOrRepairFollowUpSpecs(Chapter chapter)
+    {
+        var effectiveProfile = chapter.UpscalerProfile
+            ?? chapter.Manga?.EffectiveUpscalerProfile
+            ?? throw new InvalidOperationException(
+                $"Chapter {chapter.Id} does not have an effective upscaler profile."
+            );
+
+        if (
+            chapter.IsUpscaled
+            || (chapter.UpscaledFullPath != null && fileSystem.FileExists(chapter.UpscaledFullPath))
+        )
+        {
+            return
+            [
+                new NewTaskSpec(
+                    new PrepareRepairTask(chapter.Id, effectiveProfile.Id, chapter.FileName)
+                ),
+                new NewTaskSpec(
+                    new UpscalePagesTask(
+                        chapter.Id,
+                        effectiveProfile.Id,
+                        isRepair: true,
+                        updateIfProfileNew: false,
+                        friendlyEntryName: chapter.FileName
+                    ),
+                    DependsOnIndices: [0],
+                    DependencyCondition: TaskDependencyCondition.OnCompleted
+                ),
+                new NewTaskSpec(
+                    new CommitRepairTask(chapter.Id, effectiveProfile.Id, chapter.FileName),
+                    DependsOnIndices: [1],
+                    DependencyCondition: TaskDependencyCondition.OnCompleted
+                ),
+            ];
+        }
+
+        return
+        [
+            new NewTaskSpec(
+                new UpscalePagesTask(
+                    chapter.Id,
+                    effectiveProfile.Id,
+                    isRepair: false,
+                    updateIfProfileNew: false,
+                    friendlyEntryName: chapter.FileName
+                )
+            ),
+            new NewTaskSpec(
+                new FinalizeUpscaleTask(chapter.Id, effectiveProfile.Id, chapter.FileName),
+                DependsOnIndices: [0],
+                DependencyCondition: TaskDependencyCondition.OnCompleted
+            ),
+        ];
     }
 
     public async Task QueueSplitDetectionAsync(int chapterId)
     {
-        await using ApplicationDbContext db = await dbContextFactory.CreateDbContextAsync();
-        var chapter = await db
-            .Chapters.Include(c => c.Manga)
-            .FirstOrDefaultAsync(c => c.Id == chapterId);
-
-        if (Scheduler is { } scheduler)
-        {
-            await scheduler.EnqueueSplitPipelineAsync(
-                chapterId,
-                SplitDetectionService.CURRENT_DETECTOR_VERSION,
-                autoApply: false,
-                origin: "SplitDetection"
-            );
-        }
-        else if (chapter != null)
-        {
-            await taskQueue.EnqueueAsync(
-                new DetectSplitCandidatesTask(
-                    chapter,
-                    SplitDetectionService.CURRENT_DETECTOR_VERSION
-                )
-            );
-        }
-        else
-        {
-            await taskQueue.EnqueueAsync(
-                new DetectSplitCandidatesTask(
-                    chapterId,
-                    SplitDetectionService.CURRENT_DETECTOR_VERSION
-                )
-            );
-        }
+        await taskScheduler.EnqueueSplitPipelineAsync(
+            chapterId,
+            SplitDetectionService.CURRENT_DETECTOR_VERSION,
+            autoApply: false,
+            origin: "SplitDetection"
+        );
     }
 
     public async Task<List<StripSplitFinding>> GetSplitFindingsAsync(

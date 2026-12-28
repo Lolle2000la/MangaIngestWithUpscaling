@@ -47,12 +47,12 @@ public partial class LibraryIntegrityChecker(
     ISplitProcessingCoordinator splitProcessingCoordinator,
     ISplitProcessingStateManager stateManager,
     IStringLocalizer<LibraryIntegrityChecker> localizer,
+    UnifiedTaskScheduler taskScheduler,
     IChapterMergePostCommitRecoveryService? postCommitRecoveryService = null,
     LibraryArchiveInspector? archiveInspector = null,
     IChapterUpscaleSyncService? upscaleSyncService = null,
     IChapterUpscaleMetadataService? upscaleMetadataService = null,
-    IDeletionMarkerQuery? deletionMarkers = null,
-    UnifiedTaskScheduler? taskScheduler = null
+    IDeletionMarkerQuery? deletionMarkers = null
 ) : ILibraryIntegrityChecker
 {
     // Bound concurrency to avoid overloading disk/CPU and to keep services thread-safe
@@ -2827,8 +2827,7 @@ public partial class LibraryIntegrityChecker(
         try
         {
             await LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(
-                context,
-                taskQueue,
+                taskScheduler,
                 library,
                 logger,
                 cancellationToken
@@ -6551,24 +6550,13 @@ public partial class LibraryIntegrityChecker(
                         // Schedule repair task instead of deleting
                         if (chapter.Manga?.EffectiveUpscalerProfile != null)
                         {
-                            if (taskScheduler is not null)
-                            {
-                                await taskScheduler.EnqueueRepairJobAsync(
-                                    chapter.Id,
-                                    chapter.Manga.EffectiveUpscalerProfile.Id,
-                                    chapter.FileName,
-                                    origin: "IntegrityCheck",
-                                    cancellationToken: cancellationToken ?? CancellationToken.None
-                                );
-                            }
-                            else
-                            {
-                                var repairTask = new RepairUpscaleTask(
-                                    chapter,
-                                    chapter.Manga.EffectiveUpscalerProfile
-                                );
-                                await taskQueue.EnqueueAsync(repairTask);
-                            }
+                            await taskScheduler.EnqueueRepairJobAsync(
+                                chapter.Id,
+                                chapter.Manga.EffectiveUpscalerProfile.Id,
+                                chapter.FileName,
+                                origin: "IntegrityCheck",
+                                cancellationToken: cancellationToken ?? CancellationToken.None
+                            );
 
                             logger.LogInformation(
                                 "Scheduled repair task for chapter {chapterFileName} ({chapterId}) of {seriesTitle}",
@@ -6713,24 +6701,13 @@ public partial class LibraryIntegrityChecker(
 
                     if (!hasExistingRepairTask)
                     {
-                        if (taskScheduler is not null)
-                        {
-                            await taskScheduler.EnqueueRepairJobAsync(
-                                chapter.Id,
-                                chapter.Manga.EffectiveUpscalerProfile.Id,
-                                chapter.FileName,
-                                origin: "IntegrityCheck",
-                                cancellationToken: cancellationToken ?? CancellationToken.None
-                            );
-                        }
-                        else
-                        {
-                            var repairTask = new RepairUpscaleTask(
-                                chapter,
-                                chapter.Manga.EffectiveUpscalerProfile
-                            );
-                            await taskQueue.EnqueueAsync(repairTask);
-                        }
+                        await taskScheduler.EnqueueRepairJobAsync(
+                            chapter.Id,
+                            chapter.Manga.EffectiveUpscalerProfile.Id,
+                            chapter.FileName,
+                            origin: "IntegrityCheck",
+                            cancellationToken: cancellationToken ?? CancellationToken.None
+                        );
 
                         logger.LogInformation(
                             "Scheduled repair task for damaged chapter {chapterFileName} ({chapterId}) of {seriesTitle}",

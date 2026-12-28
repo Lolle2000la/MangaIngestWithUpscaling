@@ -4,6 +4,7 @@ using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.Upscaling;
@@ -27,6 +28,7 @@ public class ChapterMergeRevertService(
     ITaskQueue taskQueue,
     IStringLocalizer<ChapterMergeRevertService> localizer,
     ILogger<ChapterMergeRevertService> logger,
+    UnifiedTaskScheduler taskScheduler,
     IChapterMergePostCommitRecoveryService? postCommitRecoveryService = null,
     IChapterUpscaleSyncService? chapterUpscaleSyncService = null,
     IChapterUpscaleMetadataService? pageMetadataService = null
@@ -2250,7 +2252,8 @@ public class ChapterMergeRevertService(
             request,
             record,
             postCommit,
-            cancellationToken
+            cancellationToken,
+            taskScheduler
         );
     }
 
@@ -3222,7 +3225,8 @@ public class ChapterMergeRevertService(
                     taskQueue,
                     partChapter,
                     originalChapter.UpscalerProfile!,
-                    cancellationToken
+                    cancellationToken,
+                    taskScheduler
                 );
             if (enqueued)
             {

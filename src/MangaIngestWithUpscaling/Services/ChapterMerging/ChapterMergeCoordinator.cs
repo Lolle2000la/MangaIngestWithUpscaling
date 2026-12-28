@@ -35,11 +35,11 @@ public class ChapterMergeCoordinator(
     ISplitProcessingCoordinator splitProcessingCoordinator,
     IStringLocalizer<ChapterMergeCoordinator> localizer,
     ILogger<ChapterMergeCoordinator> logger,
+    UnifiedTaskScheduler taskScheduler,
     IChapterMergePostCommitRecoveryService? postCommitRecoveryService = null,
     IUpscalerJsonHandlingService? upscalerJsonHandlingService = null,
     IChapterUpscaleSyncService? chapterUpscaleSyncService = null,
-    IChapterUpscaleMetadataService? pageMetadataService = null,
-    IServiceProvider? services = null
+    IChapterUpscaleMetadataService? pageMetadataService = null
 ) : IChapterMergeCoordinator
 {
     private static readonly AsyncLocal<Action<ChapterMergePlan>?> BeforeJournaledWriteHookForTest =
@@ -3219,22 +3219,19 @@ public class ChapterMergeCoordinator(
         }
 
         // Queue a new upscale task for the updated merged chapter
-        var upscaleTask = new UpscaleTask(existingMergedChapter);
-        if (services?.GetService<UnifiedTaskScheduler>() is { } scheduler)
-        {
-            await scheduler.EnqueueUpscaleJobAsync(
-                upscaleTask.ChapterId,
-                upscaleTask.UpscalerProfileId,
-                upscaleTask.UpdateIfProfileNew,
-                upscaleTask.FriendlyEntryName,
-                origin: "ChapterMerge",
-                cancellationToken: cancellationToken
+        var effectiveProfile = existingMergedChapter.UpscalerProfile
+            ?? existingMergedChapter.Manga?.EffectiveUpscalerProfile
+            ?? throw new InvalidOperationException(
+                $"Chapter {existingMergedChapter.Id} does not have an effective upscaler profile."
             );
-        }
-        else
-        {
-            await taskQueue.EnqueueAsync(upscaleTask);
-        }
+        await taskScheduler.EnqueueUpscaleJobAsync(
+            existingMergedChapter.Id,
+            effectiveProfile.Id,
+            updateIfProfileNew: false,
+            friendlyEntryName: existingMergedChapter.FileName,
+            origin: "ChapterMerge",
+            cancellationToken: cancellationToken
+        );
 
         logger.LogInformation(
             "Queued new upscale task for existing merged chapter {FileName} (Chapter ID: {ChapterId}) after adding new parts",
@@ -7120,7 +7117,8 @@ public class ChapterMergeCoordinator(
                 request,
                 record,
                 postCommit,
-                cancellationToken
+                cancellationToken,
+                taskScheduler
             );
             return;
         }
@@ -7131,7 +7129,8 @@ public class ChapterMergeCoordinator(
             request,
             record,
             postCommit,
-            cancellationToken
+            cancellationToken,
+            taskScheduler
         );
     }
 

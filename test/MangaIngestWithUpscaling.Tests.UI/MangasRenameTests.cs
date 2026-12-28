@@ -61,6 +61,7 @@ public class MangasRenameTests : BunitContext
         Services.AddSingleton(_metadataChanger);
         Services.AddSingleton(_taskQueue);
         Services.AddSingleton(_taskRegistry);
+        Services.AddSingleton(TaskQueueUiTestSupport.CreateSchedulerSubstitute());
         Services.AddSingleton(_dialogService);
         Services.AddSingleton(_snackbar);
         Services.AddSingleton(new CircuitDbContextGate());

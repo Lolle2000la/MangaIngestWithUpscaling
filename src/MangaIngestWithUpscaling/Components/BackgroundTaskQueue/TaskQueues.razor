@@ -384,6 +384,8 @@
         _quietState = CurrentQuietState();
         RefreshSchedulerState();
         TaskRegistry.JobsChanged += OnJobsOrWorkersChanged;
+        TaskRegistry.StandardTasksChanged += OnLegacyTasksChanged;
+        TaskRegistry.UpscaleTasksChanged += OnLegacyTasksChanged;
         _quietHoursRefreshTask = RefreshQuietHoursBadgeAsync(_quietHoursRefresh.Token);
         return Task.CompletedTask;
     }
@@ -404,6 +406,8 @@
             await ReloadHistoryAsync();
         });
     }
+
+    private void OnLegacyTasksChanged() => _ = InvokeAsync(StateHasChanged);
 
     private QuietHoursState CurrentQuietState() => QuietHours.Current;
 
@@ -435,6 +439,8 @@
     public async ValueTask DisposeAsync()
     {
         TaskRegistry.JobsChanged -= OnJobsOrWorkersChanged;
+        TaskRegistry.StandardTasksChanged -= OnLegacyTasksChanged;
+        TaskRegistry.UpscaleTasksChanged -= OnLegacyTasksChanged;
         await _quietHoursRefresh.CancelAsync();
         if (_quietHoursRefreshTask is not null)
         {

@@ -77,9 +77,18 @@ public class SplitEditorDialogConcurrencyTests : BunitContext
         var realService = new SplitProcessingService(
             _factory,
             NullLogger<SplitProcessingService>.Instance,
-            Substitute.For<MangaIngestWithUpscaling.Services.BackgroundTaskQueue.ITaskQueue>(),
             Substitute.For<MangaIngestWithUpscaling.Shared.Services.FileSystem.IFileSystem>(),
-            stateManager
+            stateManager,
+            new MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling.UnifiedTaskScheduler(
+                Substitute.For<Microsoft.Extensions.DependencyInjection.IServiceScopeFactory>(),
+                new MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling.TaskDefinitionCatalog(),
+                new MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling.TaskHandlerRegistry(),
+                new MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling.SpoolAdmissionController(
+                    () => 0L,
+                    () => long.MaxValue
+                ),
+                NullLogger<MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling.UnifiedTaskScheduler>.Instance
+            )
         );
         _splitService = new GatedSplitProcessingService(realService);
         RegisterServices();
