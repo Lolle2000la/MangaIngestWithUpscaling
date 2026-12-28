@@ -139,5 +139,7 @@ public static class ServiceRegistration
         services.AddSingleton<IPreprocessedInputCache, PreprocessedInputCache>();
         services.AddScoped<ILibraryRenamingService, LibraryRenamingService>();
         services.AddScoped<IRepairService, RepairService>();
+        services.AddScoped<ILocalChapterUpscaleExecutor, LocalChapterUpscaleExecutor>();
+        services.AddScoped<ILocalChapterRepairExecutor, LocalChapterRepairExecutor>();
     }
 }

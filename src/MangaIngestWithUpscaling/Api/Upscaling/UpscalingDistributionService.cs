@@ -121,21 +121,6 @@ public partial class UpscalingDistributionService(
         );
     }
 
-    public override Task<UpscaleTaskDelegationResponse> RequestUpscaleTask(
-        Empty request,
-        ServerCallContext context
-    )
-    {
-        // Delegate to the hint-based variant, mapping header hint if provided by older clients/tools.
-        bool isPrefetchHeader = context.RequestHeaders.Any(h =>
-            string.Equals(h.Key, "x-prefetch", StringComparison.OrdinalIgnoreCase) && h.Value == "1"
-        );
-        return RequestUpscaleTaskWithHint(
-            new RequestTaskRequest { Prefetch = isPrefetchHeader },
-            context
-        );
-    }
-
     // New method that accepts hints in the request (e.g., prefetch) without relying on headers
     public override async Task<UpscaleTaskDelegationResponse> RequestUpscaleTaskWithHint(
         RequestTaskRequest request,

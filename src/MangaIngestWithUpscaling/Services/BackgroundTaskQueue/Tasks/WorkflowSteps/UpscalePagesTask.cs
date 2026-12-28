@@ -1,4 +1,6 @@
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
+using MangaIngestWithUpscaling.Services.RepairServices;
+using MangaIngestWithUpscaling.Services.Upscaling;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 
@@ -38,8 +40,11 @@ public sealed class UpscalePagesTask : BaseTask, IChapterTask
         ChapterId > 0 ? [TaskResourceKey.Chapter(ChapterId)] : [];
 }
 
-public sealed class UpscalePagesHandler(IServiceProvider services, JobStagingStore stagingStore)
-    : ITaskHandler<UpscalePagesTask>
+public sealed class UpscalePagesHandler(
+    ILocalChapterUpscaleExecutor upscaleExecutor,
+    ILocalChapterRepairExecutor repairExecutor,
+    JobStagingStore stagingStore
+) : ITaskHandler<UpscalePagesTask>
 {
     public async Task<TaskOutcome> ExecuteAsync(
         UpscalePagesTask payload,
@@ -49,26 +54,32 @@ public sealed class UpscalePagesHandler(IServiceProvider services, JobStagingSto
     {
         if (payload.IsRepair)
         {
-            var repair = new RepairUpscaleTask
-            {
-                ChapterId = payload.ChapterId,
-                UpscalerProfileId = payload.UpscalerProfileId,
-                FriendlyEntryName = payload.FriendlyEntryName,
-                RetryFor = payload.RetryFor,
-            };
-            await repair.ProcessAsync(services, cancellationToken).ConfigureAwait(false);
+            await repairExecutor
+                .ExecuteAsync(
+                    new LocalChapterRepairRequest(
+                        payload.ChapterId,
+                        payload.UpscalerProfileId,
+                        payload.FriendlyEntryName
+                    ),
+                    payload.Progress,
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
             return TaskOutcome.Completed();
         }
 
-        var upscale = new UpscaleTask
-        {
-            ChapterId = payload.ChapterId,
-            UpscalerProfileId = payload.UpscalerProfileId,
-            UpdateIfProfileNew = payload.UpdateIfProfileNew,
-            FriendlyEntryName = payload.FriendlyEntryName,
-            RetryFor = payload.RetryFor,
-        };
-        await upscale.ProcessAsync(services, cancellationToken).ConfigureAwait(false);
+        await upscaleExecutor
+            .ExecuteAsync(
+                new LocalChapterUpscaleRequest(
+                    payload.ChapterId,
+                    payload.UpscalerProfileId,
+                    payload.UpdateIfProfileNew,
+                    payload.FriendlyEntryName
+                ),
+                payload.Progress,
+                cancellationToken
+            )
+            .ConfigureAwait(false);
 
         if (!string.IsNullOrWhiteSpace(context.StagingKey))
         {

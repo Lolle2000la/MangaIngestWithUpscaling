@@ -30,10 +30,10 @@ namespace MangaIngestWithUpscaling.Shared.Services.Upscaling;
 public static class UpscalingProtocolVersion
 {
     /// <summary>The version this build speaks.</summary>
-    public const int Current = 3;
+    public const int Current = 4;
 
     /// <summary>The oldest version this build can still interoperate with.</summary>
-    public const int MinSupported = 3;
+    public const int MinSupported = 4;
 
     /// <summary>
     /// True when this build's range [<see cref="MinSupported"/>, <see cref="Current"/>] overlaps the

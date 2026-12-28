@@ -10,6 +10,7 @@ using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
@@ -3739,7 +3740,7 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
             .Returns(callInfo => Task.CompletedTask);
 
         string normalizedUpscaledRoot = Path.GetFullPath(upscaledRoot);
-        UpscaleTask.EnumerateFilesForTests = directory =>
+        LocalChapterUpscaleExecutor.EnumerateFilesForTests = directory =>
         {
             if (
                 string.Equals(
@@ -3768,7 +3769,7 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         }
         finally
         {
-            UpscaleTask.EnumerateFilesForTests = null;
+            LocalChapterUpscaleExecutor.EnumerateFilesForTests = null;
         }
 
         // The unrelated durable artifact is preserved and this run created no durable artifact of

@@ -5,17 +5,8 @@ using NSubstitute;
 
 namespace MangaIngestWithUpscaling.RemoteWorker.Tests;
 
-[Collection("GrpcHintRpcLatch")]
-public class GrpcTaskClaimSourceIdentityTests : IDisposable
+public class GrpcTaskClaimSourceIdentityTests
 {
-    public GrpcTaskClaimSourceIdentityTests() => GrpcTaskClaimSource.ResetHintRpcLatchForTests();
-
-    public void Dispose()
-    {
-        GrpcTaskClaimSource.ResetHintRpcLatchForTests();
-        GC.SuppressFinalize(this);
-    }
-
     private static AsyncUnaryCall<UpscaleTaskDelegationResponse> CreateResponseCall(
         UpscaleTaskDelegationResponse response
     ) =>
