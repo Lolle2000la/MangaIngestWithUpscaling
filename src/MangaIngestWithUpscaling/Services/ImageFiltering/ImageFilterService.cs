@@ -208,7 +208,9 @@ public class ImageFilterService : IImageFilterService
                     );
                 // The filter removes pages from an archive that may carry an upscaler.json
                 // marker: capture the aligned marker before the rewrite so it can be remapped
-                // onto the survivors afterwards. Scratch mode has no database row to sync.
+                // onto the survivors afterwards (schema-2 pages match surviving entry names;
+                // legacy schema-1 pages degrade and the rewrite leaves the v1 marker untouched).
+                // Scratch mode has no database row to sync.
                 ArchiveUpscaleMetadataReadResult? scratchPreRemoval =
                     await TryReadUpscaleMarkerBeforeRemovalsAsync(
                         originalCbzPath,
@@ -467,7 +469,8 @@ public class ImageFilterService : IImageFilterService
                 );
 
             // Capture the aligned marker while the gates are held and before the removal rewrites
-            // the archive, so the post-removal remap can match old pages by entry name. The
+            // the archive, so the post-removal remap can match old pages by entry name (schema-2
+            // pages map to entry names; legacy schema-1 pages degrade and stay a v1 marker). The
             // database sync only runs for a retroactive filter over a real chapter row: the
             // ingest flow (OriginalIsNewlyPlaced) syncs itself after publishing, and scratch mode
             // has no row at all.
@@ -687,11 +690,14 @@ public class ImageFilterService : IImageFilterService
     /// <summary>
     ///     Rewrites the chapter's <c>upscaler.json</c> marker after the image-filter removal so
     ///     it describes exactly the surviving pages: pages of removed entries are dropped, the
-    ///     survivors keep every marker field, are reindexed to <c>0..n-1</c> and a legacy marker
-    ///     becomes a full paginated one. A missing/unreadable marker is never invented. When
+    ///     survivors keep every marker field and are reindexed to <c>0..n-1</c>. A schema-2 marker
+    ///     with complete surviving pages is rewritten as strict schema 2; a legacy schema-1 marker
+    ///     degrades its pages and the full write leaves a valid existing schema-1 marker untouched
+    ///     (never a partial schema-2). A missing/unreadable marker is never invented. When
     ///     <paramref name="syncDatabase" /> is set, the owning chapter's rows are synced from the
-    ///     rewritten marker (or cleared when the rewrite failed, so no stale row survives);
-    ///     otherwise only the marker file is touched.
+    ///     rewritten marker (a schema-1 marker yields LegacyMarker rows for the survivors; or rows
+    ///     are cleared when the rewrite failed, so no stale row survives); otherwise only the
+    ///     marker file is touched.
     /// </summary>
     private async Task RemapUpscaleMarkerAfterRemovalsAsync(
         string originalCbzPath,

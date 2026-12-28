@@ -113,10 +113,10 @@ public sealed record PageUpscaleMetadata
     public int? Quality { get; init; }
 
     /// <summary>
-    ///     Fields this build does not know within the marker's page record, preserved verbatim so
-    ///     a marker round-trip through the record (spool journal, merged marker, repair work
-    ///     archive) never drops them; null when the record carries no unknown fields or was not
-    ///     produced from a marker entry.
+    ///     Fields this build does not know within a schema-2 <c>upscaler.json</c> marker page,
+    ///     preserved verbatim so a marker round-trip through the record (spool journal, merged
+    ///     marker, repair work archive) never drops them; null when the record carries no unknown
+    ///     fields or was not produced from a marker page.
     /// </summary>
     public Dictionary<string, JsonElement>? ExtensionData { get; init; }
 }

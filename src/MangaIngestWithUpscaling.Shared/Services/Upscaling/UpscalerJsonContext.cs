@@ -10,5 +10,13 @@ namespace MangaIngestWithUpscaling.Shared.Services.Upscaling;
 )]
 [JsonSerializable(typeof(UpscalerProfileJsonDto))]
 [JsonSerializable(typeof(UpscalerJsonDocumentDto))]
+[JsonSerializable(typeof(UpscalerMarkerPageJsonDto))]
+[JsonSerializable(typeof(UpscalerMarkerPageUpscalerConfigJsonDto))]
+[JsonSerializable(typeof(UpscalerMarkerPagePreprocessingJsonDto))]
+[JsonSerializable(typeof(UpscalerMarkerPageDimensionsJsonDto))]
+[JsonSerializable(typeof(UpscalerMarkerDimensionsValueJsonDto))]
+[JsonSerializable(typeof(UpscalerMarkerPageEncodingJsonDto))]
+[JsonSerializable(typeof(UpscalerMarkerModelInfoJsonDto))]
+// The flat spool-journal per-page shape is kept serializable here for the shared marker converters.
 [JsonSerializable(typeof(PageUpscaleJsonDto))]
 internal partial class UpscalerJsonContext : JsonSerializerContext { }

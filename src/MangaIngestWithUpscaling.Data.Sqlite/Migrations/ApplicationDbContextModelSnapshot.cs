@@ -679,10 +679,17 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                         .HasMaxLength(255)
                         .HasColumnType("TEXT");
 
+                    b.Property<int?>("Model")
+                        .HasColumnType("INTEGER");
+
                     b.HasKey("Id");
 
                     b.HasIndex("FileName")
                         .IsUnique();
+
+                    b.HasIndex("Model")
+                        .IsUnique()
+                        .HasFilter("\"Model\" IS NOT NULL");
 
                     b.ToTable("UpscaleModelFiles");
                 });

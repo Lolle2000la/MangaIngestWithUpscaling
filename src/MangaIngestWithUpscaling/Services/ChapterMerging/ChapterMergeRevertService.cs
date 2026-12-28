@@ -46,8 +46,9 @@ public class ChapterMergeRevertService(
 
         /// <summary>
         ///     The old merged upscaled archive's per-page metadata aligned with its image entries
-        ///     in natural order (degraded tolerantly for a legacy/no-marker/unreadable marker),
-        ///     read once before the parts are restored so each restored part can slice its range.
+        ///     in natural order (a schema-2 marker maps its pages onto the entries; a legacy v1,
+        ///     missing or unreadable marker degrades tolerantly), read once before the parts are
+        ///     restored so each restored part can slice its range.
         /// </summary>
         public IReadOnlyList<PageUpscaleMetadata> UpscaledMergedPageMetadata { get; init; } = [];
     }
@@ -1988,8 +1989,9 @@ public class ChapterMergeRevertService(
             );
 
             // Read the old merged marker once, before the parts are restored, so each restored
-            // part can slice its page range out of it. Tolerant by construction: a legacy,
-            // missing or unreadable marker degrades every page instead of failing the revert.
+            // part can slice its page range out of it. Tolerant by construction: a schema-2
+            // marker maps its pages onto the archive's entries, while a legacy v1, missing or
+            // unreadable marker degrades every page instead of failing the revert.
             ArchiveUpscaleMetadataReadResult mergedRead =
                 await UpscaleMetadataArchiveMapper.ReadAlignedAsync(
                     upscalerJsonHandlingService,
@@ -2315,13 +2317,17 @@ public class ChapterMergeRevertService(
                 && partPages.Count > 0
             )
             {
-                // Full paginated marker: the part's slice of the old merged archive's pages,
+                // Full-set marker write: the part's slice of the old merged archive's pages,
                 // reindexed to the part's own 0..n-1 page order. Each slice page is aligned with
                 // the restored part archive's image entry at its index (the entries the part was
                 // just restored with): the output entry name becomes that final entry name, the
                 // source entry name keeps the old metadata's identity — falling back to the
                 // restored entry name — and the encoding snapshot rides along. A slice page
-                // beyond the archive's entries keeps the sliced record as-is.
+                // beyond the archive's entries keeps the sliced record as-is. The write policy
+                // decides the marker shape: a complete schema-2 slice produces schema 2, while a
+                // degraded legacy slice never produces a partial schema 2 — the restored part
+                // (normally without a marker) gets the legacy profile-only schema-1 marker, and an
+                // existing valid schema-1 marker is left untouched.
                 IReadOnlyList<string> restoredEntryNames = await ReadImageEntryNamesAsync(
                     upscaledPartPath,
                     cancellationToken
@@ -2350,7 +2356,8 @@ public class ChapterMergeRevertService(
             else
             {
                 // No slice available (legacy/no-marker source or a degenerate range): fall back
-                // to the profile-only write, which preserves any existing marker pages.
+                // to the profile-only write, which preserves the existing marker's version and
+                // content (any existing pages/modelsUsed/unknown fields survive).
                 await upscalerJsonHandlingService.WriteUpscalerJsonToChapterAsync(
                     upscaledPartPath,
                     chapter.UpscalerProfile,

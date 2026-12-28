@@ -2353,11 +2353,7 @@ public class IngestMergeReliabilityTests : IAsyncDisposable
             cbzOverride: new CbzConverter(
                 Substitute.For<IStringLocalizer<CbzConverter>>(),
                 new GenericFileSystem(),
-                NullLogger<CbzConverter>.Instance,
-                new UpscalerJsonHandlingService(
-                    NullLogger<UpscalerJsonHandlingService>.Instance,
-                    new GenericFileSystem()
-                )
+                NullLogger<CbzConverter>.Instance
             )
         );
         await harness.Processor.ProcessAsync(harness.Library, ct);

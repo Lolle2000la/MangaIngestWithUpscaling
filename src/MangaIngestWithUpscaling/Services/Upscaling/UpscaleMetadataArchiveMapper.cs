@@ -18,11 +18,11 @@ namespace MangaIngestWithUpscaling.Services.Upscaling;
 ///     not be opened).
 /// </param>
 /// <param name="Pages">
-///     One record per image entry, index-aligned with <see cref="ImageEntryNames" />. Marker
-///     pages whose <c>pageIndex</c> matches an entry are mapped verbatim (their output entry name
-///     completed from the aligned entry when the marker carries none); entries the marker does
-///     not cover (and every entry of a legacy/no-marker/unreadable archive) degrade tolerantly:
-///     the marker root's scale factor when one is defined (1..4), else <see
+///     One record per image entry, index-aligned with <see cref="ImageEntryNames" />. A validated
+///     schema-2 marker maps its pages one-for-one onto the archive's actual entries (the entry
+///     name becomes the output name, the raw source or entry name the source identity); every
+///     entry of a legacy v1/no-marker/unreadable archive (or a defensive mapping failure) degrades
+///     tolerantly: the marker root's scale factor when one is defined (1..4), else <see
 ///     cref="ScaleFactor.Unknown" />, the archive's entry name as a best-effort identity, and
 ///     every other field unknown.
 /// </param>
@@ -39,8 +39,9 @@ public sealed record ArchiveUpscaleMetadataReadResult(
 ///     Maps an archive's <c>upscaler.json</c> marker onto its image entries and between the marker
 ///     document and the shared <see cref="UpscalerProfile" /> / <see cref="PageUpscaleMetadata" />
 ///     shapes. Every read is tolerant: a missing, legacy or unreadable marker yields degraded
-///     records instead of throwing, so merge/revert callers can always produce a full paginated
-///     marker or a documented fallback.
+///     records instead of throwing, so merge/revert callers can always attempt a full marker
+///     write (the writer emits schema 2 only for complete pages and otherwise keeps the legacy
+///     v1 profile-only marker).
 /// </summary>
 public static class UpscaleMetadataArchiveMapper
 {
@@ -48,7 +49,8 @@ public static class UpscaleMetadataArchiveMapper
     ///     Reads <paramref name="archivePath" />'s marker and image entries and returns the marker
     ///     pages aligned by index with the archive's natural image order. Never throws on marker or
     ///     archive read failures: the status/error message report them and every page degrades
-    ///     (legacy marker root scale when defined, else unknown).
+    ///     (schema-2 pages map completely after strict validation; legacy v1 pages degrade to the
+    ///     marker root scale when defined, else unknown).
     /// </summary>
     public static async Task<ArchiveUpscaleMetadataReadResult> ReadAlignedAsync(
         IUpscalerJsonHandlingService markerService,
@@ -118,35 +120,37 @@ public static class UpscaleMetadataArchiveMapper
             : ScaleFactor.Unknown;
 
         var pages = new List<PageUpscaleMetadata>(imageEntryNames.Count);
-        IReadOnlyList<PageUpscaleJsonDto>? markerPages = marker.Document?.Pages;
-        if (status == UpscalerMarkerReadStatus.Found && markerPages is not null)
+        if (status == UpscalerMarkerReadStatus.Found && marker.Document?.Pages is not null)
         {
-            var byPageIndex = new Dictionary<int, PageUpscaleJsonDto>();
-            foreach (PageUpscaleJsonDto page in markerPages)
+            // The reader validates a schema-2 marker strictly (page count and stem order against
+            // the archive's ordered image entries), so the mapped pages align one-for-one with the
+            // actual archive entry names (with extension) as their output names. An unexpected
+            // mapping failure still degrades every page instead of escaping to merge/revert
+            // callers, and classifies the marker as unreadable like any other invalid v2 marker.
+            try
             {
-                // The reader already dropped malformed entries and duplicate indexes; keep the
-                // first occurrence defensively.
-                byPageIndex.TryAdd(page.PageIndex, page);
-            }
-
-            for (int index = 0; index < imageEntryNames.Count; index++)
-            {
-                string entryName = imageEntryNames[index];
-                pages.Add(
-                    byPageIndex.TryGetValue(index, out PageUpscaleJsonDto? dto)
-                        ? WithAlignedOutputName(
-                            PageUpscaleMetadataJsonMapping.FromJson(dto),
-                            entryName
-                        )
-                        : DegradedPage(index, legacyScaleFactor, entryName)
+                pages.AddRange(
+                    UpscalerMarkerMetadataMapping.FromMarkerDocument(
+                        marker.Document,
+                        imageEntryNames
+                    )
                 );
             }
+            catch (Exception ex)
+            {
+                status = UpscalerMarkerReadStatus.Unreadable;
+                errorMessage ??= ex.Message;
+                pages.Clear();
+            }
         }
-        else
+
+        if (pages.Count == 0 && imageEntryNames.Count > 0)
         {
-            // Legacy marker (pages absent), no marker or an unreadable archive: every page
-            // degrades to the marker root's scale factor when one is defined, else unknown, and
-            // carries the archive's own entry name as its best-effort identity.
+            // Legacy v1 marker (pages absent), no marker, an unreadable archive or a degraded
+            // schema-2 mapping: every page degrades to the marker root's scale factor when one is
+            // defined, else unknown, and carries the archive's own entry name as its best-effort
+            // identity.
+            pages.Clear();
             for (int index = 0; index < imageEntryNames.Count; index++)
             {
                 pages.Add(DegradedPage(index, legacyScaleFactor, imageEntryNames[index]));
@@ -208,22 +212,6 @@ public static class UpscaleMetadataArchiveMapper
             SourceEntryName = NormalizeEntryNameOrNull(entryName),
             OutputEntryName = NormalizeEntryNameOrNull(entryName),
         };
-
-    /// <summary>
-    ///     Completes a mapped page's output entry name from the archive entry it aligns with when
-    ///     the marker record carries none; the marker's own name wins when present. A later
-    ///     slice/remap reindexes the pages and updates the final output names there.
-    /// </summary>
-    private static PageUpscaleMetadata WithAlignedOutputName(
-        PageUpscaleMetadata page,
-        string entryName
-    ) =>
-        string.IsNullOrEmpty(page.OutputEntryName)
-            ? page with
-            {
-                OutputEntryName = NormalizeEntryNameOrNull(entryName),
-            }
-            : page;
 
     /// <summary>
     ///     Aligns a page record with the final archive entry it will be published under: the output

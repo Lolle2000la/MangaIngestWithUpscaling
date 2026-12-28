@@ -6,11 +6,11 @@ using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 namespace MangaIngestWithUpscaling.Shared.Services.Upscaling;
 
 /// <summary>
-///     One page's entry in the <c>upscaler.json</c> marker. Mirrors <see cref="PageUpscaleMetadata" />
-///     with camelCase JSON names and tolerant enum converters; unknown fields present in a marker
-///     are preserved in <see cref="ExtensionData" /> so a read/write round-trip never drops them.
-///     Every property is optional on read: a malformed or partial page entry is the marker reader's
-///     signal to drop the entry, never to reject the archive.
+///     One page's entry in the flat spool-journal metadata shape (owned by
+///     <see cref="Spool.PageSpoolJournal" />). Mirrors <see cref="PageUpscaleMetadata" /> with
+///     camelCase JSON names and tolerant enum converters; unknown fields are preserved in
+///     <see cref="ExtensionData" /> so a journal round-trip never drops them. Kept stable: the
+///     <c>upscaler.json</c> marker uses the strict nested schema-2 DTOs instead.
 /// </summary>
 public sealed class PageUpscaleJsonDto
 {
@@ -117,18 +117,244 @@ public sealed class PageUpscaleJsonDto
     public int? Quality { get; set; }
 
     /// <summary>
-    ///     Fields this build does not know, preserved verbatim so an older/newer marker survives a
-    ///     read/write round-trip.
+    ///     Fields this build does not know, preserved verbatim so an older/newer journal entry
+    ///     survives a read/write round-trip.
     /// </summary>
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? ExtensionData { get; set; }
 }
 
 /// <summary>
-///     The full <c>upscaler.json</c> marker document: the five legacy root profile fields plus the
-///     optional <c>schemaVersion</c> and <c>pages</c>. Unknown root fields are preserved in
-///     <see cref="ExtensionData" />. A null <see cref="Pages" /> means the property was absent
-///     (a legacy marker); an empty list means it was present and empty.
+///     One model entry of a schema-2 marker's <c>modelsUsed</c> object: the canonical base file
+///     name plus any unknown fields this build does not know. Unknown nested fields are tolerated
+///     on read but are not carried through a full marker rewrite, which rebuilds <c>modelsUsed</c>
+///     from the page models.
+/// </summary>
+public sealed class UpscalerMarkerModelInfoJsonDto
+{
+    /// <summary>Base name of the model file (non-blank, no directory component).</summary>
+    [JsonPropertyName("fileName")]
+    public required string FileName { get; set; }
+
+    /// <summary>Unknown model-info fields captured on read; not carried through a full rewrite.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtensionData { get; set; }
+}
+
+/// <summary>
+///     A schema-2 marker page's <c>upscalerConfig</c> object: the build and side that executed the
+///     page, the model id it used, and the optional profile overrides actually in force.
+///     <para>
+///     On read, <see cref="ScalingFactor" /> maps to the page's scale factor, while
+///     <see cref="CompressionFormat" /> and <see cref="Quality" /> are accepted as profile config
+///     overrides but are not aliased into the actual output encoding snapshot (the page
+///     <c>encoding</c> object or the root profile). Unknown nested fields are tolerated on read
+///     but are not carried through a full rewrite.
+///     </para>
+/// </summary>
+public sealed class UpscalerMarkerPageUpscalerConfigJsonDto
+{
+    /// <summary>Application/build version that produced the page; required non-blank.</summary>
+    [JsonPropertyName("upscalerVersion")]
+    public required string UpscalerVersion { get; set; }
+
+    /// <summary>
+    ///     Which side produced the page, as the readable string <c>"server"</c> or <c>"worker"</c>.
+    ///     Read case-insensitively; written lowercase.
+    /// </summary>
+    [JsonPropertyName("executionSide")]
+    public required string ExecutionSide { get; set; }
+
+    /// <summary>Numeric id of the model in the root <c>modelsUsed</c> object.</summary>
+    [JsonPropertyName("model")]
+    public required int Model { get; set; }
+
+    /// <summary>Optional per-page upscaler method override (numeric enum value).</summary>
+    [JsonPropertyName("upscalerMethod")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? UpscalerMethod { get; set; }
+
+    /// <summary>Optional per-page scale factor override (1..4).</summary>
+    [JsonPropertyName("scalingFactor")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? ScalingFactor { get; set; }
+
+    /// <summary>Optional per-page compression format override (0..3).</summary>
+    [JsonPropertyName("compressionFormat")]
+    [JsonConverter(typeof(NullableCompressionFormatJsonConverter))]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public CompressionFormat? CompressionFormat { get; set; }
+
+    /// <summary>Optional per-page quality override (&gt;= 0).</summary>
+    [JsonPropertyName("quality")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? Quality { get; set; }
+
+    /// <summary>Unknown upscaler-config fields captured on read; not carried through a full rewrite.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtensionData { get; set; }
+}
+
+/// <summary>
+///     A schema-2 marker page's optional <c>preprocessing</c> object, present only when some
+///     preprocessing occurred for the page. Unknown nested fields are tolerated on read but are
+///     not carried through a full marker rewrite.
+/// </summary>
+public sealed class UpscalerMarkerPagePreprocessingJsonDto
+{
+    /// <summary>The configured positive max dimension when one was selected.</summary>
+    [JsonPropertyName("maxDimension")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? MaxDimension { get; set; }
+
+    /// <summary>Whether the max-dimension resize actually applied (only valid with a max dimension).</summary>
+    [JsonPropertyName("maxDimensionApplied")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? MaxDimensionApplied { get; set; }
+
+    /// <summary>The smart-downscale factor in (0, 1) when one applied.</summary>
+    [JsonPropertyName("smartDownscale")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public double? SmartDownscale { get; set; }
+
+    /// <summary>Unknown preprocessing fields captured on read; not carried through a full rewrite.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtensionData { get; set; }
+}
+
+/// <summary>
+///     One positive pixel dimensions pair of a schema-2 marker page. Unknown nested fields are
+///     tolerated on read but are not carried through a full marker rewrite.
+/// </summary>
+public sealed class UpscalerMarkerDimensionsValueJsonDto
+{
+    /// <summary>Positive pixel width.</summary>
+    [JsonPropertyName("width")]
+    public required int Width { get; set; }
+
+    /// <summary>Positive pixel height.</summary>
+    [JsonPropertyName("height")]
+    public required int Height { get; set; }
+
+    /// <summary>Unknown dimension fields captured on read; not carried through a full rewrite.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtensionData { get; set; }
+}
+
+/// <summary>
+///     A schema-2 marker page's required <c>dimensions</c> object. Unknown nested fields are
+///     tolerated on read but are not carried through a full marker rewrite.
+/// </summary>
+public sealed class UpscalerMarkerPageDimensionsJsonDto
+{
+    /// <summary>Decoded original page dimensions; required positive values.</summary>
+    [JsonPropertyName("original")]
+    public required UpscalerMarkerDimensionsValueJsonDto Original { get; set; }
+
+    /// <summary>Final upscaled page dimensions; required positive values.</summary>
+    [JsonPropertyName("final")]
+    public required UpscalerMarkerDimensionsValueJsonDto Final { get; set; }
+
+    /// <summary>Dimensions handed to the engine after preprocessing, when it changed them.</summary>
+    [JsonPropertyName("preprocessed")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public UpscalerMarkerDimensionsValueJsonDto? Preprocessed { get; set; }
+
+    /// <summary>Unknown dimensions fields captured on read; not carried through a full rewrite.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtensionData { get; set; }
+}
+
+/// <summary>
+///     A schema-2 marker page's optional <c>encoding</c> snapshot, emitted only when the page's
+///     actual output encoding differs from the root profile. Both fields are required when present.
+///     Unknown nested fields are tolerated on read but are not carried through a full marker
+///     rewrite.
+/// </summary>
+public sealed class UpscalerMarkerPageEncodingJsonDto
+{
+    /// <summary>Actual compression format the page was encoded with (0..3).</summary>
+    [JsonPropertyName("compressionFormat")]
+    [JsonConverter(typeof(NullableCompressionFormatJsonConverter))]
+    public required CompressionFormat? CompressionFormat { get; set; }
+
+    /// <summary>Actual encoder quality (&gt;= 0).</summary>
+    [JsonPropertyName("quality")]
+    public required int Quality { get; set; }
+
+    /// <summary>Unknown encoding fields captured on read; not carried through a full rewrite.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtensionData { get; set; }
+}
+
+/// <summary>
+///     One page entry of a schema-2 <c>upscaler.json</c> marker. Unlike the flat spool-journal
+///     <see cref="PageUpscaleJsonDto" /> this is the strict nested marker shape: page order is the
+///     page index, <c>fileName</c> is the extension-less canonical archive stem, and unknown
+///     top-level page fields are captured in <see cref="ExtensionData" />. Top-level unknown page
+///     fields ride through <see cref="PageUpscaleMetadata.ExtensionData" /> and survive a full
+///     rewrite; unknown nested fields do not.
+/// </summary>
+public sealed class UpscalerMarkerPageJsonDto
+{
+    /// <summary>
+    ///     Canonical relative archive path of the upscaled page without its extension (forward
+    ///     slashes, no leading <c>./</c>, no backslash or trailing slash; folders and collision
+    ///     suffixes kept).
+    /// </summary>
+    [JsonPropertyName("fileName")]
+    public required string FileName { get; set; }
+
+    /// <summary>
+    ///     Canonical relative source-archive path with extension, emitted when the normalized
+    ///     source path differs from the normalized output archive path (extension, folder, stem or
+    ///     collision-suffix differences) or when the source extensions are mixed across the
+    ///     chapter's pages; omitted only when source and output paths are identical and source
+    ///     extensions are uniform.
+    /// </summary>
+    [JsonPropertyName("rawSourceFileName")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RawSourceFileName { get; set; }
+
+    /// <summary>Required execution configuration for the page.</summary>
+    [JsonPropertyName("upscalerConfig")]
+    public required UpscalerMarkerPageUpscalerConfigJsonDto UpscalerConfig { get; set; }
+
+    /// <summary>Preprocessing that occurred for the page; absent when none did.</summary>
+    [JsonPropertyName("preprocessing")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public UpscalerMarkerPagePreprocessingJsonDto? Preprocessing { get; set; }
+
+    /// <summary>Required original, optional preprocessed and required final dimensions.</summary>
+    [JsonPropertyName("dimensions")]
+    public required UpscalerMarkerPageDimensionsJsonDto Dimensions { get; set; }
+
+    /// <summary>UTC instant the page was upscaled; required ISO UTC timestamp.</summary>
+    [JsonPropertyName("upscaledAt")]
+    public required DateTime UpscaledAtUtc { get; set; }
+
+    /// <summary>Actual output encoding when it differs from the root profile; both fields required.</summary>
+    [JsonPropertyName("encoding")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public UpscalerMarkerPageEncodingJsonDto? Encoding { get; set; }
+
+    /// <summary>Whether the page is colour (the inverse of grayscale).</summary>
+    [JsonPropertyName("isColor")]
+    public required bool IsColor { get; set; }
+
+    /// <summary>Unknown top-level page fields, carried through a full rewrite.</summary>
+    [JsonExtensionData]
+    public Dictionary<string, JsonElement>? ExtensionData { get; set; }
+}
+
+/// <summary>
+///     The full <c>upscaler.json</c> marker document. A schema-1 (legacy) marker carries only the
+///     five root profile fields (an absent/null or explicit <c>schemaVersion = 1</c>, no
+///     <c>pages</c>, <c>modelsUsed</c> or <c>grayscaleDetectionThreshold</c>). A schema-2 marker
+///     additionally carries <c>schemaVersion = 2</c>, a finite <c>grayscaleDetectionThreshold</c>,
+///     the <c>modelsUsed</c> object and the ordered <c>pages</c> array. Unknown root fields are
+///     captured in <see cref="ExtensionData" /> and preserved through a full rewrite; unknown
+///     nested fields are only tolerated on read.
 /// </summary>
 public sealed class UpscalerJsonDocumentDto
 {
@@ -155,25 +381,44 @@ public sealed class UpscalerJsonDocumentDto
     public required int Quality { get; set; }
 
     /// <summary>
-    ///     Marker schema version. Absent/null on legacy markers; any integer is accepted on read
-    ///     (a future version's number is preserved, not rejected). Omitted from the output when null.
+    ///     Marker schema version. Absent/null on legacy markers, 1 for an explicit legacy marker
+    ///     and 2 for the per-page schema. Any other integer is unsupported and makes the marker
+    ///     unreadable. Omitted from the output when null.
     /// </summary>
     [JsonPropertyName("schemaVersion")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? SchemaVersion { get; set; }
 
     /// <summary>
-    ///     Per-page metadata. Null when the property was absent (legacy marker); the list is
-    ///     replaced wholesale by a full write. Omitted from the output when null.
+    ///     Schema-2 grayscale detection threshold in effect for the run (finite number). Null on
+    ///     schema-1 documents and omitted when null.
     /// </summary>
-    [JsonPropertyName("pages")]
-    [JsonConverter(typeof(PageUpscaleListJsonConverter))]
+    [JsonPropertyName("grayscaleDetectionThreshold")]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
-    public List<PageUpscaleJsonDto>? Pages { get; set; }
+    public double? GrayscaleDetectionThreshold { get; set; }
 
     /// <summary>
-    ///     Root fields this build does not know, preserved verbatim so a read/write round-trip
-    ///     never drops them.
+    ///     Schema-2 models used by the pages, keyed by the canonical decimal model id string.
+    ///     Null on schema-1 documents and omitted when null.
+    /// </summary>
+    [JsonPropertyName("modelsUsed")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, UpscalerMarkerModelInfoJsonDto>? ModelsUsed { get; set; }
+
+    /// <summary>
+    ///     Schema-2 per-page metadata in page-index order (there is no pageIndex field). Null on
+    ///     schema-1 documents and omitted when null.
+    /// </summary>
+    [JsonPropertyName("pages")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<UpscalerMarkerPageJsonDto>? Pages { get; set; }
+
+    /// <summary>
+    ///     Root fields this build does not know. They survive the profile-only raw patch verbatim
+    ///     and are re-emitted on a full rewrite (even when the existing marker's pages no longer
+    ///     align with the archive, provided the root profile fields are valid). Unknown fields
+    ///     nested inside root objects such as <c>modelsUsed</c> or a page's nested objects are not
+    ///     carried through a full rewrite.
     /// </summary>
     [JsonExtensionData]
     public Dictionary<string, JsonElement>? ExtensionData { get; set; }
@@ -498,124 +743,10 @@ public sealed class TolerantEnumJsonConverter<T> : JsonConverter<T>
 }
 
 /// <summary>
-///     Read/write converter for the marker's <c>pages</c> array implementing its documented policy:
-///     a non-array value is an error (the marker reader reports the archive as unreadable); each
-///     array entry that fails to parse or lacks a valid non-negative integer <c>pageIndex</c> is
-///     dropped; a repeated <c>pageIndex</c> keeps its first valid occurrence; the surviving entries
-///     are sorted by <c>pageIndex</c>. Malformed entries therefore never make a marker unreadable.
-/// </summary>
-public sealed class PageUpscaleListJsonConverter : JsonConverter<List<PageUpscaleJsonDto>?>
-{
-    public override List<PageUpscaleJsonDto>? Read(
-        ref Utf8JsonReader reader,
-        Type typeToConvert,
-        JsonSerializerOptions options
-    )
-    {
-        // Present-but-null is an error like any other non-array, matching the class policy; a
-        // legacy marker's pages property is absent and never reaches this converter.
-        if (reader.TokenType != JsonTokenType.StartArray)
-        {
-            throw new JsonException("upscaler.json 'pages' must be a JSON array.");
-        }
-
-        var pages = new List<PageUpscaleJsonDto>();
-        var seenPageIndexes = new HashSet<int>();
-
-        while (reader.Read())
-        {
-            if (reader.TokenType == JsonTokenType.EndArray)
-            {
-                break;
-            }
-
-            // Buffer the entry so a malformed one can be dropped without failing the whole marker.
-            JsonElement element;
-            using (JsonDocument document = JsonDocument.ParseValue(ref reader))
-            {
-                element = document.RootElement.Clone();
-            }
-
-            if (
-                !TryGetValidPageIndex(element, out int pageIndex)
-                || seenPageIndexes.Contains(pageIndex)
-            )
-            {
-                continue;
-            }
-
-            try
-            {
-                PageUpscaleJsonDto? page = JsonSerializer.Deserialize<PageUpscaleJsonDto>(
-                    element.GetRawText(),
-                    options
-                );
-                if (page is not null)
-                {
-                    pages.Add(page);
-                    // The index is claimed only after a successful parse: a malformed entry must
-                    // not block a later valid entry carrying the same pageIndex.
-                    seenPageIndexes.Add(pageIndex);
-                }
-            }
-            catch (JsonException)
-            {
-                // A page entry this build cannot parse is ignored, per the documented policy.
-            }
-        }
-
-        pages.Sort((a, b) => a.PageIndex.CompareTo(b.PageIndex));
-        return pages;
-    }
-
-    public override void Write(
-        Utf8JsonWriter writer,
-        List<PageUpscaleJsonDto>? value,
-        JsonSerializerOptions options
-    )
-    {
-        if (value is null)
-        {
-            writer.WriteNullValue();
-            return;
-        }
-
-        writer.WriteStartArray();
-        foreach (PageUpscaleJsonDto page in value)
-        {
-            JsonSerializer.Serialize(writer, page, options);
-        }
-        writer.WriteEndArray();
-    }
-
-    private static bool TryGetValidPageIndex(JsonElement element, out int pageIndex)
-    {
-        pageIndex = 0;
-        if (element.ValueKind != JsonValueKind.Object)
-        {
-            return false;
-        }
-
-        foreach (JsonProperty property in element.EnumerateObject())
-        {
-            if (
-                string.Equals(property.Name, "pageIndex", StringComparison.OrdinalIgnoreCase)
-                && property.Value.ValueKind == JsonValueKind.Number
-                && property.Value.TryGetInt32(out int candidate)
-                && candidate >= 0
-            )
-            {
-                pageIndex = candidate;
-                return true;
-            }
-        }
-
-        return false;
-    }
-}
-
-/// <summary>
-///     Maps between the shared <see cref="PageUpscaleMetadata" /> DTO and its marker JSON form.
+///     Maps between the shared <see cref="PageUpscaleMetadata" /> DTO and the flat spool-journal
+///     JSON form (<see cref="PageUpscaleJsonDto" />). This flat shape is owned by the spool journal
+///     and is deliberately kept stable; the <c>upscaler.json</c> marker's nested schema-2 shape is
+///     mapped by <see cref="UpscalerMarkerMetadataMapping" /> instead.
 ///     Both directions normalize: undefined enum values collapse to their <c>Unknown</c> member
 ///     (a nullable <see cref="CompressionFormat" />, which has no Unknown member, collapses to
 ///     null), <see cref="PageUpscaleMetadata.ModelFileName" /> is reduced to a base name, entry
@@ -794,4 +925,267 @@ public static class PageUpscaleMetadataJsonMapping
                 _ => DateTime.SpecifyKind(instant, DateTimeKind.Utc),
             }
             : null;
+}
+
+/// <summary>
+///     Maps between the shared <see cref="PageUpscaleMetadata" /> DTO and the nested schema-2
+///     <c>upscaler.json</c> marker document. Root values are inherited by pages (scale factor,
+///     compression format and quality unless the page overrides them / carries an encoding
+///     snapshot); <see cref="UpscaleModel" /> plus canonical model file names come from the root
+///     <c>modelsUsed</c> object; entry names follow the archive's actual image entries when the
+///     caller supplies them. Undefined enum values collapse to their <c>Unknown</c> member and
+///     timestamps are carried as UTC. Unknown top-level page fields ride in
+///     <see cref="PageUpscaleMetadata.ExtensionData" />; unknown nested fields are tolerated on
+///     read but are not carried through the mapping or a full rewrite. On read,
+///     <c>upscalerConfig.scalingFactor</c> maps to the page scale factor while
+///     <c>upscalerConfig.compressionFormat</c>/<c>quality</c> are accepted as profile config
+///     overrides and are not aliased into the actual output encoding snapshot.
+/// </summary>
+public static class UpscalerMarkerMetadataMapping
+{
+    /// <summary>
+    ///     Maps every page of a validated schema-2 marker document, in page order. A schema-1
+    ///     document (no <c>pages</c>) maps to an empty list.
+    /// </summary>
+    /// <param name="document">The parsed marker document.</param>
+    /// <param name="archiveEntryNames">
+    ///     The archive's ordered supported image entry names, when the marker was aligned with an
+    ///     archive; the actual entry names (with extension) then become each page's
+    ///     <see cref="PageUpscaleMetadata.OutputEntryName" />.
+    /// </param>
+    public static IReadOnlyList<PageUpscaleMetadata> FromMarkerDocument(
+        UpscalerJsonDocumentDto document,
+        IReadOnlyList<string>? archiveEntryNames = null
+    )
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        if (document.Pages is null)
+        {
+            return [];
+        }
+
+        if (archiveEntryNames is not null && archiveEntryNames.Count != document.Pages.Count)
+        {
+            throw new ArgumentException(
+                "The archive entry list does not match the marker page count.",
+                nameof(archiveEntryNames)
+            );
+        }
+
+        var pages = new List<PageUpscaleMetadata>(document.Pages.Count);
+        for (int index = 0; index < document.Pages.Count; index++)
+        {
+            pages.Add(
+                FromMarkerPage(
+                    document,
+                    index,
+                    archiveEntryNames is null ? null : archiveEntryNames[index]
+                )
+            );
+        }
+
+        return pages;
+    }
+
+    /// <summary>
+    ///     Maps one validated schema-2 marker page (by page-index position in
+    ///     <see cref="UpscalerJsonDocumentDto.Pages" />) to the shared metadata record.
+    /// </summary>
+    /// <param name="document">The parsed marker document.</param>
+    /// <param name="pageIndex">Zero-based index into the document's ordered page list.</param>
+    /// <param name="archiveEntryName">
+    ///     The actual upscaled archive entry name (with extension) when this page is aligned with
+    ///     an archive; null for a standalone mapping, which falls back to the marker page's
+    ///     extension-less <c>fileName</c>.
+    /// </param>
+    public static PageUpscaleMetadata FromMarkerPage(
+        UpscalerJsonDocumentDto document,
+        int pageIndex,
+        string? archiveEntryName = null
+    )
+    {
+        ArgumentNullException.ThrowIfNull(document);
+        if (document.Pages is null || pageIndex < 0 || pageIndex >= document.Pages.Count)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(pageIndex),
+                "The marker document has no page at that index."
+            );
+        }
+
+        UpscalerMarkerPageJsonDto page = document.Pages[pageIndex];
+        UpscalerMarkerPageUpscalerConfigJsonDto config = page.UpscalerConfig
+            ?? throw new InvalidOperationException("Marker page has no upscalerConfig.");
+        if (document.ModelsUsed is null)
+        {
+            throw new InvalidOperationException("Marker document has no modelsUsed.");
+        }
+
+        string modelKey = config.Model.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if (
+            !document.ModelsUsed.TryGetValue(
+                modelKey,
+                out UpscalerMarkerModelInfoJsonDto? modelInfo
+            )
+        )
+        {
+            throw new InvalidOperationException(
+                $"Marker page model id {config.Model} is not present in modelsUsed."
+            );
+        }
+
+        UpscaleModel model;
+        if (config.Model is >= 1 and <= 64 && Enum.IsDefined((UpscaleModel)config.Model))
+        {
+            model = (UpscaleModel)config.Model;
+        }
+        else if (config.Model >= UpscalerMarkerSchemaLimits.CustomModelIdMinimum)
+        {
+            model = UpscaleModel.Unknown;
+        }
+        else
+        {
+            throw new InvalidOperationException(
+                $"Marker page model id {config.Model} is not a known or custom model id."
+            );
+        }
+
+        UpscalerMarkerPageDimensionsJsonDto dimensions = page.Dimensions
+            ?? throw new InvalidOperationException("Marker page has no dimensions.");
+
+        ScaleFactor scaleFactor = config.ScalingFactor is int pageScale
+            ? (ScaleFactor)pageScale
+            : (ScaleFactor)document.ScalingFactor;
+
+        CompressionFormat compressionFormat = page.Encoding?.CompressionFormat
+            ?? document.CompressionFormat;
+        int quality = page.Encoding?.Quality ?? document.Quality;
+
+        int? maxDimension = null;
+        bool maxDimensionSelected = false;
+        bool maxDimensionApplied = false;
+        double? smartDownscaleFactor = null;
+        if (page.Preprocessing is UpscalerMarkerPagePreprocessingJsonDto preprocessing)
+        {
+            smartDownscaleFactor = preprocessing.SmartDownscale;
+            if (preprocessing.MaxDimension is int configuredMax)
+            {
+                maxDimension = configuredMax;
+                maxDimensionSelected = true;
+                maxDimensionApplied = preprocessing.MaxDimensionApplied ?? false;
+            }
+        }
+
+        string normalizedFileName = NormalizeEntryName(page.FileName)!;
+        string? normalizedArchiveEntry = NormalizeEntryName(archiveEntryName);
+        string outputEntryName = normalizedArchiveEntry ?? normalizedFileName;
+        string sourceEntryName = NormalizeEntryName(page.RawSourceFileName)
+            ?? normalizedArchiveEntry
+            ?? normalizedFileName;
+
+        return new PageUpscaleMetadata
+        {
+            PageIndex = pageIndex,
+            Model = model,
+            ModelFileName = NormalizeBaseModelFileName(modelInfo.FileName),
+            UpscalerVersion = config.UpscalerVersion,
+            ExecutionSide = ParseExecutionSide(config.ExecutionSide),
+            UpscaledAtUtc = ToUtc(page.UpscaledAtUtc),
+            OriginalWidth = dimensions.Original.Width,
+            OriginalHeight = dimensions.Original.Height,
+            PreprocessedWidth = dimensions.Preprocessed?.Width ?? dimensions.Original.Width,
+            PreprocessedHeight = dimensions.Preprocessed?.Height ?? dimensions.Original.Height,
+            UpscaledWidth = dimensions.Final.Width,
+            UpscaledHeight = dimensions.Final.Height,
+            ScaleFactor = Enum.IsDefined(scaleFactor) ? scaleFactor : ScaleFactor.Unknown,
+            MaxDimension = maxDimension,
+            MaxDimensionSelected = maxDimensionSelected,
+            MaxDimensionApplied = maxDimensionApplied,
+            SmartDownscaleFactor = smartDownscaleFactor,
+            IsGrayscale = !page.IsColor,
+            SourceEntryName = sourceEntryName,
+            OutputEntryName = outputEntryName,
+            CompressionFormat = Enum.IsDefined(compressionFormat) ? compressionFormat : null,
+            Quality = quality,
+            ExtensionData = CloneExtensionData(page.ExtensionData),
+        };
+    }
+
+    internal static string? NormalizeEntryName(string? entryName)
+    {
+        if (string.IsNullOrWhiteSpace(entryName))
+        {
+            return null;
+        }
+
+        string normalized = PreprocessedPageMetadata.NormalizeEntryName(entryName!);
+        return normalized.Length == 0 ? null : normalized;
+    }
+
+    internal static string? NormalizeBaseModelFileName(string? fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName))
+        {
+            return null;
+        }
+
+        string normalized = fileName!.Replace('\\', '/');
+        normalized = normalized[(normalized.LastIndexOf('/') + 1)..];
+        return normalized.Length == 0 ? null : normalized;
+    }
+
+    internal static string StripExtension(string entryName)
+    {
+        string extension = Path.GetExtension(entryName);
+        return extension.Length == 0 ? entryName : entryName[..^extension.Length];
+    }
+
+    internal static DateTime? ToUtc(DateTime? value) =>
+        value is DateTime instant
+            ? instant.Kind switch
+            {
+                DateTimeKind.Utc => instant,
+                DateTimeKind.Local => instant.ToUniversalTime(),
+                _ => DateTime.SpecifyKind(instant, DateTimeKind.Utc),
+            }
+            : null;
+
+    internal static Dictionary<string, JsonElement>? CloneExtensionData(
+        Dictionary<string, JsonElement>? extensionData
+    ) =>
+        extensionData is null
+            ? null
+            : extensionData.ToDictionary(
+                pair => pair.Key,
+                pair => pair.Value.Clone(),
+                StringComparer.Ordinal
+            );
+
+    private static UpscaleExecutionSide ParseExecutionSide(string executionSide) =>
+        executionSide switch
+        {
+            string side when string.Equals(side, "server", StringComparison.OrdinalIgnoreCase) =>
+                UpscaleExecutionSide.Server,
+            string side when string.Equals(side, "worker", StringComparison.OrdinalIgnoreCase) =>
+                UpscaleExecutionSide.Worker,
+            _ => throw new InvalidOperationException(
+                $"Marker page executionSide '{executionSide}' is neither 'server' nor 'worker'."
+            ),
+        };
+}
+
+/// <summary>Shared limits of the schema-2 marker model id space.</summary>
+public static class UpscalerMarkerSchemaLimits
+{
+    /// <summary>
+    ///     Model ids at or above this value are custom/user models; ids between the last shipped
+    ///     model id and this threshold are reserved and invalid.
+    /// </summary>
+    public const int CustomModelIdMinimum = 1_000_000;
+
+    /// <summary>Highest shipped model id (the last defined <see cref="UpscaleModel" /> value).</summary>
+    public const int MaxShippedModelId = 64;
+
+    /// <summary>Current per-page marker schema version.</summary>
+    public const int CurrentSchemaVersion = 2;
 }

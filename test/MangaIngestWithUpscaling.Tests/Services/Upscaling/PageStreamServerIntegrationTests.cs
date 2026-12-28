@@ -436,41 +436,24 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         );
         Assert.Equal(PersistedTaskStatus.Completed, task.Status);
 
-        // The published archive carries the full per-page marker. This test's worker never
-        // negotiates the PageUpscaleMetadata capability, so the server commits degraded records
-        // (index, worker side, now) for every page: the marker must still describe every page,
-        // with the unknown enums written as their numeric zero rather than dropped. The degraded
-        // record still carries the page identity — the descriptor is the archive's truth for the
-        // entry names — while the encoding snapshot stays unknown.
+        // This test's worker never negotiates the PageUpscaleMetadata capability, so the server
+        // commits degraded records (index, worker side, now) for every page. Those pages are
+        // metadata-incomplete, so a full write never produces a partial schema-2 marker: the
+        // fresh archive gets the legacy five-field schema-1 profile marker (no pages), while the
+        // degraded rows are still persisted below.
         string markerJson = ReadEntryText(zip, "upscaler.json");
         using JsonDocument marker = JsonDocument.Parse(markerJson);
         JsonElement markerRoot = marker.RootElement;
-        Assert.Equal(2, markerRoot.GetProperty("schemaVersion").GetInt32());
-        JsonElement markerPages = markerRoot.GetProperty("pages");
-        Assert.Equal(JsonValueKind.Array, markerPages.ValueKind);
-        Assert.Equal(2, markerPages.GetArrayLength());
-        for (int pageIndex = 0; pageIndex < markerPages.GetArrayLength(); pageIndex++)
-        {
-            JsonElement page = markerPages[pageIndex];
-            Assert.Equal(pageIndex, page.GetProperty("pageIndex").GetInt32());
-            Assert.Equal(0, page.GetProperty("model").GetInt32());
-            Assert.Equal(
-                (int)UpscaleExecutionSide.Worker,
-                page.GetProperty("executionSide").GetInt32()
-            );
-            Assert.False(string.IsNullOrEmpty(page.GetProperty("upscaledAt").GetString()));
-            Assert.Equal(0, page.GetProperty("scaleFactor").GetInt32());
-            Assert.Equal(
-                pageIndex == 0 ? "001.jpg" : "002.jpg",
-                page.GetProperty("sourceEntryName").GetString()
-            );
-            Assert.Equal(
-                pageIndex == 0 ? "001.webp" : "002.webp",
-                page.GetProperty("outputEntryName").GetString()
-            );
-            Assert.Equal(JsonValueKind.Null, page.GetProperty("compressionFormat").ValueKind);
-            Assert.Equal(JsonValueKind.Null, page.GetProperty("quality").ValueKind);
-        }
+        Assert.False(markerRoot.TryGetProperty("pages", out _));
+        Assert.True(
+            !markerRoot.TryGetProperty("schemaVersion", out JsonElement markerVersion)
+                || markerVersion.GetInt32() == 1
+        );
+        Assert.Equal(_profile.Name, markerRoot.GetProperty("name").GetString());
+        Assert.Equal(
+            (int)_profile.ScalingFactor,
+            markerRoot.GetProperty("scalingFactor").GetInt32()
+        );
 
         // The rows persisted after the satisfied mark mirror the marker: one row per page with the
         // worker side, a timestamp and the descriptor's entry names, and the unknown enums stored
@@ -3408,6 +3391,18 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         )
         {
             WriteEntry(zip, "002.webp", new byte[] { 6, 5, 4 });
+        }
+
+        await using (
+            ZipArchive zip = await ZipFile.OpenAsync(
+                _upscaledPath,
+                ZipArchiveMode.Update,
+                TestContext.Current.CancellationToken
+            )
+        )
+        {
+            // The schema-2 writer validates the marker against the archive's image entries, so
+            // the marker is written once the archive's pages are in place.
             await markerWriter.WriteUpscalerJsonAsync(
                 zip,
                 _profile,
@@ -3416,13 +3411,19 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
                     {
                         PageIndex = 0,
                         Model = UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
+                        UpscalerVersion = "old-v1",
                         ExecutionSide = UpscaleExecutionSide.Server,
                         UpscaledAtUtc = new DateTime(2025, 11, 2, 3, 4, 5, DateTimeKind.Utc),
+                        OriginalWidth = 100,
+                        OriginalHeight = 200,
+                        UpscaledWidth = 400,
+                        UpscaledHeight = 800,
                         ScaleFactor = SharedScaleFactor.ThreeX,
                         SourceEntryName = "002.jpg",
                         OutputEntryName = "002.webp",
                         CompressionFormat = SharedCompressionFormat.Webp,
                         Quality = 85,
+                        IsGrayscale = false,
                     },
                 ],
                 TestContext.Current.CancellationToken
@@ -3474,8 +3475,17 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
                 EngineMetadata = new SharedPageUpscaleMetadata
                 {
                     PageIndex = 0,
+                    Model = UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
+                    UpscalerVersion = "worker-v1",
+                    UpscaledAtUtc = new DateTime(2025, 11, 2, 3, 4, 5, DateTimeKind.Utc),
+                    OriginalWidth = 100,
+                    OriginalHeight = 200,
+                    UpscaledWidth = 400,
+                    UpscaledHeight = 800,
+                    ScaleFactor = SharedScaleFactor.TwoX,
                     CompressionFormat = SharedCompressionFormat.Png,
                     Quality = 92,
+                    IsGrayscale = false,
                 },
             };
             var sut = CreatePageStreamClient(worker);
@@ -3500,46 +3510,49 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
             Assert.Equal(2, markerRoot.GetProperty("schemaVersion").GetInt32());
             JsonElement markerPages = markerRoot.GetProperty("pages");
             Assert.Equal(2, markerPages.GetArrayLength());
-            Assert.Equal(0, markerPages[0].GetProperty("pageIndex").GetInt32());
+
+            JsonElement page0 = markerPages[0];
+            Assert.Equal("001", page0.GetProperty("fileName").GetString());
+            JsonElement config0 = page0.GetProperty("upscalerConfig");
+            Assert.Equal("worker", config0.GetProperty("executionSide").GetString());
             Assert.Equal(
-                (int)UpscaleExecutionSide.Worker,
-                markerPages[0].GetProperty("executionSide").GetInt32()
+                (int)UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
+                config0.GetProperty("model").GetInt32()
             );
-            Assert.Equal(1, markerPages[1].GetProperty("pageIndex").GetInt32());
+            Assert.False(config0.TryGetProperty("scalingFactor", out _));
+            // The source extension (.jpg) differs from the output extension (.webp), so the
+            // writer records the normalized source entry explicitly.
+            Assert.Equal("001.jpg", page0.GetProperty("rawSourceFileName").GetString());
+
+            // The repaired page's merged record carries the engine's encoding snapshot, which
+            // survived the worker proto, the server's sanitize and the repair merge verbatim.
+            JsonElement encoding0 = page0.GetProperty("encoding");
             Assert.Equal(
-                (int)UpscaleExecutionSide.Server,
-                markerPages[1].GetProperty("executionSide").GetInt32()
+                (int)SharedCompressionFormat.Png,
+                encoding0.GetProperty("compressionFormat").GetInt32()
             );
+            Assert.Equal(92, encoding0.GetProperty("quality").GetInt32());
+
+            // The untouched old page keeps the old record's side, scale, model and encoding.
+            JsonElement page1 = markerPages[1];
+            Assert.Equal("002", page1.GetProperty("fileName").GetString());
+            JsonElement config1 = page1.GetProperty("upscalerConfig");
+            Assert.Equal("server", config1.GetProperty("executionSide").GetString());
             Assert.Equal(
                 (int)SharedScaleFactor.ThreeX,
-                markerPages[1].GetProperty("scaleFactor").GetInt32()
+                config1.GetProperty("scalingFactor").GetInt32()
             );
             Assert.Equal(
                 (int)UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
-                markerPages[1].GetProperty("model").GetInt32()
+                config1.GetProperty("model").GetInt32()
             );
-
-            // The repaired page's merged record carries the manifest's entry names (the worker
-            // stamped them from the manifest because the engine reported none) and the engine's
-            // encoding snapshot, which survived the worker proto, the server's sanitize and the
-            // repair merge verbatim.
-            Assert.Equal("001.jpg", markerPages[0].GetProperty("sourceEntryName").GetString());
-            Assert.Equal("001.webp", markerPages[0].GetProperty("outputEntryName").GetString());
-            Assert.Equal(
-                (int)SharedCompressionFormat.Png,
-                markerPages[0].GetProperty("compressionFormat").GetInt32()
-            );
-            Assert.Equal(92, markerPages[0].GetProperty("quality").GetInt32());
-
-            // The untouched old page keeps the old record's identity and encoding snapshot; its
-            // output entry name is the final entry it lands under (unchanged here).
-            Assert.Equal("002.jpg", markerPages[1].GetProperty("sourceEntryName").GetString());
-            Assert.Equal("002.webp", markerPages[1].GetProperty("outputEntryName").GetString());
+            Assert.Equal("002.jpg", page1.GetProperty("rawSourceFileName").GetString());
+            JsonElement encoding1 = page1.GetProperty("encoding");
             Assert.Equal(
                 (int)SharedCompressionFormat.Webp,
-                markerPages[1].GetProperty("compressionFormat").GetInt32()
+                encoding1.GetProperty("compressionFormat").GetInt32()
             );
-            Assert.Equal(85, markerPages[1].GetProperty("quality").GetInt32());
+            Assert.Equal(85, encoding1.GetProperty("quality").GetInt32());
 
             // The chapter's rows come from the merged set and are synced against the published bytes.
             await using ApplicationDbContext context = await _database.CreateContextAsync(
@@ -3573,6 +3586,272 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
             RemoteServerCapabilities.Reset();
         }
     }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task RepairsMixedWidthMissingPages_FinalizesWorkArchiveAndMarkersInNaturalOrder()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        // The source has pages 2, 5 and 10; the old upscaled chapter only has 5 with a complete v2
+        // marker. The repair's missing-page list is ordinal ["10", "2"], so the manifest descriptor
+        // order is ordinal too, while the repair work archive and marker must be natural ["2", "10"].
+        Directory.CreateDirectory(Path.GetDirectoryName(_sourcePath)!);
+        if (File.Exists(_sourcePath))
+        {
+            File.Delete(_sourcePath);
+        }
+
+        using (ZipArchive source = ZipFile.Open(_sourcePath, ZipArchiveMode.Create))
+        {
+            WriteEntry(source, "2.jpg", new byte[] { 2, 0, 1 });
+            WriteEntry(source, "5.jpg", new byte[] { 5, 0, 5 });
+            WriteEntry(source, "10.jpg", new byte[] { 10, 0, 1 });
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(_upscaledPath)!);
+        if (File.Exists(_upscaledPath))
+        {
+            File.Delete(_upscaledPath);
+        }
+
+        using (ZipArchive old = ZipFile.Open(_upscaledPath, ZipArchiveMode.Create))
+        {
+            WriteEntry(old, "5.webp", new byte[] { 5, 5, 5 });
+        }
+
+        IUpscalerJsonHandlingService markerService =
+            _app.Services.GetRequiredService<IUpscalerJsonHandlingService>();
+        await using (
+            ZipArchive oldMarkerArchive = await ZipFile.OpenAsync(
+                _upscaledPath,
+                ZipArchiveMode.Update,
+                ct
+            )
+        )
+        {
+            await markerService.WriteUpscalerJsonAsync(
+                oldMarkerArchive,
+                _profile,
+                [
+                    new SharedPageUpscaleMetadata
+                    {
+                        PageIndex = 0,
+                        Model = UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
+                        UpscalerVersion = "old-v1",
+                        ExecutionSide = UpscaleExecutionSide.Server,
+                        UpscaledAtUtc = new DateTime(2025, 11, 2, 3, 4, 5, DateTimeKind.Utc),
+                        OriginalWidth = 100,
+                        OriginalHeight = 200,
+                        UpscaledWidth = 400,
+                        UpscaledHeight = 800,
+                        ScaleFactor = SharedScaleFactor.ThreeX,
+                        SourceEntryName = "5.jpg",
+                        OutputEntryName = "5.webp",
+                        CompressionFormat = SharedCompressionFormat.Webp,
+                        Quality = 85,
+                        IsGrayscale = false,
+                    },
+                ],
+                ct
+            );
+        }
+
+        _metadata
+            .AnalyzePageDifferencesAsync(Arg.Any<string?>(), Arg.Any<string?>())
+            .Returns(new PageDifferenceResult(new[] { "10", "2" }, Array.Empty<string>()));
+
+        var processor = _app.Services.GetRequiredService<DistributedUpscaleTaskProcessor>();
+        using (IServiceScope scope = _app.Services.CreateScope())
+        {
+            PersistedTask repairTask = await LoadTaskAsync(_repairTaskId);
+            Assert.Equal(
+                DistributedUpscaleTaskProcessor.RepairPreparationOutcome.Prepared,
+                await processor.PrepareRepairTaskForRemote(
+                    (RepairUpscaleTask)repairTask.Data,
+                    repairTask,
+                    scope.ServiceProvider,
+                    CancellationToken.None
+                )
+            );
+        }
+
+        string? workArchivePath = processor
+            .GetRemoteRepairState(_repairTaskId)
+            ?.UpscaledMissingPagesCbzPath;
+        Assert.NotNull(workArchivePath);
+
+        // Capture the repair work archive bytes as the finalize commits it, before completion cleans
+        // the work path up, so its entry order and marker can be asserted without a production hook.
+        byte[]? capturedRepairWorkArchive = null;
+        _fileSystem.OnMove = (source, destination, _) =>
+        {
+            if (string.Equals(destination, workArchivePath, StringComparison.Ordinal))
+            {
+                capturedRepairWorkArchive = File.ReadAllBytes(source);
+            }
+
+            return null;
+        };
+
+        var client = new RemoteUpscalingServiceClient(_channel);
+        RemoteCheckConnectionResponse handshake = await client.CheckConnectionAsync(
+            RemoteServerCapabilities.CreateHandshakeRequest(),
+            cancellationToken: ct
+        );
+        Assert.True(handshake.Success);
+        RemoteServerCapabilities.Negotiate(handshake.Capabilities);
+        try
+        {
+            // Descriptor 0 is "10" and descriptor 1 is "2" (ordinal manifest order). Each page's
+            // worker metadata is distinct, so swapped pairing or missing reindexing is visible in
+            // the work marker and the merged chapter marker.
+            var worker = new FakeWorkerClient
+            {
+                MetadataByIndex = index =>
+                    index switch
+                    {
+                        0 => CompleteWorkerMetadata(
+                            0,
+                            "ten-v1",
+                            SharedScaleFactor.FourX,
+                            SharedCompressionFormat.Png,
+                            77
+                        ),
+                        1 => CompleteWorkerMetadata(
+                            1,
+                            "two-v1",
+                            SharedScaleFactor.ThreeX,
+                            SharedCompressionFormat.Jpg,
+                            66
+                        ),
+                        _ => null,
+                    },
+            };
+            var sut = CreatePageStreamClient(worker);
+            await sut.RunAsync(client, _repairTaskId, _profile, ct);
+        }
+        finally
+        {
+            RemoteServerCapabilities.Reset();
+        }
+
+        Assert.NotNull(capturedRepairWorkArchive);
+        string snapshotPath = Path.Combine(_root, "captured-repair-work.cbz");
+        await File.WriteAllBytesAsync(snapshotPath, capturedRepairWorkArchive!, ct);
+
+        // (a) The repair work archive's entries are written in natural order (2 before 10), with
+        // each page's own reversed source bytes.
+        using (ZipArchive work = ZipFile.OpenRead(snapshotPath))
+        {
+            Assert.Equal(
+                new[] { "2.webp", "10.webp" },
+                work.Entries.Where(e => e.FullName != "upscaler.json")
+                    .Select(e => e.FullName)
+                    .ToArray()
+            );
+            Assert.Equal(new byte[] { 1, 0, 2 }, ReadEntry(work, "2.webp"));
+            Assert.Equal(new byte[] { 1, 0, 10 }, ReadEntry(work, "10.webp"));
+        }
+
+        // (b) The work upscaler.json is a strict v2 marker in natural page order, with each
+        // descriptor's metadata paired to the right page (not swapped between descriptors 0 and 1).
+        UpscalerMarkerReadResult workMarker = await markerService.ReadUpscalerMarkerAsync(
+            snapshotPath,
+            ct
+        );
+        Assert.Equal(UpscalerMarkerReadStatus.Found, workMarker.Status);
+        Assert.Equal(2, workMarker.Document!.SchemaVersion);
+        IReadOnlyList<SharedPageUpscaleMetadata> workPages =
+            UpscalerMarkerMetadataMapping.FromMarkerDocument(
+                workMarker.Document,
+                ["2.webp", "10.webp"]
+            );
+        Assert.Equal([0, 1], workPages.Select(p => p.PageIndex).ToArray());
+        Assert.Equal(["2.webp", "10.webp"], workPages.Select(p => p.OutputEntryName).ToArray());
+        Assert.Equal(["2.jpg", "10.jpg"], workPages.Select(p => p.SourceEntryName).ToArray());
+        Assert.Equal(["two-v1", "ten-v1"], workPages.Select(p => p.UpscalerVersion).ToArray());
+        Assert.Equal(
+            [SharedScaleFactor.ThreeX, SharedScaleFactor.FourX],
+            workPages.Select(p => p.ScaleFactor).ToArray()
+        );
+        Assert.Equal(
+            [SharedCompressionFormat.Jpg, SharedCompressionFormat.Png],
+            workPages.Select(p => p.CompressionFormat).ToArray()
+        );
+        Assert.Equal([66, 77], workPages.Select(p => p.Quality).ToArray());
+
+        // (c) The merged chapter archive has the surviving 5 between the repaired pages in natural
+        // order, its marker stays complete v2, and the repaired metadata lands on the right entries.
+        using ZipArchive final = ZipFile.OpenRead(_upscaledPath);
+        List<string> finalEntries = ArchivePageEnumerator
+            .SelectOrderedImageEntries(final)
+            .Select(e => e.FullName)
+            .ToList();
+        Assert.Equal(["2.webp", "5.webp", "10.webp"], finalEntries);
+        Assert.Equal(new byte[] { 1, 0, 2 }, ReadEntry(final, "2.webp"));
+        Assert.Equal(new byte[] { 5, 5, 5 }, ReadEntry(final, "5.webp"));
+        Assert.Equal(new byte[] { 1, 0, 10 }, ReadEntry(final, "10.webp"));
+
+        UpscalerMarkerReadResult finalMarker = await markerService.ReadUpscalerMarkerAsync(
+            _upscaledPath,
+            ct
+        );
+        Assert.Equal(UpscalerMarkerReadStatus.Found, finalMarker.Status);
+        Assert.Equal(2, finalMarker.Document!.SchemaVersion);
+        IReadOnlyList<SharedPageUpscaleMetadata> finalPages =
+            UpscalerMarkerMetadataMapping.FromMarkerDocument(finalMarker.Document, finalEntries);
+        Assert.Equal([0, 1, 2], finalPages.Select(p => p.PageIndex).ToArray());
+        Assert.Equal(
+            ["2.webp", "5.webp", "10.webp"],
+            finalPages.Select(p => p.OutputEntryName).ToArray()
+        );
+        Assert.Equal(
+            ["2.jpg", "5.jpg", "10.jpg"],
+            finalPages.Select(p => p.SourceEntryName).ToArray()
+        );
+        Assert.Equal(
+            ["two-v1", "old-v1", "ten-v1"],
+            finalPages.Select(p => p.UpscalerVersion).ToArray()
+        );
+        Assert.Equal(
+            [SharedScaleFactor.ThreeX, SharedScaleFactor.ThreeX, SharedScaleFactor.FourX],
+            finalPages.Select(p => p.ScaleFactor).ToArray()
+        );
+        Assert.Equal(
+            [
+                SharedCompressionFormat.Jpg,
+                SharedCompressionFormat.Webp,
+                SharedCompressionFormat.Png,
+            ],
+            finalPages.Select(p => p.CompressionFormat).ToArray()
+        );
+        Assert.Equal([66, 85, 77], finalPages.Select(p => p.Quality).ToArray());
+    }
+
+    private static SharedPageUpscaleMetadata CompleteWorkerMetadata(
+        int pageIndex,
+        string upscalerVersion,
+        SharedScaleFactor scaleFactor,
+        SharedCompressionFormat compressionFormat,
+        int quality
+    ) =>
+        new()
+        {
+            PageIndex = pageIndex,
+            Model = UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
+            UpscalerVersion = upscalerVersion,
+            ExecutionSide = UpscaleExecutionSide.Worker,
+            UpscaledAtUtc = new DateTime(2025, 11, 2, 3, 4, 5, DateTimeKind.Utc),
+            OriginalWidth = 100,
+            OriginalHeight = 200,
+            UpscaledWidth = 400,
+            UpscaledHeight = 800,
+            ScaleFactor = scaleFactor,
+            CompressionFormat = compressionFormat,
+            Quality = quality,
+            IsGrayscale = false,
+        };
 
     [Fact]
     [Trait("Category", "Integration")]
@@ -4079,6 +4358,14 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         /// </summary>
         public SharedPageUpscaleMetadata? EngineMetadata { get; init; }
 
+        /// <summary>
+        ///     Optional per-page metadata override keyed by the page's manifest index (index 0 is
+        ///     the first manifest descriptor, which for repair is not necessarily natural order).
+        ///     Lets a test give each descriptor a distinct metadata snapshot to prove the finalize
+        ///     pairs records back to the right descriptor after reindexing.
+        /// </summary>
+        public Func<int, SharedPageUpscaleMetadata?>? MetadataByIndex { get; init; }
+
         public async Task<UpscaleJobResult> RunChapterAsync(
             ChapterJobRequest request,
             IAsyncEnumerable<ChapterPage> pages,
@@ -4106,7 +4393,7 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
                     page.Name,
                     outputPath,
                     UpscaleJobStatus.Success,
-                    EngineMetadata
+                    MetadataByIndex?.Invoke(page.Index) ?? EngineMetadata
                 );
                 files.Add(file);
                 onPageDone(file);

@@ -7,6 +7,7 @@ using MangaIngestWithUpscaling.Services.LibraryFiltering;
 using MangaIngestWithUpscaling.Services.RepairServices;
 using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Services;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 
 namespace MangaIngestWithUpscaling.Services;
@@ -65,6 +66,7 @@ public static class ServiceRegistration
         services.AddScoped<IChapterUpscaleMetadataService>(sp =>
             sp.GetRequiredService<ChapterUpscaleMetadataService>()
         );
+        services.AddScoped<IUpscaleModelFileLookup, UpscaleModelFileLookupService>();
         services.AddScoped<IChapterUpscaleSyncService, ChapterUpscaleSyncService>();
         services.AddScoped<
             IChapterUpscaleMetadataBackfillService,

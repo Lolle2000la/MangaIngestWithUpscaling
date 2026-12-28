@@ -3204,21 +3204,28 @@ public static class ChapterMergeJournaledWriter
     }
 
     /// <summary>
-    ///     Writes the full paginated <c>upscaler.json</c> marker into the staged merged upscaled
-    ///     archive before its post-hash is computed: one record per final image entry in natural
-    ///     order, mapped from the marker of the archive each page was copied from (the existing
-    ///     merged target for preserved pages, the part's upscaled source for new pages), degraded
-    ///     tolerantly where a source carries no usable marker. Every record is aligned with the
-    ///     final entry it lands under — the output entry name becomes that entry, the source entry
-    ///     name keeps the mapped record's identity (falling back to the source archive's entry
-    ///     name) — and the encoding snapshot rides along with the record. The root profile comes
-    ///     from the existing merged target's marker root when readable, else the first readable
-    ///     source upscaled archive marker; when no root is resolvable the write is skipped and the
-    ///     archive keeps its previous marker state (callers must then treat the target's rows as
-    ///     stale).
+    ///     Writes the merged <c>upscaler.json</c> marker into the staged merged upscaled archive
+    ///     before its post-hash is computed: one record per final image entry in natural order,
+    ///     mapped from the marker of the archive each page was copied from (the existing merged
+    ///     target for preserved pages, the part's upscaled source for new pages), degraded
+    ///     tolerantly where a source carries no usable marker (a legacy schema-1 source page
+    ///     degrades). Every record is aligned with the final entry it lands under — the output
+    ///     entry name becomes that entry, the source entry name keeps the mapped record's identity
+    ///     (falling back to the source archive's entry name) — and the encoding snapshot rides
+    ///     along with the record. The root profile comes from the existing merged target's marker
+    ///     root when readable, else the first readable source upscaled archive marker (both v1 and
+    ///     v2 root documents are readable); when no root is resolvable the write is skipped and
+    ///     the archive keeps its previous marker state (callers must then treat the target's rows
+    ///     as stale).
+    ///     <para>
+    ///     The full write itself follows the marker writer policy: complete pages become strict
+    ///     schema 2; incomplete pages never produce a partial schema 2 — a valid existing schema-1
+    ///     target marker is left untouched (so an existing v1 target stays v1), while an existing
+    ///     schema-2 target marker is replaced by the legacy profile-only schema-1 marker.
+    ///     </para>
     ///     <para>
     ///     A null <paramref name="upscalerJsonHandlingService" /> (direct-test constructions that do
-    ///     not supply one) leaves the previous behavior: no full marker is written.
+    ///     not supply one) leaves the previous behavior: no merged marker is written.
     ///     </para>
     /// </summary>
     private static async Task WriteMergedUpscaleMarkerAsync(
@@ -3423,7 +3430,9 @@ public static class ChapterMergeJournaledWriter
         // shifting the list. Each record is aligned with the final entry it lands under: the
         // output entry name becomes that entry (a source archive's stale name never survives the
         // rename), the source entry name keeps the mapped record's identity with the source
-        // archive's entry name as the fallback, and the encoding snapshot rides along.
+        // archive's entry name as the fallback, and the encoding snapshot rides along. The write
+        // below is the full-set write: complete pages become schema 2, incomplete pages keep a
+        // valid existing schema-1 marker or write the legacy profile-only schema-1 marker.
         var finalPages = new List<PageUpscaleMetadata>();
         await using (
             ZipArchive staging = await ZipFile.OpenReadAsync(stagingTempPath, cancellationToken)

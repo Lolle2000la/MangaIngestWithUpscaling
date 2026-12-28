@@ -4,9 +4,11 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.ImageFiltering;
 using MangaIngestWithUpscaling.Services.Upscaling;
+using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using MangaIngestWithUpscaling.Tests.Services.Upscaling;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging.Abstractions;
 using NetVips;
@@ -62,13 +64,21 @@ public class ImageFilterServiceUpscaleMarkerTests : IDisposable
         );
         WriteMarkerEntry(
             cbzPath,
-            """
-            {"name":"profile","upscalerMethod":0,"scalingFactor":2,"compressionFormat":0,"quality":90,"schemaVersion":2,"pages":[
-              {"pageIndex":0,"modelFileName":"model-a.onnx","sourceEntryName":"page2.jpg","outputEntryName":"page2.jpg","futureField":{"kept":true}},
-              {"pageIndex":1,"modelFileName":"model-b.onnx","sourceEntryName":"page3.jpg","outputEntryName":"page3.jpg"},
-              {"pageIndex":2,"modelFileName":"model-c.onnx","sourceEntryName":"page10.jpg","outputEntryName":"page10.jpg"}
-            ]}
-            """
+            ChapterUpscaleTestSupport.MarkerWithPagesJson(
+                ChapterUpscaleTestSupport.V2PageJson(
+                    "page2",
+                    modelId: 1,
+                    rawSourceFileName: "scans/page2.jpg",
+                    preprocessingJson: """{"maxDimension":1200,"maxDimensionApplied":true}""",
+                    encodingJson: """{"compressionFormat":2,"quality":85}""",
+                    extraFields: "\"futureField\":{\"kept\":true}"
+                )
+                    + ","
+                    + ChapterUpscaleTestSupport.V2PageJson("page3", modelId: 2)
+                    + ","
+                    + ChapterUpscaleTestSupport.V2PageJson("page10", modelId: 3),
+                ChapterUpscaleTestSupport.ModelsUsedJson(1, 2, 3)
+            )
         );
 
         IChapterUpscaleSyncService sync = RecordingSyncService();
@@ -94,18 +104,26 @@ public class ImageFilterServiceUpscaleMarkerTests : IDisposable
         Assert.Equal(UpscalerMarkerReadStatus.Found, marker.Status);
         Assert.NotNull(marker.Document);
         Assert.Equal(2, marker.Document!.Pages!.Count);
-        Assert.Equal(0, marker.Document.Pages[0].PageIndex);
-        Assert.Equal("page2.jpg", marker.Document.Pages[0].OutputEntryName);
-        Assert.Equal("model-a.onnx", marker.Document.Pages[0].ModelFileName);
-        Assert.Equal(1, marker.Document.Pages[1].PageIndex);
+        Assert.Equal(2, marker.Document.SchemaVersion);
+        IReadOnlyList<PageUpscaleMetadata> mapped =
+            UpscalerMarkerMetadataMapping.FromMarkerDocument(
+                marker.Document,
+                ["page2.jpg", "page10.jpg"]
+            );
+        Assert.Equal([0, 1], mapped.Select(p => p.PageIndex));
+        Assert.Equal("scans/page2.jpg", mapped[0].SourceEntryName);
+        Assert.Equal("page2.jpg", mapped[0].OutputEntryName);
+        Assert.Equal(UpscaleModelMapping.GetFileName((UpscaleModel)1), mapped[0].ModelFileName);
         // The survivor keeps its own record verbatim: the removed page's record must not leak
-        // into the reindexed survivor.
-        Assert.Equal("page10.jpg", marker.Document.Pages[1].OutputEntryName);
-        Assert.Equal("model-c.onnx", marker.Document.Pages[1].ModelFileName);
+        // into the reindexed survivor, and its encoding/preprocessing survive the rewrite.
+        Assert.Equal(CompressionFormat.Webp, mapped[0].CompressionFormat);
+        Assert.Equal(85, mapped[0].Quality);
+        Assert.Equal(1200, mapped[0].MaxDimension);
+        Assert.True(mapped[0].MaxDimensionApplied);
+        Assert.Equal("page10.jpg", mapped[1].OutputEntryName);
+        Assert.Equal(UpscaleModelMapping.GetFileName((UpscaleModel)3), mapped[1].ModelFileName);
         // The survivor's unknown per-page field rides the remap rewrite.
-        Assert.True(
-            marker.Document.Pages[0].ExtensionData!["futureField"].GetProperty("kept").GetBoolean()
-        );
+        Assert.True(mapped[0].ExtensionData!["futureField"].GetProperty("kept").GetBoolean());
         Assert.Equal(2, marker.Document.ScalingFactor);
 
         await sync.Received(1).SyncChapterAsync(1, cbzPath, Arg.Any<CancellationToken>());
@@ -113,7 +131,7 @@ public class ImageFilterServiceUpscaleMarkerTests : IDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task LibraryMode_OutOfRangeRootScalingFactor_SurvivesTheRemapRewriteVerbatim()
+    public async Task LibraryMode_LegacyOutOfRangeRootScalingFactor_LeavesMarkerUntouched()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         string cbzPath = Path.Combine(_tempDir, "chapter-out-of-range-scale.cbz");
@@ -124,20 +142,12 @@ public class ImageFilterServiceUpscaleMarkerTests : IDisposable
             ("page3.jpg", blockedBytes),
             ("page10.jpg", CreateValidImageBytes(variant: 2))
         );
-        // The root scalingFactor 5 lies outside the defined 1x..4x members but is a valid
-        // positive integer. The rewrite must preserve it as stored — collapsing it to
-        // Unknown (0) would make the rewrite write "scalingFactor":0 and fail the root's own
-        // "non-positive scalingFactor" validation on the next read.
-        WriteMarkerEntry(
-            cbzPath,
-            """
-            {"name":"profile","upscalerMethod":0,"scalingFactor":5,"compressionFormat":0,"quality":90,"schemaVersion":2,"pages":[
-              {"pageIndex":0,"modelFileName":"model-a.onnx","sourceEntryName":"page2.jpg","outputEntryName":"page2.jpg","scaleFactor":3},
-              {"pageIndex":1,"modelFileName":"model-b.onnx","sourceEntryName":"page3.jpg","outputEntryName":"page3.jpg","scaleFactor":3},
-              {"pageIndex":2,"modelFileName":"model-c.onnx","sourceEntryName":"page10.jpg","outputEntryName":"page10.jpg","scaleFactor":3}
-            ]}
-            """
-        );
+        // A legacy schema-1 marker accepts any positive scaling factor (5 is outside the defined
+        // 1x..4x members but is a valid legacy root). The full rewrite for a legacy marker with
+        // incomplete (degraded) survivor pages leaves the valid existing v1 marker untouched.
+        const string legacyMarker =
+            """{"name":"profile","upscalerMethod":0,"scalingFactor":5,"compressionFormat":0,"quality":90}""";
+        WriteMarkerEntry(cbzPath, legacyMarker);
 
         IChapterUpscaleSyncService sync = RecordingSyncService();
         ImageFilterService service = CreateService(_markerService, sync, null);
@@ -154,23 +164,20 @@ public class ImageFilterServiceUpscaleMarkerTests : IDisposable
         Assert.Equal(1, result.FilteredCount);
         Assert.Empty(result.ErrorMessages);
 
-        // The rewritten marker keeps the out-of-range root value verbatim …
+        // The marker content is byte-for-byte untouched (no v2 upgrade, no root normalization).
+        Assert.Equal(legacyMarker, ReadEntryText(cbzPath, "upscaler.json"));
         UpscalerMarkerReadResult marker = await ReadMarkerAsync(cbzPath, ct);
         Assert.Equal(UpscalerMarkerReadStatus.Found, marker.Status);
         Assert.Equal(5, marker.Document!.ScalingFactor);
-        // … and stays readable by the marker reader: Found is reported only when the strict root
-        // validator accepted the whole document (scalingFactor >= 1 covers the stored 5).
-        // Surviving records keep their own per-page scale factor.
-        Assert.Equal(2, marker.Document.Pages!.Count);
-        Assert.Equal(3, (int)marker.Document.Pages[0].ScaleFactor);
-        Assert.Equal(3, (int)marker.Document.Pages[1].ScaleFactor);
+        Assert.Null(marker.Document.Pages);
+        Assert.True(marker.Document.SchemaVersion is null or 1);
 
         await sync.Received(1).SyncChapterAsync(1, cbzPath, Arg.Any<CancellationToken>());
     }
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task LibraryMode_LegacyMarker_BecomesFullPaginatedMarkerForSurvivors()
+    public async Task LibraryMode_LegacyMarker_StaysLegacyV1UntouchedAndStillSyncs()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         string cbzPath = Path.Combine(_tempDir, "chapter-legacy.cbz");
@@ -180,12 +187,9 @@ public class ImageFilterServiceUpscaleMarkerTests : IDisposable
             ("page1.jpg", CreateValidImageBytes(variant: 1)),
             ("page2.jpg", blockedBytes)
         );
-        WriteMarkerEntry(
-            cbzPath,
-            """
-            {"name":"profile","upscalerMethod":0,"scalingFactor":3,"compressionFormat":0,"quality":90}
-            """
-        );
+        const string legacyMarker =
+            """{"name":"profile","upscalerMethod":0,"scalingFactor":3,"compressionFormat":0,"quality":90}""";
+        WriteMarkerEntry(cbzPath, legacyMarker);
 
         IChapterUpscaleSyncService sync = RecordingSyncService();
         ImageFilterService service = CreateService(_markerService, sync, null);
@@ -202,14 +206,14 @@ public class ImageFilterServiceUpscaleMarkerTests : IDisposable
         Assert.Equal(1, result.FilteredCount);
         Assert.Empty(result.ErrorMessages);
 
+        // A legacy v1 marker is never upgraded to a partial schema 2 on a filter rewrite: the
+        // valid existing v1 marker entry stays untouched and the DB sync still runs.
+        Assert.Equal(legacyMarker, ReadEntryText(cbzPath, "upscaler.json"));
         UpscalerMarkerReadResult marker = await ReadMarkerAsync(cbzPath, ct);
         Assert.Equal(UpscalerMarkerReadStatus.Found, marker.Status);
         Assert.NotNull(marker.Document);
-        // The legacy marker was upgraded: one full page record per survivor.
-        Assert.Single(marker.Document!.Pages!);
-        Assert.Equal(0, marker.Document.Pages[0].PageIndex);
-        Assert.Equal("page1.jpg", marker.Document.Pages[0].OutputEntryName);
-        Assert.Equal(3, (int)marker.Document.Pages[0].ScaleFactor);
+        Assert.Null(marker.Document!.Pages);
+        Assert.True(marker.Document.SchemaVersion is null or 1);
         Assert.Equal(3, marker.Document.ScalingFactor);
 
         await sync.Received(1).SyncChapterAsync(1, cbzPath, Arg.Any<CancellationToken>());
@@ -259,15 +263,7 @@ public class ImageFilterServiceUpscaleMarkerTests : IDisposable
             ("page1.jpg", CreateValidImageBytes(variant: 1)),
             ("page2.jpg", blockedBytes)
         );
-        WriteMarkerEntry(
-            cbzPath,
-            """
-            {"name":"profile","upscalerMethod":0,"scalingFactor":2,"compressionFormat":0,"quality":90,"schemaVersion":2,"pages":[
-              {"pageIndex":0,"modelFileName":"model-a.onnx","outputEntryName":"page1.jpg"},
-              {"pageIndex":1,"modelFileName":"model-b.onnx","outputEntryName":"page2.jpg"}
-            ]}
-            """
-        );
+        WriteMarkerEntry(cbzPath, TwoPageV2MarkerJson());
 
         IChapterUpscaleSyncService sync = Substitute.For<IChapterUpscaleSyncService>();
         sync.SyncChapterAsync(Arg.Any<int>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
@@ -293,8 +289,10 @@ public class ImageFilterServiceUpscaleMarkerTests : IDisposable
             message.Contains("db down", StringComparison.Ordinal)
         );
         UpscalerMarkerReadResult marker = await ReadMarkerAsync(cbzPath, ct);
-        Assert.Single(marker.Document!.Pages!);
-        Assert.Equal("page1.jpg", marker.Document.Pages[0].OutputEntryName);
+        Assert.Equal(2, marker.Document!.SchemaVersion);
+        IReadOnlyList<PageUpscaleMetadata> mapped =
+            UpscalerMarkerMetadataMapping.FromMarkerDocument(marker.Document, ["page1.jpg"]);
+        Assert.Equal("page1.jpg", Assert.Single(mapped).OutputEntryName);
     }
 
     [Fact]
@@ -309,15 +307,7 @@ public class ImageFilterServiceUpscaleMarkerTests : IDisposable
             ("page1.jpg", CreateValidImageBytes(variant: 1)),
             ("page2.jpg", blockedBytes)
         );
-        WriteMarkerEntry(
-            cbzPath,
-            """
-            {"name":"profile","upscalerMethod":0,"scalingFactor":2,"compressionFormat":0,"quality":90,"schemaVersion":2,"pages":[
-              {"pageIndex":0,"outputEntryName":"page1.jpg"},
-              {"pageIndex":1,"outputEntryName":"page2.jpg"}
-            ]}
-            """
-        );
+        WriteMarkerEntry(cbzPath, TwoPageV2MarkerJson());
 
         // The read delegates to the real service (a valid marker is found) but every rewrite
         // fails, as a full disk would.
@@ -375,15 +365,7 @@ public class ImageFilterServiceUpscaleMarkerTests : IDisposable
             ("page1.jpg", CreateValidImageBytes(variant: 1)),
             ("page2.jpg", blockedBytes)
         );
-        WriteMarkerEntry(
-            cbzPath,
-            """
-            {"name":"profile","upscalerMethod":0,"scalingFactor":2,"compressionFormat":0,"quality":90,"schemaVersion":2,"pages":[
-              {"pageIndex":0,"outputEntryName":"page1.jpg"},
-              {"pageIndex":1,"outputEntryName":"page2.jpg"}
-            ]}
-            """
-        );
+        WriteMarkerEntry(cbzPath, TwoPageV2MarkerJson());
 
         IChapterUpscaleSyncService sync = RecordingSyncService();
         IChapterUpscaleMetadataService metadata = Substitute.For<IChapterUpscaleMetadataService>();
@@ -404,8 +386,10 @@ public class ImageFilterServiceUpscaleMarkerTests : IDisposable
         Assert.Equal(1, result.FilteredCount);
         Assert.Empty(result.ErrorMessages);
         UpscalerMarkerReadResult marker = await ReadMarkerAsync(cbzPath, ct);
-        Assert.Single(marker.Document!.Pages!);
-        Assert.Equal("page1.jpg", marker.Document.Pages[0].OutputEntryName);
+        Assert.Equal(2, marker.Document!.SchemaVersion);
+        IReadOnlyList<PageUpscaleMetadata> mapped =
+            UpscalerMarkerMetadataMapping.FromMarkerDocument(marker.Document, ["page1.jpg"]);
+        Assert.Equal("page1.jpg", Assert.Single(mapped).OutputEntryName);
         await sync.DidNotReceive()
             .SyncChapterAsync(Arg.Any<int>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
         await metadata
@@ -428,15 +412,7 @@ public class ImageFilterServiceUpscaleMarkerTests : IDisposable
             ("page1.jpg", CreateValidImageBytes(variant: 1)),
             ("page2.jpg", blockedBytes)
         );
-        WriteMarkerEntry(
-            cbzPath,
-            """
-            {"name":"profile","upscalerMethod":0,"scalingFactor":2,"compressionFormat":0,"quality":90,"schemaVersion":2,"pages":[
-              {"pageIndex":0,"outputEntryName":"page1.jpg"},
-              {"pageIndex":1,"outputEntryName":"page2.jpg"}
-            ]}
-            """
-        );
+        WriteMarkerEntry(cbzPath, TwoPageV2MarkerJson());
 
         IChapterUpscaleSyncService sync = RecordingSyncService();
         ImageFilterService service = CreateService(_markerService, sync, null);
@@ -457,11 +433,21 @@ public class ImageFilterServiceUpscaleMarkerTests : IDisposable
         Assert.Equal(1, result.FilteredCount);
         Assert.Empty(result.ErrorMessages);
         UpscalerMarkerReadResult marker = await ReadMarkerAsync(cbzPath, ct);
-        Assert.Single(marker.Document!.Pages!);
-        Assert.Equal("page1.jpg", marker.Document.Pages[0].OutputEntryName);
+        Assert.Equal(2, marker.Document!.SchemaVersion);
+        IReadOnlyList<PageUpscaleMetadata> mapped =
+            UpscalerMarkerMetadataMapping.FromMarkerDocument(marker.Document, ["page1.jpg"]);
+        Assert.Equal("page1.jpg", Assert.Single(mapped).OutputEntryName);
         await sync.DidNotReceive()
             .SyncChapterAsync(Arg.Any<int>(), Arg.Any<string>(), Arg.Any<CancellationToken>());
     }
+
+    private static string TwoPageV2MarkerJson() =>
+        ChapterUpscaleTestSupport.MarkerWithPagesJson(
+            ChapterUpscaleTestSupport.V2PageJson("page1")
+                + ","
+                + ChapterUpscaleTestSupport.V2PageJson("page2"),
+            ChapterUpscaleTestSupport.ModelsUsedJson(1)
+        );
 
     /// <summary>
     /// A library-mode fixture: the mutation batch the filter shares, the versioned original
@@ -596,6 +582,14 @@ public class ImageFilterServiceUpscaleMarkerTests : IDisposable
     {
         using ZipArchive archive = ZipFile.OpenRead(path);
         return archive.Entries.Select(e => e.FullName).ToList();
+    }
+
+    private static string ReadEntryText(string path, string entryName)
+    {
+        using ZipArchive archive = ZipFile.OpenRead(path);
+        using Stream stream = archive.GetEntry(entryName)!.Open();
+        using StreamReader reader = new(stream);
+        return reader.ReadToEnd();
     }
 
     private static byte[] CreateValidImageBytes(int variant)

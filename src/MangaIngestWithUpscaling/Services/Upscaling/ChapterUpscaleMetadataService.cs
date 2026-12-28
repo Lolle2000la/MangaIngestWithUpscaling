@@ -84,7 +84,7 @@ internal static class ChapterUpscaleMetadataPersistence
     /// name first (unique-index race). After a rollback the existing filenames are re-queried, so
     /// the retry reuses the winner's row instead of conflicting again.
     /// </summary>
-    private const int MaxUniqueRetryAttempts = 3;
+    private const int MaxUniqueRetryAttempts = 5;
 
     /// <summary>
     /// Writes <paramref name="pages" /> (or, when null, leaves the page rows untouched) and applies
@@ -183,17 +183,27 @@ internal static class ChapterUpscaleMetadataPersistence
                     await transaction.CommitAsync(cancellationToken);
                 }
 
+                // Detach exactly what this attempt inserted: ExecuteDelete/ExecuteUpdate never
+                // detach, and the backfill reuses one context across chapters, so leaving even
+                // the inserted rows tracked would grow the change tracker linearly (and make
+                // every per-chapter tracker scan slower).
+                DetachAll(dbContext, addedEntities);
                 return written;
             }
             catch (DbUpdateException ex)
             {
-                if (transaction is not null)
+                try
                 {
-                    await transaction.RollbackAsync(cancellationToken);
+                    if (transaction is not null)
+                    {
+                        await transaction.RollbackAsync(CancellationToken.None);
+                    }
                 }
-
-                // Undo this attempt's tracker state so a retry starts clean.
-                DetachAll(dbContext, addedEntities);
+                finally
+                {
+                    // Undo this attempt's tracker state so a retry starts clean.
+                    DetachAll(dbContext, addedEntities);
+                }
 
                 // A concurrent chapter deletion (the FK cascade) surfaces here as a constraint
                 // violation on the page/state inserts. The rollback removed every partial row, so
@@ -203,12 +213,31 @@ internal static class ChapterUpscaleMetadataPersistence
                     return 0;
                 }
 
-                if (attempt >= MaxUniqueRetryAttempts - 1 || !IsModelFileUniqueViolation(ex))
+                if (
+                    attempt >= MaxUniqueRetryAttempts - 1
+                    || !UpscaleModelFileResolver.IsUniqueViolation(ex)
+                )
                 {
                     throw;
                 }
 
                 // Otherwise loop: the re-query below now sees the concurrent writer's row.
+            }
+            catch
+            {
+                try
+                {
+                    if (transaction is not null)
+                    {
+                        await transaction.RollbackAsync(CancellationToken.None);
+                    }
+                }
+                finally
+                {
+                    DetachAll(dbContext, addedEntities);
+                }
+
+                throw;
             }
             finally
             {
@@ -350,79 +379,78 @@ internal static class ChapterUpscaleMetadataPersistence
             .ChapterPageUpscales.Where(p => p.ChapterId == chapterId)
             .ExecuteDeleteAsync(cancellationToken);
 
-        // Resolve every non-empty model file name through the shared lookup: reuse existing rows,
-        // insert the missing ones once, then save so the database assigns their ids before the page
-        // rows reference them.
-        List<string> fileNames = pages
-            .Select(p => NormalizeModelFileName(p.ModelFileName))
-            .Where(n => n is not null)
-            .Select(n => n!)
-            .Distinct(StringComparer.Ordinal)
-            .ToList();
-        var fileIds = new Dictionary<string, int>(StringComparer.Ordinal);
-        if (fileNames.Count > 0)
+        // Resolve each page's normalized model identity (known shipped model first, then the
+        // normalized file name) and ensure its shared lookup row exists. The resolver saves its
+        // inserts inside the caller's transaction (this method is always called inside one) so the
+        // ids are available for the page rows below; those inserts are added to addedEntities so
+        // both the success and failure paths detach them.
+        var pageIdentities = new List<(PageUpscaleMetadata Page, PageModelIdentity Identity)>(
+            pages.Count
+        );
+        foreach (PageUpscaleMetadata page in pages)
         {
-            List<UpscaleModelFile> existing = await dbContext
-                .UpscaleModelFiles.AsNoTracking()
-                .Where(f => fileNames.Contains(f.FileName))
-                .ToListAsync(cancellationToken);
-            foreach (UpscaleModelFile file in existing)
-            {
-                fileIds[file.FileName] = file.Id;
-            }
-
-            bool insertedMissing = false;
-            foreach (string fileName in fileNames)
-            {
-                if (fileIds.ContainsKey(fileName))
-                {
-                    continue;
-                }
-
-                var modelFile = new UpscaleModelFile { FileName = fileName };
-                dbContext.UpscaleModelFiles.Add(modelFile);
-                addedEntities.Add(modelFile);
-                insertedMissing = true;
-            }
-
-            if (insertedMissing)
-            {
-                // Save the lookup rows first (inside the same transaction) so their store-generated
-                // ids are available for the page rows below.
-                await dbContext.SaveChangesAsync(cancellationToken);
-                foreach (UpscaleModelFile file in addedEntities.OfType<UpscaleModelFile>())
-                {
-                    fileIds[file.FileName] = file.Id;
-                }
-            }
+            string? normalizedFileName = NormalizeModelFileName(page.ModelFileName);
+            pageIdentities.Add((page, UpscaleModelFileResolver.Classify(page, normalizedFileName)));
         }
 
-        var rows = pages
-            .Select(p =>
+        List<UpscaleModel> knownModels = pageIdentities
+            .Where(entry => entry.Identity.KnownModel is not null)
+            .Select(entry => entry.Identity.KnownModel!.Value)
+            .Distinct()
+            .ToList();
+        List<string> customFileNames = pageIdentities
+            .Where(entry =>
+                entry.Identity.KnownModel is null && entry.Identity.LookupFileName is not null
+            )
+            .Select(entry => entry.Identity.LookupFileName!)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        Dictionary<string, int> fileIds = await UpscaleModelFileResolver.ResolveAsync(
+            dbContext,
+            knownModels,
+            customFileNames,
+            addedEntities,
+            cancellationToken
+        );
+
+        var rows = pageIdentities
+            .Select(entry =>
                 ToRow(
                     chapterId,
-                    p,
-                    NormalizeModelFileName(p.ModelFileName) is { } name
-                    && fileIds.TryGetValue(name, out int id)
+                    entry.Page,
+                    entry.Identity.KnownModel,
+                    entry.Identity.LookupFileName is { } lookupName
+                    && fileIds.TryGetValue(lookupName, out int id)
                         ? id
                         : null
                 )
             )
             .ToList();
         await dbContext.ChapterPageUpscales.AddRangeAsync(rows, cancellationToken);
+        foreach (ChapterPageUpscale row in rows)
+        {
+            addedEntities.Add(row);
+        }
+
         return rows.Count;
     }
 
     private static ChapterPageUpscale ToRow(
         int chapterId,
         PageUpscaleMetadata page,
+        UpscaleModel? knownModel,
         int? modelFileId
     ) =>
         new()
         {
             ChapterId = chapterId,
             PageIndex = page.PageIndex,
-            Model = NormalizeEnum(page.Model),
+            Model =
+                knownModel is UpscaleModel known
+                && Enum.IsDefined(known)
+                && known != UpscaleModel.Unknown
+                    ? known
+                    : null,
             ModelFileId = modelFileId,
             UpscalerVersion = page.UpscalerVersion,
             ExecutionSide = NormalizeEnum(page.ExecutionSide),
@@ -588,28 +616,12 @@ internal static class ChapterUpscaleMetadataPersistence
     {
         foreach (object entity in entities)
         {
-            dbContext.Entry(entity).State = EntityState.Detached;
+            var entry = dbContext.Entry(entity);
+            if (entry.State != EntityState.Detached)
+            {
+                entry.State = EntityState.Detached;
+            }
         }
-    }
-
-    /// <summary>
-    /// Heuristic match for the model-file unique-index race: the violation must name the lookup
-    /// table/column and be a unique/duplicate-key error on both providers (SQLite reports
-    /// "UNIQUE constraint failed: UpscaleModelFiles.FileName", PostgreSQL "23505 duplicate key
-    /// value violates unique constraint \"IX_UpscaleModelFiles_FileName\"").
-    /// </summary>
-    private static bool IsModelFileUniqueViolation(DbUpdateException ex)
-    {
-        string text = ex.ToString();
-        bool unique =
-            text.Contains("UNIQUE", StringComparison.OrdinalIgnoreCase)
-            || text.Contains("unique constraint", StringComparison.OrdinalIgnoreCase)
-            || text.Contains("duplicate key", StringComparison.OrdinalIgnoreCase)
-            || text.Contains("23505", StringComparison.Ordinal);
-        bool modelFile =
-            text.Contains("UpscaleModelFiles", StringComparison.OrdinalIgnoreCase)
-            || text.Contains("FileName", StringComparison.Ordinal);
-        return unique && modelFile;
     }
 }
 

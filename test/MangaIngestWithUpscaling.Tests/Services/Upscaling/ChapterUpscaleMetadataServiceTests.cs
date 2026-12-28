@@ -567,6 +567,360 @@ public class ChapterUpscaleMetadataServiceTests : IAsyncDisposable
         await _service.ClearChapterPageMetadataAsync(999_999, ct);
     }
 
+    [Fact]
+    public async Task Replace_KnownModelUsesDeterministicIdAndCanonicalFileNameAcrossChapters()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Chapter chapterA = await ChapterUpscaleTestSupport.SeedChapterAsync(_context);
+        Chapter chapterB = await ChapterUpscaleTestSupport.SeedChapterAsync(_context);
+        const UpscaleModel model = UpscaleModel.MangaJaNai2x1200pV1Esrgan70k;
+        string canonical = UpscaleModelMapping.GetFileName(model)!;
+
+        await _service.ReplaceChapterPageMetadataAsync(
+            chapterA.Id,
+            [
+                // The explicit known enum wins over a different file name.
+                new PageUpscaleMetadata
+                {
+                    PageIndex = 0,
+                    Model = model,
+                    ModelFileName = @"sub\ignored.onnx",
+                },
+                // With no enum, the shipped canonical file name resolves to the same known model.
+                new PageUpscaleMetadata
+                {
+                    PageIndex = 1,
+                    Model = UpscaleModel.Unknown,
+                    ModelFileName = @"dir\" + canonical,
+                },
+            ],
+            cancellationToken: ct
+        );
+        await _service.ReplaceChapterPageMetadataAsync(
+            chapterB.Id,
+            [new PageUpscaleMetadata { PageIndex = 0, Model = model }],
+            cancellationToken: ct
+        );
+
+        UpscaleModelFile file = await _context.UpscaleModelFiles.AsNoTracking().SingleAsync(ct);
+        Assert.Equal((int)model, file.Id);
+        Assert.Equal(model, file.Model);
+        Assert.Equal(canonical, file.FileName);
+
+        List<ChapterPageUpscale> rows = await _context
+            .ChapterPageUpscales.AsNoTracking()
+            .Where(p => p.ChapterId == chapterA.Id || p.ChapterId == chapterB.Id)
+            .ToListAsync(ct);
+        Assert.Equal(3, rows.Count);
+        Assert.All(rows, row =>
+        {
+            Assert.Equal(model, row.Model);
+            Assert.Equal((int?)model, row.ModelFileId);
+        });
+    }
+
+    [Fact]
+    public async Task Replace_CustomModelUsesReservedIdNullModelAndIsReusedAcrossChapters()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Chapter chapterA = await ChapterUpscaleTestSupport.SeedChapterAsync(_context);
+        Chapter chapterB = await ChapterUpscaleTestSupport.SeedChapterAsync(_context);
+
+        await _service.ReplaceChapterPageMetadataAsync(
+            chapterA.Id,
+            [
+                new PageUpscaleMetadata
+                {
+                    PageIndex = 0,
+                    Model = UpscaleModel.Unknown,
+                    ModelFileName = @"sub\dir\my-custom.onnx",
+                },
+            ],
+            cancellationToken: ct
+        );
+        await _service.ReplaceChapterPageMetadataAsync(
+            chapterB.Id,
+            [
+                new PageUpscaleMetadata
+                {
+                    PageIndex = 0,
+                    Model = UpscaleModel.Unknown,
+                    ModelFileName = "my-custom.onnx",
+                },
+            ],
+            cancellationToken: ct
+        );
+
+        UpscaleModelFile file = await _context.UpscaleModelFiles.AsNoTracking().SingleAsync(ct);
+        Assert.True(file.Id >= UpscalerMarkerSchemaLimits.CustomModelIdMinimum);
+        Assert.Null(file.Model);
+        Assert.Equal("my-custom.onnx", file.FileName);
+
+        List<ChapterPageUpscale> rows = await _context
+            .ChapterPageUpscales.AsNoTracking()
+            .Where(p => p.ChapterId == chapterA.Id || p.ChapterId == chapterB.Id)
+            .ToListAsync(ct);
+        Assert.Equal(2, rows.Count);
+        Assert.All(rows, row =>
+        {
+            Assert.Null(row.Model);
+            Assert.Equal((int?)file.Id, row.ModelFileId);
+        });
+    }
+
+    [Fact]
+    public async Task Replace_AndLookupService_ShareTheSameCustomModelId()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Chapter chapter = await ChapterUpscaleTestSupport.SeedChapterAsync(_context);
+        var lookupService = new UpscaleModelFileLookupService(_context);
+
+        // The marker resolver allocates first; persistence must reuse that exact row id.
+        IReadOnlyDictionary<string, int> resolved = await lookupService.ResolveAsync(
+            ["resolver-first.onnx"],
+            ct
+        );
+        int resolverId = resolved["resolver-first.onnx"];
+        Assert.True(resolverId >= UpscalerMarkerSchemaLimits.CustomModelIdMinimum);
+
+        await _service.ReplaceChapterPageMetadataAsync(
+            chapter.Id,
+            [new PageUpscaleMetadata { PageIndex = 0, ModelFileName = "resolver-first.onnx" }],
+            cancellationToken: ct
+        );
+        ChapterPageUpscale row = await _context
+            .ChapterPageUpscales.AsNoTracking()
+            .SingleAsync(p => p.ChapterId == chapter.Id, ct);
+        Assert.Equal((int?)resolverId, row.ModelFileId);
+
+        // And persistence allocating first; the resolver must return the same id.
+        await _service.ReplaceChapterPageMetadataAsync(
+            chapter.Id,
+            [new PageUpscaleMetadata { PageIndex = 0, ModelFileName = "persistence-first.onnx" }],
+            cancellationToken: ct
+        );
+        ChapterPageUpscale persisted = await _context
+            .ChapterPageUpscales.AsNoTracking()
+            .SingleAsync(p => p.ChapterId == chapter.Id, ct);
+        IReadOnlyDictionary<string, int> second = await lookupService.ResolveAsync(
+            ["persistence-first.onnx"],
+            ct
+        );
+        Assert.Equal(persisted.ModelFileId, (int?)second["persistence-first.onnx"]);
+        Assert.Equal(2, await _context.UpscaleModelFiles.CountAsync(ct));
+    }
+
+    [Fact]
+    public async Task Replace_RenumbersLegacyLowIdCustomLookupRowAndUpdatesExistingPageReferences()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Chapter newChapter = await ChapterUpscaleTestSupport.SeedChapterAsync(_context);
+        Chapter existingChapter = await ChapterUpscaleTestSupport.SeedChapterAsync(_context);
+
+        _context.UpscaleModelFiles.Add(
+            new UpscaleModelFile
+            {
+                Id = 7,
+                FileName = "legacy-custom.onnx",
+                Model = null,
+            }
+        );
+        await _context.SaveChangesAsync(ct);
+        _context.ChapterPageUpscales.Add(
+            new ChapterPageUpscale
+            {
+                ChapterId = existingChapter.Id,
+                PageIndex = 0,
+                ModelFileId = 7,
+            }
+        );
+        await _context.SaveChangesAsync(ct);
+
+        await _service.ReplaceChapterPageMetadataAsync(
+            newChapter.Id,
+            [new PageUpscaleMetadata { PageIndex = 0, ModelFileName = "legacy-custom.onnx" }],
+            cancellationToken: ct
+        );
+
+        UpscaleModelFile file = await _context.UpscaleModelFiles.AsNoTracking().SingleAsync(ct);
+        Assert.True(file.Id >= UpscalerMarkerSchemaLimits.CustomModelIdMinimum);
+        Assert.Null(file.Model);
+        Assert.Equal("legacy-custom.onnx", file.FileName);
+        Assert.False(await _context.UpscaleModelFiles.AnyAsync(f => f.Id == 7, ct));
+
+        List<ChapterPageUpscale> rows = await _context
+            .ChapterPageUpscales.AsNoTracking()
+            .Where(p => p.ChapterId == newChapter.Id || p.ChapterId == existingChapter.Id)
+            .ToListAsync(ct);
+        Assert.Equal(2, rows.Count);
+        Assert.All(rows, row => Assert.Equal((int?)file.Id, row.ModelFileId));
+    }
+
+    [Fact]
+    public async Task Replace_ManyChaptersInOneContext_DoesNotAccumulateTrackedEntitiesAndIsIdempotent()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const int chapterCount = 200;
+        const UpscaleModel knownModel = UpscaleModel.MangaJaNai2x1200pV1Esrgan70k;
+        string canonical = UpscaleModelMapping.GetFileName(knownModel)!;
+
+        string unique = Guid.NewGuid().ToString("N");
+        Library library = new()
+        {
+            Name = $"Loop Library {unique}",
+            NotUpscaledLibraryPath = "/regular",
+        };
+        Manga manga = new() { PrimaryTitle = $"Loop Manga {unique}", Library = library };
+        List<Chapter> chapters = Enumerable
+            .Range(0, chapterCount)
+            .Select(i => new Chapter
+            {
+                FileName = $"chapter-{i}.cbz",
+                RelativePath = $"Loop Manga {unique}/chapter-{i}.cbz",
+                Manga = manga,
+            })
+            .ToList();
+        _context.Chapters.AddRange(chapters);
+        await _context.SaveChangesAsync(ct);
+        _context.ChangeTracker.Clear();
+
+        PageUpscaleMetadata[] pages =
+        [
+            new()
+            {
+                PageIndex = 0,
+                Model = knownModel,
+                ModelFileName = canonical,
+                UpscalerVersion = "loop-v1",
+                SourceEntryName = "001.jpg",
+                OutputEntryName = "001.webp",
+            },
+            new()
+            {
+                PageIndex = 1,
+                Model = UpscaleModel.Unknown,
+                ModelFileName = "custom-shared.onnx",
+                UpscalerVersion = "loop-v1",
+                SourceEntryName = "002.jpg",
+                OutputEntryName = "002.webp",
+            },
+        ];
+
+        foreach (Chapter chapter in chapters)
+        {
+            await _service.ReplaceChapterPageMetadataAsync(
+                chapter.Id,
+                pages,
+                cancellationToken: ct
+            );
+            Assert.Empty(_context.ChangeTracker.Entries<ChapterPageUpscale>());
+            Assert.Empty(_context.ChangeTracker.Entries<ChapterUpscaleSyncState>());
+            Assert.Empty(_context.ChangeTracker.Entries<UpscaleModelFile>());
+        }
+
+        Assert.Equal(
+            chapterCount * pages.Length,
+            await _context.ChapterPageUpscales.CountAsync(ct)
+        );
+        Assert.Equal(chapterCount, await _context.ChapterUpscaleSyncStates.CountAsync(ct));
+        List<UpscaleModelFile> lookup = await _context
+            .UpscaleModelFiles.AsNoTracking()
+            .OrderBy(f => f.Id)
+            .ToListAsync(ct);
+        Assert.Equal(2, lookup.Count);
+        UpscaleModelFile knownFile = lookup.Single(f => f.Model != null);
+        Assert.Equal((int)knownModel, knownFile.Id);
+        Assert.Equal(knownModel, knownFile.Model);
+        Assert.Equal(canonical, knownFile.FileName);
+        UpscaleModelFile customFile = lookup.Single(f => f.Model == null);
+        Assert.True(customFile.Id >= UpscalerMarkerSchemaLimits.CustomModelIdMinimum);
+        Assert.Equal("custom-shared.onnx", customFile.FileName);
+
+        List<(
+            int ChapterId,
+            int PageIndex,
+            UpscaleModel? Model,
+            int? ModelFileId,
+            string? Version,
+            string? Source,
+            string? Output
+        )> firstPass = await ReadLoopRowsAsync(ct);
+        Assert.Equal(chapterCount * pages.Length, firstPass.Count);
+        Assert.All(firstPass.Where(r => r.PageIndex == 0), r =>
+        {
+            Assert.Equal(knownModel, r.Model);
+            Assert.Equal((int?)knownFile.Id, r.ModelFileId);
+        });
+        Assert.All(firstPass.Where(r => r.PageIndex == 1), r =>
+        {
+            Assert.Null(r.Model);
+            Assert.Equal((int?)customFile.Id, r.ModelFileId);
+        });
+
+        // A second identical pass over the same chapters must be idempotent: same row set and
+        // values, same lookup rows/ids, same state count, and still no tracker accumulation.
+        foreach (Chapter chapter in chapters)
+        {
+            await _service.ReplaceChapterPageMetadataAsync(
+                chapter.Id,
+                pages,
+                cancellationToken: ct
+            );
+            Assert.Empty(_context.ChangeTracker.Entries<ChapterPageUpscale>());
+            Assert.Empty(_context.ChangeTracker.Entries<ChapterUpscaleSyncState>());
+            Assert.Empty(_context.ChangeTracker.Entries<UpscaleModelFile>());
+        }
+
+        Assert.Equal(
+            chapterCount * pages.Length,
+            await _context.ChapterPageUpscales.CountAsync(ct)
+        );
+        Assert.Equal(chapterCount, await _context.ChapterUpscaleSyncStates.CountAsync(ct));
+        Assert.Equal(2, await _context.UpscaleModelFiles.CountAsync(ct));
+        Assert.Equal(firstPass, await ReadLoopRowsAsync(ct));
+    }
+
+    private async Task<
+        List<(
+            int ChapterId,
+            int PageIndex,
+            UpscaleModel? Model,
+            int? ModelFileId,
+            string? Version,
+            string? Source,
+            string? Output
+        )>
+    > ReadLoopRowsAsync(CancellationToken ct) =>
+        (
+            await _context
+                .ChapterPageUpscales.AsNoTracking()
+                .OrderBy(p => p.ChapterId)
+                .ThenBy(p => p.PageIndex)
+                .Select(p => new
+                {
+                    p.ChapterId,
+                    p.PageIndex,
+                    p.Model,
+                    p.ModelFileId,
+                    Version = p.UpscalerVersion,
+                    p.SourceEntryName,
+                    p.OutputEntryName,
+                })
+                .ToListAsync(ct)
+        )
+            .Select(p =>
+                (
+                    p.ChapterId,
+                    p.PageIndex,
+                    p.Model,
+                    p.ModelFileId,
+                    p.Version,
+                    p.SourceEntryName,
+                    p.OutputEntryName
+                )
+            )
+            .ToList();
+
     private static DateTime TruncateToMicroseconds(DateTime value) =>
         new(value.Ticks - value.Ticks % 10, value.Kind);
 

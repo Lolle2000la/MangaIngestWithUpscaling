@@ -63,15 +63,19 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
                 "upscaler.json",
                 System.Text.Encoding.UTF8.GetBytes(
                     ChapterUpscaleTestSupport.MarkerWithPagesJson(
-                        ChapterUpscaleTestSupport.PageJson(
-                            0,
-                            "\"model\":1,\"modelFileName\":\"a.onnx\",\"upscalerVersion\":\"v1\""
+                        ChapterUpscaleTestSupport.V2PageJson(
+                            "001",
+                            modelId: 1,
+                            upscalerVersion: "v1"
                         )
                             + ","
-                            + ChapterUpscaleTestSupport.PageJson(
-                                1,
-                                "\"modelFileName\":\"b.onnx\",\"executionSide\":2,\"upscaledAt\":\"2026-01-02T03:04:05Z\",\"originalWidth\":100,\"originalHeight\":200,\"upscaledWidth\":400,\"upscaledHeight\":800,\"scaleFactor\":2"
-                            )
+                            + ChapterUpscaleTestSupport.V2PageJson(
+                                "002",
+                                modelId: 1_000_001,
+                                executionSide: "worker",
+                                upscaledAt: "2026-01-02T03:04:05Z"
+                            ),
+                        ChapterUpscaleTestSupport.ModelsUsedJson((1, null), (1_000_001, "b.onnx"))
                     )
                 )
             ),
@@ -94,7 +98,10 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
             .ToListAsync(ct);
         Assert.Equal(2, rows.Count);
         Assert.Equal(UpscaleModel.MangaJaNai2x1200pV1Esrgan70k, rows[0].Model);
-        Assert.Equal("a.onnx", rows[0].ModelFile!.FileName);
+        Assert.Equal(
+            UpscaleModelMapping.GetFileName(UpscaleModel.MangaJaNai2x1200pV1Esrgan70k),
+            rows[0].ModelFile!.FileName
+        );
         Assert.Equal("v1", rows[0].UpscalerVersion);
         Assert.Null(rows[1].Model);
         Assert.Equal("b.onnx", rows[1].ModelFile!.FileName);
@@ -103,18 +110,19 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
         Assert.Equal(100, rows[1].OriginalWidth);
         Assert.Equal(800, rows[1].UpscaledHeight);
 
-        // The marker pages carry no entry names, so the reconciliation completes both sides from
-        // the archive's image entries by PageIndex (natural order: 001.jpg, 002.png): the output
-        // side always takes the actual entry name, and a missing source name is completed with
-        // the same entry. The encoding snapshot stays unknown because the marker never recorded one.
+        // A marker page names its output by the extension-less stem; the archive's actual image
+        // entries supply the authoritative output name (natural order: 001.jpg, 002.png). A
+        // missing raw source name is completed from the same entry.
         Assert.Equal("001.jpg", rows[0].SourceEntryName);
         Assert.Equal("001.jpg", rows[0].OutputEntryName);
         Assert.Equal("002.png", rows[1].SourceEntryName);
         Assert.Equal("002.png", rows[1].OutputEntryName);
+        // Pages without an encoding override inherit the root profile's encoding and quality.
         Assert.All(rows, r =>
         {
-            Assert.Null(r.CompressionFormat);
-            Assert.Null(r.Quality);
+            Assert.Equal(CompressionFormat.Avif, r.CompressionFormat);
+            Assert.Equal(90, r.Quality);
+            Assert.Equal(ScaleFactor.TwoX, r.ScaleFactor);
         });
 
         ChapterUpscaleSyncState state = await _context
@@ -138,18 +146,22 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
                 "upscaler.json",
                 System.Text.Encoding.UTF8.GetBytes(
                     ChapterUpscaleTestSupport.MarkerWithPagesJson(
-                        // Page 0 carries a stale output name from before an extension rename and
-                        // its own encoding snapshot: the reconciliation refreshes the output side
-                        // to the archive's actual entry (the stale name cannot survive) while the
-                        // source name the marker recorded stays and the encoding values pass
-                        // through — Avif's stored 0 included. Page 1 carries nothing, so the
-                        // archive entry completes both sides.
-                        ChapterUpscaleTestSupport.PageJson(
-                            0,
-                            "\"sourceEntryName\":\"pages/001.jpg\",\"outputEntryName\":\"pages/001.avif\",\"compressionFormat\":0,\"quality\":90"
+                        // Page 0 records its raw source with extension and its own encoding
+                        // snapshot (Avif/90) differing from the root profile (Png/80): the
+                        // archive's actual entry supplies the output name, the raw source and the
+                        // encoding snapshot pass through. Page 1 records nothing beyond its stem,
+                        // so the archive entry completes both sides and the root encoding applies.
+                        ChapterUpscaleTestSupport.V2PageJson(
+                            "001",
+                            rawSourceFileName: "pages/001.jpg",
+                            preprocessingJson: """{"maxDimension":1500,"maxDimensionApplied":true}""",
+                            encodingJson: "{\"compressionFormat\":0,\"quality\":90}"
                         )
                             + ","
-                            + ChapterUpscaleTestSupport.PageJson(1)
+                            + ChapterUpscaleTestSupport.V2PageJson("002"),
+                        ChapterUpscaleTestSupport.ModelsUsedJson(1),
+                        compressionFormat: (int)CompressionFormat.Png,
+                        quality: 80
                     )
                 )
             ),
@@ -170,19 +182,29 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
             .ToListAsync(ct);
         Assert.Equal(2, rows.Count);
 
-        // The marker's source name survives (the archive attests the output, not the source), but
-        // the stale output name is replaced by the archive's actual entry.
+        // The marker's raw source name survives (the archive attests the output, not the source),
+        // and the output side is the archive's actual entry.
         Assert.Equal("pages/001.jpg", rows[0].SourceEntryName);
         Assert.Equal("001.jpg", rows[0].OutputEntryName);
         // Avif is the defined value 0: it must survive the sync as 0, not collapse to NULL the way
         // the other nullable per-page enums collapse their Unknown (0).
         Assert.Equal(CompressionFormat.Avif, rows[0].CompressionFormat);
         Assert.Equal(90, rows[0].Quality);
+        // The preprocessing object and the dimensions ride the marker into the rows.
+        Assert.Equal(1500, rows[0].MaxDimension);
+        Assert.True(rows[0].MaxDimensionSelected);
+        Assert.True(rows[0].MaxDimensionApplied);
+        Assert.Equal(100, rows[0].OriginalWidth);
+        Assert.Equal(200, rows[0].OriginalHeight);
+        Assert.Equal(100, rows[0].PreprocessedWidth);
+        Assert.Equal(200, rows[0].PreprocessedHeight);
+        Assert.Equal(400, rows[0].UpscaledWidth);
+        Assert.Equal(800, rows[0].UpscaledHeight);
 
         Assert.Equal("002.png", rows[1].SourceEntryName);
         Assert.Equal("002.png", rows[1].OutputEntryName);
-        Assert.Null(rows[1].CompressionFormat);
-        Assert.Null(rows[1].Quality);
+        Assert.Equal(CompressionFormat.Png, rows[1].CompressionFormat);
+        Assert.Equal(80, rows[1].Quality);
     }
 
     [Fact]
@@ -198,15 +220,13 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
                 "upscaler.json",
                 System.Text.Encoding.UTF8.GetBytes(
                     ChapterUpscaleTestSupport.MarkerWithPagesJson(
-                        ChapterUpscaleTestSupport.PageJson(
-                            0,
-                            "\"sourceEntryName\":\"001.jpg\",\"outputEntryName\":\"001.jpg\""
-                        )
+                        ChapterUpscaleTestSupport.V2PageJson("001", rawSourceFileName: "001.jpg")
                             + ","
-                            + ChapterUpscaleTestSupport.PageJson(
-                                1,
-                                "\"sourceEntryName\":\"002.jpg\",\"outputEntryName\":\"002.jpg\""
-                            )
+                            + ChapterUpscaleTestSupport.V2PageJson(
+                                "002",
+                                rawSourceFileName: "002.jpg"
+                            ),
+                        ChapterUpscaleTestSupport.ModelsUsedJson(1)
                     )
                 )
             ),
@@ -241,32 +261,38 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task Sync_MarkerWithExtraPagesBeyondTheArchiveEntries_DropsTheStalePages()
+    public async Task Sync_MarkerPageCountMismatchWithArchive_IsUnreadableAndKeepsExistingRows()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         // The archive carries a single image entry while the marker still records pages 0..2 —
-        // e.g. a stale marker left behind by a failed filter rewrite.
+        // a strict schema-2 marker whose page count no longer matches the archive is unreadable
+        // instead of silently dropping (or resurrecting) pages.
         Chapter chapter = await SeedChapterWithArchiveAsync([
             ("001.jpg", ChapterUpscaleTestSupport.ImageBytes("001")),
             (
                 "upscaler.json",
                 System.Text.Encoding.UTF8.GetBytes(
                     ChapterUpscaleTestSupport.MarkerWithPagesJson(
-                        ChapterUpscaleTestSupport.PageJson(0, "\"outputEntryName\":\"001.jpg\"")
+                        ChapterUpscaleTestSupport.V2PageJson("001")
                             + ","
-                            + ChapterUpscaleTestSupport.PageJson(
-                                1,
-                                "\"outputEntryName\":\"002.jpg\""
-                            )
+                            + ChapterUpscaleTestSupport.V2PageJson("002")
                             + ","
-                            + ChapterUpscaleTestSupport.PageJson(
-                                2,
-                                "\"outputEntryName\":\"003.jpg\""
-                            )
+                            + ChapterUpscaleTestSupport.V2PageJson("003"),
+                        ChapterUpscaleTestSupport.ModelsUsedJson(1)
                     )
                 )
             ),
         ]);
+        await _context.ChapterPageUpscales.AddAsync(
+            new ChapterPageUpscale
+            {
+                ChapterId = chapter.Id,
+                PageIndex = 0,
+                OutputEntryName = "existing.jpg",
+            },
+            ct
+        );
+        await _context.SaveChangesAsync(ct);
 
         ChapterUpscaleSyncResult result = await _service.SyncChapterAsync(
             chapter.Id,
@@ -274,23 +300,17 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
             ct
         );
 
-        // Only the page the archive still carries survives; the two stale records are dropped
-        // instead of being resurrected, and the chapter still syncs.
-        Assert.Equal(ChapterUpscaleSyncOutcome.Synced, result.Outcome);
-        Assert.Equal(1, result.PagesWritten);
-        List<ChapterPageUpscale> rows = await _context
+        Assert.Equal(ChapterUpscaleSyncOutcome.Unreadable, result.Outcome);
+        Assert.Equal(0, result.PagesWritten);
+        ChapterPageUpscale row = await _context
             .ChapterPageUpscales.AsNoTracking()
-            .Where(p => p.ChapterId == chapter.Id)
-            .OrderBy(p => p.PageIndex)
-            .ToListAsync(ct);
-        ChapterPageUpscale row = Assert.Single(rows);
-        Assert.Equal(0, row.PageIndex);
-        Assert.Equal("001.jpg", row.OutputEntryName);
-
+            .SingleAsync(p => p.ChapterId == chapter.Id, ct);
+        Assert.Equal("existing.jpg", row.OutputEntryName);
         ChapterUpscaleSyncState state = await _context
             .ChapterUpscaleSyncStates.AsNoTracking()
             .SingleAsync(s => s.ChapterId == chapter.Id, ct);
-        Assert.Equal(ChapterUpscaleSyncStatus.Synced, state.Status);
+        Assert.Equal(ChapterUpscaleSyncStatus.Unreadable, state.Status);
+        Assert.Equal(1, state.FailureCount);
     }
 
     [Fact]
@@ -304,15 +324,16 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
                 "upscaler.json",
                 System.Text.Encoding.UTF8.GetBytes(
                     ChapterUpscaleTestSupport.MarkerWithPagesJson(
-                        // Page 0 carries a source name: it must survive untouched (the upscaled
-                        // archive attests the output, not the source). Page 1 carries none: the
-                        // archive's entry at its index completes it best-effort.
-                        ChapterUpscaleTestSupport.PageJson(
-                            0,
-                            "\"sourceEntryName\":\"originals/001.jpg\",\"outputEntryName\":\"001.jpg\""
+                        // Page 0 records its raw source with extension: it must survive untouched
+                        // (the upscaled archive attests the output, not the source). Page 1
+                        // records only its stem: the archive's entry completes the source.
+                        ChapterUpscaleTestSupport.V2PageJson(
+                            "001",
+                            rawSourceFileName: "originals/001.jpg"
                         )
                             + ","
-                            + ChapterUpscaleTestSupport.PageJson(1)
+                            + ChapterUpscaleTestSupport.V2PageJson("002"),
+                        ChapterUpscaleTestSupport.ModelsUsedJson(1)
                     )
                 )
             ),
@@ -348,15 +369,21 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
                 "upscaler.json",
                 System.Text.Encoding.UTF8.GetBytes(
                     ChapterUpscaleTestSupport.MarkerWithPagesJson(
-                        ChapterUpscaleTestSupport.PageJson(
-                            0,
-                            "\"sourceEntryName\":\"001.jpg\",\"outputEntryName\":\"001.jpg\",\"modelFileName\":\"a.onnx\""
+                        ChapterUpscaleTestSupport.V2PageJson(
+                            "001",
+                            modelId: 1_000_001,
+                            rawSourceFileName: "001.jpg"
                         )
                             + ","
-                            + ChapterUpscaleTestSupport.PageJson(
-                                1,
-                                "\"sourceEntryName\":\"002.png\",\"outputEntryName\":\"002.png\",\"modelFileName\":\"b.onnx\""
-                            )
+                            + ChapterUpscaleTestSupport.V2PageJson(
+                                "002",
+                                modelId: 1_000_002,
+                                rawSourceFileName: "002.png"
+                            ),
+                        ChapterUpscaleTestSupport.ModelsUsedJson(
+                            (1_000_001, "a.onnx"),
+                            (1_000_002, "b.onnx")
+                        )
                     )
                 )
             ),
@@ -393,10 +420,8 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
                 "upscaler.json",
                 System.Text.Encoding.UTF8.GetBytes(
                     ChapterUpscaleTestSupport.MarkerWithPagesJson(
-                        ChapterUpscaleTestSupport.PageJson(
-                            0,
-                            "\"sourceEntryName\":\"001.jpg\",\"outputEntryName\":\"001.jpg\""
-                        )
+                        ChapterUpscaleTestSupport.V2PageJson("001", rawSourceFileName: "001.jpg"),
+                        ChapterUpscaleTestSupport.ModelsUsedJson(1)
                     )
                 )
             ),
@@ -430,10 +455,11 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
         ChapterPageUpscale row = await _context
             .ChapterPageUpscales.AsNoTracking()
             .SingleAsync(p => p.ChapterId == chapter.Id, ct);
-        // No refresh and no drops were possible: the marker's own names stand.
+        // The archive could not be enumerated for the mapping, so the marker's raw source stands
+        // and the output falls back to the extension-less page stem.
         Assert.Equal(0, row.PageIndex);
         Assert.Equal("001.jpg", row.SourceEntryName);
-        Assert.Equal("001.jpg", row.OutputEntryName);
+        Assert.Equal("001", row.OutputEntryName);
         ChapterUpscaleSyncState state = await _context
             .ChapterUpscaleSyncStates.AsNoTracking()
             .SingleAsync(s => s.ChapterId == chapter.Id, ct);
@@ -688,7 +714,7 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
     }
 
     [Fact]
-    public async Task Sync_FuturePageEnumValuesAreToleratedAsUnknown()
+    public async Task Sync_OldFlatSchemaVersionTwoMarker_IsUnreadableAndKeepsExistingRows()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         Chapter chapter = await SeedChapterWithArchiveAsync([
@@ -696,15 +722,22 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
             (
                 "upscaler.json",
                 System.Text.Encoding.UTF8.GetBytes(
-                    ChapterUpscaleTestSupport.MarkerWithPagesJson(
-                        ChapterUpscaleTestSupport.PageJson(
-                            0,
-                            "\"model\":9999,\"executionSide\":77,\"scaleFactor\":55"
-                        )
-                    )
+                    """
+                    {"name":"profile","upscalerMethod":0,"scalingFactor":2,"compressionFormat":0,"quality":90,"schemaVersion":2,"pages":[{"pageIndex":0,"model":1,"executionSide":1,"scaleFactor":2}]}
+                    """
                 )
             ),
         ]);
+        await _context.ChapterPageUpscales.AddAsync(
+            new ChapterPageUpscale
+            {
+                ChapterId = chapter.Id,
+                PageIndex = 0,
+                OutputEntryName = "existing.jpg",
+            },
+            ct
+        );
+        await _context.SaveChangesAsync(ct);
 
         ChapterUpscaleSyncResult result = await _service.SyncChapterAsync(
             chapter.Id,
@@ -712,13 +745,108 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
             ct
         );
 
-        Assert.Equal(ChapterUpscaleSyncOutcome.Synced, result.Outcome);
+        // The old flat schemaVersion:2 shape (pageIndex/flat page fields, no threshold,
+        // modelsUsed or nested config) does not meet the strict schema and is never salvaged.
+        Assert.Equal(ChapterUpscaleSyncOutcome.Unreadable, result.Outcome);
         ChapterPageUpscale row = await _context
             .ChapterPageUpscales.AsNoTracking()
             .SingleAsync(p => p.ChapterId == chapter.Id, ct);
-        Assert.Null(row.Model);
-        Assert.Null(row.ExecutionSide);
-        Assert.Null(row.ScaleFactor);
+        Assert.Equal("existing.jpg", row.OutputEntryName);
+        ChapterUpscaleSyncState state = await _context
+            .ChapterUpscaleSyncStates.AsNoTracking()
+            .SingleAsync(s => s.ChapterId == chapter.Id, ct);
+        Assert.Equal(ChapterUpscaleSyncStatus.Unreadable, state.Status);
+    }
+
+    [Fact]
+    public async Task Sync_UnsupportedFutureSchemaVersion_IsUnreadableAndKeepsExistingRows()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Chapter chapter = await SeedChapterWithArchiveAsync([
+            ("001.jpg", ChapterUpscaleTestSupport.ImageBytes("001")),
+            (
+                "upscaler.json",
+                System.Text.Encoding.UTF8.GetBytes(
+                    """
+                    {"name":"profile","upscalerMethod":0,"scalingFactor":2,"compressionFormat":0,"quality":90,"schemaVersion":3}
+                    """
+                )
+            ),
+        ]);
+        await _context.ChapterPageUpscales.AddAsync(
+            new ChapterPageUpscale
+            {
+                ChapterId = chapter.Id,
+                PageIndex = 0,
+                OutputEntryName = "existing.jpg",
+            },
+            ct
+        );
+        await _context.SaveChangesAsync(ct);
+
+        ChapterUpscaleSyncResult result = await _service.SyncChapterAsync(
+            chapter.Id,
+            chapter.UpscaledFullPath!,
+            ct
+        );
+
+        Assert.Equal(ChapterUpscaleSyncOutcome.Unreadable, result.Outcome);
+        Assert.Equal(
+            "existing.jpg",
+            (
+                await _context
+                    .ChapterPageUpscales.AsNoTracking()
+                    .SingleAsync(p => p.ChapterId == chapter.Id, ct)
+            ).OutputEntryName
+        );
+    }
+
+    [Fact]
+    public async Task Sync_MalformedPartialSchemaTwoMarker_IsUnreadableAndKeepsExistingRows()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Chapter chapter = await SeedChapterWithArchiveAsync([
+            ("001.jpg", ChapterUpscaleTestSupport.ImageBytes("001")),
+            (
+                "upscaler.json",
+                System.Text.Encoding.UTF8.GetBytes(
+                    // schemaVersion 2 with a complete page 0 but a second page missing its
+                    // dimensions: strict validation rejects the whole marker (never a partial set).
+                    ChapterUpscaleTestSupport.MarkerWithPagesJson(
+                        ChapterUpscaleTestSupport.V2PageJson("001")
+                            + ","
+                            + """{"fileName":"002","upscalerConfig":{"upscalerVersion":"v1","executionSide":"server","model":1},"isColor":false}""",
+                        ChapterUpscaleTestSupport.ModelsUsedJson(1)
+                    )
+                )
+            ),
+        ]);
+        await _context.ChapterPageUpscales.AddAsync(
+            new ChapterPageUpscale
+            {
+                ChapterId = chapter.Id,
+                PageIndex = 0,
+                OutputEntryName = "existing.jpg",
+            },
+            ct
+        );
+        await _context.SaveChangesAsync(ct);
+
+        ChapterUpscaleSyncResult result = await _service.SyncChapterAsync(
+            chapter.Id,
+            chapter.UpscaledFullPath!,
+            ct
+        );
+
+        Assert.Equal(ChapterUpscaleSyncOutcome.Unreadable, result.Outcome);
+        Assert.Equal(
+            "existing.jpg",
+            (
+                await _context
+                    .ChapterPageUpscales.AsNoTracking()
+                    .SingleAsync(p => p.ChapterId == chapter.Id, ct)
+            ).OutputEntryName
+        );
     }
 
     [Fact]
@@ -852,7 +980,8 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
                 "upscaler.json",
                 System.Text.Encoding.UTF8.GetBytes(
                     ChapterUpscaleTestSupport.MarkerWithPagesJson(
-                        ChapterUpscaleTestSupport.PageJson(0, "\"modelFileName\":\"a.onnx\"")
+                        ChapterUpscaleTestSupport.V2PageJson("001", modelId: 1_000_001),
+                        ChapterUpscaleTestSupport.ModelsUsedJson((1_000_001, "a.onnx"))
                     )
                 )
             ),
@@ -896,6 +1025,51 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
         await using ApplicationDbContext verifier = _testDb.CreateContext();
         Assert.Equal(0, await verifier.ChapterPageUpscales.CountAsync(ct));
         Assert.Equal(0, await verifier.ChapterUpscaleSyncStates.CountAsync(ct));
+    }
+
+    [Fact]
+    public async Task Sync_FormatConversionMarkerWrittenByWriter_KeepsSourceEntryExtension()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Chapter chapter = await ChapterUpscaleTestSupport.SeedChapterAsync(
+            _context,
+            upscaledLibraryPath: _archiveRoot,
+            isUpscaled: true
+        );
+        ChapterUpscaleTestSupport.CreateArchiveFile(
+            _archiveRoot,
+            chapter,
+            ("001.webp", ChapterUpscaleTestSupport.ImageBytes("001")),
+            ("010.webp", ChapterUpscaleTestSupport.ImageBytes("010"))
+        );
+        ChapterUpscaleTestSupport.WriteFullMarker(
+            chapter.UpscaledFullPath!,
+            new UpscalerProfile
+            {
+                Name = "profile",
+                UpscalerMethod = UpscalerMethod.MangaJaNai,
+                ScalingFactor = ScaleFactor.TwoX,
+                CompressionFormat = CompressionFormat.Webp,
+                Quality = 85,
+            },
+            ChapterUpscaleTestSupport.CompletePageMetadata(0, "scans/001.jpg", "001.webp"),
+            ChapterUpscaleTestSupport.CompletePageMetadata(1, "scans/010.png", "010.webp")
+        );
+
+        ChapterUpscaleSyncResult result = await _service.SyncChapterAsync(
+            chapter.Id,
+            chapter.UpscaledFullPath!,
+            ct
+        );
+
+        Assert.Equal(ChapterUpscaleSyncOutcome.Synced, result.Outcome);
+        List<ChapterPageUpscale> rows = await _context
+            .ChapterPageUpscales.AsNoTracking()
+            .Where(p => p.ChapterId == chapter.Id)
+            .OrderBy(p => p.PageIndex)
+            .ToListAsync(ct);
+        Assert.Equal(["scans/001.jpg", "scans/010.png"], rows.Select(r => r.SourceEntryName));
+        Assert.Equal(["001.webp", "010.webp"], rows.Select(r => r.OutputEntryName));
     }
 
     [Theory]

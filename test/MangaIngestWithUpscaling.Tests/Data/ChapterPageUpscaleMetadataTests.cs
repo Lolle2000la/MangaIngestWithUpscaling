@@ -6,6 +6,8 @@ using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.EntityFrameworkCore.Migrations;
 
 namespace MangaIngestWithUpscaling.Tests.Data;
 
@@ -189,9 +191,16 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
         // the sync state belong to the chapter, the lookup rows outlive it.
         UpscaleModelFile knownModelFile = new()
         {
-            FileName = "2x_MangaJaNai_1200p_V1_ESRGAN_70k.onnx",
+            Id = (int)UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
+            FileName = UpscaleModelMapping.GetFileName(UpscaleModel.MangaJaNai2x1200pV1Esrgan70k)!,
+            Model = UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
         };
-        UpscaleModelFile customModelFile = new() { FileName = "custom-model.onnx" };
+        UpscaleModelFile customModelFile = new()
+        {
+            Id = UpscalerMarkerSchemaLimits.CustomModelIdMinimum,
+            FileName = "custom-model.onnx",
+            Model = null,
+        };
         _context.UpscaleModelFiles.AddRange(knownModelFile, customModelFile);
         await _context.SaveChangesAsync(ct);
         _context.ChapterPageUpscales.Add(
@@ -537,6 +546,163 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
         // Sanity: the columns the design does require are present.
         Assert.Contains("ModelFileId", columns, StringComparer.Ordinal);
         Assert.Contains("UpscalerVersion", columns, StringComparer.Ordinal);
+    }
+
+    [Fact]
+    public async Task ModelFile_ModelColumnStoresEnumNullForCustomAndUnknown_AndIsUniqueWhenNonNull()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const UpscaleModel known = UpscaleModel.MangaJaNai2x1200pV1Esrgan70k;
+
+        _context.UpscaleModelFiles.Add(
+            new UpscaleModelFile
+            {
+                Id = (int)known,
+                FileName = UpscaleModelMapping.GetFileName(known)!,
+                Model = known,
+            }
+        );
+        _context.UpscaleModelFiles.Add(
+            new UpscaleModelFile
+            {
+                Id = UpscalerMarkerSchemaLimits.CustomModelIdMinimum,
+                FileName = "custom-one.onnx",
+                Model = null,
+            }
+        );
+        _context.UpscaleModelFiles.Add(
+            new UpscaleModelFile
+            {
+                Id = UpscalerMarkerSchemaLimits.CustomModelIdMinimum + 1,
+                FileName = "custom-two.onnx",
+                Model = UpscaleModel.Unknown,
+            }
+        );
+        await _context.SaveChangesAsync(ct);
+
+        // Defined known enum stores its numeric value; null and Unknown both store DB NULL.
+        Assert.Equal((int?)known, await ReadModelRawAsync((int)known, ct));
+        Assert.Null(await ReadModelRawAsync(UpscalerMarkerSchemaLimits.CustomModelIdMinimum, ct));
+        Assert.Null(
+            await ReadModelRawAsync(UpscalerMarkerSchemaLimits.CustomModelIdMinimum + 1, ct)
+        );
+
+        await using ApplicationDbContext verifier = _testDb.CreateContext();
+        UpscaleModelFile knownRow = await verifier.UpscaleModelFiles.SingleAsync(
+            f => f.Id == (int)known,
+            ct
+        );
+        UpscaleModelFile unknownRow = await verifier.UpscaleModelFiles.SingleAsync(
+            f => f.Id == UpscalerMarkerSchemaLimits.CustomModelIdMinimum + 1,
+            ct
+        );
+        Assert.Equal(known, knownRow.Model);
+        Assert.Null(unknownRow.Model);
+
+        // A second row claiming the same shipped Model is rejected by the filtered unique index.
+        _context.UpscaleModelFiles.Add(
+            new UpscaleModelFile
+            {
+                Id = UpscalerMarkerSchemaLimits.CustomModelIdMinimum + 2,
+                FileName = "duplicate-model.onnx",
+                Model = known,
+            }
+        );
+        await Assert.ThrowsAsync<DbUpdateException>(() => _context.SaveChangesAsync(ct));
+    }
+
+    [Fact]
+    public async Task Migrate_BackfillsKnownModelIdentityRenumbersCustomRowAndKeepsPageReferences()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        await using ApplicationDbContext context = await database.CreateContextAsync(
+            ensureSchema: false,
+            ct
+        );
+
+        string previousMigration = IsPostgres()
+            ? "20261226160809_AddPageUpscaleIdentityAndEncodingFields"
+            : "20261226160804_AddPageUpscaleIdentityAndEncodingFields";
+        await context.GetService<IMigrator>().MigrateAsync(previousMigration, ct);
+
+        var library = new Library
+        {
+            Name = $"Migration Identity Library {Guid.NewGuid():N}",
+            NotUpscaledLibraryPath = "/regular",
+        };
+        var manga = new Manga { PrimaryTitle = "Migration Identity Manga", Library = library };
+        var chapter = new Chapter
+        {
+            FileName = "chapter1.cbz",
+            RelativePath = "Migration Identity Manga/chapter1.cbz",
+            Manga = manga,
+        };
+        context.Chapters.Add(chapter);
+        await context.SaveChangesAsync(ct);
+
+        const string canonical = "2x_MangaJaNai_1200p_V1_ESRGAN_70k.onnx";
+        await context.Database.ExecuteSqlInterpolatedAsync(
+            $"""
+            INSERT INTO "UpscaleModelFiles" ("Id", "FileName")
+            VALUES ({3}, {"custom.onnx"}), ({9}, {canonical})
+            """,
+            ct
+        );
+        await context.Database.ExecuteSqlInterpolatedAsync(
+            $"""
+            INSERT INTO "ChapterPageUpscales" ("ChapterId", "PageIndex", "ModelFileId")
+            VALUES ({chapter.Id}, {0}, {3}), ({chapter.Id}, {1}, {9})
+            """,
+            ct
+        );
+
+        await context.Database.MigrateAsync(ct);
+        context.ChangeTracker.Clear();
+
+        List<UpscaleModelFile> files = await context
+            .UpscaleModelFiles.AsNoTracking()
+            .OrderBy(f => f.Id)
+            .ToListAsync(ct);
+        Assert.Equal(2, files.Count);
+
+        UpscaleModelFile knownRow = files.Single(f => f.FileName == canonical);
+        Assert.Equal((int)UpscaleModel.MangaJaNai2x1200pV1Esrgan70k, knownRow.Id);
+        Assert.Equal(UpscaleModel.MangaJaNai2x1200pV1Esrgan70k, knownRow.Model);
+
+        UpscaleModelFile customRow = files.Single(f => f.FileName == "custom.onnx");
+        Assert.True(customRow.Id >= UpscalerMarkerSchemaLimits.CustomModelIdMinimum);
+        Assert.Null(customRow.Model);
+
+        List<ChapterPageUpscale> pages = await context
+            .ChapterPageUpscales.AsNoTracking()
+            .Where(p => p.ChapterId == chapter.Id)
+            .OrderBy(p => p.PageIndex)
+            .ToListAsync(ct);
+        Assert.Equal(2, pages.Count);
+        Assert.Equal((int?)customRow.Id, pages[0].ModelFileId);
+        Assert.Equal((int?)knownRow.Id, pages[1].ModelFileId);
+
+        // The identity sequence moved into the reserved custom range, so a later
+        // store-generated row cannot collide with the deterministic known id.
+        context.UpscaleModelFiles.Add(
+            new UpscaleModelFile { FileName = "added-after-migration.onnx" }
+        );
+        await context.SaveChangesAsync(ct);
+        UpscaleModelFile added = await context
+            .UpscaleModelFiles.AsNoTracking()
+            .SingleAsync(f => f.FileName == "added-after-migration.onnx", ct);
+        Assert.True(added.Id >= UpscalerMarkerSchemaLimits.CustomModelIdMinimum);
+    }
+
+    private async Task<int?> ReadModelRawAsync(int id, CancellationToken ct)
+    {
+        object? value = await ExecuteScalarAsync(
+            "SELECT \"Model\" FROM \"UpscaleModelFiles\" WHERE \"Id\" = @id",
+            ct,
+            ("@id", id)
+        );
+        return value is null or DBNull ? null : Convert.ToInt32(value);
     }
 
     private static ChapterPageUpscale NewDefinedPage(int chapterId, int pageIndex) =>

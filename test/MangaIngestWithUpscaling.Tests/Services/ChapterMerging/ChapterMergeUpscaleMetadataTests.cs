@@ -131,7 +131,7 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
             profile,
             [
                 Page(0, "p1-0", "base1.png", "base1.png", CompressionFormat.Png, 80),
-                Page(1, "p1-1", null, null, CompressionFormat.Webp, 60, FutureField()),
+                Page(1, "p1-1", null, "base2.png", CompressionFormat.Webp, 60, FutureField()),
             ],
             ct
         );
@@ -166,8 +166,8 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
             .SingleAsync(c => c.MangaId == manga.Id && c.FileName == "Chapter 20.cbz", ct);
         Assert.True(mergedRow.IsUpscaled);
 
-        // The merged archive's marker: three pages in merged order, indexes renumbered 0..2,
-        // every source page's identity preserved.
+        // The merged archive's marker: strict schema 2 with three pages in merged order, indexes
+        // implied by position (0..2), every source page's identity preserved.
         UpscalerMarkerReadResult mergedMarker = await markerService.ReadUpscalerMarkerAsync(
             mergedUpscaledPath,
             ct
@@ -176,11 +176,16 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
         Assert.Equal("Profile", mergedMarker.Document!.Name);
         Assert.Equal(2, mergedMarker.Document.ScalingFactor);
         Assert.NotNull(mergedMarker.Document.Pages);
+        IReadOnlyList<PageUpscaleMetadata> mergedPages =
+            UpscalerMarkerMetadataMapping.FromMarkerDocument(
+                mergedMarker.Document,
+                ReadEntryNames(mergedUpscaledPath)
+            );
         Assert.Equal(
             ["p1-0", "p1-1", "p2-0"],
-            mergedMarker.Document.Pages.Select(p => p.UpscalerVersion).ToArray()
+            mergedPages.Select(p => p.UpscalerVersion).ToArray()
         );
-        Assert.Equal([0, 1, 2], mergedMarker.Document.Pages.Select(p => p.PageIndex).ToArray());
+        Assert.Equal([0, 1, 2], mergedPages.Select(p => p.PageIndex).ToArray());
 
         // Every merged page is aligned with the final generated entry it lands under: the output
         // entry name becomes that entry (the D4 rename never carries the source archive's name
@@ -189,25 +194,19 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
         // rides along with the record.
         Assert.Equal(
             ["base1.png", "base2.png", "part1.png"],
-            mergedMarker.Document.Pages.Select(p => p.SourceEntryName).ToArray()
+            mergedPages.Select(p => p.SourceEntryName).ToArray()
         );
         Assert.Equal(
             ["0000.png", "0001.png", "0002.png"],
-            mergedMarker.Document.Pages.Select(p => p.OutputEntryName).ToArray()
+            mergedPages.Select(p => p.OutputEntryName).ToArray()
         );
         Assert.Equal(
             [CompressionFormat.Png, CompressionFormat.Webp, CompressionFormat.Jpg],
-            mergedMarker.Document.Pages.Select(p => p.CompressionFormat).ToArray()
+            mergedPages.Select(p => p.CompressionFormat).ToArray()
         );
-        Assert.Equal([80, 60, 70], mergedMarker.Document.Pages.Select(p => p.Quality).ToArray());
+        Assert.Equal([80, 60, 70], mergedPages.Select(p => p.Quality).ToArray());
         // The unknown per-page field rides the record through the merge rewrite.
-        Assert.True(
-            mergedMarker
-                .Document.Pages[1]
-                .ExtensionData!["futureField"]
-                .GetProperty("kept")
-                .GetBoolean()
-        );
+        Assert.True(mergedPages[1].ExtensionData!["futureField"].GetProperty("kept").GetBoolean());
 
         // The committed merge synced the target row's per-page metadata from that marker.
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
@@ -280,7 +279,7 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
             profile,
             [
                 Page(0, "p1-0", "base1.png", "base1.png", CompressionFormat.Png, 80),
-                Page(1, "p1-1", null, null, CompressionFormat.Webp, 60, FutureField()),
+                Page(1, "p1-1", null, "base2.png", CompressionFormat.Webp, 60, FutureField()),
             ],
             ct
         );
@@ -335,9 +334,9 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
             upscaledPart3,
             profile,
             // Avif is the defined format value 0: it must survive the merge as 0, never collapse
-            // to null. The name-less record falls back to the part's entry name. The unknown
+            // to null. The name-less source falls back to the part's entry name. The unknown
             // field must ride the appended record through the extend rewrite too.
-            [Page(0, "p3-0", null, null, CompressionFormat.Avif, 95, FutureField())],
+            [Page(0, "p3-0", null, "part3.png", CompressionFormat.Avif, 95, FutureField())],
             ct
         );
 
@@ -364,20 +363,25 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
         );
         Assert.Equal(UpscalerMarkerReadStatus.Found, mergedMarker.Status);
         Assert.NotNull(mergedMarker.Document!.Pages);
+        IReadOnlyList<PageUpscaleMetadata> extendedPages =
+            UpscalerMarkerMetadataMapping.FromMarkerDocument(
+                mergedMarker.Document,
+                ReadEntryNames(mergedUpscaledPath)
+            );
         Assert.Equal(
             ["p1-0", "p1-1", "p2-0", "p3-0"],
-            mergedMarker.Document.Pages.Select(p => p.UpscalerVersion).ToArray()
+            extendedPages.Select(p => p.UpscalerVersion).ToArray()
         );
-        Assert.Equal([0, 1, 2, 3], mergedMarker.Document.Pages.Select(p => p.PageIndex).ToArray());
+        Assert.Equal([0, 1, 2, 3], extendedPages.Select(p => p.PageIndex).ToArray());
         // Preserved pages keep the merged record's identity and encoding snapshot; the appended
         // page aligns with the generated final entry and falls back to the part's entry name.
         Assert.Equal(
             ["base1.png", "base2.png", "part1.png", "part3.png"],
-            mergedMarker.Document.Pages.Select(p => p.SourceEntryName).ToArray()
+            extendedPages.Select(p => p.SourceEntryName).ToArray()
         );
         Assert.Equal(
             ["0000.png", "0001.png", "0002.png", "0003.png"],
-            mergedMarker.Document.Pages.Select(p => p.OutputEntryName).ToArray()
+            extendedPages.Select(p => p.OutputEntryName).ToArray()
         );
         Assert.Equal(
             [
@@ -386,27 +390,16 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
                 CompressionFormat.Jpg,
                 CompressionFormat.Avif,
             ],
-            mergedMarker.Document.Pages.Select(p => p.CompressionFormat).ToArray()
+            extendedPages.Select(p => p.CompressionFormat).ToArray()
         );
-        Assert.Equal(
-            [80, 60, 70, 95],
-            mergedMarker.Document.Pages.Select(p => p.Quality).ToArray()
-        );
+        Assert.Equal([80, 60, 70, 95], extendedPages.Select(p => p.Quality).ToArray());
         // The unknown field survives the extend rewrite on both a preserved page and the
         // appended one.
         Assert.True(
-            mergedMarker
-                .Document.Pages[1]
-                .ExtensionData!["futureField"]
-                .GetProperty("kept")
-                .GetBoolean()
+            extendedPages[1].ExtensionData!["futureField"].GetProperty("kept").GetBoolean()
         );
         Assert.True(
-            mergedMarker
-                .Document.Pages[3]
-                .ExtensionData!["futureField"]
-                .GetProperty("kept")
-                .GetBoolean()
+            extendedPages[3].ExtensionData!["futureField"].GetProperty("kept").GetBoolean()
         );
     }
 
@@ -458,7 +451,7 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
             profile,
             [
                 Page(0, "p1-0", "base1.png", "base1.png", CompressionFormat.Png, 80),
-                Page(1, "p1-1", null, null, CompressionFormat.Webp, 60, FutureField()),
+                Page(1, "p1-1", null, "base2.png", CompressionFormat.Webp, 60, FutureField()),
             ],
             ct
         );
@@ -502,65 +495,59 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
 
         // Each restored upscaled part carries the slice of the old merged marker for its page
         // range, reindexed to the part's own 0..n-1 order.
+        string restoredFirstPath = Path.Combine(upscaledSeriesDir, "Chapter 20.cbz");
         UpscalerMarkerReadResult firstMarker = await markerService.ReadUpscalerMarkerAsync(
-            Path.Combine(upscaledSeriesDir, "Chapter 20.cbz"),
+            restoredFirstPath,
             ct
         );
         Assert.Equal(UpscalerMarkerReadStatus.Found, firstMarker.Status);
-        Assert.Equal(
-            ["p1-0", "p1-1"],
-            firstMarker.Document!.Pages!.Select(p => p.UpscalerVersion).ToArray()
-        );
-        Assert.Equal([0, 1], firstMarker.Document!.Pages!.Select(p => p.PageIndex).ToArray());
+        IReadOnlyList<PageUpscaleMetadata> firstPages =
+            UpscalerMarkerMetadataMapping.FromMarkerDocument(
+                firstMarker.Document!,
+                ReadEntryNames(restoredFirstPath)
+            );
+        Assert.Equal(["p1-0", "p1-1"], firstPages.Select(p => p.UpscalerVersion).ToArray());
+        Assert.Equal([0, 1], firstPages.Select(p => p.PageIndex).ToArray());
         // Each slice page is aligned with the restored part archive's image entry at its index:
         // the output entry name becomes that restored entry name (the merged D4 name never
         // survives the revert), the source entry name keeps the merged record's identity and the
         // encoding snapshot rides along; the page index is the part's own 0..n-1 order.
         Assert.Equal(
             ["base1.png", "base2.png"],
-            firstMarker.Document!.Pages!.Select(p => p.SourceEntryName).ToArray()
+            firstPages.Select(p => p.SourceEntryName).ToArray()
         );
         Assert.Equal(
             ["base1.png", "base2.png"],
-            firstMarker.Document!.Pages!.Select(p => p.OutputEntryName).ToArray()
+            firstPages.Select(p => p.OutputEntryName).ToArray()
         );
         Assert.Equal(
             [CompressionFormat.Png, CompressionFormat.Webp],
-            firstMarker.Document!.Pages!.Select(p => p.CompressionFormat).ToArray()
+            firstPages.Select(p => p.CompressionFormat).ToArray()
         );
-        Assert.Equal([80, 60], firstMarker.Document!.Pages!.Select(p => p.Quality).ToArray());
+        Assert.Equal([80, 60], firstPages.Select(p => p.Quality).ToArray());
         // The sliced record keeps its unknown field through the revert slice rewrite.
-        Assert.True(
-            firstMarker
-                .Document!.Pages![1]
-                .ExtensionData!["futureField"]
-                .GetProperty("kept")
-                .GetBoolean()
-        );
+        Assert.True(firstPages[1].ExtensionData!["futureField"].GetProperty("kept").GetBoolean());
 
+        string restoredSecondPath = Path.Combine(upscaledSeriesDir, "Chapter 20.2.cbz");
         UpscalerMarkerReadResult secondMarker = await markerService.ReadUpscalerMarkerAsync(
-            Path.Combine(upscaledSeriesDir, "Chapter 20.2.cbz"),
+            restoredSecondPath,
             ct
         );
         Assert.Equal(UpscalerMarkerReadStatus.Found, secondMarker.Status);
-        Assert.Equal(
-            ["p2-0"],
-            secondMarker.Document!.Pages!.Select(p => p.UpscalerVersion).ToArray()
-        );
-        Assert.Equal([0], secondMarker.Document!.Pages!.Select(p => p.PageIndex).ToArray());
-        Assert.Equal(
-            ["part1.png"],
-            secondMarker.Document!.Pages!.Select(p => p.SourceEntryName).ToArray()
-        );
-        Assert.Equal(
-            ["part1.png"],
-            secondMarker.Document!.Pages!.Select(p => p.OutputEntryName).ToArray()
-        );
+        IReadOnlyList<PageUpscaleMetadata> secondPages =
+            UpscalerMarkerMetadataMapping.FromMarkerDocument(
+                secondMarker.Document!,
+                ReadEntryNames(restoredSecondPath)
+            );
+        Assert.Equal(["p2-0"], secondPages.Select(p => p.UpscalerVersion).ToArray());
+        Assert.Equal([0], secondPages.Select(p => p.PageIndex).ToArray());
+        Assert.Equal(["part1.png"], secondPages.Select(p => p.SourceEntryName).ToArray());
+        Assert.Equal(["part1.png"], secondPages.Select(p => p.OutputEntryName).ToArray());
         Assert.Equal(
             [CompressionFormat.Jpg],
-            secondMarker.Document!.Pages!.Select(p => p.CompressionFormat).ToArray()
+            secondPages.Select(p => p.CompressionFormat).ToArray()
         );
-        Assert.Equal([70], secondMarker.Document!.Pages!.Select(p => p.Quality).ToArray());
+        Assert.Equal([70], secondPages.Select(p => p.Quality).ToArray());
 
         // The merged row's pages were removed with the row; each restored row re-synced from
         // its own sliced marker.
@@ -681,53 +668,28 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
             .WaitAsync(TimeSpan.FromSeconds(10), ct);
         Assert.Equal(2, restored.Count);
 
-        // The legacy root scale (2x) is the only recoverable per-page fact: every restored
-        // page degrades to it with unknown identity fields instead of failing the revert.
+        // The degraded legacy slice cannot be written as a partial schema-2 marker: the restored
+        // part's existing schema-2 marker is downgraded to the legacy five-field schema-1 profile
+        // marker (the root profile's scale 2x remains), so the marker carries no pages at all.
         UpscalerMarkerReadResult firstMarker = await markerService.ReadUpscalerMarkerAsync(
             Path.Combine(upscaledSeriesDir, "Chapter 20.cbz"),
             ct
         );
         Assert.Equal(UpscalerMarkerReadStatus.Found, firstMarker.Status);
-        Assert.NotNull(firstMarker.Document!.Pages);
-        Assert.Equal(2, firstMarker.Document.Pages!.Count);
-        Assert.All(firstMarker.Document.Pages, page =>
-        {
-            Assert.Equal(ScaleFactor.TwoX, page.ScaleFactor);
-            Assert.Null(page.UpscalerVersion);
-            Assert.Null(page.ModelFileName);
-        });
-        Assert.Equal([0, 1], firstMarker.Document!.Pages!.Select(p => p.PageIndex).ToArray());
-        // The degraded slice records still pass through the restore alignment: the output entry
-        // name becomes the restored part archive's entry at that index, the source entry name
-        // keeps the degraded record's best-effort merged-archive identity (there is no real
-        // identity to preserve), and the encoding snapshot stays unknown.
-        Assert.Equal(
-            ["0000.png", "0001.png"],
-            firstMarker.Document!.Pages!.Select(p => p.SourceEntryName).ToArray()
-        );
-        Assert.Equal(
-            ["base1.png", "base2.png"],
-            firstMarker.Document!.Pages!.Select(p => p.OutputEntryName).ToArray()
-        );
-        Assert.All(firstMarker.Document.Pages, page =>
-        {
-            Assert.Null(page.CompressionFormat);
-            Assert.Null(page.Quality);
-        });
+        Assert.Null(firstMarker.Document!.Pages);
+        Assert.True(firstMarker.Document.SchemaVersion is null or 1);
+        Assert.Equal(2, firstMarker.Document.ScalingFactor);
 
         UpscalerMarkerReadResult secondMarker = await markerService.ReadUpscalerMarkerAsync(
             Path.Combine(upscaledSeriesDir, "Chapter 20.2.cbz"),
             ct
         );
         Assert.Equal(UpscalerMarkerReadStatus.Found, secondMarker.Status);
-        Assert.Single(secondMarker.Document!.Pages!);
-        Assert.Equal(0, secondMarker.Document.Pages![0].PageIndex);
-        Assert.Equal("0002.png", secondMarker.Document.Pages![0].SourceEntryName);
-        Assert.Equal("part1.png", secondMarker.Document.Pages![0].OutputEntryName);
-        Assert.Null(secondMarker.Document.Pages![0].CompressionFormat);
-        Assert.Null(secondMarker.Document.Pages![0].Quality);
+        Assert.Null(secondMarker.Document!.Pages);
+        Assert.True(secondMarker.Document.SchemaVersion is null or 1);
+        Assert.Equal(2, secondMarker.Document.ScalingFactor);
 
-        // The degraded marker still syncs rows: one per restored page, scale 2x, no identity.
+        // The legacy marker still syncs rows: one per restored image entry, scale 2x, no identity.
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
         List<Chapter> restoredRows = await verify
             .Chapters.Where(c => c.MangaId == manga.Id && c.FileName != "Chapter 21.cbz")
@@ -742,6 +704,107 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
             Assert.All(pageRows, pageRow => Assert.Equal(ScaleFactor.TwoX, pageRow.ScaleFactor));
             Assert.All(pageRows, pageRow => Assert.Null(pageRow.UpscalerVersion));
         }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task MergeUpscaledParts_WithLegacyV1Markers_KeepsMergedMarkerV1AndSyncsLegacyRows()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        IUpscalerJsonHandlingService markerService = CreateMarkerService();
+        (Manga manga, _, _) = await SeedUpscaledPartsAsync(ct);
+
+        string seriesDir = Path.Combine(_notUpscaledRoot, "Test Manga");
+        string upscaledSeriesDir = Path.Combine(_upscaledRoot, "Test Manga");
+        Directory.CreateDirectory(upscaledSeriesDir);
+        string baseComic = "<ComicInfo><Series>Test Manga</Series><Number>20</Number></ComicInfo>";
+        string partComic =
+            "<ComicInfo><Series>Test Manga</Series><Number>20.2</Number></ComicInfo>";
+        CreateCbz(
+            Path.Combine(seriesDir, "Chapter 20.cbz"),
+            [
+                ("base1.png", Encoding.UTF8.GetBytes("normal-base-1")),
+                ("base2.png", Encoding.UTF8.GetBytes("normal-base-2")),
+            ],
+            baseComic
+        );
+        CreateCbz(
+            Path.Combine(seriesDir, "Chapter 20.2.cbz"),
+            [("part1.png", Encoding.UTF8.GetBytes("normal-part-1"))],
+            partComic
+        );
+        string upscaledFirst = Path.Combine(upscaledSeriesDir, "Chapter 20.cbz");
+        string upscaledSecond = Path.Combine(upscaledSeriesDir, "Chapter 20.2.cbz");
+        CreateCbz(
+            upscaledFirst,
+            [
+                ("base1.png", Encoding.UTF8.GetBytes("upscaled-base-1")),
+                ("base2.png", Encoding.UTF8.GetBytes("upscaled-base-2")),
+            ],
+            baseComic
+        );
+        CreateCbz(
+            upscaledSecond,
+            [("part1.png", Encoding.UTF8.GetBytes("upscaled-part-1"))],
+            partComic
+        );
+        const string legacyMarker =
+            """{"name":"Legacy Profile","upscalerMethod":0,"scalingFactor":2,"compressionFormat":1,"quality":80}""";
+        WriteLegacyMarker(upscaledFirst, legacyMarker);
+        WriteLegacyMarker(upscaledSecond, legacyMarker);
+
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        ChapterMergeCoordinator coordinator = await CreateCoordinatorAsync(db, markerService);
+        Manga loaded = await db
+            .MangaSeries.Include(m => m.Library)
+            .Include(m => m.Chapters)
+            .SingleAsync(m => m.Id == manga.Id, ct);
+        await coordinator.ProcessExistingChapterPartsForMergingAsync(loaded, ct);
+
+        string mergedUpscaledPath = Path.Combine(upscaledSeriesDir, "Chapter 20.cbz");
+        Assert.Equal(["0000.png", "0001.png", "0002.png"], ReadEntryNames(mergedUpscaledPath));
+
+        // The source pages degraded from the legacy markers are metadata-incomplete, so the new
+        // merged archive never gets a partial schema-2 marker: it carries the legacy schema-1
+        // profile marker (no pages) while the rows are still synced as LegacyMarker rows.
+        UpscalerMarkerReadResult mergedMarker = await markerService.ReadUpscalerMarkerAsync(
+            mergedUpscaledPath,
+            ct
+        );
+        Assert.Equal(UpscalerMarkerReadStatus.Found, mergedMarker.Status);
+        Assert.Null(mergedMarker.Document!.Pages);
+        Assert.True(mergedMarker.Document.SchemaVersion is null or 1);
+        Assert.Equal("Legacy Profile", mergedMarker.Document.Name);
+        Assert.Equal(2, mergedMarker.Document.ScalingFactor);
+
+        Chapter mergedRow = await db
+            .Chapters.Include(c => c.Manga)
+                .ThenInclude(m => m.Library)
+            .Include(c => c.UpscalerProfile)
+            .SingleAsync(c => c.MangaId == manga.Id && c.FileName == "Chapter 20.cbz", ct);
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        List<ChapterPageUpscale> rows = await verify
+            .ChapterPageUpscales.AsNoTracking()
+            .Where(row => row.ChapterId == mergedRow.Id)
+            .OrderBy(row => row.PageIndex)
+            .ToListAsync(ct);
+        Assert.Equal([0, 1, 2], rows.Select(row => row.PageIndex).ToArray());
+        Assert.All(rows, row =>
+        {
+            Assert.Equal(ScaleFactor.TwoX, row.ScaleFactor);
+            Assert.Null(row.Model);
+            Assert.Null(row.UpscalerVersion);
+        });
+        Assert.Equal(["0000.png", "0001.png", "0002.png"], rows.Select(r => r.OutputEntryName));
+        Assert.Equal(
+            ChapterUpscaleSyncStatus.LegacyMarker,
+            (
+                await verify.ChapterUpscaleSyncStates.SingleAsync(
+                    state => state.ChapterId == mergedRow.Id,
+                    ct
+                )
+            ).Status
+        );
     }
 
     private static UpscalerProfile NewProfile() =>
@@ -765,12 +828,20 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
         new()
         {
             PageIndex = pageIndex,
+            Model = UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
             UpscalerVersion = version,
+            ExecutionSide = UpscaleExecutionSide.Server,
+            UpscaledAtUtc = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc),
+            OriginalWidth = 100,
+            OriginalHeight = 200,
+            UpscaledWidth = 400,
+            UpscaledHeight = 800,
             ScaleFactor = ScaleFactor.TwoX,
             SourceEntryName = sourceEntryName,
             OutputEntryName = outputEntryName,
-            CompressionFormat = compressionFormat,
-            Quality = quality,
+            CompressionFormat = compressionFormat ?? CompressionFormat.Png,
+            Quality = quality ?? 80,
+            IsGrayscale = false,
             ExtensionData = extensionData,
         };
 

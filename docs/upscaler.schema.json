@@ -1,165 +1,302 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "title": "Upscaler Profile / upscaler.json marker",
-  "description": "The embedded upscaler.json marker of an upscaled CBZ: the five legacy profile fields plus the optional schemaVersion/pages extensions. Legacy five-field markers remain valid (schemaVersion and pages absent). Unknown root and page fields are tolerated by the app's reader and preserved on profile-only rewrites.",
-  "type": "object",
-  "additionalProperties": true,
-  "properties": {
-    "name": {
-      "type": "string",
-      "minLength": 1,
-      "description": "An identifier for this specific config. Must be a non-blank string; the strict marker reader rejects a missing or blank name."
-    },
-    "upscalerMethod": {
-      "anyOf": [
-        { "type": "integer", "enum": [0] },
-        { "type": "string", "enum": ["MangaJaNai"] }
-      ],
-      "description": "The upscaler method used. Always written as the numeric value (0 = MangaJaNai); the strict reader also accepts the enum's string spelling (case-insensitive, as its JsonStringEnumConverter does). Anything else makes the marker unreadable."
-    },
-    "scalingFactor": {
-      "type": "integer",
-      "minimum": 1,
-      "description": "The scaling factor used for upscaling. The strict reader requires a positive integer; there is no upper bound check."
-    },
-    "compressionFormat": {
-      "anyOf": [
-        { "type": "integer", "enum": [0, 1, 2, 3] },
-        { "type": "string", "enum": ["Avif", "Png", "Webp", "Jpg"] }
-      ],
-      "description": "The compression format for the output. Written as the shared numeric value (0 = Avif, 1 = Png, 2 = Webp, 3 = Jpg); the strict reader also accepts the enum's string spellings. Anything undefined makes the marker unreadable."
-    },
-    "quality": {
-      "type": "integer",
-      "minimum": 0,
-      "description": "The quality of the compression. The strict reader requires an integer >= 0; there is no upper bound check."
-    },
-    "schemaVersion": {
-      "type": ["integer", "null"],
-      "description": "Marker schema version. Absent on legacy markers; current full per-page writes stamp 2. Any integer (including a future version's number) is accepted on read and preserved, never rejected; null is tolerated by the reader and omitted from writes."
-    },
-    "pages": {
-      "type": "array",
-      "items": { "$ref": "#/$defs/page" },
-      "description": "Per-page metadata. Absent on legacy markers; a full write replaces the array wholesale. The reader accepts only an absent property or a JSON array: a present-but-null pages makes the marker unreadable (only absence means legacy). Malformed entries are dropped per the documented policy, never fail the read."
-    }
-  },
-  "required": [
-    "name",
-    "upscalerMethod",
-    "scalingFactor",
-    "compressionFormat",
-    "quality"
+  "description": "The embedded upscaler.json marker of an upscaled CBZ. Two shapes are supported: a legacy schema-1 profile-only marker (the five profile fields, schemaVersion absent/null or 1, and no pages/modelsUsed/grayscaleDetectionThreshold) and the strict nested schema-2 per-page marker (schemaVersion 2). A future schemaVersion (>2) is unreadable for page reads, but a profile-only update preserves the entire existing marker content (version and every field) by patching only the five root fields. Unknown root and top-level page fields are preserved through full rewrites as documented in PER_PAGE_UPSCALE_METADATA.md; fields nested inside modelsUsed, upscalerConfig, preprocessing, dimensions or encoding are tolerated on read but not carried through a full rewrite.",
+  "oneOf": [
+    { "$ref": "#/definitions/legacyMarker" },
+    { "$ref": "#/definitions/v2Marker" }
   ],
-  "$defs": {
-    "page": {
+  "definitions": {
+    "legacyMarker": {
       "type": "object",
-      "description": "One page's marker entry. Every member is optional in the schema, but pageIndex is effectively required by the reader's policy: an entry without a valid non-negative integer pageIndex is dropped (a repeated pageIndex keeps its first valid occurrence; surviving entries are sorted by pageIndex). Unknown page fields are preserved on read/write round-trips.",
+      "description": "Legacy schema-1 marker: requires the five root profile fields. schemaVersion is absent (null is tolerated on read) or an explicit 1; pages, modelsUsed and grayscaleDetectionThreshold must be absent. Additional unknown root fields are tolerated and preserved by profile-only updates. Reads, backfill and profile-only updates never rewrite or upgrade a legacy marker, and profile-only updates leave its version and every other field untouched; a partial/incomplete full rewrite leaves a valid existing v1 marker untouched; only a full metadata-complete, archive-aligned rewrite of every page emits strict schema 2 (preserving unknown root fields).",
+      "required": [
+        "name",
+        "upscalerMethod",
+        "scalingFactor",
+        "compressionFormat",
+        "quality"
+      ],
       "additionalProperties": true,
+      "not": {
+        "anyOf": [
+          { "required": ["pages"] },
+          { "required": ["modelsUsed"] },
+          { "required": ["grayscaleDetectionThreshold"] }
+        ]
+      },
       "properties": {
-        "pageIndex": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "An identifier for this specific config. Must be a non-blank string; the strict marker reader rejects a missing or blank name."
+        },
+        "upscalerMethod": {
+          "anyOf": [
+            { "type": "integer", "enum": [0] },
+            { "type": "string", "enum": ["MangaJaNai"] }
+          ],
+          "description": "The upscaler method used. Written as the numeric value (0 = MangaJaNai); the strict reader also accepts the enum's string spelling (case-insensitive, as its JsonStringEnumConverter does). Anything else makes the marker unreadable."
+        },
+        "scalingFactor": {
           "type": "integer",
-          "minimum": 0,
-          "description": "Zero-based position of the page within the upscaled chapter. Entries lacking a valid value are dropped by the reader."
-        },
-        "model": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 64,
-          "description": "The shipped model that produced the page, written as its frozen numeric identity: 0 = Unknown, 1..32 the fp16 package variants, 33..64 their fp32 counterparts (never renumbered). The tolerant reader also accepts a numeric string, the enum member name (case-insensitive) or a shipped model file name/path; anything unrecognized reads as 0 (Unknown) instead of throwing."
-        },
-        "modelFileName": {
-          "type": ["string", "null"],
-          "description": "Base name of the actually selected model file (e.g. xxx.onnx). Included for every page for forward readability (null when not provided), including known models."
-        },
-        "upscalerVersion": {
-          "type": ["string", "null"],
-          "description": "Informational upscaler/engine version string from the process that ran the page, when known."
-        },
-        "executionSide": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 2,
-          "description": "Which side produced the page: 0 = Unknown, 1 = Server (the main application's local engine), 2 = Worker (a remote upscaling worker). Written as the numeric value; the tolerant reader also accepts numeric strings and member names (case-insensitive), mapping anything unrecognized to 0 (Unknown)."
-        },
-        "upscaledAt": {
-          "type": ["string", "null"],
-          "format": "date-time",
-          "description": "UTC instant the page was upscaled, when known; null otherwise."
-        },
-        "originalWidth": {
-          "type": ["integer", "null"],
-          "minimum": 0,
-          "description": "Decoded width of the original page, when known."
-        },
-        "originalHeight": {
-          "type": ["integer", "null"],
-          "minimum": 0,
-          "description": "Decoded height of the original page, when known."
-        },
-        "preprocessedWidth": {
-          "type": ["integer", "null"],
-          "minimum": 0,
-          "description": "Width of the page handed to the engine after preprocessing, when known."
-        },
-        "preprocessedHeight": {
-          "type": ["integer", "null"],
-          "minimum": 0,
-          "description": "Height of the page handed to the engine after preprocessing, when known."
-        },
-        "upscaledWidth": {
-          "type": ["integer", "null"],
-          "minimum": 0,
-          "description": "Width of the final upscaled page, when known."
-        },
-        "upscaledHeight": {
-          "type": ["integer", "null"],
-          "minimum": 0,
-          "description": "Height of the final upscaled page, when known."
-        },
-        "scaleFactor": {
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 4,
-          "description": "The profile's scale factor, written as the numeric value: 0 = Unknown, 1 = OneX, 2 = TwoX, 3 = ThreeX, 4 = FourX. The tolerant reader also accepts numeric strings, member names and the 1x..4x display spellings (case-insensitive), mapping anything unrecognized to 0 (Unknown)."
-        },
-        "maxDimension": {
-          "type": ["integer", "null"],
-          "description": "The configured max dimension when one was selected, null otherwise."
-        },
-        "maxDimensionSelected": {
-          "type": ["boolean", "null"],
-          "description": "Whether a positive max dimension was selected in the options, null when unknown."
-        },
-        "maxDimensionApplied": {
-          "type": ["boolean", "null"],
-          "description": "Whether the max-dimension resize actually applied to this page, null when unknown."
-        },
-        "smartDownscaleFactor": {
-          "type": ["number", "null"],
-          "description": "The smart-downscale factor applied to this page, null when none applied."
-        },
-        "isGrayscale": {
-          "type": ["boolean", "null"],
-          "description": "Whether the page was detected as grayscale, null when unknown."
-        },
-        "sourceEntryName": {
-          "type": ["string", "null"],
-          "description": "Relative archive entry name of the source page this record describes (canonicalized: forward slashes, no leading ./), null when unknown. Paired with outputEntryName for source-to-upscaled pairing; pageIndex remains the ordering key and the names carry format-conversion renames and collision suffixes."
-        },
-        "outputEntryName": {
-          "type": ["string", "null"],
-          "description": "Relative archive entry name of the produced upscaled page, normalized like sourceEntryName, null when unknown."
+          "minimum": 1,
+          "description": "The scaling factor used for upscaling. The strict reader requires a positive integer; there is no upper bound check on a legacy marker."
         },
         "compressionFormat": {
-          "type": ["integer", "null"],
-          "minimum": 0,
-          "maximum": 3,
-          "description": "The compression format the page was encoded with, written as the shared numeric value (0 = Avif, 1 = Png, 2 = Webp, 3 = Jpg); null means unknown (a legacy marker page or row that did not record it). Note 0 = Avif is a defined value, never 'unknown'. The tolerant reader also accepts a numeric string, an enum/display spelling (AVIF, PNG, WebP, JPEG, JPG) and null; anything unrecognized reads as null instead of throwing."
+          "anyOf": [
+            { "type": "integer", "enum": [0, 1, 2, 3] },
+            { "type": "string", "enum": ["Avif", "Png", "Webp", "Jpg"] }
+          ],
+          "description": "The compression format for the output. Written as the shared numeric value (0 = Avif, 1 = Png, 2 = Webp, 3 = Jpg); the strict reader also accepts the enum's string spellings. Anything undefined makes the marker unreadable."
         },
         "quality": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The quality of the compression. The strict reader requires an integer >= 0; there is no upper bound check."
+        },
+        "schemaVersion": {
           "type": ["integer", "null"],
-          "description": "The encoder quality the page was encoded with (the profile's quality actually used), null when unknown or when the format encodes without one (legacy/old-worker pages may not carry it)."
+          "enum": [1, null],
+          "description": "Marker schema version. Absent (or null) means legacy schema 1; an explicit 1 is also legacy. A non-integer or an integer other than 1 or 2 makes the marker unreadable; explicit 2 selects the strict per-page schema."
+        }
+      }
+    },
+    "v2Marker": {
+      "type": "object",
+      "description": "Strict schema-2 per-page marker, written only for metadata-complete archives where every page carries authoritative metadata and the pages align one-for-one with the archive's ordered image entries (ArchivePageEnumerator.SelectOrderedImageEntries). All root fields below are required, pages are complete and ordered, and when read from an archive the page count and extension-less fileName stems must match the archive's ordered image entries one-for-one. Any malformed, partial or inconsistent v2 marker is unreadable (no page is dropped or fabricated). A full write validates that alignment and never emits a partial or invalid v2 marker: a mismatch or incomplete metadata leaves a valid existing v1 marker untouched and otherwise writes the legacy five-field v1 profile marker. Unknown root fields are preserved on a full rewrite (including from a stale v2 marker whose pages no longer align, when its root profile fields are valid); unknown top-level page fields are preserved through PageUpscaleMetadata.ExtensionData; fields nested inside modelsUsed, upscalerConfig, preprocessing, dimensions or encoding are tolerated on read but not carried through a full rewrite. Profile-only updates preserve the entire existing marker content.",
+      "required": [
+        "name",
+        "upscalerMethod",
+        "scalingFactor",
+        "compressionFormat",
+        "quality",
+        "schemaVersion",
+        "grayscaleDetectionThreshold",
+        "modelsUsed",
+        "pages"
+      ],
+      "additionalProperties": true,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "An identifier for this specific config. Must be a non-blank string."
+        },
+        "upscalerMethod": {
+          "anyOf": [
+            { "type": "integer", "enum": [0] },
+            { "type": "string", "enum": ["MangaJaNai"] }
+          ],
+          "description": "The upscaler method used, as the numeric value (0 = MangaJaNai) or its enum string spelling (case-insensitive on read)."
+        },
+        "scalingFactor": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4,
+          "description": "The root profile's scaling factor (1..4). A page's upscalerConfig may override it."
+        },
+        "compressionFormat": {
+          "anyOf": [
+            { "type": "integer", "enum": [0, 1, 2, 3] },
+            { "type": "string", "enum": ["Avif", "Png", "Webp", "Jpg"] }
+          ],
+          "description": "The root profile's compression format (0 = Avif, 1 = Png, 2 = Webp, 3 = Jpg); string enum spellings are accepted on read."
+        },
+        "quality": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The root profile's encoder quality (>= 0)."
+        },
+        "schemaVersion": {
+          "const": 2,
+          "description": "Strict per-page marker schema version. Any other integer (including a future version > 2) is unreadable for page reads; profile-only updates still preserve the existing marker's version and content."
+        },
+        "grayscaleDetectionThreshold": {
+          "type": "number",
+          "description": "Finite grayscale detection threshold in effect for the run, shared by every page (from UpscalerConfig.GrayscaleDetectionThreshold; default 12.0). Schema 2 has no per-page threshold override."
+        },
+        "modelsUsed": {
+          "type": "object",
+          "description": "Models referenced by the page entries, keyed by the canonical decimal model id string. Keys are canonical positive decimal integers with no leading zeros: shipped models use their frozen UpscaleModel enum id 1..64 with the canonical shipped fileName, and custom/unknown model files use the shared lookup id >= 1000000 with a base fileName that does not map to a shipped model. Ids 65..999999 are reserved and invalid; duplicate ids are invalid. A model id referenced by a page must be present here.",
+          "propertyNames": {
+            "pattern": "^[1-9][0-9]*$"
+          },
+          "additionalProperties": {
+            "$ref": "#/definitions/modelInfo"
+          }
+        },
+        "pages": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/page" },
+          "description": "Per-page metadata in page order: the array index is the page index (there is no pageIndex field). Every page must be complete; when read from an archive, the array length and each extension-less fileName must match the archive's ordered image entries one-for-one. A full write validates the same alignment and replaces the array wholesale; an incomplete or archive-misaligned page set never produces a partial or invalid schema-2 marker."
+        }
+      }
+    },
+    "modelInfo": {
+      "type": "object",
+      "description": "One model entry in modelsUsed. additionalProperties is true so unknown model-info fields are tolerated on read, but they are not carried through a full marker rewrite.",
+      "required": ["fileName"],
+      "additionalProperties": true,
+      "properties": {
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[^/\\\\]+$",
+          "description": "Non-blank base name of the model file (no directory component; e.g. 4x_MangaJaNai_2048p_V1_ESRGAN_95k.onnx). A shipped id 1..64 requires the canonical shipped file name; a custom id >= 1000000 requires a base name that is not a shipped model file."
+        }
+      }
+    },
+    "page": {
+      "type": "object",
+      "description": "One page's strict schema-2 marker entry. Unknown top-level page fields are preserved through rewrites in PageUpscaleMetadata.ExtensionData; fields nested inside upscalerConfig, preprocessing, dimensions or encoding are tolerated on read but not carried through a full rewrite. fileName is the page's canonical identity; rawSourceFileName is emitted whenever the normalized source path with extension differs from the normalized output entry path or source extensions are mixed; preprocessing is present only when preprocessing occurred; encoding is present only when the actual page encoding differs from the root profile.",
+      "required": ["fileName", "upscalerConfig", "dimensions", "upscaledAt", "isColor"],
+      "additionalProperties": true,
+      "properties": {
+        "fileName": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Canonical relative archive/entry path of the upscaled page without its extension: forward slashes, no leading '/' or './', no backslash, no empty/'.'/'..' path segments, no trailing slash; folders and '_1'-style collision suffixes are retained. It must equal the archive entry's extension-less stem when aligned with an archive."
+        },
+        "rawSourceFileName": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Canonical relative path of the source page WITH its file extension. Emitted whenever it differs from the normalized output entry path (a format conversion changing the extension, a renamed stem, a collision suffix, or a different folder or relative path) or when the source extensions are mixed across the chapter's pages; omitted when the source path equals the output path and the source extensions are uniform. Must follow the same canonical relative path rules as fileName and include a file extension. When absent on read, the source is completed from the aligned output archive entry."
+        },
+        "upscalerConfig": {
+          "$ref": "#/definitions/pageUpscalerConfig"
+        },
+        "preprocessing": {
+          "$ref": "#/definitions/preprocessing"
+        },
+        "dimensions": {
+          "$ref": "#/definitions/dimensions"
+        },
+        "upscaledAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "UTC instant the page was upscaled, as an ISO date-time with a UTC indicator (Z or +00:00/-00:00 and zero offset)."
+        },
+        "encoding": {
+          "$ref": "#/definitions/encoding"
+        },
+        "isColor": {
+          "type": "boolean",
+          "description": "Whether the page is colour (the inverse of grayscale). Required; the reader maps it to IsGrayscale = !isColor."
+        }
+      }
+    },
+    "pageUpscalerConfig": {
+      "type": "object",
+      "description": "Execution configuration for one page. The writer emits upscalerVersion, executionSide, model and (only when the page's effective scale factor differs from the root) scalingFactor; it does not fill the upscalerMethod/compressionFormat/quality overrides and emits the actual page encoding only in the top-level page.encoding when it differs from the root. On read, scalingFactor maps to the page's scale factor; compressionFormat and quality are accepted as profile configuration overrides but are not aliased into the actual output encoding snapshot (the actual encoding comes solely from page.encoding or is inherited from the root); upscalerMethod is likewise accepted as a profile override. additionalProperties is true: unknown fields are tolerated on read but not carried through a full rewrite.",
+      "required": ["upscalerVersion", "executionSide", "model"],
+      "additionalProperties": true,
+      "properties": {
+        "upscalerVersion": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Application/build version that produced the page; required non-blank."
+        },
+        "executionSide": {
+          "type": "string",
+          "enum": ["server", "worker"],
+          "description": "Which side produced the page, as the readable string 'server' or 'worker'. Read case-insensitively; written lowercase."
+        },
+        "model": {
+          "anyOf": [
+            { "type": "integer", "minimum": 1, "maximum": 64 },
+            { "type": "integer", "minimum": 1000000 }
+          ],
+          "description": "Numeric model id referencing a key in the root modelsUsed object: a shipped UpscaleModel id 1..64, or a custom/unknown lookup id >= 1000000. A page model id that is not present in modelsUsed, or that falls in the reserved gap 65..999999, makes the marker unreadable."
+        },
+        "upscalerMethod": {
+          "type": "integer",
+          "enum": [0],
+          "description": "Optional per-page upscaler method override (numeric enum value). Accepted on read as a profile override."
+        },
+        "scalingFactor": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4,
+          "description": "Optional per-page scale factor override (1..4). On read it maps to the page's scale factor; the writer emits it only when it differs from the root scalingFactor."
+        },
+        "compressionFormat": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3,
+          "description": "Optional per-page compression format override (0..3). Accepted on read as a profile configuration override, but not aliased into the actual output encoding snapshot (actual encoding comes solely from page.encoding or is inherited from the root). The writer emits the actual page encoding in page.encoding instead and never fills this override."
+        },
+        "quality": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Optional per-page quality override (>= 0). Accepted on read as a profile configuration override, but not aliased into the actual output encoding snapshot (actual encoding comes solely from page.encoding or is inherited from the root). The writer emits the actual page encoding in page.encoding instead and never fills this override."
+        }
+      }
+    },
+    "preprocessing": {
+      "type": "object",
+      "description": "Preprocessing that occurred for the page; the property is omitted when none did. At least one preprocessing field must be present; unknown preprocessing fields are tolerated on read but not carried through a full rewrite.",
+      "additionalProperties": true,
+      "anyOf": [
+        { "required": ["maxDimension"] },
+        { "required": ["maxDimensionApplied"] },
+        { "required": ["smartDownscale"] }
+      ],
+      "properties": {
+        "maxDimension": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "The configured positive max dimension when one was selected."
+        },
+        "maxDimensionApplied": {
+          "type": "boolean",
+          "description": "Whether the max-dimension resize actually applied to the page. Only valid with maxDimension; true without maxDimension makes the marker unreadable."
+        },
+        "smartDownscale": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "exclusiveMaximum": 1,
+          "description": "The smart-downscale factor in the open interval (0, 1) when one applied."
+        }
+      }
+    },
+    "dimensions": {
+      "type": "object",
+      "description": "Required original and final positive pixel dimensions, with optional preprocessed dimensions when preprocessing changed the size handed to the engine. Unknown fields nested here or inside a dimension pair are tolerated on read but not carried through a full rewrite.",
+      "required": ["original", "final"],
+      "additionalProperties": true,
+      "properties": {
+        "original": { "$ref": "#/definitions/dimensionValue" },
+        "final": { "$ref": "#/definitions/dimensionValue" },
+        "preprocessed": { "$ref": "#/definitions/dimensionValue" }
+      }
+    },
+    "dimensionValue": {
+      "type": "object",
+      "description": "One positive pixel dimensions pair.",
+      "required": ["width", "height"],
+      "additionalProperties": true,
+      "properties": {
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "encoding": {
+      "type": "object",
+      "description": "Actual per-page output encoding snapshot, present only when it differs from the root profile and emitted solely from the actual page encoding (not aliased from upscalerConfig overrides). Both fields are required when the encoding object is present; unknown encoding fields are tolerated on read but not carried through a full rewrite.",
+      "required": ["compressionFormat", "quality"],
+      "additionalProperties": true,
+      "properties": {
+        "compressionFormat": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3,
+          "description": "Actual compression format the page was encoded with (0 = Avif, 1 = Png, 2 = Webp, 3 = Jpg)."
+        },
+        "quality": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Actual encoder quality the page was encoded with (>= 0)."
         }
       }
     }

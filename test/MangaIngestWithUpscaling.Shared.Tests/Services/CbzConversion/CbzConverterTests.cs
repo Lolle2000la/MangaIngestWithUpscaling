@@ -32,13 +32,7 @@ public class CbzConverterTests : IDisposable
         new(
             Substitute.For<IStringLocalizer<CbzConverter>>(),
             fileSystem,
-            NullLogger<CbzConverter>.Instance,
-            // The real marker reader: the extension fix remaps a schema-2 marker's page names to
-            // follow the entry renames, which only a real read can exercise.
-            new UpscalerJsonHandlingService(
-                NullLogger<UpscalerJsonHandlingService>.Instance,
-                fileSystem
-            )
+            NullLogger<CbzConverter>.Instance
         );
 
     public void Dispose()
@@ -390,11 +384,11 @@ public class CbzConverterTests : IDisposable
     }
 
     [Fact]
-    public void FixImageExtensionsInCbz_RemapsUpscalerJsonMarkerNamesToFollowEntryRenames()
+    public void FixImageExtensionsInCbz_V2MarkerStemNamesAndUnknownFieldsStaySemanticallyUnchanged()
     {
-        // The extension fix renames mismatched image entries, so a schema-2 marker's page records
-        // must follow the renames (the upscaled archive's names describe the entries it holds)
-        // while everything else — root fields, schema version and unknown fields — round-trips.
+        // A schema-2 marker page names the extension-less stem (and rawSourceFileName belongs to
+        // the source archive), so an extension fix that only changes an entry's extension needs
+        // no page-name remap: the marker survives semantically verbatim, unknown fields included.
         var tempCbzDir = Path.Combine(_tempDir, "TestChapter");
         Directory.CreateDirectory(tempCbzDir);
 
@@ -416,7 +410,28 @@ public class CbzConverterTests : IDisposable
         File.WriteAllBytes(Path.Combine(tempCbzDir, "page001.jpg"), webpHeader);
 
         string markerJson = """
-            {"name":"profile","upscalerMethod":0,"scalingFactor":2,"compressionFormat":0,"quality":90,"schemaVersion":2,"pages":[{"pageIndex":0,"outputEntryName":"page001.jpg","sourceEntryName":"src001.jpg","futureField":{"kept":true}}]}
+            {
+              "name": "profile",
+              "upscalerMethod": 0,
+              "scalingFactor": 2,
+              "compressionFormat": 0,
+              "quality": 90,
+              "schemaVersion": 2,
+              "grayscaleDetectionThreshold": 12,
+              "modelsUsed": { "1": { "fileName": "2x_MangaJaNai_1200p_V1_ESRGAN_70k.onnx" } },
+              "pages": [
+                {
+                  "fileName": "page001",
+                  "rawSourceFileName": "src001.jpg",
+                  "upscalerConfig": { "upscalerVersion": "1.0", "executionSide": "server", "model": 1 },
+                  "dimensions": { "original": { "width": 10, "height": 20 }, "final": { "width": 20, "height": 40 } },
+                  "upscaledAt": "2026-01-02T03:04:05Z",
+                  "isColor": true,
+                  "futureField": { "kept": true }
+                }
+              ],
+              "futureRootField": "root-keep"
+            }
             """;
         File.WriteAllText(Path.Combine(tempCbzDir, "upscaler.json"), markerJson);
 
@@ -433,75 +448,7 @@ public class CbzConverterTests : IDisposable
 
         ZipArchiveEntry marker = archive.GetEntry("upscaler.json")!;
         using StreamReader reader = new(marker.Open());
-        using JsonDocument rewritten = JsonDocument.Parse(reader.ReadToEnd());
-        JsonElement root = rewritten.RootElement;
-
-        // The renamed entry's record follows the rename; the source side and the root survive.
-        Assert.Equal("profile", root.GetProperty("name").GetString());
-        Assert.Equal(2, root.GetProperty("scalingFactor").GetInt32());
-        Assert.Equal(90, root.GetProperty("quality").GetInt32());
-        Assert.Equal(2, root.GetProperty("schemaVersion").GetInt32());
-        JsonElement page = root.GetProperty("pages")[0];
-        Assert.Equal(0, page.GetProperty("pageIndex").GetInt32());
-        Assert.Equal("page001.webp", page.GetProperty("outputEntryName").GetString());
-        Assert.Equal("src001.jpg", page.GetProperty("sourceEntryName").GetString());
-        // An unknown per-page field rides the record through the remap (the DTO carrier).
-        Assert.True(page.GetProperty("futureField").GetProperty("kept").GetBoolean());
-    }
-
-    [Fact]
-    public void FixImageExtensionsInCbz_DoesNotRemapSourceEntryNamesCollidingWithRenamedEntries()
-    {
-        // The source side belongs to the source/original archive, whose entries the extension
-        // fix never touches: a sourceEntryName that merely collides with a renamed upscaled
-        // entry must survive untouched, while the output side follows the rename.
-        var tempCbzDir = Path.Combine(_tempDir, "SourceCollisionChapter");
-        Directory.CreateDirectory(tempCbzDir);
-
-        byte[] webpHeader =
-        [
-            0x52,
-            0x49,
-            0x46,
-            0x46,
-            0x00,
-            0x00,
-            0x00,
-            0x00,
-            0x57,
-            0x45,
-            0x42,
-            0x50,
-        ];
-        File.WriteAllBytes(Path.Combine(tempCbzDir, "page001.jpg"), webpHeader);
-
-        // Both names name the pre-rename entry: the output side must follow the rename to
-        // page001.webp, the source side must stay page001.jpg.
-        string markerJson = """
-            {"name":"profile","upscalerMethod":0,"scalingFactor":2,"compressionFormat":0,"quality":90,"schemaVersion":2,"pages":[{"pageIndex":0,"sourceEntryName":"page001.jpg","outputEntryName":"page001.jpg","futureField":{"kept":true}}]}
-            """;
-        File.WriteAllText(Path.Combine(tempCbzDir, "upscaler.json"), markerJson);
-
-        var cbzPath = Path.Combine(_tempDir, "source-collision.cbz");
-        ZipFile.CreateFromDirectory(tempCbzDir, cbzPath);
-
-        bool result = _converter.FixImageExtensionsInCbz(cbzPath);
-
-        Assert.True(result);
-
-        using var archive = ZipFile.OpenRead(cbzPath);
-        Assert.Equal(
-            ["page001.webp", "upscaler.json"],
-            archive.Entries.Select(e => e.FullName).OrderBy(e => e).ToList()
-        );
-        ZipArchiveEntry marker = archive.GetEntry("upscaler.json")!;
-        using StreamReader reader = new(marker.Open());
-        using JsonDocument rewritten = JsonDocument.Parse(reader.ReadToEnd());
-        JsonElement page = rewritten.RootElement.GetProperty("pages")[0];
-        Assert.Equal("page001.webp", page.GetProperty("outputEntryName").GetString());
-        Assert.Equal("page001.jpg", page.GetProperty("sourceEntryName").GetString());
-        // The unknown field still rides the record through the remap.
-        Assert.True(page.GetProperty("futureField").GetProperty("kept").GetBoolean());
+        Assert.Equal(markerJson, reader.ReadToEnd());
     }
 
     [Fact]
@@ -515,43 +462,6 @@ public class CbzConverterTests : IDisposable
         string cbzPath = CreateExtensionFixFixture("SyncContextChapter", "sync-context.cbz");
 
         bool fixReturned = RunFixUnderSingleThreadedContext(_converter, cbzPath);
-
-        Assert.True(fixReturned);
-        using var archive = ZipFile.OpenRead(cbzPath);
-        Assert.Equal(
-            ["page001.webp", "upscaler.json"],
-            archive.Entries.Select(e => e.FullName).OrderBy(e => e).ToList()
-        );
-    }
-
-    [Fact]
-    public void FixImageExtensionsInCbz_UnderSingleThreadedContext_WithAnAsyncOnlyService_OffloadsWithoutDeadlock()
-    {
-        // An implementation that is not the concrete UpscalerJsonHandlingService takes the
-        // thread-pool offload branch: the async read runs on the pool, where no context is
-        // captured, and the calling thread only waits.
-        string cbzPath = CreateExtensionFixFixture(
-            "SyncContextOffloadChapter",
-            "sync-context-offload.cbz"
-        );
-        UpscalerJsonHandlingService real = new(
-            NullLogger<UpscalerJsonHandlingService>.Instance,
-            new GenericFileSystem()
-        );
-        IUpscalerJsonHandlingService asyncOnly = Substitute.For<IUpscalerJsonHandlingService>();
-        asyncOnly
-            .ReadUpscalerMarkerAsync(Arg.Any<string>(), Arg.Any<CancellationToken>())
-            .Returns(args =>
-                real.ReadUpscalerMarkerAsync(args.Arg<string>(), args.Arg<CancellationToken>())
-            );
-        CbzConverter converter = new(
-            Substitute.For<IStringLocalizer<CbzConverter>>(),
-            new GenericFileSystem(),
-            NullLogger<CbzConverter>.Instance,
-            asyncOnly
-        );
-
-        bool fixReturned = RunFixUnderSingleThreadedContext(converter, cbzPath);
 
         Assert.True(fixReturned);
         using var archive = ZipFile.OpenRead(cbzPath);
@@ -583,7 +493,27 @@ public class CbzConverterTests : IDisposable
         ];
         File.WriteAllBytes(Path.Combine(tempCbzDir, "page001.jpg"), webpHeader);
         string markerJson = """
-            {"name":"profile","upscalerMethod":0,"scalingFactor":2,"compressionFormat":0,"quality":90,"schemaVersion":2,"pages":[{"pageIndex":0,"sourceEntryName":"src001.jpg","outputEntryName":"page001.jpg","futureField":{"kept":true}}]}
+            {
+              "name": "profile",
+              "upscalerMethod": 0,
+              "scalingFactor": 2,
+              "compressionFormat": 0,
+              "quality": 90,
+              "schemaVersion": 2,
+              "grayscaleDetectionThreshold": 12,
+              "modelsUsed": { "1": { "fileName": "2x_MangaJaNai_1200p_V1_ESRGAN_70k.onnx" } },
+              "pages": [
+                {
+                  "fileName": "page001",
+                  "rawSourceFileName": "src001.jpg",
+                  "upscalerConfig": { "upscalerVersion": "1.0", "executionSide": "server", "model": 1 },
+                  "dimensions": { "original": { "width": 10, "height": 20 }, "final": { "width": 20, "height": 40 } },
+                  "upscaledAt": "2026-01-02T03:04:05Z",
+                  "isColor": true,
+                  "futureField": { "kept": true }
+                }
+              ]
+            }
             """;
         File.WriteAllText(Path.Combine(tempCbzDir, "upscaler.json"), markerJson);
 
@@ -701,10 +631,10 @@ public class CbzConverterTests : IDisposable
     }
 
     [Fact]
-    public void FixImageExtensionsInCbz_KeepsMarkerNamesThatNoEntryWasRenamedFor()
+    public void FixImageExtensionsInCbz_V2MarkerWithTwoPages_StaysVerbatim()
     {
-        // Only the renamed entry's record follows the rename; a record naming an entry that kept
-        // its name stands as it was.
+        // A renamed entry and an unchanged entry both keep their extension-less marker stems;
+        // the marker is repacked verbatim.
         var tempCbzDir = Path.Combine(_tempDir, "TestChapter");
         Directory.CreateDirectory(tempCbzDir);
 
@@ -731,7 +661,20 @@ public class CbzConverterTests : IDisposable
         );
 
         string markerJson = """
-            {"name":"profile","upscalerMethod":0,"scalingFactor":2,"compressionFormat":0,"quality":90,"schemaVersion":2,"pages":[{"pageIndex":0,"outputEntryName":"page001.jpg"},{"pageIndex":1,"outputEntryName":"page002.jpg"}]}
+            {
+              "name": "profile",
+              "upscalerMethod": 0,
+              "scalingFactor": 2,
+              "compressionFormat": 0,
+              "quality": 90,
+              "schemaVersion": 2,
+              "grayscaleDetectionThreshold": 12,
+              "modelsUsed": { "1": { "fileName": "2x_MangaJaNai_1200p_V1_ESRGAN_70k.onnx" } },
+              "pages": [
+                {"fileName":"page001","upscalerConfig":{"upscalerVersion":"1.0","executionSide":"server","model":1},"dimensions":{"original":{"width":10,"height":20},"final":{"width":20,"height":40}},"upscaledAt":"2026-01-02T03:04:05Z","isColor":true},
+                {"fileName":"page002","upscalerConfig":{"upscalerVersion":"1.0","executionSide":"server","model":1},"dimensions":{"original":{"width":10,"height":20},"final":{"width":20,"height":40}},"upscaledAt":"2026-01-02T03:04:05Z","isColor":true}
+              ]
+            }
             """;
         File.WriteAllText(Path.Combine(tempCbzDir, "upscaler.json"), markerJson);
 
@@ -749,10 +692,7 @@ public class CbzConverterTests : IDisposable
         );
         ZipArchiveEntry marker = archive.GetEntry("upscaler.json")!;
         using StreamReader reader = new(marker.Open());
-        using JsonDocument rewritten = JsonDocument.Parse(reader.ReadToEnd());
-        JsonElement pages = rewritten.RootElement.GetProperty("pages");
-        Assert.Equal("page001.webp", pages[0].GetProperty("outputEntryName").GetString());
-        Assert.Equal("page002.jpg", pages[1].GetProperty("outputEntryName").GetString());
+        Assert.Equal(markerJson, reader.ReadToEnd());
     }
 
     [Fact]

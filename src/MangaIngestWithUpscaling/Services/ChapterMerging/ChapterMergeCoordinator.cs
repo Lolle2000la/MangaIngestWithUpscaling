@@ -6236,8 +6236,8 @@ public class ChapterMergeCoordinator(
             }
 
             // Align each merged target's per-page metadata rows with the marker actually published
-            // on disk: upscaled outputs are synced from their archive marker (the full paginated
-            // marker the writer staged), non-upscaled outputs keep no rows (the atomic clear in
+            // on disk: upscaled outputs are synced from their archive marker (the schema-2 marker
+            // the writer staged for complete pages, or the legacy schema-1 policy result), non-upscaled outputs keep no rows (the atomic clear in
             // the database apply already removed them for existing targets; this is the
             // idempotent safety net for every path). A crash before this point leaves IsUpscaled
             // targets to the startup backfill and non-upscaled targets already clean; failures

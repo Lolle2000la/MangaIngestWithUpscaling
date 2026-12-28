@@ -129,8 +129,9 @@ public class RepairService(
     /// session is then acquired briefly to revalidate the destination fingerprint and the
     /// protected-original snapshot, and to mark/commit/publish under the gate. The per-page
     /// upscale metadata is merged before staging (see <see cref="TryBuildMergedPageMetadata" />),
-    /// written into the staged archive as the full marker before the commit, and persisted to the
-    /// chapter's rows after the published archive verifies.
+    /// written into the staged archive as the merged marker before the commit (schema 2 for
+    /// complete pages, otherwise the legacy schema-1 policy of the marker writer), and persisted
+    /// to the chapter's rows after the published archive verifies.
     /// </summary>
     public void MergeRepairResults(
         RepairContext context,
@@ -216,9 +217,10 @@ public class RepairService(
         // Merge the per-page upscale metadata before staging: untouched old pages keep their
         // marker records, repaired pages take the repair work archive's records, dropped extra
         // pages disappear and the surviving page set is reindexed in natural order. The merged
-        // marker is written into the staged archive below before the commit; the chapter's rows
-        // are persisted after the published archive verifies. Any metadata failure degrades to
-        // the pre-metadata behaviour instead of failing the repair.
+        // marker follows the writer policy (schema 2 for complete pages, legacy schema-1 otherwise)
+        // and is written into the staged archive below before the commit; the chapter's rows are
+        // persisted after the published archive verifies. Any metadata failure degrades to the
+        // pre-metadata behaviour instead of failing the repair.
         IReadOnlyList<PageUpscaleMetadata>? mergedPages = null;
         UpscalerProfile? markerProfile = null;
         if (upscalerJsonHandlingService is not null)
@@ -292,12 +294,14 @@ public class RepairService(
                     ZipFile.CreateFromDirectory(context.UpscaledDirectory, replacement.TempPath);
                     if (mergedPages is not null && markerProfile is not null)
                     {
-                        // Write the merged full marker into the staged archive in update mode:
-                        // the entry the directory build carried (if any) is replaced by the
-                        // merged one, and a directory without a marker gains exactly the merged
-                        // entry. A failure here fails the staging (the destination is still
-                        // untouched) rather than publishing an archive whose marker state is
-                        // unknown to the verification below.
+                        // Write the merged marker into the staged archive in update mode: complete
+                        // merged pages become strict schema 2 (replacing any existing marker);
+                        // incomplete pages leave a valid existing schema-1 marker untouched or
+                        // replace/write the legacy profile-only schema-1 marker. In every branch
+                        // the staged archive carries a marker entry: the untouched directory
+                        // marker or the one the writer created. A failure here fails the staging
+                        // (the destination is still untouched) rather than publishing an archive
+                        // whose marker state is unknown to the verification below.
                         WriteMergedMarkerToStagedArchive(
                             upscalerJsonHandlingService!,
                             replacement.TempPath,
@@ -580,19 +584,24 @@ public class RepairService(
 
     /// <summary>
     /// Builds the merged per-page metadata for the repaired chapter: untouched old pages keep the
-    /// records from the marker of the archive being repaired (its page indices name that archive's
-    /// image entries in natural order; a legacy marker falls back to its root scale factor and a
-    /// missing or unreadable marker degrades the old pages to Unknown), repaired pages take the
-    /// repair work archive's marker records paired with its image entries (the record's output
-    /// entry name wins when it names an entry of that archive, else its PageIndex position in the
-    /// archive's write order — the order its producer created the entries in; a record that
-    /// pairs with nothing degrades), dropped extra pages are absent and the surviving page set is enumerated in
-    /// natural order over the upscaled directory's relative names and reindexed. Every merged page
-    /// is aligned with the final archive entry it lands under: its output entry name becomes the
-    /// final entry name, its source entry name keeps the mapped record's identity (falling back to
-    /// the old entry name for untouched pages, the repair work entry name for repaired ones) and
-    /// the encoding snapshot rides along with the record. Returns null (with a warning) when no
-    /// root profile can be resolved, so the caller skips the marker write and the row persistence.
+    /// records from the marker of the archive being repaired (a schema-2 marker maps its pages
+    /// onto that archive's image entries in natural order; a legacy schema-1 marker falls back to
+    /// its root scale factor and a missing or unreadable marker degrades the old pages to
+    /// Unknown), repaired pages take the repair work archive's schema-2 marker pages paired with
+    /// its image entries (the page's extension-less <c>fileName</c> wins when it names an entry of
+    /// that archive, else its array position in the marker's natural/page-index order, which is
+    /// also the order the producer writes the archive entries in; a page that pairs with nothing
+    /// degrades), dropped extra
+    /// pages are absent and the surviving page set is enumerated in natural order over the
+    /// upscaled directory's relative names and reindexed. Every merged page is aligned with the
+    /// final archive entry it lands under: its output entry name becomes the final entry name,
+    /// its source entry name keeps the mapped record's identity (falling back to the old entry
+    /// name for untouched pages, the repair work entry name for repaired ones) and the encoding
+    /// snapshot rides along with the record. Returns null (with a warning) when no root profile
+    /// can be resolved, so the caller skips the marker write and the row persistence. The full
+    /// marker write itself follows the writer policy: complete pages become schema 2, while
+    /// incomplete pages leave a valid existing schema-1 marker untouched or write a legacy
+    /// profile-only schema-1 marker.
     /// </summary>
     private IReadOnlyList<PageUpscaleMetadata>? TryBuildMergedPageMetadata(
         RepairContext context,
@@ -610,7 +619,6 @@ public class RepairService(
         UpscalerJsonDocumentDto? oldDocument =
             oldRead.Status == UpscalerMarkerReadStatus.Found ? oldRead.Document : null;
         List<string> oldPageNames = EnumerateArchiveImageEntryNames(finalUpscaledPath, logger);
-        Dictionary<int, PageUpscaleJsonDto> oldPageByIndex = MarkerPageByIndex(oldDocument);
 
         // A legacy marker (no pages) or a missing/unreadable marker leaves the old pages without
         // per-page records: degrade them to the root scale factor (1..4) or, without a usable
@@ -620,17 +628,37 @@ public class RepairService(
                 ? (ScaleFactor)oldDocument.ScalingFactor
                 : ScaleFactor.Unknown;
 
+        // A schema-2 marker is validated strictly by the reader against the archive's entries; the
+        // defensive count check and mapping catch degrade the old pages if the archive changed
+        // between the read and this enumeration instead of failing the repair.
+        IReadOnlyList<PageUpscaleMetadata>? oldAlignedPages = null;
+        if (oldDocument?.Pages is not null && oldDocument.Pages.Count == oldPageNames.Count)
+        {
+            try
+            {
+                oldAlignedPages = UpscalerMarkerMetadataMapping.FromMarkerDocument(
+                    oldDocument,
+                    oldPageNames
+                );
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(
+                    ex,
+                    "Could not map the schema-2 marker pages of the old archive '{Path}' onto its image entries; its pages degrade in the merged marker.",
+                    finalUpscaledPath
+                );
+            }
+        }
+
         var oldByName = new Dictionary<string, PageUpscaleMetadata>(StringComparer.Ordinal);
         for (int index = 0; index < oldPageNames.Count; index++)
         {
-            // A page the old marker carries no record for (a legacy page-less marker or a gap)
-            // degrades with the old archive's own entry name as its best-effort identity; the
-            // encoding snapshot stays unknown.
-            oldByName[oldPageNames[index]] = oldPageByIndex.TryGetValue(
-                index,
-                out PageUpscaleJsonDto? markerPage
-            )
-                ? PageUpscaleMetadataJsonMapping.FromJson(markerPage)
+            // A page the old marker carries no record for (a legacy page-less marker or a
+            // degraded schema-2 mapping) degrades with the old archive's own entry name as its
+            // best-effort identity; the encoding snapshot stays unknown.
+            oldByName[oldPageNames[index]] = oldAlignedPages is not null
+                ? oldAlignedPages[index]
                 : UpscaleMetadataArchiveMapper.DegradedPage(
                     index,
                     degradedScaleFactor,
@@ -638,12 +666,14 @@ public class RepairService(
                 );
         }
 
-        // The repair work archive's marker records pair with its image entries: the record's
-        // output entry name wins when it names one of the archive's entries, else the record
-        // falls back to its PageIndex position in the archive's write order; a record that
-        // pairs with nothing degrades in the merge below. The entry name behind each repaired
-        // page is kept alongside its record: a record that carries no source entry name falls
-        // back to it when the merged page is aligned.
+        // The repair work archive's schema-2 marker pages pair with its image entries: a page's
+        // fileName (its extension-less canonical stem) wins when it matches an entry's stem, else
+        // the page falls back to its array index, which is its natural/page-index order position
+        // and matches the archive's natural entry order; a page that pairs with nothing degrades in
+        // the merge below. Only the first claimant of an entry
+        // keeps it, so a contested entry stays with the lower index. The entry name behind each
+        // repaired page is kept alongside its record: a record that carries no source entry name
+        // falls back to it when the merged page is aligned.
         UpscalerJsonDocumentDto? repairedDocument = null;
         var repairedByName = new Dictionary<string, PageUpscaleMetadata>(StringComparer.Ordinal);
         var repairedEntryNameByFile = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -658,41 +688,60 @@ public class RepairService(
                 repairedRead.Status == UpscalerMarkerReadStatus.Found
                     ? repairedRead.Document
                     : null;
-            Dictionary<int, PageUpscaleJsonDto> repairedPageByIndex = MarkerPageByIndex(
-                repairedDocument
-            );
             try
             {
                 using ZipArchive repairArchive = ZipFile.OpenRead(context.UpscaledMissingCbz);
-                // Physical (write) order, not the natural order: the producer wrote one entry per
-                // page descriptor in descriptor order and stamped the marker's PageIndex from the
-                // same descriptor index, so a position names the entry at that write position. A
-                // natural re-sort would mispair mixed-width stems ("10" and "2" swap between the
-                // two orders).
+                // The producer writes the work archive entries and its marker pages in the same
+                // natural order (and reindexes 0..n-1), which is also the order the strict reader
+                // validates the marker against. Enumerate in that same order so a marker page's
+                // array position names the entry at that position.
                 List<ZipArchiveEntry> repairEntries =
-                    ArchivePageEnumerator.SelectImageEntriesInArchiveOrder(repairArchive);
+                    ArchivePageEnumerator.SelectOrderedImageEntries(repairArchive);
                 foreach (ZipArchiveEntry entry in repairEntries)
                 {
                     repairedEntryNameByFile[Path.GetFileName(entry.FullName)] = entry.FullName;
                 }
 
-                // Pair each record in PageIndex order so a contested entry keeps the lower
-                // index's claim.
-                foreach (
-                    KeyValuePair<int, PageUpscaleJsonDto> record in repairedPageByIndex.OrderBy(
-                        pair => pair.Key
-                    )
-                )
+                if (repairedDocument is { Pages: { } repairedMarkerPages })
                 {
-                    ZipArchiveEntry? entry = TryPairRepairEntry(
-                        record,
-                        repairEntries,
-                        claimedRepairEntryNames
-                    );
-                    if (entry is not null)
+                    // Pair each marker page in array order so a contested entry keeps the lower
+                    // index's claim.
+                    for (
+                        int recordIndex = 0;
+                        recordIndex < repairedMarkerPages.Count;
+                        recordIndex++
+                    )
                     {
-                        repairedByName[Path.GetFileName(entry.FullName)] =
-                            PageUpscaleMetadataJsonMapping.FromJson(record.Value);
+                        ZipArchiveEntry? entry = TryPairRepairEntry(
+                            repairedMarkerPages[recordIndex],
+                            recordIndex,
+                            repairEntries,
+                            claimedRepairEntryNames
+                        );
+                        if (entry is null)
+                        {
+                            continue;
+                        }
+
+                        try
+                        {
+                            repairedByName[Path.GetFileName(entry.FullName)] =
+                                UpscalerMarkerMetadataMapping.FromMarkerPage(
+                                    repairedDocument,
+                                    recordIndex,
+                                    entry.FullName
+                                );
+                        }
+                        catch (Exception ex)
+                        {
+                            logger.LogWarning(
+                                ex,
+                                "Could not map repair work marker page {PageIndex} onto entry '{EntryName}' of '{Path}'; that repaired page degrades in the merged marker.",
+                                recordIndex,
+                                entry.FullName,
+                                context.UpscaledMissingCbz
+                            );
+                        }
                     }
                 }
             }
@@ -702,7 +751,7 @@ public class RepairService(
                 // degrades the repaired pages instead of failing the repair.
                 logger.LogWarning(
                     ex,
-                    "Could not enumerate the image entries of the repair work archive '{Path}'; its pages degrade in the merged marker.",
+                    "Could not pair the marker pages and image entries of the repair work archive '{Path}'; its pages degrade in the merged marker.",
                     context.UpscaledMissingCbz
                 );
             }
@@ -851,63 +900,57 @@ public class RepairService(
     }
 
     /// <summary>
-    /// The marker document's pages keyed by their page index. The reader already dropped malformed
-    /// entries and duplicates (keeping the first occurrence); <see cref="Dictionary{TKey,TValue}.TryAdd" />
-    /// preserves that policy defensively.
-    /// </summary>
-    private static Dictionary<int, PageUpscaleJsonDto> MarkerPageByIndex(
-        UpscalerJsonDocumentDto? document
-    )
-    {
-        var byIndex = new Dictionary<int, PageUpscaleJsonDto>();
-        if (document?.Pages is null)
-        {
-            return byIndex;
-        }
-
-        foreach (PageUpscaleJsonDto page in document.Pages)
-        {
-            byIndex.TryAdd(page.PageIndex, page);
-        }
-
-        return byIndex;
-    }
-
-    /// <summary>
-    /// Pairs one repair work marker record with the work archive entry it describes. The
-    /// record's output entry name wins when it matches one of the archive's entries (canonical
-    /// name comparison). When the record carries no usable name — or its name matches none of
-    /// the entries (a stale name from before a rename) — the record falls back to its
-    /// <c>PageIndex</c> position in the archive's write order. An entry an earlier record (lower
-    /// PageIndex) already claimed is not claimed again: when the fallback position points at an
-    /// already-claimed entry the record degrades instead of stealing it. Returns null when the
-    /// record pairs with nothing — the merge degrades that page instead of guessing.
+    /// Pairs one repair work schema-2 marker page (at <paramref name="recordIndex" /> in the
+    /// marker's page order, which is the producer's write order) with the work archive entry it
+    /// describes. The page's <c>fileName</c> (its extension-less canonical stem) wins when it
+    /// matches an archive entry's extension-less name (canonical comparison). When no entry
+    /// matches — a stale name from before a rename — the page falls back to its array position in
+    /// the marker's natural/page-index order, which is the archive's natural entry order. An entry
+    /// an earlier page (lower index) already claimed is not claimed again: when the fallback
+    /// position points at an already-claimed entry the page degrades instead of stealing it.
+    /// Returns null when the page pairs with nothing — the merge degrades that page instead of
+    /// guessing.
     /// </summary>
     private static ZipArchiveEntry? TryPairRepairEntry(
-        KeyValuePair<int, PageUpscaleJsonDto> record,
+        UpscalerMarkerPageJsonDto record,
+        int recordIndex,
         List<ZipArchiveEntry> repairEntries,
         HashSet<string> claimedEntryNames
     )
     {
         ZipArchiveEntry? entry = null;
-        string? outputEntryName = NormalizePairingEntryName(record.Value.OutputEntryName);
-        if (outputEntryName is not null)
+        string? pageFileName = NormalizePairingEntryName(record.FileName);
+        if (pageFileName is not null)
         {
             entry = repairEntries.FirstOrDefault(candidate =>
-                NormalizePairingEntryName(candidate.FullName) == outputEntryName
-            );
+            {
+                string? normalizedEntryName = NormalizePairingEntryName(candidate.FullName);
+                return normalizedEntryName is not null
+                    && string.Equals(
+                        StripExtension(normalizedEntryName),
+                        pageFileName,
+                        StringComparison.Ordinal
+                    );
+            });
         }
 
-        // Positional fallback: a missing name or a name that matches nothing leaves the record
-        // unpaired; its PageIndex still names a write-order position. If an earlier record
-        // already claimed that position's entry, the claim check below degrades this record
+        // Positional fallback: a missing name or a name that matches nothing leaves the page
+        // unpaired; its array index still names a natural/page-index position. If an earlier page
+        // already claimed that position's entry, the claim check below degrades this page
         // instead of stealing the entry back.
-        if (entry is null && record.Key >= 0 && record.Key < repairEntries.Count)
+        if (entry is null && recordIndex >= 0 && recordIndex < repairEntries.Count)
         {
-            entry = repairEntries[record.Key];
+            entry = repairEntries[recordIndex];
         }
 
         return entry is not null && claimedEntryNames.Add(entry.FullName) ? entry : null;
+    }
+
+    /// <summary>Removes the final file extension from an archive entry name.</summary>
+    private static string StripExtension(string entryName)
+    {
+        string extension = Path.GetExtension(entryName);
+        return extension.Length == 0 ? entryName : entryName[..^extension.Length];
     }
 
     /// <summary>
@@ -943,10 +986,13 @@ public class RepairService(
             };
 
     /// <summary>
-    /// Writes the merged full marker into the staged repaired archive in update mode, replacing
-    /// any marker entry the directory build carried. Throws on failure so the caller fails the
-    /// staging (the destination is still untouched) instead of publishing an archive whose marker
-    /// state the verification could not predict.
+    /// Writes the merged marker into the staged repaired archive in update mode, following the
+    /// marker writer's full-write policy (strict schema 2 for complete pages; an untouched valid
+    /// schema-1 marker or a legacy profile-only schema-1 marker for incomplete pages). The marker
+    /// entry is present after the call whether the writer replaced it, created it or deliberately
+    /// left the existing schema-1 entry alone. Throws on failure so the caller fails the staging
+    /// (the destination is still untouched) instead of publishing an archive whose marker state
+    /// the verification could not predict.
     /// </summary>
     private static void WriteMergedMarkerToStagedArchive(
         IUpscalerJsonHandlingService upscalerJsonHandlingService,
@@ -1242,7 +1288,8 @@ public class RepairService(
             {
                 // The staged archive carries the merged upscaler.json even when the upscaled
                 // directory holds no marker file (the first marker for a chapter that never had
-                // one), so the expected entry set must include it.
+                // one, or an existing schema-1 directory marker the writer left untouched), so
+                // the expected entry set must include it (Distinct dedupes a directory marker).
                 expected = expected.Append(MarkerEntryName);
             }
 

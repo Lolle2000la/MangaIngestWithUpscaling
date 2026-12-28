@@ -11,10 +11,10 @@ namespace MangaIngestWithUpscaling.Services.Upscaling;
 /// <summary>What a <see cref="IChapterUpscaleSyncService.SyncChapterAsync" /> pass concluded.</summary>
 public enum ChapterUpscaleSyncOutcome
 {
-    /// <summary>A schema-2 marker with pages was read; the rows were replaced.</summary>
+    /// <summary>A validated schema-2 marker with pages was read; the rows were replaced.</summary>
     Synced,
 
-    /// <summary>A legacy marker (no <c>pages</c> property) was read; rows were generated per image entry.</summary>
+    /// <summary>A legacy schema-1 marker (no <c>pages</c>) was read; rows were generated per image entry.</summary>
     LegacyMarker,
 
     /// <summary>The readable archive carries no marker; the chapter's rows were cleared.</summary>
@@ -45,8 +45,9 @@ public sealed record ChapterUpscaleSyncResult(
 );
 
 /// <summary>
-/// Syncs one chapter's legacy <c>upscaler.json</c> marker into durable per-page rows and the
-/// chapter's sync state. Reads are fingerprint-guarded: an archive that changes mid-pass produces
+/// Syncs one chapter's <c>upscaler.json</c> marker (schema-2 per-page pages or a legacy schema-1
+/// profile-only marker) into durable per-page rows and the chapter's sync state. Reads are
+/// fingerprint-guarded: an archive that changes mid-pass produces
 /// <see cref="ChapterUpscaleSyncOutcome.Stale" /> and no database change.
 /// </summary>
 public interface IChapterUpscaleSyncService
@@ -186,30 +187,46 @@ public sealed class ChapterUpscaleSyncService(
                 UpscalerJsonDocumentDto document = read.Document!;
                 if (document.Pages is not null)
                 {
-                    IReadOnlyList<PageUpscaleMetadata> pages =
-                        PageUpscaleMetadataJsonMapping.FromJsonList(document.Pages);
-                    // Reconcile the marker records against the archive's actual image entries
-                    // (natural order, no decoding): the entries are the authoritative output-side
-                    // identity, so a stale marker output name (e.g. after an image-filter
-                    // extension rename) is refreshed, and a record whose PageIndex is beyond the
-                    // entry count describes a page the archive no longer carries — it is dropped
-                    // instead of being resurrected. The source side keeps the marker's value when
-                    // it has one (the upscaled archive attests the output, not the source); a
-                    // missing source name is completed best-effort from the same entry. When the
-                    // archive cannot be enumerated at all, the marker records stand as they are —
-                    // the sync stays tolerant and never fails on the enumeration itself.
+                    // The reader validates a schema-2 marker strictly: the pages are complete and,
+                    // when read from the archive, match the archive's ordered image entries
+                    // one-for-one by extension-less stem. Map with those actual entry names (with
+                    // extension) so the rows carry the archive's authoritative output names and
+                    // the raw source (or the same entry) as the source identity. When the archive
+                    // cannot be enumerated here the plain mapping stands (extension-less file
+                    // stems); a mapping failure is classified Unreadable and keeps existing rows.
                     IReadOnlyList<string>? entryNames = await TryEnumerateImageEntryNamesAsync(
                         archivePath,
                         chapterId,
                         cancellationToken
                     );
-                    List<PageUpscaleMetadata> reconciledPages = entryNames is null
-                        ? pages.ToList()
-                        : ReconcilePagesAgainstEntries(pages, entryNames, chapterId);
+                    IReadOnlyList<PageUpscaleMetadata> pages;
+                    try
+                    {
+                        pages = UpscalerMarkerMetadataMapping.FromMarkerDocument(
+                            document,
+                            entryNames
+                        );
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogWarning(
+                            ex,
+                            "Chapter {ChapterId}: the schema-2 marker pages could not be mapped onto the archive's image entries.",
+                            chapterId
+                        );
+                        return await ApplyUnreadableAsync(
+                            chapterId,
+                            $"the schema-2 marker pages could not be mapped: {ex.Message}",
+                            fingerprintLength,
+                            fingerprintLastWriteUtc,
+                            cancellationToken
+                        );
+                    }
+
                     int written = await ChapterUpscaleMetadataPersistence.ReplaceWithSyncStateAsync(
                         dbContext,
                         chapterId,
-                        reconciledPages,
+                        pages,
                         ChapterUpscaleSyncStateIntent.Synced,
                         fingerprintLength,
                         fingerprintLastWriteUtc,
@@ -218,7 +235,7 @@ public sealed class ChapterUpscaleSyncService(
                     return new ChapterUpscaleSyncResult(ChapterUpscaleSyncOutcome.Synced, written);
                 }
 
-                // Legacy marker: one row per image entry in the archive's natural page order, the
+                // Legacy schema-1 marker: one row per image entry in the archive's natural page order, the
                 // same selection/ordering policy PageManifestBuilder uses (no image decoding).
                 // Unlike the best-effort completion above, an enumeration failure here is a real
                 // failure: the row set is defined by the archive's entries, so a chapter whose
@@ -361,10 +378,11 @@ public sealed class ChapterUpscaleSyncService(
     }
 
     /// <summary>
-    ///     Best-effort variant of <see cref="EnumerateImageEntryNamesAsync" /> for reconciling
-    ///     marker pages against the archive: an archive that cannot be enumerated yields null —
-    ///     the marker records stand as they are (no refresh, no drops) instead of failing the
-    ///     whole sync, because the rows are still worth writing. Cancellation still propagates.
+    ///     Best-effort variant of <see cref="EnumerateImageEntryNamesAsync" /> for mapping schema-2
+    ///     marker pages onto the archive's entries: an archive that cannot be enumerated yields
+    ///     null — the marker pages map without archive entry names (extension-less stems) instead
+    ///     of failing the whole sync, because the pages are strictly validated and still worth
+    ///     writing. Cancellation still propagates.
     /// </summary>
     private async Task<IReadOnlyList<string>?> TryEnumerateImageEntryNamesAsync(
         string archivePath,
@@ -389,72 +407,6 @@ public sealed class ChapterUpscaleSyncService(
             );
             return null;
         }
-    }
-
-    /// <summary>
-    ///     Reconciles marker page records against the archive's enumerated image entries: a record
-    ///     whose <see cref="PageUpscaleMetadata.PageIndex" /> is within the entry count is refreshed
-    ///     against the actual entry (see <see cref="ReconcileEntryNames" />); a record beyond the
-    ///     entry count describes a page the archive no longer carries and is dropped — counted and
-    ///     logged — so a stale marker cannot resurrect pages that are gone. Every other field,
-    ///     including the extension-data carrier, rides along untouched.
-    /// </summary>
-    private List<PageUpscaleMetadata> ReconcilePagesAgainstEntries(
-        IReadOnlyList<PageUpscaleMetadata> pages,
-        IReadOnlyList<string> entryNames,
-        int chapterId
-    )
-    {
-        var reconciled = new List<PageUpscaleMetadata>(pages.Count);
-        int dropped = 0;
-        foreach (PageUpscaleMetadata page in pages)
-        {
-            if (page.PageIndex < 0 || page.PageIndex >= entryNames.Count)
-            {
-                dropped++;
-                continue;
-            }
-
-            reconciled.Add(ReconcileEntryNames(page, entryNames[page.PageIndex]));
-        }
-
-        if (dropped > 0)
-        {
-            logger.LogInformation(
-                "Chapter {ChapterId}: dropped {DroppedCount} marker page record(s) whose page index is no longer present in the archive ({EntryCount} image entries).",
-                chapterId,
-                dropped,
-                entryNames.Count
-            );
-        }
-
-        return reconciled;
-    }
-
-    /// <summary>
-    ///     Refreshes one marker record against the archive's actual image entry at its page index.
-    ///     The output side always takes the entry's name — the archive is the authority on what it
-    ///     carries, so a stale marker output name cannot survive the sync. The source side keeps
-    ///     the marker's value when present (the upscaled archive does not attest the source name);
-    ///     when the record carries none, the entry name completes it best-effort so the backfill
-    ///     does not leave the identity empty.
-    /// </summary>
-    private static PageUpscaleMetadata ReconcileEntryNames(
-        PageUpscaleMetadata page,
-        string archiveEntryName
-    )
-    {
-        string? normalizedEntryName = ChapterUpscaleMetadataPersistence.NormalizeEntryName(
-            archiveEntryName
-        );
-        string? sourceEntryName = string.IsNullOrWhiteSpace(page.SourceEntryName)
-            ? normalizedEntryName
-            : page.SourceEntryName;
-        return page with
-        {
-            SourceEntryName = sourceEntryName,
-            OutputEntryName = normalizedEntryName,
-        };
     }
 
     /// <summary>

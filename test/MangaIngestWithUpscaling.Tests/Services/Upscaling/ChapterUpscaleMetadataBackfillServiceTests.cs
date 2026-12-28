@@ -84,11 +84,12 @@ public class ChapterUpscaleMetadataBackfillServiceTests : IAsyncDisposable
                         CompressionFormat = CompressionFormat.Jpg,
                         Quality = 90,
                         SchemaVersion = 2,
-                        Pages =
-                        [
-                            new PageUpscaleJsonDto { PageIndex = 0, ModelFileName = "a.onnx" },
-                            new PageUpscaleJsonDto { PageIndex = 1 },
-                        ],
+                        GrayscaleDetectionThreshold = 12.0,
+                        ModelsUsed = new Dictionary<string, UpscalerMarkerModelInfoJsonDto>
+                        {
+                            ["1000001"] = new() { FileName = "a.onnx" },
+                        },
+                        Pages = [MarkerPage("001", 1_000_001), MarkerPage("002", 1_000_001)],
                     }
                 )
             );
@@ -471,6 +472,373 @@ public class ChapterUpscaleMetadataBackfillServiceTests : IAsyncDisposable
 
         await hosted.StopAsync(ct);
     }
+
+    [Fact]
+    public async Task Run_LegacyV1Marker_LeavesArchiveBytesUnchangedAndProducesLegacyMarkerRows()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        List<Chapter> chapters = await SeedChaptersAsync(1);
+        string archivePath = chapters[0].UpscaledFullPath!;
+        ChapterUpscaleTestSupport.CreateArchiveFile(
+            _archiveRoot,
+            chapters[0],
+            ("001.jpg", ChapterUpscaleTestSupport.ImageBytes("001")),
+            ("002.jpg", ChapterUpscaleTestSupport.ImageBytes("002")),
+            (
+                "upscaler.json",
+                System.Text.Encoding.UTF8.GetBytes(
+                    ChapterUpscaleTestSupport.LegacyMarkerJson(scalingFactor: 3)
+                )
+            )
+        );
+        byte[] before = await File.ReadAllBytesAsync(archivePath, ct);
+
+        ChapterUpscaleBackfillSummary summary = await CreateServiceWith(RealMarkerService())
+            .RunAsync(ct);
+
+        Assert.Equal(1, summary.ChaptersSynced);
+        Assert.Equal(0, summary.ChaptersUnreadable);
+        Assert.Equal(before, await File.ReadAllBytesAsync(archivePath, ct));
+
+        List<ChapterPageUpscale> rows = await _context
+            .ChapterPageUpscales.AsNoTracking()
+            .Where(p => p.ChapterId == chapters[0].Id)
+            .OrderBy(p => p.PageIndex)
+            .ToListAsync(ct);
+        Assert.Equal([0, 1], rows.Select(r => r.PageIndex).ToArray());
+        Assert.All(rows, row => Assert.Equal(ScaleFactor.ThreeX, row.ScaleFactor));
+        Assert.Equal(["001.jpg", "002.jpg"], rows.Select(r => r.OutputEntryName).ToArray());
+        ChapterUpscaleSyncState state = await _context
+            .ChapterUpscaleSyncStates.AsNoTracking()
+            .SingleAsync(s => s.ChapterId == chapters[0].Id, ct);
+        Assert.Equal(ChapterUpscaleSyncStatus.LegacyMarker, state.Status);
+    }
+
+    [Fact]
+    public async Task Run_MalformedPartialV2Marker_IsUnreadableAndPreservesExistingRows()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        List<Chapter> chapters = await SeedChaptersAsync(1);
+        string archivePath = chapters[0].UpscaledFullPath!;
+        ChapterUpscaleTestSupport.CreateArchiveFile(
+            _archiveRoot,
+            chapters[0],
+            ("001.jpg", ChapterUpscaleTestSupport.ImageBytes("001")),
+            ("002.jpg", ChapterUpscaleTestSupport.ImageBytes("002")),
+            (
+                "upscaler.json",
+                System.Text.Encoding.UTF8.GetBytes(
+                    ChapterUpscaleTestSupport.MarkerWithPagesJson(
+                        ChapterUpscaleTestSupport.V2PageJson("001")
+                            + ","
+                            + """{"fileName":"002","upscalerConfig":{"upscalerVersion":"v1","executionSide":"server","model":1},"isColor":false}""",
+                        ChapterUpscaleTestSupport.ModelsUsedJson(1)
+                    )
+                )
+            )
+        );
+        _context.ChapterPageUpscales.Add(
+            new ChapterPageUpscale
+            {
+                ChapterId = chapters[0].Id,
+                PageIndex = 0,
+                OutputEntryName = "existing.jpg",
+            }
+        );
+        await _context.SaveChangesAsync(ct);
+
+        ChapterUpscaleBackfillSummary summary = await CreateServiceWith(RealMarkerService())
+            .RunAsync(ct);
+
+        Assert.Equal(1, summary.ChaptersUnreadable);
+        ChapterPageUpscale row = await _context
+            .ChapterPageUpscales.AsNoTracking()
+            .SingleAsync(p => p.ChapterId == chapters[0].Id, ct);
+        Assert.Equal("existing.jpg", row.OutputEntryName);
+        ChapterUpscaleSyncState state = await _context
+            .ChapterUpscaleSyncStates.AsNoTracking()
+            .SingleAsync(s => s.ChapterId == chapters[0].Id, ct);
+        Assert.Equal(ChapterUpscaleSyncStatus.Unreadable, state.Status);
+        Assert.Equal(1, state.FailureCount);
+    }
+
+    [Fact]
+    public async Task Run_CompleteV2Marker_ProducesSyncedRowsWithMappedOverrides()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        List<Chapter> chapters = await SeedChaptersAsync(1);
+        ChapterUpscaleTestSupport.CreateArchiveFile(
+            _archiveRoot,
+            chapters[0],
+            ("001.jpg", ChapterUpscaleTestSupport.ImageBytes("001")),
+            ("002.png", ChapterUpscaleTestSupport.ImageBytes("002")),
+            (
+                "upscaler.json",
+                System.Text.Encoding.UTF8.GetBytes(
+                    ChapterUpscaleTestSupport.MarkerWithPagesJson(
+                        ChapterUpscaleTestSupport.V2PageJson(
+                            "001",
+                            modelId: 1,
+                            rawSourceFileName: "scans/001.jpg",
+                            preprocessingJson: """{"maxDimension":1200,"maxDimensionApplied":true}""",
+                            encodingJson: """{"compressionFormat":2,"quality":85}"""
+                        )
+                            + ","
+                            + ChapterUpscaleTestSupport.V2PageJson(
+                                "002",
+                                modelId: 1_000_001,
+                                upscaledAt: "2026-01-02T03:04:05Z"
+                            ),
+                        ChapterUpscaleTestSupport.ModelsUsedJson(
+                            (1, null),
+                            (1_000_001, "custom.onnx")
+                        ),
+                        compressionFormat: (int)CompressionFormat.Png,
+                        quality: 80
+                    )
+                )
+            )
+        );
+
+        ChapterUpscaleBackfillSummary summary = await CreateServiceWith(RealMarkerService())
+            .RunAsync(ct);
+
+        Assert.Equal(1, summary.ChaptersSynced);
+        List<ChapterPageUpscale> rows = await _context
+            .ChapterPageUpscales.AsNoTracking()
+            .Include(p => p.ModelFile)
+            .Where(p => p.ChapterId == chapters[0].Id)
+            .OrderBy(p => p.PageIndex)
+            .ToListAsync(ct);
+        Assert.Equal(2, rows.Count);
+        Assert.Equal(UpscaleModel.MangaJaNai2x1200pV1Esrgan70k, rows[0].Model);
+        Assert.Equal(
+            UpscaleModelMapping.GetFileName(UpscaleModel.MangaJaNai2x1200pV1Esrgan70k),
+            rows[0].ModelFile!.FileName
+        );
+        Assert.Equal("scans/001.jpg", rows[0].SourceEntryName);
+        Assert.Equal("001.jpg", rows[0].OutputEntryName);
+        Assert.Equal(CompressionFormat.Webp, rows[0].CompressionFormat);
+        Assert.Equal(85, rows[0].Quality);
+        Assert.Equal(1200, rows[0].MaxDimension);
+        Assert.True(rows[0].MaxDimensionApplied);
+        Assert.Equal(100, rows[0].OriginalWidth);
+        Assert.Equal(400, rows[0].UpscaledWidth);
+
+        Assert.Null(rows[1].Model);
+        Assert.Equal("custom.onnx", rows[1].ModelFile!.FileName);
+        Assert.Equal("002.png", rows[1].SourceEntryName);
+        Assert.Equal("002.png", rows[1].OutputEntryName);
+        Assert.Equal(ScaleFactor.TwoX, rows[1].ScaleFactor);
+        Assert.Equal(CompressionFormat.Png, rows[1].CompressionFormat);
+        Assert.Equal(80, rows[1].Quality);
+        Assert.Equal(new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc), rows[1].UpscaledAtUtc);
+        Assert.Equal(
+            ChapterUpscaleSyncStatus.Synced,
+            (
+                await _context
+                    .ChapterUpscaleSyncStates.AsNoTracking()
+                    .SingleAsync(s => s.ChapterId == chapters[0].Id, ct)
+            ).Status
+        );
+    }
+
+    [Fact]
+    public async Task Run_FormatConversionMarkerWrittenByWriter_KeepsSourceEntryExtension()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        List<Chapter> chapters = await SeedChaptersAsync(1);
+        File.Delete(chapters[0].UpscaledFullPath!);
+        ChapterUpscaleTestSupport.CreateArchiveFile(
+            _archiveRoot,
+            chapters[0],
+            ("001.webp", ChapterUpscaleTestSupport.ImageBytes("001")),
+            ("010.webp", ChapterUpscaleTestSupport.ImageBytes("010"))
+        );
+        ChapterUpscaleTestSupport.WriteFullMarker(
+            chapters[0].UpscaledFullPath!,
+            new UpscalerProfile
+            {
+                Name = "profile",
+                UpscalerMethod = UpscalerMethod.MangaJaNai,
+                ScalingFactor = ScaleFactor.TwoX,
+                CompressionFormat = CompressionFormat.Webp,
+                Quality = 85,
+            },
+            ChapterUpscaleTestSupport.CompletePageMetadata(0, "scans/001.jpg", "001.webp"),
+            ChapterUpscaleTestSupport.CompletePageMetadata(1, "scans/010.png", "010.webp")
+        );
+
+        ChapterUpscaleBackfillSummary summary = await CreateServiceWith(RealMarkerService())
+            .RunAsync(ct);
+
+        Assert.Equal(1, summary.ChaptersSynced);
+        List<ChapterPageUpscale> rows = await _context
+            .ChapterPageUpscales.AsNoTracking()
+            .Where(p => p.ChapterId == chapters[0].Id)
+            .OrderBy(p => p.PageIndex)
+            .ToListAsync(ct);
+        Assert.Equal(["scans/001.jpg", "scans/010.png"], rows.Select(r => r.SourceEntryName));
+        Assert.Equal(["001.webp", "010.webp"], rows.Select(r => r.OutputEntryName));
+    }
+
+    [Fact]
+    public async Task Run_ManyChaptersInOnePass_KeepsChangeTrackerBoundedAndSecondPassIsIdempotent()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const int chapterCount = 20;
+        List<Chapter> chapters = await SeedChaptersAsync(chapterCount);
+        string markerJson = ChapterUpscaleTestSupport.MarkerWithPagesJson(
+            ChapterUpscaleTestSupport.V2PageJson("001", modelId: 1)
+                + ","
+                + ChapterUpscaleTestSupport.V2PageJson("002", modelId: 1_000_001),
+            ChapterUpscaleTestSupport.ModelsUsedJson((1, null), (1_000_001, "loop-custom.onnx"))
+        );
+        foreach (Chapter chapter in chapters)
+        {
+            ChapterUpscaleTestSupport.CreateArchiveFile(
+                _archiveRoot,
+                chapter,
+                ("001.jpg", ChapterUpscaleTestSupport.ImageBytes("001")),
+                ("002.png", ChapterUpscaleTestSupport.ImageBytes("002")),
+                ("upscaler.json", System.Text.Encoding.UTF8.GetBytes(markerJson))
+            );
+        }
+
+        _context.ChangeTracker.Clear();
+        ChapterUpscaleMetadataBackfillService service = CreateServiceWith(
+            RealMarkerService(),
+            batchSize: 5
+        );
+        ChapterUpscaleBackfillSummary first = await service.RunAsync(ct);
+
+        Assert.Equal(chapterCount, first.ChaptersSynced);
+        Assert.Equal(chapterCount * 2, await _context.ChapterPageUpscales.CountAsync(ct));
+        Assert.Equal(chapterCount, await _context.ChapterUpscaleSyncStates.CountAsync(ct));
+        Assert.Equal(2, await _context.UpscaleModelFiles.CountAsync(ct));
+        Assert.Empty(_context.ChangeTracker.Entries<ChapterPageUpscale>());
+        Assert.Empty(_context.ChangeTracker.Entries<ChapterUpscaleSyncState>());
+        Assert.Empty(_context.ChangeTracker.Entries<UpscaleModelFile>());
+
+        var firstProjection = await _context
+            .ChapterPageUpscales.AsNoTracking()
+            .OrderBy(p => p.ChapterId)
+            .ThenBy(p => p.PageIndex)
+            .Select(p => new
+            {
+                p.ChapterId,
+                p.PageIndex,
+                p.Model,
+                p.ModelFileId,
+                p.SourceEntryName,
+                p.OutputEntryName,
+            })
+            .ToListAsync(ct);
+        List<(
+            int ChapterId,
+            int PageIndex,
+            UpscaleModel? Model,
+            int? ModelFileId,
+            string? Source,
+            string? Output
+        )> firstRows = firstProjection
+            .Select(p =>
+                (
+                    p.ChapterId,
+                    p.PageIndex,
+                    p.Model,
+                    p.ModelFileId,
+                    p.SourceEntryName,
+                    p.OutputEntryName
+                )
+            )
+            .ToList();
+
+        ChapterUpscaleBackfillSummary second = await service.RunAsync(ct);
+
+        Assert.Equal(chapterCount, second.ChaptersSkipped);
+        Assert.Equal(0, second.ChaptersSynced);
+        Assert.Equal(chapterCount * 2, await _context.ChapterPageUpscales.CountAsync(ct));
+        Assert.Equal(chapterCount, await _context.ChapterUpscaleSyncStates.CountAsync(ct));
+        Assert.Equal(2, await _context.UpscaleModelFiles.CountAsync(ct));
+        Assert.Empty(_context.ChangeTracker.Entries<ChapterPageUpscale>());
+        Assert.Empty(_context.ChangeTracker.Entries<ChapterUpscaleSyncState>());
+        Assert.Empty(_context.ChangeTracker.Entries<UpscaleModelFile>());
+        var secondProjection = await _context
+            .ChapterPageUpscales.AsNoTracking()
+            .OrderBy(p => p.ChapterId)
+            .ThenBy(p => p.PageIndex)
+            .Select(p => new
+            {
+                p.ChapterId,
+                p.PageIndex,
+                p.Model,
+                p.ModelFileId,
+                p.SourceEntryName,
+                p.OutputEntryName,
+            })
+            .ToListAsync(ct);
+        List<(
+            int ChapterId,
+            int PageIndex,
+            UpscaleModel? Model,
+            int? ModelFileId,
+            string? Source,
+            string? Output
+        )> secondRows = secondProjection
+            .Select(p =>
+                (
+                    p.ChapterId,
+                    p.PageIndex,
+                    p.Model,
+                    p.ModelFileId,
+                    p.SourceEntryName,
+                    p.OutputEntryName
+                )
+            )
+            .ToList();
+        Assert.Equal(firstRows, secondRows);
+    }
+
+    private static IUpscalerJsonHandlingService RealMarkerService() =>
+        new UpscalerJsonHandlingService(
+            NullLogger<UpscalerJsonHandlingService>.Instance,
+            new GenericFileSystem()
+        );
+
+    private ChapterUpscaleMetadataBackfillService CreateServiceWith(
+        IUpscalerJsonHandlingService marker,
+        int batchSize = 50
+    ) =>
+        new(
+            _context,
+            new ChapterUpscaleSyncService(
+                _context,
+                marker,
+                NullLogger<ChapterUpscaleSyncService>.Instance
+            ),
+            Options.Create(new ChapterUpscaleBackfillOptions { BatchSize = batchSize }),
+            NullLogger<ChapterUpscaleMetadataBackfillService>.Instance
+        );
+
+    private static UpscalerMarkerPageJsonDto MarkerPage(string fileName, int modelId) =>
+        new()
+        {
+            FileName = fileName,
+            UpscalerConfig = new UpscalerMarkerPageUpscalerConfigJsonDto
+            {
+                UpscalerVersion = "v1",
+                ExecutionSide = "server",
+                Model = modelId,
+            },
+            Dimensions = new UpscalerMarkerPageDimensionsJsonDto
+            {
+                Original = new UpscalerMarkerDimensionsValueJsonDto { Width = 100, Height = 200 },
+                Final = new UpscalerMarkerDimensionsValueJsonDto { Width = 400, Height = 800 },
+            },
+            UpscaledAtUtc = new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc),
+            IsColor = false,
+        };
 
     private ChapterUpscaleMetadataBackfillService CreateService(int batchSize = 50) =>
         new(

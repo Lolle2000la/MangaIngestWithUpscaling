@@ -710,10 +710,17 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                         .HasMaxLength(255)
                         .HasColumnType("character varying(255)");
 
+                    b.Property<int?>("Model")
+                        .HasColumnType("integer");
+
                     b.HasKey("Id");
 
                     b.HasIndex("FileName")
                         .IsUnique();
+
+                    b.HasIndex("Model")
+                        .IsUnique()
+                        .HasFilter("\"Model\" IS NOT NULL");
 
                     b.ToTable("UpscaleModelFiles");
                 });

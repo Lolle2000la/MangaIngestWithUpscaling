@@ -503,7 +503,7 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
             if (upscaler is IUpscalerWithMetadata metadataUpscaler)
             {
                 // The metadata overload writes the same output archive and additionally stamps
-                // the full per-page marker the repair merge reads back. A fresh spool task key
+                // the per-page marker write the repair merge reads back. A fresh spool task key
                 // keeps this repair run's page spool independent of any earlier run's; the
                 // fingerprint pins the batch's source bytes.
                 string sourceFingerprint = await ContentHash.ComputeSha256HexAsync(

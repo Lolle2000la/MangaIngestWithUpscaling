@@ -23,6 +23,17 @@ public class SequenceResetSqlTests
     }
 
     [Fact]
+    public void BuildSequenceResetSql_UpscaleModelFiles_EmitsTheCustomIdFloor()
+    {
+        string sql = DataMigrator.BuildSequenceResetSql("UpscaleModelFiles");
+
+        Assert.Equal(
+            """SELECT setval(pg_get_serial_sequence('"UpscaleModelFiles"', 'Id'), (SELECT GREATEST(COALESCE(MAX("Id"), 1000000), 999999) FROM "UpscaleModelFiles"), EXISTS(SELECT 1 FROM "UpscaleModelFiles"));""",
+            sql
+        );
+    }
+
+    [Fact]
     public void BuildSequenceResetSql_KeepsTheSetvalCallOutOfAnyPerRowFrom()
     {
         string sql = DataMigrator.BuildSequenceResetSql("Chapters");

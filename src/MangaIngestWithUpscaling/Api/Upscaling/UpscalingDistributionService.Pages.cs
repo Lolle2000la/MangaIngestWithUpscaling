@@ -2016,10 +2016,11 @@ public partial class UpscalingDistributionService
                 pageContext.Pages,
                 replacement.TempPath
             );
-            // Collect the per-page execution metadata for the full marker: every page is committed
-            // by the time assembly runs, and the marker is the archive's source of truth for the
-            // rows persisted after publish. A page the worker reported no metadata for gets a
-            // degraded record (index, worker side, now) so the marker describes every page. A
+            // Collect the per-page execution metadata for the full marker write: every page is
+            // committed by the time assembly runs, and the marker is the archive's source of truth
+            // for the rows persisted after publish. A page the worker reported no metadata for
+            // gets a degraded record (index, worker side, now); complete pages become strict
+            // schema 2 while incomplete pages follow the writer's legacy schema-1 policy. A
             // record from an old journal or an old worker may lack the entry names; the descriptor
             // is the archive's truth for them, so the names are completed there (the encoding
             // snapshot stays unknown when it was never recorded).
@@ -3005,44 +3006,54 @@ public partial class UpscalingDistributionService
             _logger
         );
 
+        // Repair descriptors are built from the missing-page list, whose order for mixed-width
+        // stems is ordinal ("10" before "2"), while the strict schema-2 reader validates marker
+        // pages against the archive's natural entry order. Write both the work-archive entries and
+        // the marker pages in that same natural order, reindexing 0..n-1 for the marker while still
+        // reading each page's spooled metadata by its original descriptor index.
+        List<SpoolPageDescriptor> repairPages = pageContext
+            .Pages.OrderBy(page => page.OutputName, NaturalEntryNameComparer.Instance)
+            .ToList();
         pageStreamSpool.AssemblePagesOnly(
             session,
             pageContext.Identity,
-            pageContext.Pages,
+            repairPages,
             replacement.TempPath
         );
 
-        // The repair work archive carries the same full per-page marker a published chapter gets,
-        // so the repair merge (a later slice) can read the pages' execution metadata from it. No
+        // The repair work archive carries the same per-page marker write a published chapter gets
+        // (strict schema 2 for complete pages, otherwise the writer's legacy schema-1 policy), so
+        // the repair merge (a later slice) can read the pages' execution metadata from it. No
         // chapter rows are written here — the merge owns the chapter's rows — and a page the worker
         // reported no metadata for gets the same degraded record the full assembly uses, including
         // the descriptor-completed entry names (the encoding snapshot stays unknown when it was
         // never recorded).
         IReadOnlyDictionary<int, SharedPageUpscaleMetadata> spooledPageMetadata =
             pageStreamSpool.GetPageMetadata(session);
-        List<SharedPageUpscaleMetadata> repairPageMetadata = pageContext
-            .Pages.Select(descriptor =>
-                spooledPageMetadata.TryGetValue(
-                    descriptor.Index,
-                    out SharedPageUpscaleMetadata? stored
-                )
-                    ? stored with
-                    {
-                        PageIndex = descriptor.Index,
-                        ExecutionSide = UpscaleExecutionSide.Worker,
-                        SourceEntryName = stored.SourceEntryName
-                            ?? NormalizeEntryNameOrNull(descriptor.SourceName),
-                        OutputEntryName = stored.OutputEntryName
-                            ?? NormalizeEntryNameOrNull(descriptor.OutputName),
-                    }
-                    : new SharedPageUpscaleMetadata
-                    {
-                        PageIndex = descriptor.Index,
-                        ExecutionSide = UpscaleExecutionSide.Worker,
-                        UpscaledAtUtc = DateTime.UtcNow,
-                        SourceEntryName = NormalizeEntryNameOrNull(descriptor.SourceName),
-                        OutputEntryName = NormalizeEntryNameOrNull(descriptor.OutputName),
-                    }
+        List<SharedPageUpscaleMetadata> repairPageMetadata = repairPages
+            .Select(
+                (descriptor, pageIndex) =>
+                    spooledPageMetadata.TryGetValue(
+                        descriptor.Index,
+                        out SharedPageUpscaleMetadata? stored
+                    )
+                        ? stored with
+                        {
+                            PageIndex = pageIndex,
+                            ExecutionSide = UpscaleExecutionSide.Worker,
+                            SourceEntryName = stored.SourceEntryName
+                                ?? NormalizeEntryNameOrNull(descriptor.SourceName),
+                            OutputEntryName = stored.OutputEntryName
+                                ?? NormalizeEntryNameOrNull(descriptor.OutputName),
+                        }
+                        : new SharedPageUpscaleMetadata
+                        {
+                            PageIndex = pageIndex,
+                            ExecutionSide = UpscaleExecutionSide.Worker,
+                            UpscaledAtUtc = DateTime.UtcNow,
+                            SourceEntryName = NormalizeEntryNameOrNull(descriptor.SourceName),
+                            OutputEntryName = NormalizeEntryNameOrNull(descriptor.OutputName),
+                        }
             )
             .ToList();
         await upscalerJsonHandlingService.WriteUpscalerJsonToStagingFileAsync(

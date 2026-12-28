@@ -345,8 +345,19 @@ public class DbMigratorDataFidelityTests
 
         // Per-page upscale metadata: a shared model-file lookup, a page row exercising every
         // value-converted / nullable column, and the chapter's backfill sync state.
-        UpscaleModelFile modelFile = new() { FileName = "4x_漫画_Ünïcode.onnx" };
-        context.UpscaleModelFiles.Add(modelFile);
+        UpscaleModelFile customModelFile = new()
+        {
+            Id = UpscalerMarkerSchemaLimits.CustomModelIdMinimum,
+            FileName = "4x_漫画_Ünïcode.onnx",
+            Model = null,
+        };
+        UpscaleModelFile knownModelFile = new()
+        {
+            Id = (int)UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
+            FileName = UpscaleModelMapping.GetFileName(UpscaleModel.MangaJaNai2x1200pV1Esrgan70k)!,
+            Model = UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
+        };
+        context.UpscaleModelFiles.AddRange(customModelFile, knownModelFile);
         await context.SaveChangesAsync(ct);
 
         context.ChapterPageUpscales.Add(
@@ -355,7 +366,7 @@ public class DbMigratorDataFidelityTests
                 ChapterId = chapter.Id,
                 PageIndex = 0,
                 Model = UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
-                ModelFileId = modelFile.Id,
+                ModelFileId = customModelFile.Id,
                 UpscalerVersion = "1.2.3",
                 ExecutionSide = UpscaleExecutionSide.Worker,
                 UpscaledAtUtc = new DateTime(2024, 5, 6, 7, 8, 9, DateTimeKind.Utc),
@@ -432,9 +443,22 @@ public class DbMigratorDataFidelityTests
         Assert.Equal(UnicodeTitle, manga.PrimaryTitle);
         Assert.Null(manga.Author);
 
-        // The shared model-file lookup survives with its Unicode name intact.
-        UpscaleModelFile copiedFile = await context.UpscaleModelFiles.SingleAsync(ct);
-        Assert.Equal("4x_漫画_Ünïcode.onnx", copiedFile.FileName);
+        // Both model-file lookup identities survive the round trip: the custom row keeps its
+        // reserved id and null Model, the shipped row keeps its deterministic enum identity.
+        List<UpscaleModelFile> copiedFiles = await context
+            .UpscaleModelFiles.OrderBy(f => f.Id)
+            .ToListAsync(ct);
+        Assert.Equal(2, copiedFiles.Count);
+        UpscaleModelFile copiedCustom = copiedFiles.Single(f =>
+            f.FileName == "4x_漫画_Ünïcode.onnx"
+        );
+        Assert.Equal(UpscalerMarkerSchemaLimits.CustomModelIdMinimum, copiedCustom.Id);
+        Assert.Null(copiedCustom.Model);
+        UpscaleModelFile copiedKnown = copiedFiles.Single(f =>
+            f.FileName == UpscaleModelMapping.GetFileName(UpscaleModel.MangaJaNai2x1200pV1Esrgan70k)
+        );
+        Assert.Equal((int)UpscaleModel.MangaJaNai2x1200pV1Esrgan70k, copiedKnown.Id);
+        Assert.Equal(UpscaleModel.MangaJaNai2x1200pV1Esrgan70k, copiedKnown.Model);
 
         // The page row keeps every value-converted and nullable column across both providers.
         ChapterPageUpscale page = await context

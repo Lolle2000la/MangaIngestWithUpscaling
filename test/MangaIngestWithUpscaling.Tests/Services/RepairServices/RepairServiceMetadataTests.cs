@@ -11,6 +11,7 @@ using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using MangaIngestWithUpscaling.Tests.Services.ChapterMerging;
+using MangaIngestWithUpscaling.Tests.Services.Upscaling;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
@@ -108,10 +109,10 @@ public sealed class RepairServiceMetadataTests
             Assert.Equal("Repair Profile", markerRoot.GetProperty("name").GetString());
             JsonElement markerPages = markerRoot.GetProperty("pages");
             Assert.Equal(4, markerPages.GetArrayLength());
-            AssertRecord(markerPages[0], 0, UpscaleExecutionSide.Server, ScaleFactor.TwoX);
-            AssertRecord(markerPages[1], 1, UpscaleExecutionSide.Server, ScaleFactor.TwoX);
-            AssertRecord(markerPages[2], 2, UpscaleExecutionSide.Worker, ScaleFactor.FourX);
-            AssertRecord(markerPages[3], 3, UpscaleExecutionSide.Worker, ScaleFactor.TwoX);
+            AssertRecord(markerRoot, 0, UpscaleExecutionSide.Server, ScaleFactor.TwoX);
+            AssertRecord(markerRoot, 1, UpscaleExecutionSide.Server, ScaleFactor.TwoX);
+            AssertRecord(markerRoot, 2, UpscaleExecutionSide.Worker, ScaleFactor.FourX);
+            AssertRecord(markerRoot, 3, UpscaleExecutionSide.Worker, ScaleFactor.TwoX);
 
             // Rows persisted after the publish: same merged set, Synced against the published bytes.
             await using ApplicationDbContext verify = await harness.Database.CreateContextAsync(ct);
@@ -239,31 +240,32 @@ public sealed class RepairServiceMetadataTests
             // repaired pages keep the repair work record's identity (falling back to the repair
             // work entry name) and encoding snapshot.
             using JsonDocument marker = JsonDocument.Parse(ReadEntryText(archive, "upscaler.json"));
-            JsonElement markerPages = marker.RootElement.GetProperty("pages");
+            JsonElement markerRoot = marker.RootElement;
+            JsonElement markerPages = markerRoot.GetProperty("pages");
             Assert.Equal(4, markerPages.GetArrayLength());
 
             // Untouched 001: full record preserved verbatim.
-            AssertRecord(markerPages[0], 0, UpscaleExecutionSide.Server, ScaleFactor.TwoX);
-            AssertRecordNames(markerPages[0], "001.jpg", "001.jpg");
-            AssertRecordEncoding(markerPages[0], CompressionFormat.Png, 90);
+            AssertRecord(markerRoot, 0, UpscaleExecutionSide.Server, ScaleFactor.TwoX);
+            AssertRecordNames(markerRoot, 0, "001.jpg", "001.jpg");
+            AssertRecordEncoding(markerRoot, 0, CompressionFormat.Png, 90);
 
             // Untouched 002: record carried no names; both fall back to the old (== final) entry
-            // name, and the encoding snapshot stays unknown.
-            AssertRecord(markerPages[1], 1, UpscaleExecutionSide.Server, ScaleFactor.TwoX);
-            AssertRecordNames(markerPages[1], "002.jpg", "002.jpg");
-            AssertRecordEncoding(markerPages[1], null, null);
+            // name, and the encoding inherits the root profile (Png/90).
+            AssertRecord(markerRoot, 1, UpscaleExecutionSide.Server, ScaleFactor.TwoX);
+            AssertRecordNames(markerRoot, 1, "002.jpg", "002.jpg");
+            AssertRecordEncoding(markerRoot, 1, CompressionFormat.Png, 90);
 
             // Repaired 003.avif: the repair work record wins over the superseded old 003 record;
             // its name-less record falls back to the repair work entry name for the source side,
             // and its encoding snapshot (deliberately different from the old one) rides along.
-            AssertRecord(markerPages[2], 2, UpscaleExecutionSide.Worker, ScaleFactor.FourX);
-            AssertRecordNames(markerPages[2], "003.avif", "003.avif");
-            AssertRecordEncoding(markerPages[2], CompressionFormat.Jpg, 70);
+            AssertRecord(markerRoot, 2, UpscaleExecutionSide.Worker, ScaleFactor.FourX);
+            AssertRecordNames(markerRoot, 2, "003.avif", "003.avif");
+            AssertRecordEncoding(markerRoot, 2, CompressionFormat.Jpg, 70);
 
             // New 004: the repair work record's own identity and encoding are kept.
-            AssertRecord(markerPages[3], 3, UpscaleExecutionSide.Worker, ScaleFactor.TwoX);
-            AssertRecordNames(markerPages[3], "004.jpg", "004.jpg");
-            AssertRecordEncoding(markerPages[3], CompressionFormat.Webp, 60);
+            AssertRecord(markerRoot, 3, UpscaleExecutionSide.Worker, ScaleFactor.TwoX);
+            AssertRecordNames(markerRoot, 3, "004.jpg", "004.jpg");
+            AssertRecordEncoding(markerRoot, 3, CompressionFormat.Webp, 60);
         }
         finally
         {
@@ -273,17 +275,16 @@ public sealed class RepairServiceMetadataTests
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task MergeRepairResults_PairsNamelessRepairRecordsByWriteOrder_WhenStemsHaveMixedWidths()
+    public async Task MergeRepairResults_PairsNamelessRepairRecordsByNaturalOrder_WhenStemsHaveMixedWidths()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         RepairMetadataHarness harness = await RepairMetadataHarness.CreateAsync(ct);
         try
         {
-            // Mixed-width stems: the producer enumerated the page descriptors ordinally ("10"
-            // sorts before "2") and wrote one work-archive entry per descriptor in that order,
-            // stamping each record's PageIndex from the same descriptor index. A natural re-sort
-            // would swap the two positions ("2" sorts before "10"), so nameless records must pair
-            // by their PageIndex position in the archive's WRITE order.
+            // The producer writes the work archive entries and its marker pages in natural order,
+            // so mixed-width stems ("2" before "10") stay valid schema 2 instead of degrading. The
+            // old chapter is a complete schema-2 marker too, so the merged marker must stay v2 and
+            // keep the repaired records' encoding and scale overrides.
             harness.CreateOldArchive(
                 [("2.jpg", [2, 2, 2]), ("10.jpg", [10, 10, 10])],
                 pages:
@@ -293,8 +294,6 @@ public sealed class RepairServiceMetadataTests
                 ]
             );
 
-            // Both pages were repaired; the work archive's write order is the descriptor order
-            // ("10.jpg" first) and its records carry no output entry names.
             File.WriteAllBytes(Path.Combine(harness.UpscaledDirectory, "2.jpg"), [2, 2, 2]);
             File.WriteAllBytes(Path.Combine(harness.UpscaledDirectory, "10.jpg"), [9, 9, 9]);
             harness.CreateRepairWorkArchive(
@@ -322,6 +321,14 @@ public sealed class RepairServiceMetadataTests
                 ]
             );
 
+            // The work marker is genuinely a complete schema-2 marker in natural order.
+            UpscalerMarkerReadResult workRead = await new UpscalerJsonHandlingService(
+                Substitute.For<ILogger<UpscalerJsonHandlingService>>(),
+                new GenericFileSystem()
+            ).ReadUpscalerMarkerAsync(harness.Context.UpscaledMissingCbz, ct);
+            Assert.Equal(UpscalerMarkerReadStatus.Found, workRead.Status);
+            Assert.Equal(["2", "10"], workRead.Document!.Pages!.Select(p => p.FileName).ToArray());
+
             harness.Service.MergeRepairResults(
                 harness.Context,
                 harness.Destination,
@@ -336,18 +343,20 @@ public sealed class RepairServiceMetadataTests
             Assert.Equal([2, 2, 2], ReadEntry(archive, "2.jpg"));
             Assert.Equal([9, 9, 9], ReadEntry(archive, "10.jpg"));
 
-            // Natural order over the final entries reindexes 0..1: "2.jpg" takes the record
-            // written at position 1 and "10.jpg" the one written at position 0 — each record
-            // stays with the page it describes, not with the position a natural re-sort hands it.
+            // Natural order over the final entries reindexes 0..1: each repaired page pairs with
+            // its own record, so the worker records' scales and encodings survive in a complete v2
+            // marker.
             using JsonDocument marker = JsonDocument.Parse(ReadEntryText(archive, "upscaler.json"));
-            JsonElement markerPages = marker.RootElement.GetProperty("pages");
+            JsonElement markerRoot = marker.RootElement;
+            Assert.Equal(2, markerRoot.GetProperty("schemaVersion").GetInt32());
+            JsonElement markerPages = markerRoot.GetProperty("pages");
             Assert.Equal(2, markerPages.GetArrayLength());
-            AssertRecord(markerPages[0], 0, UpscaleExecutionSide.Worker, ScaleFactor.ThreeX);
-            AssertRecordNames(markerPages[0], "2.jpg", "2.jpg");
-            AssertRecordEncoding(markerPages[0], CompressionFormat.Jpg, 70);
-            AssertRecord(markerPages[1], 1, UpscaleExecutionSide.Worker, ScaleFactor.FourX);
-            AssertRecordNames(markerPages[1], "10.jpg", "10.jpg");
-            AssertRecordEncoding(markerPages[1], CompressionFormat.Webp, 60);
+            AssertRecord(markerRoot, 0, UpscaleExecutionSide.Worker, ScaleFactor.FourX);
+            AssertRecordNames(markerRoot, 0, "2.jpg", "2.jpg");
+            AssertRecordEncoding(markerRoot, 0, CompressionFormat.Webp, 60);
+            AssertRecord(markerRoot, 1, UpscaleExecutionSide.Worker, ScaleFactor.ThreeX);
+            AssertRecordNames(markerRoot, 1, "10.jpg", "10.jpg");
+            AssertRecordEncoding(markerRoot, 1, CompressionFormat.Jpg, 70);
 
             // The rows carry the same merged set.
             await using ApplicationDbContext verify = await harness.Database.CreateContextAsync(ct);
@@ -358,7 +367,7 @@ public sealed class RepairServiceMetadataTests
                 .ToListAsync(ct);
             Assert.Equal([0, 1], rows.Select(r => r.PageIndex).ToArray());
             Assert.Equal(
-                new ScaleFactor?[] { ScaleFactor.ThreeX, ScaleFactor.FourX },
+                new ScaleFactor?[] { ScaleFactor.FourX, ScaleFactor.ThreeX },
                 rows.Select(r => r.ScaleFactor).ToArray()
             );
         }
@@ -376,9 +385,10 @@ public sealed class RepairServiceMetadataTests
         RepairMetadataHarness harness = await RepairMetadataHarness.CreateAsync(ct);
         try
         {
-            // The work archive's write order is ("2.jpg", "10.jpg"), but record 0 names "10.jpg"
-            // and record 1 names "2.jpg": the record's own output entry name wins over the
-            // position its PageIndex would suggest.
+            // The work archive's physical write order is ("10.jpg", "2.jpg") while the marker
+            // pages are stored in natural order ("2", "10") — the order both the strict reader and
+            // the merge validate against. Each record names its output entry, so pairing follows
+            // the archive's natural entry names, not the physical write position.
             harness.CreateOldArchive(
                 [("2.jpg", [2, 2, 2]), ("10.jpg", [10, 10, 10])],
                 pages:
@@ -391,7 +401,7 @@ public sealed class RepairServiceMetadataTests
             File.WriteAllBytes(Path.Combine(harness.UpscaledDirectory, "2.jpg"), [2, 2, 2]);
             File.WriteAllBytes(Path.Combine(harness.UpscaledDirectory, "10.jpg"), [9, 9, 9]);
             harness.CreateRepairWorkArchive(
-                [("2.jpg", [2, 2, 2]), ("10.jpg", [9, 9, 9])],
+                [("10.jpg", [9, 9, 9]), ("2.jpg", [2, 2, 2])],
                 pages:
                 [
                     new PageUpscaleMetadata
@@ -399,22 +409,23 @@ public sealed class RepairServiceMetadataTests
                         PageIndex = 0,
                         ExecutionSide = UpscaleExecutionSide.Worker,
                         UpscaledAtUtc = OldUpscaledAtUtc,
-                        ScaleFactor = ScaleFactor.FourX,
-                        OutputEntryName = "10.jpg",
-                        CompressionFormat = CompressionFormat.Webp,
-                        Quality = 60,
+                        ScaleFactor = ScaleFactor.ThreeX,
+                        OutputEntryName = "2.jpg",
+                        CompressionFormat = CompressionFormat.Jpg,
+                        Quality = 70,
                     },
                     new PageUpscaleMetadata
                     {
                         PageIndex = 1,
                         ExecutionSide = UpscaleExecutionSide.Worker,
                         UpscaledAtUtc = OldUpscaledAtUtc,
-                        ScaleFactor = ScaleFactor.ThreeX,
-                        OutputEntryName = "2.jpg",
-                        CompressionFormat = CompressionFormat.Jpg,
-                        Quality = 70,
+                        ScaleFactor = ScaleFactor.FourX,
+                        OutputEntryName = "10.jpg",
+                        CompressionFormat = CompressionFormat.Webp,
+                        Quality = 60,
                     },
-                ]
+                ],
+                naturalEntryOrder: false
             );
 
             harness.Service.MergeRepairResults(
@@ -429,17 +440,18 @@ public sealed class RepairServiceMetadataTests
 
             using ZipArchive archive = ZipFile.OpenRead(harness.Destination);
             using JsonDocument marker = JsonDocument.Parse(ReadEntryText(archive, "upscaler.json"));
-            JsonElement markerPages = marker.RootElement.GetProperty("pages");
+            JsonElement markerRoot = marker.RootElement;
+            JsonElement markerPages = markerRoot.GetProperty("pages");
             Assert.Equal(2, markerPages.GetArrayLength());
 
-            // "2.jpg" (final position 0) takes the record that names it — record 1 — and "10.jpg"
-            // takes record 0, regardless of the write positions the indices would pair with.
-            AssertRecord(markerPages[0], 0, UpscaleExecutionSide.Worker, ScaleFactor.ThreeX);
-            AssertRecordNames(markerPages[0], "2.jpg", "2.jpg");
-            AssertRecordEncoding(markerPages[0], CompressionFormat.Jpg, 70);
-            AssertRecord(markerPages[1], 1, UpscaleExecutionSide.Worker, ScaleFactor.FourX);
-            AssertRecordNames(markerPages[1], "10.jpg", "10.jpg");
-            AssertRecordEncoding(markerPages[1], CompressionFormat.Webp, 60);
+            // "2.jpg" (final position 0) takes the record that names it — record 0 — and "10.jpg"
+            // takes record 1, regardless of the physical write positions the archive uses.
+            AssertRecord(markerRoot, 0, UpscaleExecutionSide.Worker, ScaleFactor.ThreeX);
+            AssertRecordNames(markerRoot, 0, "2.jpg", "2.jpg");
+            AssertRecordEncoding(markerRoot, 0, CompressionFormat.Jpg, 70);
+            AssertRecord(markerRoot, 1, UpscaleExecutionSide.Worker, ScaleFactor.FourX);
+            AssertRecordNames(markerRoot, 1, "10.jpg", "10.jpg");
+            AssertRecordEncoding(markerRoot, 1, CompressionFormat.Webp, 60);
         }
         finally
         {
@@ -449,15 +461,16 @@ public sealed class RepairServiceMetadataTests
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task MergeRepairResults_PairsRepairRecordWithStaleOutputEntryName_ByWritePosition()
+    public async Task MergeRepairResults_WorkMarkerWithStaleOutputName_IsUnreadableAndKeepsOldRecords()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         RepairMetadataHarness harness = await RepairMetadataHarness.CreateAsync(ct);
         try
         {
-            // The work archive's write order is ("2.jpg", "10.jpg"). Record 0 names its entry
-            // correctly; record 1 carries a stale name from before a rename that matches no
-            // entry, so it must fall back to its PageIndex position (1) — not degrade.
+            // The work archive's entries are ("2.jpg", "10.jpg"); record 0 names its entry
+            // correctly while record 1 carries a stale name from before a rename. The strict
+            // schema-2 reader rejects that marker (its fileName no longer matches the archive
+            // entry at its index), so the repaired pages degrade and the old records survive.
             harness.CreateOldArchive(
                 [("2.jpg", [2, 2, 2]), ("10.jpg", [10, 10, 10])],
                 pages:
@@ -471,29 +484,20 @@ public sealed class RepairServiceMetadataTests
             File.WriteAllBytes(Path.Combine(harness.UpscaledDirectory, "10.jpg"), [9, 9, 9]);
             harness.CreateRepairWorkArchive(
                 [("2.jpg", [2, 2, 2]), ("10.jpg", [9, 9, 9])],
-                pages:
-                [
-                    new PageUpscaleMetadata
-                    {
-                        PageIndex = 0,
-                        ExecutionSide = UpscaleExecutionSide.Worker,
-                        UpscaledAtUtc = OldUpscaledAtUtc,
-                        ScaleFactor = ScaleFactor.FourX,
-                        OutputEntryName = "2.jpg",
-                        CompressionFormat = CompressionFormat.Webp,
-                        Quality = 60,
-                    },
-                    new PageUpscaleMetadata
-                    {
-                        PageIndex = 1,
-                        ExecutionSide = UpscaleExecutionSide.Worker,
-                        UpscaledAtUtc = OldUpscaledAtUtc,
-                        ScaleFactor = ScaleFactor.ThreeX,
-                        OutputEntryName = "renamed-away-2019.jpg",
-                        CompressionFormat = CompressionFormat.Jpg,
-                        Quality = 70,
-                    },
-                ]
+                pages: null
+            );
+            // A raw schema-2 work marker whose second page still names a stale entry: the strict
+            // reader rejects it as unreadable rather than silently writing a partial/v1 downgrade.
+            harness.WriteRawMarker(
+                harness.Context.UpscaledMissingCbz,
+                ChapterUpscaleTestSupport.MarkerWithPagesJson(
+                    string.Join(
+                        ",",
+                        ChapterUpscaleTestSupport.V2PageJson("2"),
+                        ChapterUpscaleTestSupport.V2PageJson("renamed-away-2019")
+                    ),
+                    ChapterUpscaleTestSupport.ModelsUsedJson(1)
+                )
             );
 
             harness.Service.MergeRepairResults(
@@ -508,15 +512,18 @@ public sealed class RepairServiceMetadataTests
 
             using ZipArchive archive = ZipFile.OpenRead(harness.Destination);
             using JsonDocument marker = JsonDocument.Parse(ReadEntryText(archive, "upscaler.json"));
-            JsonElement markerPages = marker.RootElement.GetProperty("pages");
+            JsonElement markerRoot = marker.RootElement;
+            JsonElement markerPages = markerRoot.GetProperty("pages");
             Assert.Equal(2, markerPages.GetArrayLength());
 
-            // "10.jpg" (write position 1) takes record 1 by position despite its stale name:
-            // the work record's identity and encoding win over the old record's (which would
-            // otherwise leave the page at Server/TwoX/quality 90).
-            AssertRecord(markerPages[1], 1, UpscaleExecutionSide.Worker, ScaleFactor.ThreeX);
-            AssertRecordNames(markerPages[1], "10.jpg", "10.jpg");
-            AssertRecordEncoding(markerPages[1], CompressionFormat.Jpg, 70);
+            // Both pages fall back to their old records (Server/TwoX, per-page Png/80 and Png/90):
+            // a stale work name must never mispair a repaired record onto an entry.
+            AssertRecord(markerRoot, 0, UpscaleExecutionSide.Server, ScaleFactor.TwoX);
+            AssertRecordNames(markerRoot, 0, "2.jpg", "2.jpg");
+            AssertRecordEncoding(markerRoot, 0, CompressionFormat.Png, 80);
+            AssertRecord(markerRoot, 1, UpscaleExecutionSide.Server, ScaleFactor.TwoX);
+            AssertRecordNames(markerRoot, 1, "10.jpg", "10.jpg");
+            AssertRecordEncoding(markerRoot, 1, CompressionFormat.Png, 90);
         }
         finally
         {
@@ -526,15 +533,15 @@ public sealed class RepairServiceMetadataTests
 
     [Fact]
     [Trait("Category", "Unit")]
-    public async Task MergeRepairResults_StaleNamePositionFallback_DoesNotStealAnAlreadyClaimedEntry()
+    public async Task MergeRepairResults_PartialWorkMarker_IsUnreadableAndKeepsOldRecords()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         RepairMetadataHarness harness = await RepairMetadataHarness.CreateAsync(ct);
         try
         {
-            // Record 0 names "10.jpg" and claims it by name (write position 1). Record 1 carries
-            // a stale name whose positional fallback points at position 1 — the entry record 0
-            // already claimed: record 1 must degrade instead of stealing it.
+            // The work archive has two entries but its marker records only one page: a partial
+            // schema-2 marker never pairs by position or steals an entry — it is unreadable, so
+            // both repaired pages degrade and the old records survive.
             harness.CreateOldArchive(
                 [("2.jpg", [2, 2, 2]), ("10.jpg", [10, 10, 10])],
                 pages:
@@ -548,29 +555,16 @@ public sealed class RepairServiceMetadataTests
             File.WriteAllBytes(Path.Combine(harness.UpscaledDirectory, "10.jpg"), [9, 9, 9]);
             harness.CreateRepairWorkArchive(
                 [("2.jpg", [2, 2, 2]), ("10.jpg", [9, 9, 9])],
-                pages:
-                [
-                    new PageUpscaleMetadata
-                    {
-                        PageIndex = 0,
-                        ExecutionSide = UpscaleExecutionSide.Worker,
-                        UpscaledAtUtc = OldUpscaledAtUtc,
-                        ScaleFactor = ScaleFactor.FourX,
-                        OutputEntryName = "10.jpg",
-                        CompressionFormat = CompressionFormat.Webp,
-                        Quality = 60,
-                    },
-                    new PageUpscaleMetadata
-                    {
-                        PageIndex = 1,
-                        ExecutionSide = UpscaleExecutionSide.Worker,
-                        UpscaledAtUtc = OldUpscaledAtUtc,
-                        ScaleFactor = ScaleFactor.ThreeX,
-                        OutputEntryName = "renamed-away-2019.jpg",
-                        CompressionFormat = CompressionFormat.Jpg,
-                        Quality = 70,
-                    },
-                ]
+                pages: null
+            );
+            // A raw partial schema-2 work marker: one page for a two-entry archive is unreadable
+            // and must never pair by position or write a partial v2 marker.
+            harness.WriteRawMarker(
+                harness.Context.UpscaledMissingCbz,
+                ChapterUpscaleTestSupport.MarkerWithPagesJson(
+                    ChapterUpscaleTestSupport.V2PageJson("2"),
+                    ChapterUpscaleTestSupport.ModelsUsedJson(1)
+                )
             );
 
             harness.Service.MergeRepairResults(
@@ -585,16 +579,16 @@ public sealed class RepairServiceMetadataTests
 
             using ZipArchive archive = ZipFile.OpenRead(harness.Destination);
             using JsonDocument marker = JsonDocument.Parse(ReadEntryText(archive, "upscaler.json"));
-            JsonElement markerPages = marker.RootElement.GetProperty("pages");
+            JsonElement markerRoot = marker.RootElement;
+            JsonElement markerPages = markerRoot.GetProperty("pages");
             Assert.Equal(2, markerPages.GetArrayLength());
 
-            // "10.jpg" keeps the record that claimed it by name (record 0).
-            AssertRecord(markerPages[1], 1, UpscaleExecutionSide.Worker, ScaleFactor.FourX);
-            AssertRecordEncoding(markerPages[1], CompressionFormat.Webp, 60);
-            // "2.jpg" (position 0) has no work record claiming it: it degrades to its old record
-            // rather than taking record 1, whose only reachable position was claimed.
-            AssertRecord(markerPages[0], 0, UpscaleExecutionSide.Server, ScaleFactor.TwoX);
-            AssertRecordEncoding(markerPages[0], CompressionFormat.Png, 80);
+            AssertRecord(markerRoot, 0, UpscaleExecutionSide.Server, ScaleFactor.TwoX);
+            AssertRecordNames(markerRoot, 0, "2.jpg", "2.jpg");
+            AssertRecordEncoding(markerRoot, 0, CompressionFormat.Png, 80);
+            AssertRecord(markerRoot, 1, UpscaleExecutionSide.Server, ScaleFactor.TwoX);
+            AssertRecordNames(markerRoot, 1, "10.jpg", "10.jpg");
+            AssertRecordEncoding(markerRoot, 1, CompressionFormat.Png, 90);
         }
         finally
         {
@@ -697,20 +691,16 @@ public sealed class RepairServiceMetadataTests
             Assert.Equal([9, 9, 9], ReadEntry(archive, "002.jpg"));
             using JsonDocument marker = JsonDocument.Parse(ReadEntryText(archive, "upscaler.json"));
             JsonElement markerRoot = marker.RootElement;
-            // The merged root comes from the legacy marker's root (no profile was supplied).
+            // The degraded legacy page makes the merged set metadata-incomplete: the valid
+            // existing schema-1 marker is left untouched (never a partial schema 2), while the
+            // merged rows are still persisted below.
             Assert.Equal("Old Profile", markerRoot.GetProperty("name").GetString());
-            JsonElement markerPages = markerRoot.GetProperty("pages");
-            Assert.Equal(2, markerPages.GetArrayLength());
-            AssertRecord(markerPages[0], 0, UpscaleExecutionSide.Unknown, ScaleFactor.ThreeX);
-            AssertRecord(markerPages[1], 1, UpscaleExecutionSide.Worker, ScaleFactor.TwoX);
-            // The degraded old page carries the old archive's entry name as its best-effort
-            // identity (source == output, the page kept its name) and an unknown encoding
-            // snapshot; the repaired page's name-less record falls back to the repair work entry
-            // name, with an unknown encoding snapshot too.
-            AssertRecordNames(markerPages[0], "001.jpg", "001.jpg");
-            AssertRecordEncoding(markerPages[0], null, null);
-            AssertRecordNames(markerPages[1], "002.jpg", "002.jpg");
-            AssertRecordEncoding(markerPages[1], null, null);
+            Assert.Equal(3, markerRoot.GetProperty("scalingFactor").GetInt32());
+            Assert.False(markerRoot.TryGetProperty("pages", out _));
+            Assert.True(
+                !markerRoot.TryGetProperty("schemaVersion", out JsonElement version)
+                    || version.GetInt32() == 1
+            );
 
             await using ApplicationDbContext verify = await harness.Database.CreateContextAsync(ct);
             List<ChapterPageUpscale> rows = await verify
@@ -767,10 +757,17 @@ public sealed class RepairServiceMetadataTests
 
             using ZipArchive archive = ZipFile.OpenRead(harness.Destination);
             using JsonDocument marker = JsonDocument.Parse(ReadEntryText(archive, "upscaler.json"));
-            JsonElement markerPages = marker.RootElement.GetProperty("pages");
-            Assert.Equal(2, markerPages.GetArrayLength());
-            AssertRecord(markerPages[0], 0, UpscaleExecutionSide.Unknown, ScaleFactor.Unknown);
-            AssertRecord(markerPages[1], 1, UpscaleExecutionSide.Worker, ScaleFactor.FourX);
+            JsonElement markerRoot = marker.RootElement;
+            // The degraded old page makes the merged set metadata-incomplete and no valid v1
+            // marker existed to preserve: the writer falls back to the legacy five-field profile
+            // marker (no pages), while the merged rows are still persisted below.
+            Assert.Equal("Repair Profile", markerRoot.GetProperty("name").GetString());
+            Assert.Equal(2, markerRoot.GetProperty("scalingFactor").GetInt32());
+            Assert.False(markerRoot.TryGetProperty("pages", out _));
+            Assert.True(
+                !markerRoot.TryGetProperty("schemaVersion", out JsonElement version)
+                    || version.GetInt32() == 1
+            );
 
             await using ApplicationDbContext verify = await harness.Database.CreateContextAsync(ct);
             List<ChapterPageUpscale> rows = await verify
@@ -977,71 +974,76 @@ public sealed class RepairServiceMetadataTests
         };
     }
 
+    private static JsonElement PageAt(JsonElement markerRoot, int pageIndex) =>
+        markerRoot.GetProperty("pages")[pageIndex];
+
     private static void AssertRecord(
-        JsonElement page,
+        JsonElement markerRoot,
         int pageIndex,
         UpscaleExecutionSide side,
         ScaleFactor scale
     )
     {
-        Assert.Equal(pageIndex, page.GetProperty("pageIndex").GetInt32());
-        Assert.Equal((int)side, page.GetProperty("executionSide").GetInt32());
-        Assert.Equal((int)scale, page.GetProperty("scaleFactor").GetInt32());
+        JsonElement page = PageAt(markerRoot, pageIndex);
+        JsonElement config = page.GetProperty("upscalerConfig");
+        Assert.Equal(
+            side == UpscaleExecutionSide.Server ? "server" : "worker",
+            config.GetProperty("executionSide").GetString()
+        );
+        int effectiveScale = config.TryGetProperty("scalingFactor", out JsonElement overrideScale)
+            ? overrideScale.GetInt32()
+            : markerRoot.GetProperty("scalingFactor").GetInt32();
+        Assert.Equal((int)scale, effectiveScale);
     }
 
     /// <summary>
-    ///     Asserts the merged record's entry names: an unknown name serializes as an explicit
-    ///     null, a known one as its normalized string.
+    ///     Asserts the merged record's identity: the page's <c>fileName</c> is the expected
+    ///     output entry's extension-less stem; the source identity is the explicit
+    ///     <c>rawSourceFileName</c> when it differs from the output, else the aligned archive
+    ///     entry (the output name) stands in for both.
     /// </summary>
     private static void AssertRecordNames(
-        JsonElement page,
-        string? sourceEntryName,
-        string? outputEntryName
+        JsonElement markerRoot,
+        int pageIndex,
+        string expectedSourceEntryName,
+        string expectedOutputEntryName
     )
     {
-        Assert.Equal(
-            sourceEntryName,
-            page.GetProperty("sourceEntryName").ValueKind == JsonValueKind.Null
-                ? null
-                : page.GetProperty("sourceEntryName").GetString()
-        );
-        Assert.Equal(
-            outputEntryName,
-            page.GetProperty("outputEntryName").ValueKind == JsonValueKind.Null
-                ? null
-                : page.GetProperty("outputEntryName").GetString()
-        );
+        JsonElement page = PageAt(markerRoot, pageIndex);
+        string fileName = page.GetProperty("fileName").GetString()!;
+        Assert.Equal(StripExtension(expectedOutputEntryName), fileName);
+        bool hasRawSource = page.TryGetProperty("rawSourceFileName", out JsonElement rawSource);
+        string derivedSource = hasRawSource ? rawSource.GetString()! : expectedOutputEntryName;
+        Assert.Equal(expectedSourceEntryName, derivedSource);
     }
 
     /// <summary>
-    ///     Asserts the merged record's encoding snapshot: an unknown format/quality serializes as
-    ///     an explicit null, a known one as its number (0 = Avif is a defined value).
+    ///     Asserts the merged record's effective encoding: a page <c>encoding</c> snapshot when
+    ///     it differs from the root profile, else the root compression format and quality.
     /// </summary>
     private static void AssertRecordEncoding(
-        JsonElement page,
-        CompressionFormat? compressionFormat,
-        int? quality
+        JsonElement markerRoot,
+        int pageIndex,
+        CompressionFormat compressionFormat,
+        int quality
     )
     {
-        JsonElement formatElement = page.GetProperty("compressionFormat");
-        Assert.Equal(
-            compressionFormat is null ? JsonValueKind.Null : JsonValueKind.Number,
-            formatElement.ValueKind
-        );
-        if (compressionFormat is CompressionFormat format)
-        {
-            Assert.Equal((int)format, formatElement.GetInt32());
-        }
+        JsonElement page = PageAt(markerRoot, pageIndex);
+        bool hasEncoding = page.TryGetProperty("encoding", out JsonElement encoding);
+        CompressionFormat effectiveFormat = hasEncoding
+            ? (CompressionFormat)encoding.GetProperty("compressionFormat").GetInt32()
+            : (CompressionFormat)markerRoot.GetProperty("compressionFormat").GetInt32();
+        int effectiveQuality = hasEncoding
+            ? encoding.GetProperty("quality").GetInt32()
+            : markerRoot.GetProperty("quality").GetInt32();
+        Assert.Equal(compressionFormat, effectiveFormat);
+        Assert.Equal(quality, effectiveQuality);
+    }
 
-        JsonElement qualityElement = page.GetProperty("quality");
-        Assert.Equal(
-            quality is null ? JsonValueKind.Null : JsonValueKind.Number,
-            qualityElement.ValueKind
-        );
-        if (quality is int qualityValue)
-        {
-            Assert.Equal(qualityValue, qualityElement.GetInt32());
-        }
+    private static string StripExtension(string entryName)
+    {
+        string extension = Path.GetExtension(entryName);
+        return extension.Length == 0 ? entryName : entryName[..^extension.Length];
     }
 
     private static byte[] ReadEntry(ZipArchive archive, string name)
@@ -1190,10 +1192,12 @@ public sealed class RepairServiceMetadataTests
                 File.Delete(Destination);
             }
 
-            using ZipArchive archive = ZipFile.Open(Destination, ZipArchiveMode.Create);
-            foreach ((string name, byte[] content) in pageEntries)
+            using (ZipArchive archive = ZipFile.Open(Destination, ZipArchiveMode.Create))
             {
-                WriteEntry(archive, name, content);
+                foreach ((string name, byte[] content) in pageEntries)
+                {
+                    WriteEntry(archive, name, content);
+                }
             }
 
             UpscalerProfile markerRoot = legacyRootScale is ScaleFactor legacyScale
@@ -1208,17 +1212,29 @@ public sealed class RepairServiceMetadataTests
                 : Profile;
             if (pages is not null)
             {
-                WriteMarker(archive, markerRoot, pages);
+                WriteMarker(
+                    Destination,
+                    markerRoot,
+                    pages,
+                    pageEntries.Select(entry => entry.Name).ToArray()
+                );
             }
             else if (legacyRootScale is not null)
             {
-                WriteLegacyMarker(archive, markerRoot);
+                WriteLegacyMarker(Destination, markerRoot);
             }
         }
 
+        /// <summary>
+        ///     Writes a repair work archive. The producer writes the entries in natural order and
+        ///     its marker pages in that same order; <paramref name="naturalEntryOrder" /> can be
+        ///     turned off only for tests that deliberately give the archive a different physical
+        ///     write order to prove the reader/merge do not depend on it.
+        /// </summary>
         public void CreateRepairWorkArchive(
             (string Name, byte[] Content)[] entries,
-            PageUpscaleMetadata[]? pages
+            PageUpscaleMetadata[]? pages,
+            bool naturalEntryOrder = true
         )
         {
             if (File.Exists(Context.UpscaledMissingCbz))
@@ -1226,43 +1242,140 @@ public sealed class RepairServiceMetadataTests
                 File.Delete(Context.UpscaledMissingCbz);
             }
 
-            using ZipArchive archive = ZipFile.Open(
-                Context.UpscaledMissingCbz,
-                ZipArchiveMode.Create
-            );
-            foreach ((string name, byte[] content) in entries)
+            (string Name, byte[] Content)[] orderedEntries = naturalEntryOrder
+                ? entries.OrderBy(entry => entry.Name, NaturalEntryNameComparer.Instance).ToArray()
+                : entries;
+
+            using (
+                ZipArchive archive = ZipFile.Open(Context.UpscaledMissingCbz, ZipArchiveMode.Create)
+            )
             {
-                WriteEntry(archive, name, content);
+                foreach ((string name, byte[] content) in orderedEntries)
+                {
+                    WriteEntry(archive, name, content);
+                }
             }
 
             if (pages is not null)
             {
-                WriteMarker(archive, Profile, pages);
+                WriteMarker(
+                    Context.UpscaledMissingCbz,
+                    Profile,
+                    pages,
+                    orderedEntries.Select(entry => entry.Name).ToArray()
+                );
             }
         }
 
+        /// <summary>
+        ///     Writes a raw marker body into the archive (bypassing the writer's schema-2
+        ///     validation) so tests can present a genuinely malformed or misordered v2 marker to
+        ///     the strict reader.
+        /// </summary>
+        public void WriteRawMarker(string archivePath, string markerJson)
+        {
+            using FileStream stream = new(
+                archivePath,
+                FileMode.Open,
+                FileAccess.ReadWrite,
+                FileShare.None
+            );
+            using ZipArchive archive = new(stream, ZipArchiveMode.Update);
+            WriteEntry(archive, "upscaler.json", Encoding.UTF8.GetBytes(markerJson));
+        }
+
         private static void WriteMarker(
-            ZipArchive archive,
+            string archivePath,
             UpscalerProfile profile,
-            PageUpscaleMetadata[] pages
+            PageUpscaleMetadata[] pages,
+            string[]? entryNamesByPageIndex
         )
         {
             var markerService = new UpscalerJsonHandlingService(
                 Substitute.For<ILogger<UpscalerJsonHandlingService>>(),
                 new GenericFileSystem()
             );
+            PageUpscaleMetadata[] completePages = pages
+                .Select(page => CompletePage(page, profile, entryNamesByPageIndex))
+                .ToArray();
+            using FileStream stream = new(
+                archivePath,
+                FileMode.Open,
+                FileAccess.ReadWrite,
+                FileShare.None
+            );
+            using ZipArchive archive = new(stream, ZipArchiveMode.Update);
             markerService
-                .WriteUpscalerJsonAsync(archive, profile, pages, CancellationToken.None)
+                .WriteUpscalerJsonAsync(archive, profile, completePages, CancellationToken.None)
                 .GetAwaiter()
                 .GetResult();
         }
 
-        private static void WriteLegacyMarker(ZipArchive archive, UpscalerProfile profile)
+        /// <summary>
+        ///     Fills the fields a strict schema-2 page requires so the test fixtures produce a
+        ///     complete marker (missing output names fall back to the archive's entry at the page
+        ///     index, mirroring the archive as the authoritative output identity). Tests that
+        ///     deliberately carry a stale/misordered name keep it and produce an unreadable v2
+        ///     marker instead.
+        /// </summary>
+        private static PageUpscaleMetadata CompletePage(
+            PageUpscaleMetadata page,
+            UpscalerProfile profile,
+            string[]? entryNamesByPageIndex
+        )
+        {
+            string? outputEntryName = page.OutputEntryName;
+            if (
+                string.IsNullOrWhiteSpace(outputEntryName)
+                && entryNamesByPageIndex is not null
+                && page.PageIndex >= 0
+                && page.PageIndex < entryNamesByPageIndex.Length
+            )
+            {
+                outputEntryName = entryNamesByPageIndex[page.PageIndex];
+            }
+
+            return page with
+            {
+                Model =
+                    page.Model == UpscaleModel.Unknown
+                    && string.IsNullOrWhiteSpace(page.ModelFileName)
+                        ? UpscaleModel.MangaJaNai2x1200pV1Esrgan70k
+                        : page.Model,
+                UpscalerVersion = string.IsNullOrWhiteSpace(page.UpscalerVersion)
+                    ? "test-v1"
+                    : page.UpscalerVersion,
+                ExecutionSide =
+                    page.ExecutionSide == UpscaleExecutionSide.Unknown
+                        ? UpscaleExecutionSide.Server
+                        : page.ExecutionSide,
+                UpscaledAtUtc = page.UpscaledAtUtc ?? OldUpscaledAtUtc,
+                OriginalWidth = page.OriginalWidth ?? 100,
+                OriginalHeight = page.OriginalHeight ?? 200,
+                UpscaledWidth = page.UpscaledWidth ?? 400,
+                UpscaledHeight = page.UpscaledHeight ?? 800,
+                ScaleFactor =
+                    page.ScaleFactor == ScaleFactor.Unknown ? ScaleFactor.TwoX : page.ScaleFactor,
+                CompressionFormat = page.CompressionFormat ?? profile.CompressionFormat,
+                Quality = page.Quality ?? profile.Quality,
+                IsGrayscale = page.IsGrayscale ?? false,
+                OutputEntryName = outputEntryName,
+            };
+        }
+
+        private static void WriteLegacyMarker(string archivePath, UpscalerProfile profile)
         {
             var markerService = new UpscalerJsonHandlingService(
                 Substitute.For<ILogger<UpscalerJsonHandlingService>>(),
                 new GenericFileSystem()
             );
+            using FileStream stream = new(
+                archivePath,
+                FileMode.Open,
+                FileAccess.ReadWrite,
+                FileShare.None
+            );
+            using ZipArchive archive = new(stream, ZipArchiveMode.Update);
             markerService
                 .WriteUpscalerJsonAsync(archive, profile, CancellationToken.None)
                 .GetAwaiter()

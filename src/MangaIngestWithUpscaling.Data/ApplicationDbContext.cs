@@ -290,6 +290,25 @@ public class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options
         {
             entity.Property(e => e.FileName).HasMaxLength(255);
             entity.HasIndex(e => e.FileName).IsUnique();
+
+            // Same tolerant enum storage as ChapterPageUpscale.Model: in-memory null, Unknown (0)
+            // or an undefined number is stored as DB NULL, and DB NULL/0/undefined reads as null.
+            entity
+                .Property(e => e.Model)
+                .HasConversion(
+                    v =>
+                        v.HasValue && v.Value != UpscaleModel.Unknown && Enum.IsDefined(v.Value)
+                            ? (int?)v.Value
+                            : null,
+                    v =>
+                        v.HasValue && v.Value != 0 && Enum.IsDefined((UpscaleModel)v.Value)
+                            ? (UpscaleModel?)v.Value
+                            : null
+                );
+            // One row per shipped model: the filter leaves custom rows (Model NULL) unconstrained
+            // while keeping the known-model identity unique. The quoted identifier works verbatim
+            // on both SQLite and PostgreSQL.
+            entity.HasIndex(e => e.Model).IsUnique().HasFilter("\"Model\" IS NOT NULL");
         });
 
         builder.Entity<ChapterPageUpscale>(entity =>
