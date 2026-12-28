@@ -31,6 +31,19 @@ public class MangaJaNaiUpscalerTests : IDisposable
     public MangaJaNaiUpscalerTests()
     {
         _mockWorkerClient = Substitute.For<IMangaJaNaiWorkerClient>();
+        // PerformUpscaling reads result.Pages to decide between the full and the profile-only
+        // marker, so the job result must never be null: NSubstitute's auto-value for an
+        // unconfigured Task<UpscaleJobResult> is a completed task with null, which the old code
+        // never dereferenced but the metadata path does. Tests that care about the result
+        // configure their own return and override this default.
+        _mockWorkerClient
+            .RunJobAsync(
+                Arg.Any<UpscaleJobRequest>(),
+                Arg.Any<IProgress<UpscaleProgress>?>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<TimeSpan?>()
+            )
+            .Returns(Task.FromResult(new UpscaleJobResult("id", "success", [], 1.0)));
         _mockSessionFactory = Substitute.For<IOnnxSessionFactory>();
         _mockLogger = Substitute.For<ILogger<MangaJaNaiUpscaler>>();
         _mockFileSystem = Substitute.For<IFileSystem>();
@@ -1401,6 +1414,229 @@ public class MangaJaNaiUpscalerTests : IDisposable
                 new HttpRequestException("connection reset")
             )
         );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task UpscalePreprocessedWithMetadataAsync_WhenTheRunCapturedPages_WritesTheFullMarkerWithServerStampAndSortedPages()
+    {
+        // A run whose engine captured per-page metadata writes the full marker: every page
+        // stamped with the server side (this process produced the run), sorted by page index,
+        // and the result carries the same stamped list so the caller can persist it too.
+        string inputPath = Path.Combine(_tempDir, "input.cbz");
+        await File.WriteAllBytesAsync(inputPath, [1, 2, 3], TestContext.Current.CancellationToken);
+        string outputPath = Path.Combine(_tempDir, "output.cbz");
+
+        var profile = new UpscalerProfile
+        {
+            Name = "Test Profile",
+            ScalingFactor = ScaleFactor.TwoX,
+            CompressionFormat = CompressionFormat.Png,
+            Quality = 80,
+        };
+
+        // Unsorted, with the engine's own side (Unknown): the marker write must sort and stamp.
+        IReadOnlyList<PageUpscaleMetadata> captured =
+        [
+            new PageUpscaleMetadata
+            {
+                PageIndex = 2,
+                ModelFileName = "model-c.onnx",
+                ExecutionSide = UpscaleExecutionSide.Unknown,
+            },
+            new PageUpscaleMetadata
+            {
+                PageIndex = 0,
+                ModelFileName = "model-a.onnx",
+                ExecutionSide = UpscaleExecutionSide.Unknown,
+            },
+            new PageUpscaleMetadata
+            {
+                PageIndex = 1,
+                ModelFileName = "model-b.onnx",
+                ExecutionSide = UpscaleExecutionSide.Unknown,
+            },
+        ];
+
+        _mockWorkerClient
+            .RunJobAsync(
+                Arg.Any<UpscaleJobRequest>(),
+                Arg.Any<IProgress<UpscaleProgress>?>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<TimeSpan?>()
+            )
+            .Returns(Task.FromResult(new UpscaleJobResult("id", "ok", [], 1.0, captured)));
+
+        List<PageUpscaleMetadata>? writtenPages = null;
+        _mockJsonHandling
+            .WriteUpscalerJsonToChapterAsync(
+                Arg.Any<string>(),
+                Arg.Any<UpscalerProfile>(),
+                Arg.Any<IReadOnlyList<PageUpscaleMetadata>>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(ci =>
+            {
+                writtenPages = ci.Arg<IReadOnlyList<PageUpscaleMetadata>>().ToList();
+                return Task.CompletedTask;
+            });
+
+        UpscaledChapterResult result = await _upscaler.UpscalePreprocessedWithMetadataAsync(
+            new FakePreprocessedInput(inputPath),
+            outputPath,
+            profile,
+            progress: null,
+            spoolContext: null,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.NotNull(writtenPages);
+        Assert.Equal([0, 1, 2], writtenPages.Select(page => page.PageIndex).ToArray());
+        Assert.Equal(
+            ["model-a.onnx", "model-b.onnx", "model-c.onnx"],
+            writtenPages.Select(page => page.ModelFileName).ToArray()
+        );
+        Assert.All(writtenPages, page =>
+            Assert.Equal(UpscaleExecutionSide.Server, page.ExecutionSide)
+        );
+        // The profile-only overload must not run when the full one did.
+        await _mockJsonHandling
+            .DidNotReceive()
+            .WriteUpscalerJsonToChapterAsync(
+                Arg.Any<string>(),
+                Arg.Any<UpscalerProfile>(),
+                Arg.Any<CancellationToken>()
+            );
+
+        // The result carries the same stamped, sorted list.
+        Assert.NotNull(result.Pages);
+        Assert.Equal([0, 1, 2], result.Pages!.Select(page => page.PageIndex).ToArray());
+        Assert.All(result.Pages, page =>
+            Assert.Equal(UpscaleExecutionSide.Server, page.ExecutionSide)
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task UpscalePreprocessedWithMetadataAsync_WhenTheRunCapturedNothing_KeepsTheProfileOnlyMarker()
+    {
+        // A producer that does not capture per-page metadata (result.Pages null) keeps the
+        // profile-only marker write, and the result reports no pages.
+        string inputPath = Path.Combine(_tempDir, "input.cbz");
+        await File.WriteAllBytesAsync(inputPath, [1, 2, 3], TestContext.Current.CancellationToken);
+        string outputPath = Path.Combine(_tempDir, "output.cbz");
+
+        var profile = new UpscalerProfile
+        {
+            Name = "Test Profile",
+            ScalingFactor = ScaleFactor.TwoX,
+            CompressionFormat = CompressionFormat.Png,
+            Quality = 80,
+        };
+
+        _mockWorkerClient
+            .RunJobAsync(
+                Arg.Any<UpscaleJobRequest>(),
+                Arg.Any<IProgress<UpscaleProgress>?>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<TimeSpan?>()
+            )
+            .Returns(Task.FromResult(new UpscaleJobResult("id", "ok", [], 1.0)));
+
+        _mockJsonHandling
+            .WriteUpscalerJsonToChapterAsync(
+                Arg.Any<string>(),
+                Arg.Any<UpscalerProfile>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(Task.CompletedTask);
+
+        UpscaledChapterResult result = await _upscaler.UpscalePreprocessedWithMetadataAsync(
+            new FakePreprocessedInput(inputPath),
+            outputPath,
+            profile,
+            progress: null,
+            spoolContext: null,
+            TestContext.Current.CancellationToken
+        );
+
+        await _mockJsonHandling
+            .Received(1)
+            .WriteUpscalerJsonToChapterAsync(outputPath, profile, Arg.Any<CancellationToken>());
+        await _mockJsonHandling
+            .DidNotReceive()
+            .WriteUpscalerJsonToChapterAsync(
+                Arg.Any<string>(),
+                Arg.Any<UpscalerProfile>(),
+                Arg.Any<IReadOnlyList<PageUpscaleMetadata>>(),
+                Arg.Any<CancellationToken>()
+            );
+        Assert.Null(result.Pages);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task UpscalePreprocessedWithMetadataAsync_AlreadyUpscaledTarget_ReturnsNoPagesAndWritesNoMarker()
+    {
+        // The already-upscaled early return describes no run: no pages, no marker write, no
+        // worker job.
+        string inputPath = Path.Combine(_tempDir, "input.cbz");
+        await File.WriteAllBytesAsync(inputPath, [1, 2, 3], TestContext.Current.CancellationToken);
+        string outputPath = Path.Combine(_tempDir, "output.cbz");
+        await File.WriteAllBytesAsync(outputPath, [4, 5, 6], TestContext.Current.CancellationToken);
+
+        _mockMetadataHandling
+            .PagesEqualAsync(Arg.Any<string>(), Arg.Any<string>())
+            .Returns(Task.FromResult(true));
+
+        var profile = new UpscalerProfile
+        {
+            Name = "Test Profile",
+            ScalingFactor = ScaleFactor.TwoX,
+            CompressionFormat = CompressionFormat.Png,
+            Quality = 80,
+        };
+
+        UpscaledChapterResult result = await _upscaler.UpscalePreprocessedWithMetadataAsync(
+            new FakePreprocessedInput(inputPath),
+            outputPath,
+            profile,
+            progress: null,
+            spoolContext: null,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Null(result.Pages);
+        await _mockWorkerClient
+            .DidNotReceive()
+            .RunJobAsync(
+                Arg.Any<UpscaleJobRequest>(),
+                Arg.Any<IProgress<UpscaleProgress>?>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<TimeSpan?>()
+            );
+        await _mockJsonHandling
+            .DidNotReceive()
+            .WriteUpscalerJsonToChapterAsync(
+                Arg.Any<string>(),
+                Arg.Any<UpscalerProfile>(),
+                Arg.Any<CancellationToken>()
+            );
+        await _mockJsonHandling
+            .DidNotReceive()
+            .WriteUpscalerJsonToChapterAsync(
+                Arg.Any<string>(),
+                Arg.Any<UpscalerProfile>(),
+                Arg.Any<IReadOnlyList<PageUpscaleMetadata>>(),
+                Arg.Any<CancellationToken>()
+            );
+    }
+
+    private sealed class FakePreprocessedInput(string inputPath) : IPreprocessedInput
+    {
+        public string InputPath { get; } = inputPath;
+
+        public void Dispose() { }
     }
 
     /// <summary>

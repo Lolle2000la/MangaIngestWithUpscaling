@@ -7,6 +7,8 @@ using MangaIngestWithUpscaling.Data.Postgres;
 using MangaIngestWithUpscaling.Data.Sqlite;
 using MangaIngestWithUpscaling.DbMigrator;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
@@ -74,6 +76,52 @@ public class DbMigratorRoundTripTests
                 }
             );
             await seed.SaveChangesAsync(ct);
+
+            // Per-page upscale metadata: a shared model-file lookup, one page pointing at it, and
+            // the chapter's backfill sync state. UpscaleModelFiles is an identity table, so this
+            // also exercises its sequence reset on the way to PostgreSQL.
+            UpscaleModelFile customModelFile = new()
+            {
+                Id = UpscalerMarkerSchemaLimits.CustomModelIdMinimum,
+                FileName = "roundtrip-model.onnx",
+                Model = null,
+            };
+            UpscaleModelFile knownModelFile = new()
+            {
+                Id = (int)UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
+                FileName = UpscaleModelMapping.GetFileName(
+                    UpscaleModel.MangaJaNai2x1200pV1Esrgan70k
+                )!,
+                Model = UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
+            };
+            seed.UpscaleModelFiles.AddRange(customModelFile, knownModelFile);
+            await seed.SaveChangesAsync(ct);
+
+            seed.ChapterPageUpscales.Add(
+                new ChapterPageUpscale
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 0,
+                    Model = UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
+                    ModelFileId = customModelFile.Id,
+                    UpscalerVersion = "9.9.9",
+                    // Identity + encoding snapshot: proves the migrator copies the new columns
+                    // verbatim, including Avif — whose stored value is 0 and must never be
+                    // confused with a NULL "unknown".
+                    SourceEntryName = "volume1/001.jpg",
+                    OutputEntryName = "volume1/001.webp",
+                    CompressionFormat = CompressionFormat.Avif,
+                    Quality = 90,
+                }
+            );
+            seed.ChapterUpscaleSyncStates.Add(
+                new ChapterUpscaleSyncState
+                {
+                    ChapterId = chapter.Id,
+                    Status = ChapterUpscaleSyncStatus.Synced,
+                }
+            );
+            await seed.SaveChangesAsync(ct);
         }
 
         // SQLite -> PostgreSQL
@@ -109,6 +157,40 @@ public class DbMigratorRoundTripTests
             var data = Assert.IsType<DetectSplitCandidatesTask>(task.Data);
             Assert.Equal(chapterId, data.ChapterId);
 
+            // The per-page upscale metadata tables were copied too, including both model identity
+            // kinds (known shipped row with deterministic enum identity, custom row with reserved id).
+            Assert.Equal(2, await postgres.UpscaleModelFiles.CountAsync(ct));
+            UpscaleModelFile migratedCustomModel = await postgres
+                .UpscaleModelFiles.AsNoTracking()
+                .SingleAsync(f => f.FileName == "roundtrip-model.onnx", ct);
+            Assert.Equal(UpscalerMarkerSchemaLimits.CustomModelIdMinimum, migratedCustomModel.Id);
+            Assert.Null(migratedCustomModel.Model);
+            UpscaleModelFile migratedKnownModel = await postgres
+                .UpscaleModelFiles.AsNoTracking()
+                .SingleAsync(
+                    f =>
+                        f.FileName
+                        == UpscaleModelMapping.GetFileName(
+                            UpscaleModel.MangaJaNai2x1200pV1Esrgan70k
+                        ),
+                    ct
+                );
+            Assert.Equal((int)UpscaleModel.MangaJaNai2x1200pV1Esrgan70k, migratedKnownModel.Id);
+            Assert.Equal(UpscaleModel.MangaJaNai2x1200pV1Esrgan70k, migratedKnownModel.Model);
+            Assert.Equal(1, await postgres.ChapterPageUpscales.CountAsync(ct));
+            Assert.Equal(1, await postgres.ChapterUpscaleSyncStates.CountAsync(ct));
+
+            // The migrated page row carries its identity and encoding snapshot verbatim — the
+            // Avif format included, which stores as 0 and must not read back as null.
+            ChapterPageUpscale migratedPage = await postgres
+                .ChapterPageUpscales.Include(p => p.ModelFile)
+                .SingleAsync(ct);
+            Assert.Equal("volume1/001.jpg", migratedPage.SourceEntryName);
+            Assert.Equal("volume1/001.webp", migratedPage.OutputEntryName);
+            Assert.Equal(CompressionFormat.Avif, migratedPage.CompressionFormat);
+            Assert.Equal(90, migratedPage.Quality);
+            Assert.Equal("roundtrip-model.onnx", migratedPage.ModelFile!.FileName);
+
             // If sequences were not reset this would collide with the migrated row (Id = 1).
             postgres.Libraries.Add(
                 new Library
@@ -120,6 +202,14 @@ public class DbMigratorRoundTripTests
             );
             await postgres.SaveChangesAsync(ct);
             Assert.Equal(2, await postgres.Libraries.CountAsync(ct));
+
+            // UpscaleModelFiles is an identity table as well: a row added after migration must not
+            // collide with the migrated one, which proves its sequence was advanced.
+            postgres.UpscaleModelFiles.Add(
+                new UpscaleModelFile { FileName = "added-after-migration.onnx" }
+            );
+            await postgres.SaveChangesAsync(ct);
+            Assert.Equal(3, await postgres.UpscaleModelFiles.CountAsync(ct));
         }
 
         // PostgreSQL -> SQLite
@@ -151,6 +241,29 @@ public class DbMigratorRoundTripTests
             .SingleAsync(ct);
         var roundTrippedData = Assert.IsType<DetectSplitCandidatesTask>(roundTrippedTask.Data);
         Assert.Equal(chapterId, roundTrippedData.ChapterId);
+
+        // The page row survived the return leg with its identity and encoding snapshot intact.
+        ChapterPageUpscale roundTrippedPage = await roundTripped.ChapterPageUpscales.SingleAsync(
+            ct
+        );
+        Assert.Equal("volume1/001.jpg", roundTrippedPage.SourceEntryName);
+        Assert.Equal("volume1/001.webp", roundTrippedPage.OutputEntryName);
+        Assert.Equal(CompressionFormat.Avif, roundTrippedPage.CompressionFormat);
+        Assert.Equal(90, roundTrippedPage.Quality);
+        UpscaleModelFile roundTrippedKnown = await roundTripped
+            .UpscaleModelFiles.AsNoTracking()
+            .SingleAsync(
+                f =>
+                    f.FileName
+                    == UpscaleModelMapping.GetFileName(UpscaleModel.MangaJaNai2x1200pV1Esrgan70k),
+                ct
+            );
+        Assert.Equal(UpscaleModel.MangaJaNai2x1200pV1Esrgan70k, roundTrippedKnown.Model);
+        UpscaleModelFile roundTrippedCustom = await roundTripped
+            .UpscaleModelFiles.AsNoTracking()
+            .SingleAsync(f => f.FileName == "roundtrip-model.onnx", ct);
+        Assert.Null(roundTrippedCustom.Model);
+        Assert.Equal(UpscalerMarkerSchemaLimits.CustomModelIdMinimum, roundTrippedCustom.Id);
     }
 
     [Fact]
@@ -635,6 +748,137 @@ public class DbMigratorRoundTripTests
 
         await AssertTargetLibraryCountAsync(postgresTarget, expected: 1, ct);
     }
+
+    [Fact]
+    public async Task Migrate_UpscaleModelFilesLookupTable_SequenceFloorKeepsGeneratedIdsAboveCustomMinimum()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Assert.SkipWhen(TestDatabaseFactory.Backend != TestDatabaseBackend.Postgres, SkipReason);
+
+        int knownId = (int)UpscaleModel.MangaJaNai2x1200pV1Esrgan70k;
+        int customMinimum = UpscalerMarkerSchemaLimits.CustomModelIdMinimum;
+        int customMaximum = customMinimum;
+        Assert.True(knownId < customMinimum);
+
+        var cases = new (
+            string Name,
+            TestDatabaseBackend Source,
+            TestDatabaseBackend Target,
+            string Seed,
+            int ExpectedId
+        )[]
+        {
+            (
+                "sqlite-empty-to-postgres",
+                TestDatabaseBackend.Sqlite,
+                TestDatabaseBackend.Postgres,
+                "empty",
+                customMinimum
+            ),
+            (
+                "sqlite-known-only-to-postgres",
+                TestDatabaseBackend.Sqlite,
+                TestDatabaseBackend.Postgres,
+                "known",
+                customMinimum
+            ),
+            (
+                "sqlite-custom-max-to-postgres",
+                TestDatabaseBackend.Sqlite,
+                TestDatabaseBackend.Postgres,
+                "custom",
+                customMaximum + 1
+            ),
+            (
+                "postgres-empty-to-sqlite",
+                TestDatabaseBackend.Postgres,
+                TestDatabaseBackend.Sqlite,
+                "empty",
+                customMinimum
+            ),
+            (
+                "postgres-known-only-to-sqlite",
+                TestDatabaseBackend.Postgres,
+                TestDatabaseBackend.Sqlite,
+                "known",
+                customMinimum
+            ),
+            (
+                "postgres-custom-max-to-sqlite",
+                TestDatabaseBackend.Postgres,
+                TestDatabaseBackend.Sqlite,
+                "custom",
+                customMaximum + 1
+            ),
+        };
+
+        foreach (var testCase in cases)
+        {
+            await using TestDatabase source = TestDatabaseFactory.Create(testCase.Source);
+            await using TestDatabase target = TestDatabaseFactory.Create(testCase.Target);
+            await using (ApplicationDbContext seed = await source.CreateContextAsync(ct))
+            {
+                if (testCase.Seed == "known")
+                {
+                    seed.UpscaleModelFiles.Add(
+                        new UpscaleModelFile
+                        {
+                            Id = knownId,
+                            FileName = UpscaleModelMapping.GetFileName(
+                                UpscaleModel.MangaJaNai2x1200pV1Esrgan70k
+                            )!,
+                            Model = UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
+                        }
+                    );
+                    await seed.SaveChangesAsync(ct);
+                }
+                else if (testCase.Seed == "custom")
+                {
+                    seed.UpscaleModelFiles.Add(
+                        new UpscaleModelFile
+                        {
+                            Id = customMaximum,
+                            FileName = "custom-max.onnx",
+                            Model = null,
+                        }
+                    );
+                    await seed.SaveChangesAsync(ct);
+                }
+            }
+
+            await DataMigrator.MigrateAsync(
+                new MigratorOptions(
+                    ToDatabaseProvider(testCase.Source),
+                    source.ConnectionString,
+                    ToDatabaseProvider(testCase.Target),
+                    target.ConnectionString,
+                    BatchSize: 500,
+                    Force: false,
+                    IncludeLogs: false,
+                    FromLogsConnection: null,
+                    ToLogsConnection: null
+                ),
+                _ => { },
+                ct
+            );
+
+            await using ApplicationDbContext verify = await target.CreateContextAsync(
+                ensureSchema: false,
+                ct
+            );
+            var generated = new UpscaleModelFile { FileName = "generated-after-migration.onnx" };
+            verify.UpscaleModelFiles.Add(generated);
+            await verify.SaveChangesAsync(ct);
+
+            Assert.True(
+                generated.Id == testCase.ExpectedId,
+                $"{testCase.Name}: expected the next generated UpscaleModelFiles id to be {testCase.ExpectedId}, got {generated.Id}."
+            );
+        }
+    }
+
+    private static DatabaseProvider ToDatabaseProvider(TestDatabaseBackend backend) =>
+        backend == TestDatabaseBackend.Sqlite ? DatabaseProvider.Sqlite : DatabaseProvider.Postgres;
 
     private static MigratorOptions SqliteToPostgres(
         TestDatabase source,

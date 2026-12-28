@@ -1991,17 +1991,42 @@ public class ChapterMergeRevertReliabilityTests : IAsyncDisposable
             CancellationToken cancellationToken
         ) => inner.ReadUpscalerJsonAsync(cbzFilePath, cancellationToken);
 
+        public Task<UpscalerMarkerReadResult> ReadUpscalerMarkerAsync(
+            string cbzFilePath,
+            CancellationToken cancellationToken
+        ) => inner.ReadUpscalerMarkerAsync(cbzFilePath, cancellationToken);
+
         public Task WriteUpscalerJsonToStagingFileAsync(
             string stagingFilePath,
             UpscalerProfile profile,
             CancellationToken cancellationToken
         ) => inner.WriteUpscalerJsonToStagingFileAsync(stagingFilePath, profile, cancellationToken);
 
+        public Task WriteUpscalerJsonToStagingFileAsync(
+            string stagingFilePath,
+            UpscalerProfile profile,
+            IReadOnlyList<PageUpscaleMetadata> pages,
+            CancellationToken cancellationToken
+        ) =>
+            inner.WriteUpscalerJsonToStagingFileAsync(
+                stagingFilePath,
+                profile,
+                pages,
+                cancellationToken
+            );
+
         public Task WriteUpscalerJsonAsync(
             ZipArchive archive,
             UpscalerProfile profile,
             CancellationToken cancellationToken
         ) => inner.WriteUpscalerJsonAsync(archive, profile, cancellationToken);
+
+        public Task WriteUpscalerJsonAsync(
+            ZipArchive archive,
+            UpscalerProfile profile,
+            IReadOnlyList<PageUpscaleMetadata> pages,
+            CancellationToken cancellationToken
+        ) => inner.WriteUpscalerJsonAsync(archive, profile, pages, cancellationToken);
 
         public async Task WriteUpscalerJsonToChapterAsync(
             string cbzFilePath,
@@ -2010,6 +2035,22 @@ public class ChapterMergeRevertReliabilityTests : IAsyncDisposable
         )
         {
             await inner.WriteUpscalerJsonToChapterAsync(cbzFilePath, profile, cancellationToken);
+            throw new IOException("simulated crash after metadata write");
+        }
+
+        public async Task WriteUpscalerJsonToChapterAsync(
+            string cbzFilePath,
+            UpscalerProfile profile,
+            IReadOnlyList<PageUpscaleMetadata> pages,
+            CancellationToken cancellationToken
+        )
+        {
+            await inner.WriteUpscalerJsonToChapterAsync(
+                cbzFilePath,
+                profile,
+                pages,
+                cancellationToken
+            );
             throw new IOException("simulated crash after metadata write");
         }
     }

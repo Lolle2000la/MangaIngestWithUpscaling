@@ -76,6 +76,9 @@
   <data name="Error_SaveFailed" xml:space="preserve">
     <value>Failed to save the upscaler profile. Please try again.</value>
   </data>
+  <data name="Error_InvalidScalingFactor" xml:space="preserve">
+    <value>The selected scale factor is not valid for a profile. Please choose 1x, 2x, 3x or 4x.</value>
+  </data>
   <data name="Error_ProfileNotFound" xml:space="preserve">
     <value>The upscaler profile no longer exists.</value>
   </data>

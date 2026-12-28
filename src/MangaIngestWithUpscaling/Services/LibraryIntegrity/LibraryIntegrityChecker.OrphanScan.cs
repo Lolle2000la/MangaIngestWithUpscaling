@@ -1687,6 +1687,9 @@ public partial class LibraryIntegrityChecker
         );
 
         bool changed = originalChanged;
+        // Set when an adoption branch marks the chapter upscaled: its marker is synced into
+        // per-page rows once the row changes persist below.
+        int adoptedUpscaleChapterId = 0;
 
         string canonicalRelative = LibraryIntegrityFileOperations.ComputeCanonicalRelativePath(
             manga,
@@ -2177,6 +2180,7 @@ public partial class LibraryIntegrityChecker
                             }
 
                             chapter.IsUpscaled = true;
+                            adoptedUpscaleChapterId = chapter.Id;
                             await ApplyProfileFromDtoWithChapterServiceAsync(
                                 chapter,
                                 group.UpscalerProfileDto,
@@ -2302,6 +2306,7 @@ public partial class LibraryIntegrityChecker
                             }
 
                             chapter.IsUpscaled = true;
+                            adoptedUpscaleChapterId = chapter.Id;
                             await ApplyProfileFromDtoWithChapterServiceAsync(
                                 chapter,
                                 group.UpscalerProfileDto,
@@ -2353,6 +2358,17 @@ public partial class LibraryIntegrityChecker
                     InvalidateSharedOriginalIndex(library, scanCache);
                     rowEpoch.Poison();
                     throw;
+                }
+
+                // The adopted chapter's row is durable now: sync its marker into per-page rows
+                // (best effort; the archive and marker are the source of truth).
+                if (adoptedUpscaleChapterId > 0)
+                {
+                    await TrySyncChapterUpscaleRowsAsync(
+                        adoptedUpscaleChapterId,
+                        chapter.UpscaledFullPath,
+                        cancellationToken
+                    );
                 }
 
                 await PublishChapterOriginalIndexUpdateAsync(
@@ -3104,6 +3120,17 @@ public partial class LibraryIntegrityChecker
                     InvalidateSharedOriginalIndex(library, scanCache);
                     createEpoch.Poison();
                     throw;
+                }
+
+                // The new chapter row is durable now: when it was created as upscaled, sync its
+                // archive marker into per-page rows (best effort).
+                if (hasUpscaled && finalUpscaledPath != null)
+                {
+                    await TrySyncChapterUpscaleRowsAsync(
+                        chapter.Id,
+                        finalUpscaledPath,
+                        cancellationToken
+                    );
                 }
 
                 await PublishChapterOriginalIndexUpdateAsync(

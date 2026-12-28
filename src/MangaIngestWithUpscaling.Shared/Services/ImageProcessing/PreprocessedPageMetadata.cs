@@ -16,12 +16,42 @@ namespace MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 ///     False when the metadata came from a cheap heuristic (for example a header-only read) rather
 ///     than the decoded pixels.
 /// </param>
+/// <param name="OriginalWidth">
+///     Decoded width of the page before any preprocessing; equals <see cref="Width" /> when nothing
+///     was resized. Null when unknown.
+/// </param>
+/// <param name="OriginalHeight">Decoded height of the page before any preprocessing.</param>
+/// <param name="MaxDimension">
+///     The configured max dimension when one was selected (positive), else null.
+/// </param>
+/// <param name="MaxDimensionSelected">
+///     Whether a positive max dimension was selected in the options.
+/// </param>
+/// <param name="MaxDimensionApplied">
+///     Whether the max-dimension resize actually applied to this page.
+/// </param>
+/// <param name="SmartDownscaleFactor">
+///     The smart-downscale factor applied to this page, null when no smart downscale applied.
+/// </param>
+/// <param name="OriginalEntryName">
+///     Normalized relative path of the page image <em>before</em> any format-conversion rename —
+///     the archive entry the page came from — or null when unknown. Equals <see
+///     cref="EntryName" /> when no conversion renamed the page; together they let a caller pair a
+///     preprocessed page with its source entry.
+/// </param>
 public sealed record PreprocessedPageMetadata(
     string EntryName,
     int Width,
     int Height,
     bool? IsGrayscale,
-    bool HasConfidence = true
+    bool HasConfidence = true,
+    int? OriginalWidth = null,
+    int? OriginalHeight = null,
+    int? MaxDimension = null,
+    bool? MaxDimensionSelected = null,
+    bool? MaxDimensionApplied = null,
+    double? SmartDownscaleFactor = null,
+    string? OriginalEntryName = null
 )
 {
     /// <summary>Pixel count of the final preprocessed image.</summary>

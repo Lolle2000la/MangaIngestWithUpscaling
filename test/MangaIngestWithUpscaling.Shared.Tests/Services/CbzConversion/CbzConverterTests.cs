@@ -1,8 +1,13 @@
+using System.Collections.Concurrent;
 using System.IO.Compression;
+using System.Text.Json;
+using System.Threading;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.CbzConversion;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
+using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Tests.Infrastructure;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -376,6 +381,318 @@ public class CbzConverterTests : IDisposable
         Assert.Equal(2, entries.Count);
         Assert.Contains("ComicInfo.xml", entries);
         Assert.Contains("page001.webp", entries);
+    }
+
+    [Fact]
+    public void FixImageExtensionsInCbz_V2MarkerStemNamesAndUnknownFieldsStaySemanticallyUnchanged()
+    {
+        // A schema-2 marker page names the extension-less stem (and rawSourceFileName belongs to
+        // the source archive), so an extension fix that only changes an entry's extension needs
+        // no page-name remap: the marker survives semantically verbatim, unknown fields included.
+        var tempCbzDir = Path.Combine(_tempDir, "TestChapter");
+        Directory.CreateDirectory(tempCbzDir);
+
+        byte[] webpHeader =
+        [
+            0x52,
+            0x49,
+            0x46,
+            0x46,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x57,
+            0x45,
+            0x42,
+            0x50,
+        ];
+        File.WriteAllBytes(Path.Combine(tempCbzDir, "page001.jpg"), webpHeader);
+
+        string markerJson = """
+            {
+              "name": "profile",
+              "upscalerMethod": 0,
+              "scalingFactor": 2,
+              "compressionFormat": 0,
+              "quality": 90,
+              "schemaVersion": 2,
+              "grayscaleDetectionThreshold": 12,
+              "modelsUsed": { "1": { "fileName": "2x_MangaJaNai_1200p_V1_ESRGAN_70k.onnx" } },
+              "pages": [
+                {
+                  "fileName": "page001",
+                  "rawSourceFileName": "src001.jpg",
+                  "upscalerConfig": { "upscalerVersion": "1.0", "executionSide": "server", "model": 1 },
+                  "dimensions": { "original": { "width": 10, "height": 20 }, "final": { "width": 20, "height": 40 } },
+                  "upscaledAt": "2026-01-02T03:04:05Z",
+                  "isColor": true,
+                  "futureField": { "kept": true }
+                }
+              ],
+              "futureRootField": "root-keep"
+            }
+            """;
+        File.WriteAllText(Path.Combine(tempCbzDir, "upscaler.json"), markerJson);
+
+        var cbzPath = Path.Combine(_tempDir, "test.cbz");
+        ZipFile.CreateFromDirectory(tempCbzDir, cbzPath);
+
+        bool result = _converter.FixImageExtensionsInCbz(cbzPath);
+
+        Assert.True(result);
+
+        using var archive = ZipFile.OpenRead(cbzPath);
+        var entries = archive.Entries.Select(e => e.FullName).OrderBy(e => e).ToList();
+        Assert.Equal(["page001.webp", "upscaler.json"], entries);
+
+        ZipArchiveEntry marker = archive.GetEntry("upscaler.json")!;
+        using StreamReader reader = new(marker.Open());
+        Assert.Equal(markerJson, reader.ReadToEnd());
+    }
+
+    [Fact]
+    public void FixImageExtensionsInCbz_UnderSingleThreadedSynchronizationContext_CompletesWithoutDeadlock()
+    {
+        // The staging path is reachable from synchronous call paths on threads that carry a
+        // single-threaded SynchronizationContext (e.g. a Blazor renderer context via the
+        // integrity checker). Blocking an async marker read on such a thread would capture
+        // the context for its continuations, and the blocked thread is the only one that
+        // could pump them — a deadlock. The concrete marker service must read synchronously.
+        string cbzPath = CreateExtensionFixFixture("SyncContextChapter", "sync-context.cbz");
+
+        bool fixReturned = RunFixUnderSingleThreadedContext(_converter, cbzPath);
+
+        Assert.True(fixReturned);
+        using var archive = ZipFile.OpenRead(cbzPath);
+        Assert.Equal(
+            ["page001.webp", "upscaler.json"],
+            archive.Entries.Select(e => e.FullName).OrderBy(e => e).ToList()
+        );
+    }
+
+    private string CreateExtensionFixFixture(string chapterDirName, string cbzName)
+    {
+        var tempCbzDir = Path.Combine(_tempDir, chapterDirName);
+        Directory.CreateDirectory(tempCbzDir);
+
+        byte[] webpHeader =
+        [
+            0x52,
+            0x49,
+            0x46,
+            0x46,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x57,
+            0x45,
+            0x42,
+            0x50,
+        ];
+        File.WriteAllBytes(Path.Combine(tempCbzDir, "page001.jpg"), webpHeader);
+        string markerJson = """
+            {
+              "name": "profile",
+              "upscalerMethod": 0,
+              "scalingFactor": 2,
+              "compressionFormat": 0,
+              "quality": 90,
+              "schemaVersion": 2,
+              "grayscaleDetectionThreshold": 12,
+              "modelsUsed": { "1": { "fileName": "2x_MangaJaNai_1200p_V1_ESRGAN_70k.onnx" } },
+              "pages": [
+                {
+                  "fileName": "page001",
+                  "rawSourceFileName": "src001.jpg",
+                  "upscalerConfig": { "upscalerVersion": "1.0", "executionSide": "server", "model": 1 },
+                  "dimensions": { "original": { "width": 10, "height": 20 }, "final": { "width": 20, "height": 40 } },
+                  "upscaledAt": "2026-01-02T03:04:05Z",
+                  "isColor": true,
+                  "futureField": { "kept": true }
+                }
+              ]
+            }
+            """;
+        File.WriteAllText(Path.Combine(tempCbzDir, "upscaler.json"), markerJson);
+
+        string cbzPath = Path.Combine(_tempDir, cbzName);
+        ZipFile.CreateFromDirectory(tempCbzDir, cbzPath);
+        return cbzPath;
+    }
+
+    /// <summary>
+    ///     Runs <see cref="CbzConverter.FixImageExtensionsInCbz" /> on a dedicated thread that
+    ///     carries a single-threaded, never-pumped <see cref="SynchronizationContext" />, and
+    ///     fails the test if it does not complete within the timeout. The worker is a
+    ///     background thread so a deadlocked run still lets the test host exit.
+    /// </summary>
+    private static bool RunFixUnderSingleThreadedContext(CbzConverter converter, string cbzPath)
+    {
+        SingleThreadSynchronizationContext syncContext = new();
+        Exception? failure = null;
+        bool completed = false;
+        bool fixReturned = false;
+
+        Thread worker = new(() =>
+        {
+            SynchronizationContext.SetSynchronizationContext(syncContext);
+            try
+            {
+                fixReturned = converter.FixImageExtensionsInCbz(cbzPath);
+                completed = true;
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+            }
+        })
+        {
+            IsBackground = true,
+        };
+        worker.Start();
+
+        Assert.True(
+            worker.Join(TimeSpan.FromSeconds(30)),
+            "FixImageExtensionsInCbz deadlocked under a single-threaded SynchronizationContext"
+        );
+        Assert.Null(failure);
+        Assert.True(completed);
+        return fixReturned;
+    }
+
+    /// <summary>
+    ///     A <see cref="SynchronizationContext" /> that never pumps: <see
+    ///     cref="Post(SendOrPostCallback, object?)" /> queues the continuation and <see
+    ///     cref="Send(SendOrPostCallback, object?)" /> fails immediately. While the owner
+    ///     thread is blocked inside the call under test, queued continuations never run —
+    ///     exactly the deadlock condition the sync-over-async marker read used to create.
+    /// </summary>
+    private sealed class SingleThreadSynchronizationContext : SynchronizationContext
+    {
+        private readonly ConcurrentQueue<(SendOrPostCallback Callback, object? State)> _queue =
+            new();
+
+        public override void Post(SendOrPostCallback d, object? state) =>
+            _queue.Enqueue((d, state));
+
+        public override void Send(SendOrPostCallback d, object? state) =>
+            throw new NotSupportedException(
+                "Send on the blocked single-threaded test context cannot be pumped"
+            );
+    }
+
+    [Fact]
+    public void FixImageExtensionsInCbz_LegacyUpscalerJsonMarker_StaysVerbatimWhenEntriesAreRenamed()
+    {
+        // A legacy (page-less) marker records no entry names, so there is nothing to remap: the
+        // marker must survive the extract/repack byte-identically.
+        var tempCbzDir = Path.Combine(_tempDir, "TestChapter");
+        Directory.CreateDirectory(tempCbzDir);
+
+        byte[] webpHeader =
+        [
+            0x52,
+            0x49,
+            0x46,
+            0x46,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x57,
+            0x45,
+            0x42,
+            0x50,
+        ];
+        File.WriteAllBytes(Path.Combine(tempCbzDir, "page001.jpg"), webpHeader);
+
+        string markerJson = """
+            {"name":"profile","upscalerMethod":0,"scalingFactor":2,"compressionFormat":0,"quality":90}
+            """;
+        File.WriteAllText(Path.Combine(tempCbzDir, "upscaler.json"), markerJson);
+
+        var cbzPath = Path.Combine(_tempDir, "test.cbz");
+        ZipFile.CreateFromDirectory(tempCbzDir, cbzPath);
+
+        bool result = _converter.FixImageExtensionsInCbz(cbzPath);
+
+        Assert.True(result);
+
+        using var archive = ZipFile.OpenRead(cbzPath);
+        Assert.Equal(
+            ["page001.webp", "upscaler.json"],
+            archive.Entries.Select(e => e.FullName).OrderBy(e => e).ToList()
+        );
+        ZipArchiveEntry marker = archive.GetEntry("upscaler.json")!;
+        using StreamReader reader = new(marker.Open());
+        Assert.Equal(markerJson, reader.ReadToEnd());
+    }
+
+    [Fact]
+    public void FixImageExtensionsInCbz_V2MarkerWithTwoPages_StaysVerbatim()
+    {
+        // A renamed entry and an unchanged entry both keep their extension-less marker stems;
+        // the marker is repacked verbatim.
+        var tempCbzDir = Path.Combine(_tempDir, "TestChapter");
+        Directory.CreateDirectory(tempCbzDir);
+
+        byte[] webpHeader =
+        [
+            0x52,
+            0x49,
+            0x46,
+            0x46,
+            0x00,
+            0x00,
+            0x00,
+            0x00,
+            0x57,
+            0x45,
+            0x42,
+            0x50,
+        ];
+        File.WriteAllBytes(Path.Combine(tempCbzDir, "page001.jpg"), webpHeader);
+        // A proper JPEG keeps its .jpg name: no rename applies to it.
+        File.WriteAllBytes(
+            Path.Combine(tempCbzDir, "page002.jpg"),
+            [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]
+        );
+
+        string markerJson = """
+            {
+              "name": "profile",
+              "upscalerMethod": 0,
+              "scalingFactor": 2,
+              "compressionFormat": 0,
+              "quality": 90,
+              "schemaVersion": 2,
+              "grayscaleDetectionThreshold": 12,
+              "modelsUsed": { "1": { "fileName": "2x_MangaJaNai_1200p_V1_ESRGAN_70k.onnx" } },
+              "pages": [
+                {"fileName":"page001","upscalerConfig":{"upscalerVersion":"1.0","executionSide":"server","model":1},"dimensions":{"original":{"width":10,"height":20},"final":{"width":20,"height":40}},"upscaledAt":"2026-01-02T03:04:05Z","isColor":true},
+                {"fileName":"page002","upscalerConfig":{"upscalerVersion":"1.0","executionSide":"server","model":1},"dimensions":{"original":{"width":10,"height":20},"final":{"width":20,"height":40}},"upscaledAt":"2026-01-02T03:04:05Z","isColor":true}
+              ]
+            }
+            """;
+        File.WriteAllText(Path.Combine(tempCbzDir, "upscaler.json"), markerJson);
+
+        var cbzPath = Path.Combine(_tempDir, "test.cbz");
+        ZipFile.CreateFromDirectory(tempCbzDir, cbzPath);
+
+        bool result = _converter.FixImageExtensionsInCbz(cbzPath);
+
+        Assert.True(result);
+
+        using var archive = ZipFile.OpenRead(cbzPath);
+        Assert.Equal(
+            ["page001.webp", "page002.jpg", "upscaler.json"],
+            archive.Entries.Select(e => e.FullName).OrderBy(e => e).ToList()
+        );
+        ZipArchiveEntry marker = archive.GetEntry("upscaler.json")!;
+        using StreamReader reader = new(marker.Open());
+        Assert.Equal(markerJson, reader.ReadToEnd());
     }
 
     [Fact]

@@ -17,6 +17,7 @@ using MangaIngestWithUpscaling.Services.ImageFiltering;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.LibraryFiltering;
 using MangaIngestWithUpscaling.Services.LibraryIntegrity;
+using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
@@ -51,7 +52,8 @@ public partial class IngestProcessor(
     IImageFilterService imageFilterService,
     IChapterProcessingService chapterProcessingService,
     ISplitProcessingCoordinator splitProcessingCoordinator,
-    IStringLocalizer<IngestProcessor> localizer
+    IStringLocalizer<IngestProcessor> localizer,
+    IChapterUpscaleSyncService? upscaleSyncService = null
 ) : IIngestProcessor
 {
     public async Task ProcessAsync(Library library, CancellationToken cancellationToken)
@@ -401,6 +403,10 @@ public partial class IngestProcessor(
             Exception? workUnitFailure = null;
             OperationCanceledException? workUnitCancellation = null;
             var pendingIngestPartDeletions = new List<PendingIngestPartDeletion>();
+            // Chapters whose row is still unsaved (State == Added) when an already-upscaled ingest
+            // publishes them: their marker can only be synced into per-page rows after this work
+            // unit's save has persisted the row.
+            var pendingUpscaleSyncs = new List<(Chapter Chapter, string UpscaleTargetPath)>();
             OriginalArchiveIndex? ingestMergeOriginals = null;
             ChapterMergeIngestMergeResult? ingestPlannerMerge = null;
             List<Chapter>? ingestPreMergeChapters = null;
@@ -1100,7 +1106,8 @@ public partial class IngestProcessor(
                             pci.UpscalerProfile,
                             upscalerProfileCache,
                             originalsWorkspace,
-                            cancellationToken
+                            cancellationToken,
+                            pendingUpscaleSyncs
                         );
                     }
                     catch (OperationCanceledException ex)
@@ -1893,6 +1900,25 @@ public partial class IngestProcessor(
             // slot instead of serving it; the next acquisition reloads fail-closed.
             originalsWorkspace.Drop(OperationOriginalsSlot);
 
+            // The rows of this work unit are durable now (when the save persisted them), so the
+            // markers of chapters ingested as already-upscaled with a freshly added row can be
+            // synced into per-page rows. Best effort: a failure is logged and swallowed — the
+            // archive and its marker are the source of truth and integrity recovery re-syncs.
+            if (workUnitRowsSafelyPersisted)
+            {
+                foreach (
+                    (Chapter pendingChapter, string pendingUpscaleTargetPath) in pendingUpscaleSyncs
+                )
+                {
+                    await TrySyncIngestedUpscaleRowsAsync(
+                        pendingChapter.Id,
+                        pendingUpscaleTargetPath,
+                        pendingChapter.FileName,
+                        saveToken
+                    );
+                }
+            }
+
             if (workUnitCancellation is not null)
             {
                 ExceptionDispatchInfo.Capture(workUnitCancellation).Throw();
@@ -2459,6 +2485,62 @@ public partial class IngestProcessor(
         }
     }
 
+    /// <summary>
+    /// Best-effort sync of one ingested upscaled chapter's archive marker into its durable
+    /// per-page rows. The archive and its marker are the source of truth: a failed or
+    /// inconclusive sync is logged and swallowed so the ingest sweep continues, and library
+    /// integrity recovery re-syncs from the marker later.
+    /// </summary>
+    private async Task TrySyncIngestedUpscaleRowsAsync(
+        int chapterId,
+        string archivePath,
+        string chapterFileName,
+        CancellationToken cancellationToken
+    )
+    {
+        if (upscaleSyncService is null || chapterId <= 0)
+        {
+            return;
+        }
+
+        try
+        {
+            ChapterUpscaleSyncResult syncResult = await upscaleSyncService.SyncChapterAsync(
+                chapterId,
+                archivePath,
+                cancellationToken
+            );
+            if (
+                syncResult.Outcome
+                is not (ChapterUpscaleSyncOutcome.Synced or ChapterUpscaleSyncOutcome.LegacyMarker)
+            )
+            {
+                logger.LogWarning(
+                    "Chapter {ChapterId} ({FileName}) was ingested as upscaled at {ArchivePath} but its marker sync concluded {Outcome}: {Error}",
+                    chapterId,
+                    chapterFileName,
+                    archivePath,
+                    syncResult.Outcome,
+                    syncResult.ErrorMessage
+                );
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(
+                ex,
+                "Failed to sync the marker of ingested upscaled chapter {ChapterId} ({FileName}) at {ArchivePath} into per-page rows; the archive and marker are intact and integrity recovery will re-sync.",
+                chapterId,
+                chapterFileName,
+                archivePath
+            );
+        }
+    }
+
     private async Task<Chapter?> IngestUpscaledChapterIfMatchFound(
         FoundChapter originalUpscaled,
         FoundChapter renamedUpscaled,
@@ -2468,7 +2550,8 @@ public partial class IngestProcessor(
         UpscalerProfileJsonDto? upscalerProfileDto,
         Dictionary<UpscalerProfileJsonDto, UpscalerProfile> upscalerProfileCache,
         LibraryIndexWorkspace originalsWorkspace,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        List<(Chapter Chapter, string UpscaleTargetPath)>? pendingUpscaleSyncs = null
     )
     {
         // Path to the upscaled CBZ file in the ingest directory (using original path info)
@@ -3139,6 +3222,10 @@ public partial class IngestProcessor(
                         nonUpscaledChapter.UpscalerProfile = profileToUse;
                     }
 
+                    // The row is still unsaved; the work-unit save persists it. Queue the marker
+                    // sync for after that save so it can only run against a real chapter id.
+                    pendingUpscaleSyncs?.Add((nonUpscaledChapter, upscaleTargetPath));
+
                     logger.LogInformation(
                         "Published ingest upscaled chapter {FileName} to {TargetPath} through the archive mutation boundary.",
                         renamedUpscaled.FileName,
@@ -3189,6 +3276,15 @@ public partial class IngestProcessor(
                     {
                         nonUpscaledChapter.UpscalerProfile = profileToUse;
                     }
+
+                    // The guarded row update committed immediately, so the marker can be synced
+                    // into per-page rows now (best effort; integrity recovery re-syncs on drift).
+                    await TrySyncIngestedUpscaleRowsAsync(
+                        nonUpscaledChapter.Id,
+                        upscaleTargetPath,
+                        renamedUpscaled.FileName,
+                        cancellationToken
+                    );
 
                     logger.LogInformation(
                         "Published ingest upscaled chapter {FileName} to {TargetPath} through the archive mutation boundary and marked chapter {ChapterId} upscaled.",

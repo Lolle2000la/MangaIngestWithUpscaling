@@ -53,6 +53,9 @@ public sealed class PageSpoolManifest
 [JsonSourceGenerationOptions(WriteIndented = false)]
 [JsonSerializable(typeof(PageSpoolManifest))]
 [JsonSerializable(typeof(PageSpoolJournal))]
+// The journal's optional per-page metadata rides on the marker DTO shape, so the spool context
+// must generate it too (source generation does not infer it from the PageSpoolJournal member).
+[JsonSerializable(typeof(PageUpscaleJsonDto))]
 public partial class PageSpoolJsonContext : JsonSerializerContext { }
 
 /// <summary>

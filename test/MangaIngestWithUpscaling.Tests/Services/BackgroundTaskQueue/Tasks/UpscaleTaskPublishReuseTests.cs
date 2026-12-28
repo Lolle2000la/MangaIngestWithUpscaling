@@ -193,6 +193,7 @@ public class UpscaleTaskPublishReuseTests : IAsyncDisposable
                     oldTargetPath,
                     stagingPath,
                     new List<string>(),
+                    null,
                     ct,
                 ]
             ) ?? throw new InvalidOperationException("publish returned null")

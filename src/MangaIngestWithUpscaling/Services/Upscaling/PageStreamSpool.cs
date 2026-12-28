@@ -382,6 +382,9 @@ public sealed class PageStreamSpool : IPageSpoolStore
     /// (content or engine changed) is stale, so the page is dropped instead of being mixed into the
     /// new chapter. The per-task byte budget is enforced by the store against the temp file's real
     /// bytes; <paramref name="size"/> is the caller's declared total and is advisory only.
+    /// <paramref name="pageMetadata"/> is journaled with the page for
+    /// <see cref="GetPageMetadata"/>; see <see cref="IPageSpoolStore.TryCommitPage"/> for the
+    /// replacement/duplicate semantics.
     /// </summary>
     public CommitPageResult TryCommitPage(
         PageStreamSession session,
@@ -389,7 +392,8 @@ public sealed class PageStreamSpool : IPageSpoolStore
         string expectedEngineIdentity,
         int pageIndex,
         string tempPath,
-        long size = 0
+        long size = 0,
+        PageUpscaleMetadata? pageMetadata = null
     )
     {
         lock (session.Gate)
@@ -428,7 +432,13 @@ public sealed class PageStreamSpool : IPageSpoolStore
             PageSpoolCommitResult result;
             try
             {
-                result = _store.CommitPage(session.Attempt, pageIndex, tempPath, _maxTaskBytes);
+                result = _store.CommitPage(
+                    session.Attempt,
+                    pageIndex,
+                    tempPath,
+                    _maxTaskBytes,
+                    pageMetadata
+                );
             }
             catch (Exception ex)
                 when (ex
@@ -527,6 +537,17 @@ public sealed class PageStreamSpool : IPageSpoolStore
         lock (session.Gate)
         {
             return session.Attempt.TotalBytes;
+        }
+    }
+
+    /// <inheritdoc />
+    public IReadOnlyDictionary<int, PageUpscaleMetadata> GetPageMetadata(PageStreamSession session)
+    {
+        // The attempt's commit gate is what guards PageMetadata (commits mutate it under it), so
+        // copy under that gate rather than the session gate the byte/completed readers use.
+        lock (session.Attempt.CommitGate)
+        {
+            return new Dictionary<int, PageUpscaleMetadata>(session.Attempt.PageMetadata);
         }
     }
 

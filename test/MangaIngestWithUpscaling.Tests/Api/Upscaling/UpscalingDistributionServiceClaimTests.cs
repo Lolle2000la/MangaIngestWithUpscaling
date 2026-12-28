@@ -182,6 +182,8 @@ public sealed class UpscalingDistributionServiceClaimTests : IAsyncDisposable
             Substitute.For<IMetadataHandlingService>(),
             Substitute.For<IImageResizeService>(),
             _provider.GetRequiredService<IOptions<UpscalerConfig>>(),
+            Substitute.For<IChapterUpscaleMetadataService>(),
+            Substitute.For<IChapterUpscaleSyncService>(),
             Substitute.For<ILogger<UpscalingDistributionService>>()
         );
 

@@ -351,11 +351,22 @@ public sealed class PageSpoolStore
     ///     those bytes); changed bytes replace the page and the journal keeps the last record per
     ///     index.
     /// </summary>
+    /// <param name="pageMetadata">
+    ///     Per-page execution metadata to journal with the page and record on the attempt. A
+    ///     replacement commit replaces the previous entry for the index (and drops it when null,
+    ///     since the old metadata described the old bytes). On <see cref="PageSpoolCommitResult.Duplicate"/>
+    ///     the existing record is kept when the attempt already holds metadata for the index, but
+    ///     supplied metadata is never discarded: when the attempt holds none, an updated record
+    ///     (same bytes, plus the metadata) is appended — the last structurally valid record per
+    ///     index is the authoritative one, and the superseded record forces a clean journal rewrite
+    ///     on the next load.
+    /// </param>
     public PageSpoolCommitResult CommitPage(
         PageSpoolAttempt attempt,
         int pageIndex,
         string tempPath,
-        long maxBytes
+        long maxBytes,
+        PageUpscaleMetadata? pageMetadata = null
     )
     {
         lock (attempt.CommitGate)
@@ -424,14 +435,37 @@ public sealed class PageSpoolStore
                     PageSpoolFileIo.TryDelete(tempPath);
                     if (attempt.Completed.Contains(pageIndex))
                     {
+                        // The page keeps its bytes, but a re-commit may still carry metadata the
+                        // attempt does not hold for the index (e.g. the first commit crashed before
+                        // journalling it, or the metadata arrived on a later retry): journal the
+                        // updated record instead of dropping it. The last structurally valid record
+                        // per index wins on load, so the superseded record is harmless and forces
+                        // the clean rewrite the journal performs on the next load.
+                        if (
+                            pageMetadata is not null
+                            && !attempt.PageMetadata.ContainsKey(pageIndex)
+                        )
+                        {
+                            PageSpoolJournal.Append(
+                                attempt,
+                                pageIndex,
+                                length,
+                                sha256,
+                                pageMetadata
+                            );
+                            RecordPageMetadata(attempt, pageIndex, pageMetadata);
+                            Touch(attempt);
+                        }
+
                         return PageSpoolCommitResult.Duplicate;
                     }
 
                     // The page file is on disk but was never journaled (a crash between the move and
                     // the append): repair the journal instead of dropping a durable page.
-                    PageSpoolJournal.Append(attempt, pageIndex, length, sha256);
+                    PageSpoolJournal.Append(attempt, pageIndex, length, sha256, pageMetadata);
                     attempt.Completed.Add(pageIndex);
                     attempt.PageSizes[pageIndex] = length;
+                    RecordPageMetadata(attempt, pageIndex, pageMetadata);
                     attempt.TotalBytes += length - previous;
                     Touch(attempt);
                     AddApproxBytes(length - previous);
@@ -440,14 +474,37 @@ public sealed class PageSpoolStore
             }
 
             File.Move(tempPath, pagePath, overwrite: true);
-            PageSpoolJournal.Append(attempt, pageIndex, length, sha256);
+            PageSpoolJournal.Append(attempt, pageIndex, length, sha256, pageMetadata);
 
             attempt.Completed.Add(pageIndex);
             attempt.PageSizes[pageIndex] = length;
+            RecordPageMetadata(attempt, pageIndex, pageMetadata);
             attempt.TotalBytes += length - previous;
             Touch(attempt);
             AddApproxBytes(length - previous);
             return PageSpoolCommitResult.Committed;
+        }
+    }
+
+    /// <summary>
+    ///     Records the committed metadata for one page on the attempt, replacing any earlier entry:
+    ///     a re-commit describes new bytes, so the metadata of the bytes it replaced must not survive
+    ///     it. Null metadata drops the entry rather than leaving stale data behind. Callers hold the
+    ///     attempt commit gate.
+    /// </summary>
+    private static void RecordPageMetadata(
+        PageSpoolAttempt attempt,
+        int pageIndex,
+        PageUpscaleMetadata? pageMetadata
+    )
+    {
+        if (pageMetadata is not null)
+        {
+            attempt.PageMetadata[pageIndex] = pageMetadata;
+        }
+        else
+        {
+            attempt.PageMetadata.Remove(pageIndex);
         }
     }
 
@@ -458,13 +515,19 @@ public sealed class PageSpoolStore
     ///     successful commit, and a failed commit restores a moved source, so a failure never costs
     ///     the caller its file.
     /// </summary>
+    /// <param name="pageMetadata">
+    ///     Per-page execution metadata journaled with the page; see
+    ///     <see cref="CommitPage(PageSpoolAttempt, int, string, long, PageUpscaleMetadata)" /> for the
+    ///     duplicate semantics.
+    /// </param>
     public async Task<PageSpoolCommitResult> ImportPageAsync(
         PageSpoolAttempt attempt,
         int pageIndex,
         string sourceFilePath,
         bool deleteSource,
         long maxBytes,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        PageUpscaleMetadata? pageMetadata = null
     )
     {
         if (attempt.Closed || attempt.State != PageSpoolState.Active)
@@ -526,7 +589,13 @@ public sealed class PageSpoolStore
 
             cancellationToken.ThrowIfCancellationRequested();
 
-            PageSpoolCommitResult result = CommitPage(attempt, pageIndex, tempPath, maxBytes);
+            PageSpoolCommitResult result = CommitPage(
+                attempt,
+                pageIndex,
+                tempPath,
+                maxBytes,
+                pageMetadata
+            );
             if (result is PageSpoolCommitResult.Committed or PageSpoolCommitResult.Duplicate)
             {
                 // A moved commit consumes the temp, and CommitPage already drops it on a duplicate
@@ -1196,6 +1265,12 @@ public sealed class PageSpoolStore
                 attempt.Completed.Add(index);
                 attempt.PageSizes[index] = entry.Length;
                 attempt.TotalBytes += entry.Length;
+                if (entry.PageUpscaleMetadata is not null)
+                {
+                    attempt.PageMetadata[index] = PageUpscaleMetadataJsonMapping.FromJson(
+                        entry.PageUpscaleMetadata
+                    );
+                }
             }
 
             attempt.State = PageSpoolState.Active;

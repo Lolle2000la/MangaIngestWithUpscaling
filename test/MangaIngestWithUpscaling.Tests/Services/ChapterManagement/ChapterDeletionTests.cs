@@ -246,6 +246,207 @@ public class ChapterDeletionTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task DeleteUpscaledFileAsync_WhenCleared_ClearsTheChapterPageMetadataRows()
+    {
+        Library library = CreateLibrary("metadata-library", upscaledAliasOfNotUpscaled: false);
+        (_, Chapter chapter) = await SeedMangaAndChapterAsync(
+            library,
+            "Test Manga",
+            "chapter1.cbz",
+            isUpscaled: true
+        );
+        string originalPath = Path.Combine(library.NotUpscaledLibraryPath, chapter.RelativePath);
+        string upscaledPath = Path.Combine(library.UpscaledLibraryPath!, chapter.RelativePath);
+        await WriteFileAsync(originalPath, "original-bytes");
+        await WriteFileAsync(upscaledPath, "upscaled-bytes");
+
+        // Per-page rows and a sync state describing the archive about to be deleted.
+        _dbContext.ChapterPageUpscales.AddRange(
+            new ChapterPageUpscale
+            {
+                ChapterId = chapter.Id,
+                PageIndex = 0,
+                Quality = 90,
+            },
+            new ChapterPageUpscale
+            {
+                ChapterId = chapter.Id,
+                PageIndex = 1,
+                Quality = 80,
+            }
+        );
+        _dbContext.ChapterUpscaleSyncStates.Add(
+            new ChapterUpscaleSyncState
+            {
+                ChapterId = chapter.Id,
+                Status = ChapterUpscaleSyncStatus.Synced,
+            }
+        );
+        await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        UpscaledFileDeletionResult result = await _deletion.DeleteUpscaledFileAsync(
+            chapter,
+            TestContext.Current.CancellationToken
+        );
+
+        // This flow keeps the chapter row: the flag is cleared, and the metadata describing the
+        // deleted archive goes with it — the chapter's FK cascade cannot help here, because the
+        // chapter row survives.
+        Assert.Equal(ChapterFileDeletionStatus.Deleted, result.Status);
+        Assert.True(result.IsUpscaledCleared);
+        Assert.False(File.Exists(upscaledPath));
+
+        Chapter reloaded = await _dbContext
+            .Chapters.AsNoTracking()
+            .SingleAsync(c => c.Id == chapter.Id, TestContext.Current.CancellationToken);
+        Assert.False(reloaded.IsUpscaled);
+        Assert.Equal(
+            0,
+            await _dbContext.ChapterPageUpscales.CountAsync(
+                p => p.ChapterId == chapter.Id,
+                TestContext.Current.CancellationToken
+            )
+        );
+        Assert.Equal(
+            0,
+            await _dbContext.ChapterUpscaleSyncStates.CountAsync(
+                s => s.ChapterId == chapter.Id,
+                TestContext.Current.CancellationToken
+            )
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task DeleteUpscaledFileAsync_WhenChapterAlreadyNotUpscaled_ClearsStalePageRows()
+    {
+        Library library = CreateLibrary(
+            "stale-metadata-library",
+            upscaledAliasOfNotUpscaled: false
+        );
+        (_, Chapter chapter) = await SeedMangaAndChapterAsync(
+            library,
+            "Test Manga",
+            "chapter1.cbz",
+            isUpscaled: false
+        );
+
+        // The chapter is already not upscaled, but stale per-page rows and a sync state survive
+        // from a transition that failed halfway through: there is no upscaled archive for them
+        // to describe.
+        _dbContext.ChapterPageUpscales.Add(
+            new ChapterPageUpscale
+            {
+                ChapterId = chapter.Id,
+                PageIndex = 0,
+                Quality = 90,
+            }
+        );
+        _dbContext.ChapterUpscaleSyncStates.Add(
+            new ChapterUpscaleSyncState
+            {
+                ChapterId = chapter.Id,
+                Status = ChapterUpscaleSyncStatus.Synced,
+            }
+        );
+        await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        UpscaledFileDeletionResult result = await _deletion.DeleteUpscaledFileAsync(
+            chapter,
+            TestContext.Current.CancellationToken
+        );
+
+        // Nothing to delete: the result stays AlreadyAbsent, but the stale metadata must not
+        // survive the call.
+        Assert.Equal(ChapterFileDeletionStatus.AlreadyAbsent, result.Status);
+        Assert.Equal(
+            0,
+            await _dbContext.ChapterPageUpscales.CountAsync(
+                p => p.ChapterId == chapter.Id,
+                TestContext.Current.CancellationToken
+            )
+        );
+        Assert.Equal(
+            0,
+            await _dbContext.ChapterUpscaleSyncStates.CountAsync(
+                s => s.ChapterId == chapter.Id,
+                TestContext.Current.CancellationToken
+            )
+        );
+
+        // The chapter row itself is kept: this flow never removes it.
+        Assert.Equal(
+            1,
+            await _dbContext.Chapters.CountAsync(
+                c => c.Id == chapter.Id,
+                TestContext.Current.CancellationToken
+            )
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task DeleteUpscaledFileAsync_WhenRefused_LeavesTheChapterPageMetadataRowsAlone()
+    {
+        // Alias roots: deleting the "upscaled" archive would delete the chapter's own original,
+        // so the deletion is refused — the chapter is still upscaled and its per-page metadata
+        // must survive untouched.
+        Library library = CreateLibrary("metadata-library", upscaledAliasOfNotUpscaled: true);
+        (_, Chapter chapter) = await SeedMangaAndChapterAsync(
+            library,
+            "Test Manga",
+            "chapter1.cbz",
+            isUpscaled: true
+        );
+        string originalPath = Path.Combine(library.NotUpscaledLibraryPath, chapter.RelativePath);
+        await WriteFileAsync(originalPath, "original-bytes");
+
+        _dbContext.ChapterPageUpscales.Add(
+            new ChapterPageUpscale
+            {
+                ChapterId = chapter.Id,
+                PageIndex = 0,
+                Quality = 90,
+            }
+        );
+        _dbContext.ChapterUpscaleSyncStates.Add(
+            new ChapterUpscaleSyncState
+            {
+                ChapterId = chapter.Id,
+                Status = ChapterUpscaleSyncStatus.Synced,
+            }
+        );
+        await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        UpscaledFileDeletionResult result = await _deletion.DeleteUpscaledFileAsync(
+            chapter,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(ChapterFileDeletionStatus.PreservedRefused, result.Status);
+        Assert.False(result.IsUpscaledCleared);
+        Assert.Equal(
+            "original-bytes",
+            await File.ReadAllTextAsync(originalPath, TestContext.Current.CancellationToken)
+        );
+        Assert.Equal(
+            1,
+            await _dbContext.ChapterPageUpscales.CountAsync(
+                p => p.ChapterId == chapter.Id,
+                TestContext.Current.CancellationToken
+            )
+        );
+        Assert.Equal(
+            1,
+            await _dbContext.ChapterUpscaleSyncStates.CountAsync(
+                s => s.ChapterId == chapter.Id,
+                TestContext.Current.CancellationToken
+            )
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task DeleteChapter_WhenStoredRelativePathEscapesRoot_RefusesAndPreservesOutsideFile()
     {
         Library library = CreateLibrary("library", upscaledAliasOfNotUpscaled: false);

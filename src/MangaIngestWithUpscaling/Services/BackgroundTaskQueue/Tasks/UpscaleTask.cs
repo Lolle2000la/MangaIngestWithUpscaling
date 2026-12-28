@@ -8,6 +8,7 @@ using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.LibraryIntegrity;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
@@ -551,6 +552,11 @@ public class UpscaleTask : BaseTask, IChapterTask
                 }
             });
 
+            // Per-page execution metadata the engine captured during inference, when the resolved
+            // upscaler advertises the metadata capability. Null when the run produced none; the
+            // post-compute transaction persists it with the published archive.
+            IReadOnlyList<PageUpscaleMetadata>? renderedPages = null;
+
             try
             {
                 // Inference runs with no library mutation gate held: a rename, integrity scan or
@@ -560,7 +566,30 @@ public class UpscaleTask : BaseTask, IChapterTask
                 // Only an actually validated private prefetched input may skip preprocessing and go
                 // straight to inference; a raw source snapshot (stale/moved prefetch fallback or a
                 // pass-through prefetch) must run the full pipeline so it is preprocessed first.
-                if (spoolAwareUpscaler is not null && spoolContext is not null)
+                if (upscaler is IUpscalerWithMetadata metadataUpscaler)
+                {
+                    // The metadata overload writes the same output archive as the plain overload and
+                    // additionally returns the engine's per-page execution metadata.
+                    UpscaledChapterResult metadataResult = inferenceInput is not null
+                        ? await metadataUpscaler.UpscalePreprocessedWithMetadataAsync(
+                            inferenceInput,
+                            runStagingPath,
+                            upscalerProfile,
+                            reporter,
+                            spoolContext,
+                            cancellationToken
+                        )
+                        : await metadataUpscaler.UpscaleWithMetadataAsync(
+                            upscalerInputPath,
+                            runStagingPath,
+                            upscalerProfile,
+                            reporter,
+                            spoolContext,
+                            cancellationToken
+                        );
+                    renderedPages = metadataResult.Pages;
+                }
+                else if (spoolAwareUpscaler is not null && spoolContext is not null)
                 {
                     if (inferenceInput is not null)
                     {
@@ -649,6 +678,7 @@ public class UpscaleTask : BaseTask, IChapterTask
                 upscaleTargetPath,
                 runStagingPath,
                 runPrivateArtifacts,
+                renderedPages,
                 cancellationToken
             );
         }
@@ -900,6 +930,7 @@ public class UpscaleTask : BaseTask, IChapterTask
         string oldTargetPath,
         string runStagingPath,
         List<string> runPrivateArtifacts,
+        IReadOnlyList<PageUpscaleMetadata>? renderedPages,
         CancellationToken cancellationToken
     )
     {
@@ -1080,6 +1111,7 @@ public class UpscaleTask : BaseTask, IChapterTask
                 {
                     currentRunStagingPath = relocatedRunStagingPath;
                     outcome = await RunPostComputeTransactionAsync(
+                        services,
                         dbContext,
                         metadataHandling,
                         fileSystem,
@@ -1091,6 +1123,7 @@ public class UpscaleTask : BaseTask, IChapterTask
                         oldTargetPath,
                         currentRunStagingPath,
                         session,
+                        renderedPages,
                         cancellationToken
                     );
                 }
@@ -1127,6 +1160,7 @@ public class UpscaleTask : BaseTask, IChapterTask
     }
 
     private async Task<PostComputeOutcome> RunPostComputeTransactionAsync(
+        IServiceProvider services,
         ApplicationDbContext dbContext,
         IMetadataHandlingService metadataHandling,
         IFileSystem fileSystem,
@@ -1138,6 +1172,7 @@ public class UpscaleTask : BaseTask, IChapterTask
         string oldTargetPath,
         string runStagingPath,
         LibraryMutationSession session,
+        IReadOnlyList<PageUpscaleMetadata>? renderedPages,
         CancellationToken cancellationToken
     )
     {
@@ -1504,6 +1539,15 @@ public class UpscaleTask : BaseTask, IChapterTask
                 );
             if (markOutcome == ChapterMarkUpscaledOutcome.Updated)
             {
+                await PersistUpscaledChapterPageMetadataAsync(
+                    services,
+                    logger,
+                    chapter.Id,
+                    publishResult,
+                    committedPath,
+                    renderedPages,
+                    cancellationToken
+                );
                 return PostComputeOutcome.Completed;
             }
 
@@ -1603,6 +1647,103 @@ public class UpscaleTask : BaseTask, IChapterTask
             reconciliation?.Reason ?? "the reconciliation helper returned no result"
         );
         return PostComputeOutcome.EnqueueRecovery;
+    }
+
+    /// <summary>
+    ///     Persists the chapter's per-page rows after its upscaled output was published and the row
+    ///     marked. A publish that adopted an existing destination kept that archive's own marker, so
+    ///     the rows are synced from the marker on disk; a freshly published staged archive with
+    ///     captured metadata writes the rows directly from it (the archive path also upserts the
+    ///     sync state in the same step); without captured metadata the rows fall back to a marker
+    ///     sync. Failures are logged and swallowed: the archive and its marker are the source of
+    ///     truth, and the rows are a projection the marker sync can rebuild.
+    /// </summary>
+    private static async Task PersistUpscaledChapterPageMetadataAsync(
+        IServiceProvider services,
+        ILogger logger,
+        int chapterId,
+        UpscaledFileReconciliationResult publishResult,
+        string committedPath,
+        IReadOnlyList<PageUpscaleMetadata>? renderedPages,
+        CancellationToken cancellationToken
+    )
+    {
+        try
+        {
+            if (publishResult.Status == UpscaledReconciliationStatus.AlreadySatisfied)
+            {
+                // The adopted archive's marker, not this run's metadata, describes its pages.
+                await SyncChapterPageMetadataAsync(
+                    services,
+                    logger,
+                    chapterId,
+                    committedPath,
+                    cancellationToken
+                );
+            }
+            else if (renderedPages is not null)
+            {
+                IChapterUpscaleMetadataService? metadataService =
+                    services.GetService<IChapterUpscaleMetadataService>();
+                if (metadataService is null)
+                {
+                    return;
+                }
+
+                await metadataService.ReplaceChapterPageMetadataAsync(
+                    chapterId,
+                    renderedPages,
+                    committedPath,
+                    cancellationToken
+                );
+            }
+            else
+            {
+                await SyncChapterPageMetadataAsync(
+                    services,
+                    logger,
+                    chapterId,
+                    committedPath,
+                    cancellationToken
+                );
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(
+                ex,
+                "Failed to persist per-page upscale metadata for chapter {ChapterId} after publishing its upscaled output at '{Path}'; the archive and its marker remain the source of truth and the rows can be rebuilt by the marker sync.",
+                chapterId,
+                committedPath
+            );
+        }
+    }
+
+    private static async Task SyncChapterPageMetadataAsync(
+        IServiceProvider services,
+        ILogger logger,
+        int chapterId,
+        string committedPath,
+        CancellationToken cancellationToken
+    )
+    {
+        IChapterUpscaleSyncService? syncService = services.GetService<IChapterUpscaleSyncService>();
+        if (syncService is null)
+        {
+            return;
+        }
+
+        ChapterUpscaleSyncResult sync = await syncService.SyncChapterAsync(
+            chapterId,
+            committedPath,
+            cancellationToken
+        );
+        logger.LogDebug(
+            "Synced per-page upscale metadata for chapter {ChapterId} from the published archive's marker: {Outcome} ({PagesWritten} page(s) written).",
+            chapterId,
+            sync.Outcome,
+            sync.PagesWritten
+        );
     }
 
     /// <summary>

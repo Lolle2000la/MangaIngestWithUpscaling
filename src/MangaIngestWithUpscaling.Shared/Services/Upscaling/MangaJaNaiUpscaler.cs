@@ -25,7 +25,7 @@ public class MangaJaNaiUpscaler(
     IUpscalerJsonHandlingService upscalerJsonHandlingService,
     IImageResizeService imageResizeService,
     IStringLocalizer<MangaJaNaiUpscaler> localizer
-) : IUpscaler, ISpoolContextUpscaler
+) : IUpscaler, ISpoolContextUpscaler, IUpscalerWithMetadata
 {
     internal record ModelPackage(
         string ZipUrl,
@@ -585,7 +585,53 @@ public class MangaJaNaiUpscaler(
             cancellationToken
         );
 
-    public async Task UpscalePreprocessedAsync(
+    public Task UpscalePreprocessedAsync(
+        IPreprocessedInput preprocessed,
+        string outputPath,
+        UpscalerProfile profile,
+        IProgress<UpscaleProgress>? progress,
+        PageUpscaleSpoolContext? spoolContext,
+        CancellationToken cancellationToken
+    ) =>
+        // The metadata the run captures is for callers that persist it (the marker writer above
+        // this level and IUpscalerWithMetadata consumers); this overload's contract is the archive,
+        // so the result is dropped here.
+        DiscardChapterResultAsync(
+            UpscalePreprocessedWithMetadataAsync(
+                preprocessed,
+                outputPath,
+                profile,
+                progress,
+                spoolContext,
+                cancellationToken
+            )
+        );
+
+    public async Task<UpscaledChapterResult> UpscaleWithMetadataAsync(
+        string inputPath,
+        string outputPath,
+        UpscalerProfile profile,
+        IProgress<UpscaleProgress>? progress,
+        PageUpscaleSpoolContext? spoolContext,
+        CancellationToken cancellationToken
+    )
+    {
+        using IPreprocessedInput preprocessed = await PreprocessAsync(
+            inputPath,
+            profile,
+            cancellationToken
+        );
+        return await UpscalePreprocessedWithMetadataAsync(
+            preprocessed,
+            outputPath,
+            profile,
+            progress,
+            spoolContext,
+            cancellationToken
+        );
+    }
+
+    public async Task<UpscaledChapterResult> UpscalePreprocessedWithMetadataAsync(
         IPreprocessedInput preprocessed,
         string outputPath,
         UpscalerProfile profile,
@@ -619,7 +665,8 @@ public class MangaJaNaiUpscaler(
                     inputPath,
                     outputPath
                 );
-                return;
+                // Nothing was upscaled in this run, so no page metadata was captured.
+                return new UpscaledChapterResult(null);
             }
 
             // The existing output has different pages (or could not be verified as equal). Never
@@ -630,7 +677,7 @@ public class MangaJaNaiUpscaler(
             );
         }
 
-        await PerformUpscaling(
+        return await PerformUpscaling(
             inputPath,
             outputPath,
             outputDirectory,
@@ -641,6 +688,11 @@ public class MangaJaNaiUpscaler(
             preprocessed.PageMetadata,
             cancellationToken
         );
+    }
+
+    private static async Task DiscardChapterResultAsync(Task<UpscaledChapterResult> upscale)
+    {
+        await upscale;
     }
 
     // Plain handle: references the caller's original path, which a concurrent library rename may
@@ -663,7 +715,7 @@ public class MangaJaNaiUpscaler(
         public void Dispose() => temp.Dispose();
     }
 
-    private async Task PerformUpscaling(
+    private async Task<UpscaledChapterResult> PerformUpscaling(
         string inputPath,
         string outputPath,
         string outputDirectory,
@@ -702,15 +754,46 @@ public class MangaJaNaiUpscaler(
                 cancellationToken
             );
 
-            await workerClient.RunJobAsync(request, progress, cancellationToken, scaledTimeout);
+            UpscaleJobResult result = await workerClient.RunJobAsync(
+                request,
+                progress,
+                cancellationToken,
+                scaledTimeout
+            );
 
             fileSystem.ApplyPermissions(outputPath);
 
-            await upscalerJsonHandlingService.WriteUpscalerJsonToChapterAsync(
-                outputPath,
-                profile,
-                cancellationToken
-            );
+            IReadOnlyList<PageUpscaleMetadata>? pages = result.Pages;
+            List<PageUpscaleMetadata>? stamped = null;
+            if (pages is not null)
+            {
+                // The engine captured every page's execution metadata. This process produced the
+                // run, so stamp the server side on each page (the engine itself runs on both sides
+                // of a distributed upscale and cannot know which), and write the full marker so the
+                // archive carries the per-page detail, not just the profile.
+                stamped =
+                [
+                    .. pages
+                        .Select(page => page with { ExecutionSide = UpscaleExecutionSide.Server })
+                        .OrderBy(page => page.PageIndex),
+                ];
+                await upscalerJsonHandlingService.WriteUpscalerJsonToChapterAsync(
+                    outputPath,
+                    profile,
+                    stamped,
+                    cancellationToken
+                );
+            }
+            else
+            {
+                // No per-page metadata from this run (a single-image job shape or a producer that does
+                // not capture it): keep the profile-only marker.
+                await upscalerJsonHandlingService.WriteUpscalerJsonToChapterAsync(
+                    outputPath,
+                    profile,
+                    cancellationToken
+                );
+            }
 
             logger.LogInformation(
                 "Upscaling {inputPath} to {outputPath} with {profile.Name} completed",
@@ -718,6 +801,7 @@ public class MangaJaNaiUpscaler(
                 outputPath,
                 profile.Name
             );
+            return new UpscaledChapterResult(stamped);
         }
         catch (Exception ex)
         {

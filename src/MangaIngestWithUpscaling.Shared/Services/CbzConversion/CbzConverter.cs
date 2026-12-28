@@ -3,6 +3,7 @@ using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
+using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
 
@@ -121,6 +122,11 @@ public class CbzConverter(
             DirectoryPermissions.CreateDirectoryRestricted(tempExtractDir);
             ZipFile.ExtractToDirectory(cbzPath, tempExtractDir);
             cancellationToken.ThrowIfCancellationRequested();
+
+            // The extension fix only changes an entry's extension, never its stem, and the
+            // marker schema-2 page fileName is the extension-less stem (rawSourceFileName belongs
+            // to the source archive): no marker page name needs to be remapped here. The extracted
+            // upscaler.json is repacked verbatim, preserving every marker version/unknown field.
 
             // Check if any extensions need fixing
             bool anyCorrections = false;

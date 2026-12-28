@@ -19,7 +19,8 @@ namespace MangaIngestWithUpscaling.Shared.Services.Upscaling;
 /// Additive optional features are negotiated separately on the same handshake as
 /// <see cref="UpscalingCapabilities"/> bit flags (<see cref="UpscalingCapabilities.DurableSpool"/>,
 /// <see cref="UpscalingCapabilities.AttemptBoundUploads"/>,
-/// <see cref="UpscalingCapabilities.SessionMetrics"/>). A peer that sends none (0) is a legacy build
+/// <see cref="UpscalingCapabilities.SessionMetrics"/>,
+/// <see cref="UpscalingCapabilities.PageUpscaleMetadata"/>). A peer that sends none (0) is a legacy build
 /// with no optional capabilities, and each side relies only on the intersection; that keeps the
 /// protocol version and the range-overlap check unchanged while old servers/new workers and new
 /// servers/old workers stay compatible through the legacy wire shape (empty attempt id, legacy
