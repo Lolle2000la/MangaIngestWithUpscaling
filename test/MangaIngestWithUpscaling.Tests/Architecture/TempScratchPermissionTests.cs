@@ -69,6 +69,14 @@ public class TempScratchPermissionTests
         ["src/MangaIngestWithUpscaling/Api/Upscaling/UpscalingDistributionService.Pages.cs"] =
             "Temp CBZ is a library-destination sibling whose mode is the library deliverable's; "
             + "the temp-root fallback is unreachable for a rooted library path.",
+
+        // Only validates that an orphaned repair-manifest WorkDirectory sits directly under the
+        // temp root before deleting it; creates nothing there.
+        [
+            "src/MangaIngestWithUpscaling/Services/BackgroundTaskQueue/Scheduling/JobStagingStore.cs"
+        ] =
+            "Only checks Path.GetTempPath() before deleting orphaned manga_repair_* directories; "
+            + "creates nothing under the temp root.",
     };
 
     [Fact]

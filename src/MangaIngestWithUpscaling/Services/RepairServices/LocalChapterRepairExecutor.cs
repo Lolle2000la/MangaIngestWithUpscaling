@@ -1,3 +1,4 @@
+using System.IO.Compression;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
@@ -26,6 +27,18 @@ public interface ILocalChapterRepairExecutor
 {
     Task ExecuteAsync(
         LocalChapterRepairRequest request,
+        ProgressInfo? progress,
+        CancellationToken cancellationToken
+    );
+
+    /// <summary>
+    ///     Upscales only the missing pages described by a durable <see cref="DurableRepairManifest" />
+    ///     into <see cref="DurableRepairManifest.UpscaledMissingCbz" /> and extracts them into
+    ///     <see cref="DurableRepairManifest.UpscaledDirectory" /> without merging into the final
+    ///     chapter archive or disposing <see cref="DurableRepairManifest.WorkDirectory" />.
+    /// </summary>
+    Task ExecuteMissingPagesToStageAsync(
+        DurableRepairManifest manifest,
         ProgressInfo? progress,
         CancellationToken cancellationToken
     );
@@ -432,6 +445,7 @@ public sealed class LocalChapterRepairExecutor(IServiceProvider services)
                     profile,
                     reporter,
                     logger,
+                    ownerChapterId,
                     cancellationToken
                 );
             }
@@ -463,6 +477,97 @@ public sealed class LocalChapterRepairExecutor(IServiceProvider services)
         }
     }
 
+    public async Task ExecuteMissingPagesToStageAsync(
+        DurableRepairManifest manifest,
+        ProgressInfo? progress,
+        CancellationToken cancellationToken
+    )
+    {
+        if (manifest.MissingPages.Count == 0)
+        {
+            return;
+        }
+
+        var logger = services.GetRequiredService<ILogger<RepairUpscaleTask>>();
+        var dbContext = services.GetRequiredService<ApplicationDbContext>();
+        var upscaler = services.GetRequiredService<IUpscaler>();
+        var repairService = services.GetRequiredService<IRepairService>();
+
+        UpscalerProfile? upscalerProfile = await dbContext.UpscalerProfiles.FirstOrDefaultAsync(
+            p => p.Id == manifest.UpscalerProfileId,
+            cancellationToken
+        );
+        if (upscalerProfile is null)
+        {
+            throw new InvalidOperationException(
+                $"Upscaler profile {manifest.UpscalerProfileId} not found for repair stage of chapter {manifest.ChapterId}."
+            );
+        }
+
+        string missingDir = Path.Combine(manifest.WorkDirectory, "missing");
+        string missingPagesCbz = Path.Combine(manifest.WorkDirectory, "missing_pages.cbz");
+        if (
+            !File.Exists(missingPagesCbz)
+            && Directory.Exists(missingDir)
+            && Directory.EnumerateFiles(missingDir).Any()
+        )
+        {
+            ZipFile.CreateFromDirectory(missingDir, missingPagesCbz);
+        }
+
+        if (!File.Exists(missingPagesCbz))
+        {
+            throw new FileNotFoundException(
+                $"Missing pages archive not found for repair stage of chapter {manifest.ChapterId}: {missingPagesCbz}"
+            );
+        }
+
+        // Do not dispose: CommitRepairHandler owns cleanup of WorkDirectory.
+        var repairContext = new RepairContext
+        {
+            WorkDirectory = manifest.WorkDirectory,
+            UpscaledDirectory = manifest.UpscaledDirectory,
+            MissingPagesCbz = missingPagesCbz,
+            UpscaledMissingCbz = manifest.UpscaledMissingCbz,
+            HasMissingPages = true,
+        };
+
+        if (progress is not null)
+        {
+            progress.Total = manifest.MissingPages.Count;
+            progress.Current = 0;
+        }
+
+        var reporter = new Progress<UpscaleProgress>(p =>
+        {
+            if (progress is null)
+            {
+                return;
+            }
+
+            if (p.Total.HasValue)
+            {
+                progress.Total = p.Total.Value;
+            }
+
+            if (p.Current.HasValue)
+            {
+                progress.Current = p.Current.Value;
+            }
+        });
+
+        await UpscaleFolderContents(
+            upscaler,
+            repairService,
+            repairContext,
+            upscalerProfile,
+            reporter,
+            logger,
+            manifest.ChapterId,
+            cancellationToken
+        );
+    }
+
     private async Task UpscaleFolderContents(
         IUpscaler upscaler,
         IRepairService repairService,
@@ -470,6 +575,7 @@ public sealed class LocalChapterRepairExecutor(IServiceProvider services)
         UpscalerProfile profile,
         IProgress<UpscaleProgress> progress,
         ILogger logger,
+        int chapterId,
         CancellationToken cancellationToken
     )
     {
@@ -492,20 +598,23 @@ public sealed class LocalChapterRepairExecutor(IServiceProvider services)
             if (upscaler is IUpscalerWithMetadata metadataUpscaler)
             {
                 // The metadata overload writes the same output archive and additionally stamps
-                // the per-page marker write the repair merge reads back. A fresh spool task key
-                // keeps this repair run's page spool independent of any earlier run's; the
-                // fingerprint pins the batch's source bytes.
+                // the per-page marker write the repair merge reads back. A deterministic spool task
+                // key lets a crashed or retried repair resume from PageSpoolStore instead of
+                // restarting from page 0; the fingerprint pins the batch's source bytes.
                 string sourceFingerprint = await ContentHash.ComputeSha256HexAsync(
                     repairContext.MissingPagesCbz,
                     cancellationToken
                 );
+                string fingerprintPrefix =
+                    sourceFingerprint.Length > 16 ? sourceFingerprint[..16] : sourceFingerprint;
+                string spoolTaskKey = $"repair-{chapterId}-{fingerprintPrefix}";
                 await metadataUpscaler.UpscaleWithMetadataAsync(
                     repairContext.MissingPagesCbz,
                     repairContext.UpscaledMissingCbz,
                     profile,
                     progress,
                     new PageUpscaleSpoolContext(
-                        $"repair-{Guid.NewGuid():N}",
+                        spoolTaskKey,
                         sourceFingerprint,
                         DestinationIdentity: repairContext.UpscaledMissingCbz,
                         SourcePath: repairContext.MissingPagesCbz

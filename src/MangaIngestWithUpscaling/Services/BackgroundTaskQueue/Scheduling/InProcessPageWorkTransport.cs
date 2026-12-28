@@ -8,9 +8,12 @@ using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 
 /// <summary>
-///     In-process implementation of <see cref="IPageWorkTransport" /> backed directly by
-///     <see cref="IPageSpoolStore" /> so a local GPU worker speaks the exact same manifest / fetch /
-///     upload contract as a remote gRPC worker without going over the network.
+///     In-process transport adapter implementing <see cref="IPageWorkTransport" /> for session-based
+///     dispatch, backed directly by <see cref="IPageSpoolStore" /> so a local GPU worker speaks the
+///     same manifest / fetch / upload contract as a remote gRPC worker without going over the network.
+///     <see cref="LocalChapterUpscaleExecutor" /> and <see cref="LocalChapterRepairExecutor" />
+///     achieve durable page-level resume directly via <see cref="PageUpscaleSpoolContext" /> and
+///     <see cref="PageSpoolStore" />.
 /// </summary>
 public sealed class InProcessPageWorkTransport(IPageSpoolStore spool) : IPageWorkTransport
 {

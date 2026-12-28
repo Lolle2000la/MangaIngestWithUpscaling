@@ -54,6 +54,24 @@ public sealed class UpscalePagesHandler(
     {
         if (payload.IsRepair)
         {
+            if (!string.IsNullOrWhiteSpace(context.StagingKey))
+            {
+                DurableRepairManifest? manifest = await stagingStore
+                    .TryReadRepairManifestAsync(context.StagingKey, cancellationToken)
+                    .ConfigureAwait(false);
+                if (manifest is null)
+                {
+                    return TaskOutcome.Skipped(
+                        "No durable repair manifest found for repair upscale step."
+                    );
+                }
+
+                await repairExecutor
+                    .ExecuteMissingPagesToStageAsync(manifest, payload.Progress, cancellationToken)
+                    .ConfigureAwait(false);
+                return TaskOutcome.Completed();
+            }
+
             await repairExecutor
                 .ExecuteAsync(
                     new LocalChapterRepairRequest(

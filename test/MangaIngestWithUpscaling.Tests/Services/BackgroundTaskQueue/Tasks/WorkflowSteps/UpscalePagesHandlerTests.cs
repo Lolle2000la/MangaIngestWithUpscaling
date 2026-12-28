@@ -182,7 +182,7 @@ public sealed class UpscalePagesHandlerTests : IDisposable
     }
 
     [Fact]
-    public async Task ExecuteAsync_Repair_InvokesRepairExecutorOnlyAndSkipsStage()
+    public async Task ExecuteAsync_RepairWithoutStagingKey_InvokesRepairExecutorOnlyAndSkipsStage()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         var payload = new UpscalePagesTask(
@@ -197,7 +197,7 @@ public sealed class UpscalePagesHandlerTests : IDisposable
             jobId: 2,
             attempt: 1,
             assignedWorkerId: "local",
-            stagingKey: "stage-99"
+            stagingKey: ""
         );
 
         TaskOutcome outcome = await _handler.ExecuteAsync(payload, scope, ct);
@@ -206,6 +206,13 @@ public sealed class UpscalePagesHandlerTests : IDisposable
         await _repairExecutor
             .Received(1)
             .ExecuteAsync(new LocalChapterRepairRequest(99, 5, "Chapter 99"), payload.Progress, ct);
+        await _repairExecutor
+            .DidNotReceive()
+            .ExecuteMissingPagesToStageAsync(
+                Arg.Any<DurableRepairManifest>(),
+                Arg.Any<ProgressInfo?>(),
+                ct
+            );
         await _upscaleExecutor
             .DidNotReceive()
             .ExecuteAsync(Arg.Any<LocalChapterUpscaleRequest>(), Arg.Any<ProgressInfo?>(), ct);
@@ -216,9 +223,99 @@ public sealed class UpscalePagesHandlerTests : IDisposable
                 Arg.Any<ProgressInfo?>(),
                 ct
             );
+        Assert.Empty(Directory.GetFileSystemEntries(Path.Combine(_stagingRoot, "spool")));
+    }
 
-        DurableUpscaleStage? stage = await _stagingStore.TryReadUpscaleStageAsync("stage-99", ct);
+    [Fact]
+    public async Task ExecuteAsync_RepairWithStagingKeyAndManifest_InvokesExecuteMissingPagesToStageAsync()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var payload = new UpscalePagesTask(
+            chapterId: 99,
+            upscalerProfileId: 5,
+            isRepair: true,
+            updateIfProfileNew: true,
+            friendlyEntryName: "Chapter 99"
+        );
+        var manifest = new DurableRepairManifest(
+            ChapterId: 99,
+            UpscalerProfileId: 5,
+            OriginalPath: "/tmp/orig-99.cbz",
+            UpscaledPath: "/tmp/upscaled-99.cbz",
+            MissingPages: ["001.png"],
+            ExtraPages: [],
+            WorkDirectory: "/tmp/repair-99",
+            UpscaledDirectory: "/tmp/repair-99/upscaled",
+            UpscaledMissingCbz: "/tmp/repair-99/upscaled_missing.cbz",
+            SourceFingerprint: "abc123",
+            CreatedAtUtc: DateTime.UtcNow
+        );
+        await _stagingStore.WriteRepairManifestAsync("repair-stage-99", manifest, ct);
+        var scope = new TaskExecutionScope(
+            taskId: 1,
+            jobId: 2,
+            attempt: 1,
+            assignedWorkerId: "local",
+            stagingKey: "repair-stage-99"
+        );
+
+        TaskOutcome outcome = await _handler.ExecuteAsync(payload, scope, ct);
+
+        Assert.IsType<TaskOutcome.CompletedOutcome>(outcome);
+        await _repairExecutor
+            .Received(1)
+            .ExecuteMissingPagesToStageAsync(
+                Arg.Is<DurableRepairManifest>(m =>
+                    m.ChapterId == 99
+                    && m.UpscalerProfileId == 5
+                    && m.WorkDirectory == "/tmp/repair-99"
+                    && m.UpscaledMissingCbz == "/tmp/repair-99/upscaled_missing.cbz"
+                ),
+                payload.Progress,
+                ct
+            );
+        await _repairExecutor
+            .DidNotReceive()
+            .ExecuteAsync(Arg.Any<LocalChapterRepairRequest>(), Arg.Any<ProgressInfo?>(), ct);
+        DurableUpscaleStage? stage = await _stagingStore.TryReadUpscaleStageAsync(
+            "repair-stage-99",
+            ct
+        );
         Assert.Null(stage);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_RepairWithStagingKeyAndMissingManifest_ReturnsSkippedAndInvokesNeither()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var payload = new UpscalePagesTask(
+            chapterId: 100,
+            upscalerProfileId: 5,
+            isRepair: true,
+            updateIfProfileNew: false,
+            friendlyEntryName: "Chapter 100"
+        );
+        var scope = new TaskExecutionScope(
+            taskId: 1,
+            jobId: 2,
+            attempt: 1,
+            assignedWorkerId: "local",
+            stagingKey: "repair-missing-100"
+        );
+
+        TaskOutcome outcome = await _handler.ExecuteAsync(payload, scope, ct);
+
+        Assert.IsType<TaskOutcome.SkippedOutcome>(outcome);
+        await _repairExecutor
+            .DidNotReceive()
+            .ExecuteMissingPagesToStageAsync(
+                Arg.Any<DurableRepairManifest>(),
+                Arg.Any<ProgressInfo?>(),
+                ct
+            );
+        await _repairExecutor
+            .DidNotReceive()
+            .ExecuteAsync(Arg.Any<LocalChapterRepairRequest>(), Arg.Any<ProgressInfo?>(), ct);
     }
 
     [Fact]

@@ -65,6 +65,7 @@ public sealed class CommitRepairHandler(
             return TaskOutcome.Skipped("No durable repair manifest found to commit.");
         }
 
+        bool cleanupStaging = false;
         try
         {
             if (
@@ -73,6 +74,7 @@ public sealed class CommitRepairHandler(
             )
             {
                 // Upstream local handler may have already merged directly into the upscaled CBZ.
+                cleanupStaging = true;
                 return TaskOutcome.Completed();
             }
 
@@ -89,6 +91,7 @@ public sealed class CommitRepairHandler(
                 || string.IsNullOrWhiteSpace(chapter.UpscaledFullPath)
             )
             {
+                cleanupStaging = true;
                 return TaskOutcome.Skipped("Chapter no longer exists.");
             }
 
@@ -133,11 +136,15 @@ public sealed class CommitRepairHandler(
                 )
                 .ConfigureAwait(false);
             _ = chapterChangedNotifier.Notify(chapter, true);
+            cleanupStaging = true;
             return TaskOutcome.Completed();
         }
         finally
         {
-            stagingStore.DeleteStaging(context.StagingKey);
+            if (cleanupStaging)
+            {
+                stagingStore.DeleteStaging(context.StagingKey);
+            }
         }
     }
 }

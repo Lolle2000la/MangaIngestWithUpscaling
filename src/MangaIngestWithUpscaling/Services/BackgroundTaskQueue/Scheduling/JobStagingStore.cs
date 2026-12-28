@@ -1,4 +1,5 @@
 using System.Text.Json;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 
@@ -123,6 +124,7 @@ public sealed class JobStagingStore(PageSpoolStore spoolStore, ILogger<JobStagin
                     continue;
                 }
 
+                CleanupReferencedArtifacts(dir);
                 Directory.Delete(dir, recursive: true);
                 deleted++;
             }
@@ -212,6 +214,135 @@ public sealed class JobStagingStore(PageSpoolStore spoolStore, ILogger<JobStagin
                 ex,
                 "Failed to delete job staging directory {Directory}; leaving for periodic cleanup.",
                 dir
+            );
+        }
+    }
+
+    private void CleanupReferencedArtifacts(string stagingDir)
+    {
+        string stagePath = Path.Combine(stagingDir, UpscaleStageFileName);
+        if (File.Exists(stagePath))
+        {
+            try
+            {
+                string json = File.ReadAllText(stagePath);
+                DurableUpscaleStage? stage = JsonSerializer.Deserialize<DurableUpscaleStage>(
+                    json,
+                    JsonOptions
+                );
+                if (stage is not null)
+                {
+                    DeleteUpscaleRunArtifactIfSafe(stage.StagedArchivePath);
+                    if (stage.RunPrivateArtifacts is not null)
+                    {
+                        foreach (string artifactPath in stage.RunPrivateArtifacts)
+                        {
+                            DeleteUpscaleRunArtifactIfSafe(artifactPath);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+                when (ex is JsonException or IOException or UnauthorizedAccessException)
+            {
+                logger.LogWarning(
+                    ex,
+                    "Failed to read orphaned upscale stage manifest {Path}; removing staging directory anyway.",
+                    stagePath
+                );
+            }
+        }
+
+        string repairPath = Path.Combine(stagingDir, RepairManifestFileName);
+        if (File.Exists(repairPath))
+        {
+            try
+            {
+                string json = File.ReadAllText(repairPath);
+                DurableRepairManifest? manifest = JsonSerializer.Deserialize<DurableRepairManifest>(
+                    json,
+                    JsonOptions
+                );
+                if (manifest is not null)
+                {
+                    DeleteRepairWorkDirectoryIfSafe(manifest.WorkDirectory);
+                }
+            }
+            catch (Exception ex)
+                when (ex is JsonException or IOException or UnauthorizedAccessException)
+            {
+                logger.LogWarning(
+                    ex,
+                    "Failed to read orphaned repair manifest {Path}; removing staging directory anyway.",
+                    repairPath
+                );
+            }
+        }
+    }
+
+    private void DeleteUpscaleRunArtifactIfSafe(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+
+        string fileName = Path.GetFileName(path);
+        if (!TempSiblingPath.IsUpscaleRunArtifactName(fileName) || !File.Exists(path))
+        {
+            return;
+        }
+
+        try
+        {
+            File.Delete(path);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Failed to delete orphaned upscale run artifact {Path}.", path);
+        }
+    }
+
+    private void DeleteRepairWorkDirectoryIfSafe(string? workDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(workDirectory) || !Directory.Exists(workDirectory))
+        {
+            return;
+        }
+
+        string normalizedWorkDir = Path.GetFullPath(workDirectory)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string dirName = Path.GetFileName(normalizedWorkDir);
+        if (!dirName.StartsWith("manga_repair_", StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        string? parentDir = Path.GetDirectoryName(normalizedWorkDir);
+        string normalizedTempDir = Path.GetFullPath(Path.GetTempPath())
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (
+            parentDir is null
+            || !string.Equals(
+                parentDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
+                normalizedTempDir,
+                StringComparison.Ordinal
+            )
+        )
+        {
+            return;
+        }
+
+        try
+        {
+            Directory.Delete(normalizedWorkDir, recursive: true);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Failed to delete orphaned repair work directory {Directory}.",
+                normalizedWorkDir
             );
         }
     }

@@ -1,5 +1,7 @@
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 using MangaIngestWithUpscaling.Services.Upscaling;
 using Microsoft.EntityFrameworkCore;
 
@@ -50,7 +52,28 @@ public sealed class JobCleanupService(
                 .ToListAsync(cancellationToken)
                 .ConfigureAwait(false);
 
-            spoolAdmission.ReplacePinnedKeys(activeKeys);
+            List<string> spoolPinnedKeys = [.. activeKeys];
+            List<PersistedTask> activeUpscaleTasks = await dbContext
+                .PersistedTasks.AsNoTracking()
+                .Where(t =>
+                    (
+                        t.Status == PersistedTaskStatus.Pending
+                        || t.Status == PersistedTaskStatus.Processing
+                    )
+                    && (t.TaskType == nameof(UpscaleTask) || t.TaskType == nameof(UpscalePagesTask))
+                )
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            foreach (PersistedTask task in activeUpscaleTasks)
+            {
+                if (task.Data is IChapterTask chapterTask && chapterTask.ChapterId > 0)
+                {
+                    spoolPinnedKeys.Add($"chapter-{chapterTask.ChapterId}");
+                }
+            }
+
+            spoolAdmission.ReplacePinnedKeys(spoolPinnedKeys);
 
             if (stagingStore is not null)
             {
