@@ -2391,12 +2391,15 @@ public class UpscaledChapterHandlingTests : IAsyncDisposable
             Assert.False(File.Exists(mergedChapterPath));
             Assert.False(File.Exists(upscaledMergedChapterPath));
 
-            // Verify upscaler.json was added to restored upscaled parts
+            // Verify upscaler.json was added to restored upscaled parts. The merged marker in
+            // this fixture is invalid, so the per-page slices degrade to unknown records; the
+            // full-set overload still receives both parts' reindexed page lists.
             _ = upscalerJsonService
                 .Received(2)
                 .WriteUpscalerJsonToChapterAsync(
                     Arg.Any<string>(),
                     Arg.Is<UpscalerProfile>(p => p.Name == "Test Profile"),
+                    Arg.Any<IReadOnlyList<PageUpscaleMetadata>>(),
                     Arg.Any<CancellationToken>()
                 );
 
@@ -3396,6 +3399,154 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
 
         // Verify UpscaleTask was deferred and NOT enqueued
         await taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<UpscaleTask>());
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task HandleExistingMergedChapterUpscaling_TransitionToNotUpscaled_ClearsStalePageRowsAndSyncState()
+    {
+        // Arrange
+        await using ApplicationDbContext context = CreateDbContext();
+        var logger = Substitute.For<ILogger<ChapterMergeCoordinator>>();
+        var metadataHandling = Substitute.For<IMetadataHandlingService>();
+        var chapterPartMerger = Substitute.For<IChapterPartMerger>();
+        var upscaleTaskManager = Substitute.For<IChapterMergeUpscaleTaskManager>();
+        var taskQueue = Substitute.For<ITaskQueue>();
+        var splitCoordinator = Substitute.For<ISplitProcessingCoordinator>();
+
+        var coordinator = new ChapterMergeCoordinator(
+            context,
+            chapterPartMerger,
+            upscaleTaskManager,
+            taskQueue,
+            metadataHandling,
+            PublishingFileSystem.Create(),
+            splitCoordinator,
+            Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
+            logger
+        );
+
+        var library = CreateTestLibrary();
+        library.UpscaleOnIngest = true;
+
+        var upscalerProfile = new UpscalerProfile
+        {
+            Name = "Test Profile",
+            ScalingFactor = ScaleFactor.TwoX,
+            CompressionFormat = CompressionFormat.Avif,
+            Quality = 80,
+        };
+        library.UpscalerProfile = upscalerProfile;
+        context.UpscalerProfiles.Add(upscalerProfile);
+        context.Libraries.Add(library);
+
+        var manga = new Manga
+        {
+            PrimaryTitle = "Test Manga",
+            Library = library,
+            ShouldUpscale = true,
+        };
+        context.MangaSeries.Add(manga);
+
+        // An existing UPSAALED merged chapter: the transition flips it to not-upscaled.
+        var existingMergedChapter = new Chapter
+        {
+            FileName = "Chapter 12.cbz",
+            RelativePath = Path.Combine("Test Manga", "Chapter 12.cbz"),
+            Manga = manga,
+            IsUpscaled = true,
+        };
+        context.Chapters.Add(existingMergedChapter);
+        await context.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        // Stale metadata describing the upscaled archive the transition invalidates.
+        context.ChapterPageUpscales.AddRange(
+            new ChapterPageUpscale
+            {
+                ChapterId = existingMergedChapter.Id,
+                PageIndex = 0,
+                Quality = 90,
+            },
+            new ChapterPageUpscale
+            {
+                ChapterId = existingMergedChapter.Id,
+                PageIndex = 1,
+                Quality = 80,
+            }
+        );
+        context.ChapterUpscaleSyncStates.Add(
+            new ChapterUpscaleSyncState
+            {
+                ChapterId = existingMergedChapter.Id,
+                Status = ChapterUpscaleSyncStatus.Synced,
+            }
+        );
+        await context.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        // The outdated upscaled archive exists: the transition queues its removal.
+        string upscaledPath = ChapterArchivePath.In(
+            existingMergedChapter,
+            library.UpscaledLibraryPath!
+        );
+        Directory.CreateDirectory(Path.GetDirectoryName(upscaledPath)!);
+        await File.WriteAllTextAsync(
+            upscaledPath,
+            "outdated-upscaled",
+            TestContext.Current.CancellationToken
+        );
+
+        var deferredDeletions = new List<string>();
+
+        // Act
+        // Invoke HandleExistingMergedChapterUpscalingAsync via reflection
+        var method = typeof(ChapterMergeCoordinator).GetMethod(
+            "HandleExistingMergedChapterUpscalingAsync",
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance
+        );
+        Assert.NotNull(method);
+
+        var task = (Task)
+            method.Invoke(
+                coordinator,
+                new object[]
+                {
+                    existingMergedChapter,
+                    library,
+                    deferredDeletions,
+                    TestContext.Current.CancellationToken,
+                }
+            )!;
+        await task;
+
+        // The caller's SaveChanges persists the flag and the staged row deletions together —
+        // the transition never commits without its cleanup.
+        await context.SaveChangesAsync(TestContext.Current.CancellationToken);
+
+        // Assert
+        Chapter reloaded = await context
+            .Chapters.AsNoTracking()
+            .SingleAsync(
+                c => c.Id == existingMergedChapter.Id,
+                TestContext.Current.CancellationToken
+            );
+        Assert.False(reloaded.IsUpscaled);
+        Assert.Equal(
+            0,
+            await context.ChapterPageUpscales.CountAsync(
+                p => p.ChapterId == existingMergedChapter.Id,
+                TestContext.Current.CancellationToken
+            )
+        );
+        Assert.Equal(
+            0,
+            await context.ChapterUpscaleSyncStates.CountAsync(
+                s => s.ChapterId == existingMergedChapter.Id,
+                TestContext.Current.CancellationToken
+            )
+        );
+        // The outdated upscaled archive is queued for removal and the re-upscale is queued.
+        Assert.Contains(upscaledPath, deferredDeletions);
+        await taskQueue.Received(1).EnqueueAsync(Arg.Any<UpscaleTask>());
     }
 
     private Library CreateTestLibrary()

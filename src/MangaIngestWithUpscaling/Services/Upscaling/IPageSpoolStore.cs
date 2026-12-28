@@ -1,3 +1,4 @@
+using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 
 namespace MangaIngestWithUpscaling.Services.Upscaling;
@@ -97,6 +98,13 @@ public interface IPageSpoolStore
     /// new chapter. The per-task byte budget is enforced against the temp file's real bytes;
     /// <paramref name="size"/> is advisory. Re-uploading byte-identical content is idempotent and
     /// reports <see cref="CommitPageResult.Committed"/>.
+    /// <para>
+    /// <paramref name="pageMetadata"/> is the per-page execution metadata journaled with the page
+    /// and recorded for <see cref="GetPageMetadata"/>. A replacement commit replaces the previous
+    /// entry for the index (and drops it when null, since the old metadata described the old
+    /// bytes); a byte-identical duplicate keeps the existing entry untouched. See
+    /// <see cref="PageSpoolStore.CommitPage(PageSpoolAttempt, int, string, long, PageUpscaleMetadata)"/>.
+    /// </para>
     /// </summary>
     CommitPageResult TryCommitPage(
         PageStreamSession session,
@@ -104,8 +112,16 @@ public interface IPageSpoolStore
         string expectedEngineIdentity,
         int pageIndex,
         string tempPath,
-        long size = 0
+        long size = 0,
+        PageUpscaleMetadata? pageMetadata = null
     );
+
+    /// <summary>
+    /// A snapshot of the per-page execution metadata committed to the session so far, keyed by page
+    /// index. A page whose commit carried no metadata (a legacy worker, or a commit without one)
+    /// simply has no entry; readers assembling a marker supply their own degraded record for those.
+    /// </summary>
+    IReadOnlyDictionary<int, PageUpscaleMetadata> GetPageMetadata(PageStreamSession session);
 
     /// <summary>
     ///     Reserves in-flight bytes for a page that is still streaming, so many concurrent uploads

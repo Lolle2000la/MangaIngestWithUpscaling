@@ -222,10 +222,28 @@ The page-streaming design itself is described in [REMOTE_WORKER.md](REMOTE_WORKE
   every page and detection upload. A stale/conflicting attempt id is rejected non-terminally
   (`Retry`, request a new manifest); duplicate uploads that are byte-identical are idempotent. The
   capability handshake is additive on `CheckConnection` (`UpscalingCapabilities`: `DurableSpool`,
-  `AttemptBoundUploads`, `SessionMetrics`) with the protocol version still 3 and range-overlap
-  compatibility: an old server (0 capabilities) with a new worker keeps the legacy empty attempt id
-  and sequential streaming; a new server accepts an empty attempt id from an old worker and keeps
-  the legacy path.
+  `AttemptBoundUploads`, `SessionMetrics`, `PageUpscaleMetadata`) with the protocol version still 3
+  and range-overlap compatibility: an old server (0 capabilities) with a new worker keeps the legacy
+  empty attempt id and sequential streaming; a new server accepts an empty attempt id from an old
+  worker and keeps the legacy path.
+- **Per-page upscale metadata:** when `PageUpscaleMetadata` is negotiated, the worker attaches the
+  page's execution metadata (model, dimensions, preprocessing decisions, completion time) to the
+  **final chunk of each page upload only** — a page whose upload is truncated never commits metadata
+  for bytes the server never received. The server treats the worker as a peer, not a trusted source:
+  every field is sanitized rather than validated (an undefined model number, a non-positive
+  dimension or a non-finite smart-downscale factor degrades to "unknown" instead of failing the
+  upload), the page index always comes from the chunk itself, and the execution side is always the
+  worker. The record is journaled with the spooled page (a replacement commit replaces it, a
+  byte-identical duplicate keeps the existing one; the journal's flat per-page shape is unchanged),
+  so assembly after a resume or adoption keeps the journalled metadata. A metadata-complete,
+  archive-aligned streamed run writes the strict schema-2 per-page `upscaler.json` marker into the
+  assembled archive. Pages without metadata — a legacy worker, or the capability not negotiated —
+  get a degraded record (index, worker side, completion time) in the per-page rows, and degraded
+  pages (or a non-aligning page set) produce a legacy profile-only v1 marker rather than a partial
+  schema-2 marker; the rows are persisted only after
+  the publish/mark succeeds and are a projection the marker sync can rebuild. See
+  [Per-page upscale metadata](PER_PAGE_UPSCALE_METADATA.md) for the marker schema, the database
+  mirror and the startup backfill.
 - **Session metrics:** when `SessionMetrics` is negotiated, a manifest carries the optional
   `spool_committed_bytes` (the attempt's committed total, including pages adopted by a resumed
   manifest) and `spool_max_task_bytes` (the server's resolved per-task hard budget). The worker logs

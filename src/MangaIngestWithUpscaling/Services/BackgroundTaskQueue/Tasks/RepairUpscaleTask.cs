@@ -7,6 +7,7 @@ using MangaIngestWithUpscaling.Services.LibraryIntegrity;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Services.RepairServices;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using Microsoft.EntityFrameworkCore;
@@ -457,7 +458,8 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
                 protectedOriginals,
                 ownerChapterId,
                 libraryRoots,
-                freshOriginalsLoader
+                freshOriginalsLoader,
+                profile
             );
 
             logger.LogInformation(
@@ -498,13 +500,40 @@ public class RepairUpscaleTask : BaseTask, IChapterTask
         // Create batch CBZ using the repair service
         if (repairContext.HasMissingPages)
         {
-            // Use the repair service method which handles CBZ creation internally
-            await upscaler.Upscale(
-                repairContext.MissingPagesCbz,
-                repairContext.UpscaledMissingCbz,
-                profile,
-                cancellationToken
-            );
+            if (upscaler is IUpscalerWithMetadata metadataUpscaler)
+            {
+                // The metadata overload writes the same output archive and additionally stamps
+                // the per-page marker write the repair merge reads back. A fresh spool task key
+                // keeps this repair run's page spool independent of any earlier run's; the
+                // fingerprint pins the batch's source bytes.
+                string sourceFingerprint = await ContentHash.ComputeSha256HexAsync(
+                    repairContext.MissingPagesCbz,
+                    cancellationToken
+                );
+                await metadataUpscaler.UpscaleWithMetadataAsync(
+                    repairContext.MissingPagesCbz,
+                    repairContext.UpscaledMissingCbz,
+                    profile,
+                    progress,
+                    new PageUpscaleSpoolContext(
+                        $"repair-{Guid.NewGuid():N}",
+                        sourceFingerprint,
+                        DestinationIdentity: repairContext.UpscaledMissingCbz,
+                        SourcePath: repairContext.MissingPagesCbz
+                    ),
+                    cancellationToken
+                );
+            }
+            else
+            {
+                // Use the repair service method which handles CBZ creation internally
+                await upscaler.Upscale(
+                    repairContext.MissingPagesCbz,
+                    repairContext.UpscaledMissingCbz,
+                    profile,
+                    cancellationToken
+                );
+            }
 
             // Process results using the repair service
             string tempUpscaledMissingDir = Path.Combine(

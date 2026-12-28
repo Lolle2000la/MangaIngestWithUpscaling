@@ -325,6 +325,8 @@ The library integrity scanner groups discovered original and upscaled archives b
 
 Groups that are drifted or unknown still use the normal detection path, which reads `upscaler.json` from the upscaled archive. An upscaled archive with no `upscaler.json` or no detectable profile yields a null profile; it is not treated as orphaned merely because the profile is missing. Profile detection and repair happen only when a group needs slow-path reconciliation. Repeated drifted or failed orphan groups update the scanner's chapter snapshot incrementally (targeted keys/rows) instead of reloading the full chapter table for each group, so reconciliation work scales with the number of groups rather than groups multiplied by library size.
 
+The `upscaler.json` marker also carries optional per-page upscale metadata beyond the five profile fields in the strict nested schema v2 (`schemaVersion: 2`, root `grayscaleDetectionThreshold` and `modelsUsed` model identity, ordered `pages` with entry identity, dimensions, preprocessing and encoding snapshot), mirrored by queryable database rows that resolve model identity through the shared model-file lookup. Legacy schema-1 five-field markers remain valid; reads and backfill never retroactively rewrite or upgrade them, partial/incomplete rewrites leave a valid v1 marker untouched, and profile-only updates preserve the existing marker's version and content (a full metadata-complete, archive-aligned rewrite emits schema 2, preserving unknown root fields). See [Per-page upscale metadata](PER_PAGE_UPSCALE_METADATA.md) and the marker's JSON Schema ([`upscaler.schema.json`](upscaler.schema.json)).
+
 ---
 
 ## See Also
@@ -335,3 +337,4 @@ Groups that are drifted or unknown still use the normal detection path, which re
 - [Upscaling Timeout](UPSCALING_TIMEOUT.md) — per-pixel scaling formula and how to tune it
 - [Remote-Only Variant](REMOTE_ONLY_VARIANT.md) — running without local ML dependencies
 - [Remote Worker](REMOTE_WORKER.md) — setting up a dedicated upscaling machine
+- [Per-page upscale metadata](PER_PAGE_UPSCALE_METADATA.md) — the `upscaler.json` marker's per-page records, their database mirror and backfill

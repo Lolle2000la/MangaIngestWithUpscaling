@@ -37,6 +37,8 @@ public partial class UpscalingDistributionService(
     IMetadataHandlingService metadataHandling,
     IImageResizeService imageResizeService,
     IOptions<UpscalerConfig> upscalerConfig,
+    IChapterUpscaleMetadataService chapterUpscaleMetadataService,
+    IChapterUpscaleSyncService chapterUpscaleSyncService,
     ILogger<UpscalingDistributionService> logger
 ) : UpscalingService.UpscalingServiceBase
 {

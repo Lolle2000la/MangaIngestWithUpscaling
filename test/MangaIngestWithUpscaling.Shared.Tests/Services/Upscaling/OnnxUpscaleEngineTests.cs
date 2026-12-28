@@ -1,6 +1,7 @@
 using System.IO.Compression;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 using MangaIngestWithUpscaling.Shared.Services.Inference;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Tests.Infrastructure;
@@ -1357,6 +1358,351 @@ public class OnnxUpscaleEngineTests : IDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task UpscaleFileStagedWithMetadataAsync_CapturesResolvedModelAndRunFacts()
+    {
+        // The metadata must describe the run that actually happened: the model file the ladder
+        // resolved to (here a shipped name, so the enum maps too), the decoded dimensions, the
+        // scale, the routing decision and the engine version — not a guess made before inference.
+        const int width = 64;
+        const int height = 90;
+        const int scale = 2;
+        TinyOnnxModel.WriteNearestUpscaler(
+            _tempDir,
+            scale,
+            fileName: "2x_MangaJaNai_1200p_V1_ESRGAN_70k.onnx"
+        );
+        // 64x90 solid colour: clearly colour under any threshold, and non-square so the
+        // width/height assertions cannot pass by swapping the two. (CreateTestJpeg's noise is
+        // three copies of one plane — R=G=B — which the detector correctly calls grayscale.)
+        string inputPath = WriteSolidColorPng(_tempDir, width, height);
+
+        var config = Options.Create(
+            new UpscalerConfig { ModelsDirectory = _tempDir, UseCPU = true }
+        );
+        using var sessionFactory = new OnnxSessionFactory(
+            config,
+            NullLogger<OnnxSessionFactory>.Instance
+        );
+        var engine = new OnnxUpscaleEngine(
+            sessionFactory,
+            config,
+            Substitute.For<IDeviceMemoryCalibrator>(),
+            NullLogger<OnnxUpscaleEngine>.Instance
+        );
+
+        string outputPath = Path.Combine(_tempDir, "upscaled.webp");
+        DateTime before = DateTime.UtcNow;
+        StagedUpscaleResult staged = await engine.UpscaleFileStagedWithMetadataAsync(
+            inputPath,
+            outputPath,
+            scale,
+            CompressionFormat.Webp,
+            quality: 80,
+            CancellationToken.None
+        );
+        await staged.Write;
+        DateTime after = DateTime.UtcNow;
+
+        // The engine's staged path always captures metadata; a null here would be a contract break.
+        PageUpscaleMetadata metadata = staged.Metadata!;
+        Assert.Equal("2x_MangaJaNai_1200p_V1_ESRGAN_70k.onnx", metadata.ModelFileName);
+        Assert.Equal(UpscaleModel.MangaJaNai2x1200pV1Esrgan70k, metadata.Model);
+        Assert.Equal(EngineIdentity.BuildVersion(), metadata.UpscalerVersion);
+        // The engine runs on both sides of a distributed upscale and cannot know which; the
+        // persister stamps the side.
+        Assert.Equal(UpscaleExecutionSide.Unknown, metadata.ExecutionSide);
+        Assert.NotNull(metadata.UpscaledAtUtc);
+        Assert.Equal(DateTimeKind.Utc, metadata.UpscaledAtUtc!.Value.Kind);
+        Assert.InRange(metadata.UpscaledAtUtc.Value, before, after);
+        Assert.Equal(width, metadata.OriginalWidth);
+        Assert.Equal(height, metadata.OriginalHeight);
+        // No preprocessing was supplied: the preprocessed dimensions are the decoded ones.
+        Assert.Equal(width, metadata.PreprocessedWidth);
+        Assert.Equal(height, metadata.PreprocessedHeight);
+        Assert.Equal(width * scale, metadata.UpscaledWidth);
+        Assert.Equal(height * scale, metadata.UpscaledHeight);
+        Assert.Equal(ScaleFactor.TwoX, metadata.ScaleFactor);
+        Assert.Null(metadata.MaxDimension);
+        Assert.Null(metadata.MaxDimensionSelected);
+        Assert.Null(metadata.MaxDimensionApplied);
+        Assert.Null(metadata.SmartDownscaleFactor);
+        Assert.False(metadata.IsGrayscale);
+        // A standalone page has no chapter position; the streamed caller stamps its manifest index.
+        Assert.Equal(0, metadata.PageIndex);
+        // The encoding snapshot is the run's own: the format/quality arguments this call encoded
+        // with. A standalone page has no archive context, so the entry names stay null — only the
+        // whole-CBZ path and the streamed worker fill them.
+        Assert.Equal(CompressionFormat.Webp, metadata.CompressionFormat);
+        Assert.Equal(80, metadata.Quality);
+        Assert.Null(metadata.SourceEntryName);
+        Assert.Null(metadata.OutputEntryName);
+
+        Assert.True(File.Exists(outputPath));
+        using var outImg = Image.NewFromFile(outputPath);
+        Assert.Equal(width * scale, outImg.Width);
+        Assert.Equal(height * scale, outImg.Height);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UpscaleFileStagedWithMetadataAsync_CustomModelFile_RecordsFileNameAndUnknownModel()
+    {
+        // A custom model file is not one of the shipped names: the enum must stay Unknown, but the
+        // file name is always recorded so the run remains traceable to the file that produced it.
+        const int scale = 2;
+        TinyOnnxModel.WriteNearestUpscaler(_tempDir, scale);
+        string inputPath = CreateTestJpeg(_tempDir, 40, 40);
+
+        var config = Options.Create(
+            new UpscalerConfig { ModelsDirectory = _tempDir, UseCPU = true }
+        );
+        using var sessionFactory = new OnnxSessionFactory(
+            config,
+            NullLogger<OnnxSessionFactory>.Instance
+        );
+        var engine = new OnnxUpscaleEngine(
+            sessionFactory,
+            config,
+            Substitute.For<IDeviceMemoryCalibrator>(),
+            NullLogger<OnnxUpscaleEngine>.Instance
+        );
+
+        StagedUpscaleResult staged = await engine.UpscaleFileStagedWithMetadataAsync(
+            inputPath,
+            Path.Combine(_tempDir, "upscaled.webp"),
+            scale,
+            CompressionFormat.Webp,
+            quality: 80,
+            CancellationToken.None
+        );
+        await staged.Write;
+
+        Assert.Equal(UpscaleModel.Unknown, staged.Metadata.Model);
+        Assert.Equal("tiny-upscaler.onnx", staged.Metadata.ModelFileName);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UpscaleFileStagedWithMetadataAsync_ThresholdOverride_RecordsTheModelThatActuallyRan()
+    {
+        // The threshold override decides which rung of the ladder runs the page; the metadata must
+        // report that outcome (including the fallback to the second candidate), not the first
+        // candidate the selection would have tried.
+        const int scale = 2;
+        TinyOnnxModel.WriteNearestUpscaler(
+            _tempDir,
+            scale,
+            fileName: "2x_MangaJaNai_1200p_v1.onnx"
+        );
+        TinyOnnxModel.WriteNearestUpscaler(
+            _tempDir,
+            scale,
+            fileName: "2x_IllustrationJaNai_V1_v1.onnx"
+        );
+
+        string inputPath = Path.Combine(_tempDir, "input.png");
+        using (var page = UniformColorPage(13, 12, 11, size: 90))
+        {
+            page.WriteToFile(inputPath);
+        }
+
+        var config = Options.Create(
+            new UpscalerConfig { ModelsDirectory = _tempDir, UseCPU = true }
+        );
+        using var sessionFactory = new OnnxSessionFactory(
+            config,
+            NullLogger<OnnxSessionFactory>.Instance
+        );
+        var engine = new OnnxUpscaleEngine(
+            sessionFactory,
+            config,
+            Substitute.For<IDeviceMemoryCalibrator>(),
+            NullLogger<OnnxUpscaleEngine>.Instance
+        );
+
+        // (13, 12, 11) sits inside the default 12 deadband: grayscale, so the grayscale ladder's
+        // MangaJaNai model runs first.
+        StagedUpscaleResult grayscaleRun = await engine.UpscaleFileStagedWithMetadataAsync(
+            inputPath,
+            Path.Combine(_tempDir, "grayscale.webp"),
+            scale,
+            CompressionFormat.Webp,
+            quality: 80,
+            CancellationToken.None
+        );
+        await grayscaleRun.Write;
+        Assert.Equal("2x_MangaJaNai_1200p_v1.onnx", grayscaleRun.Metadata.ModelFileName);
+        Assert.True(grayscaleRun.Metadata.IsGrayscale);
+
+        // Under a 0 threshold the same page is colour: the ladder falls through to the
+        // IllustrationJaNai model, and the metadata must follow the page to it.
+        StagedUpscaleResult colourRun = await engine.UpscaleFileStagedWithMetadataAsync(
+            inputPath,
+            Path.Combine(_tempDir, "colour.webp"),
+            scale,
+            CompressionFormat.Webp,
+            quality: 80,
+            CancellationToken.None,
+            grayscaleDetectionThreshold: 0
+        );
+        await colourRun.Write;
+        Assert.Equal("2x_IllustrationJaNai_V1_v1.onnx", colourRun.Metadata.ModelFileName);
+        Assert.False(colourRun.Metadata.IsGrayscale);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UpscaleFileStagedWithMetadataAsync_CopiesPreprocessingFieldsAndKeepsDecodedDimsAsFallback()
+    {
+        // Preprocessing resized the page 200x300 down to 100x150 and the engine decoded the
+        // resized file: the metadata copies preprocessing's original and preprocessed dimensions
+        // and its max-dimension/smart-downscale decisions, while the upscaled dimensions come from
+        // what the engine actually decoded and scaled.
+        const int scale = 2;
+        TinyOnnxModel.WriteNearestUpscaler(_tempDir, scale);
+        string inputPath = CreateTestJpeg(_tempDir, 100, 150);
+        PreprocessedPageMetadata preprocessing = new(
+            EntryName: "page.jpg",
+            Width: 100,
+            Height: 150,
+            IsGrayscale: null,
+            HasConfidence: true,
+            OriginalWidth: 200,
+            OriginalHeight: 300,
+            MaxDimension: 1000,
+            MaxDimensionSelected: true,
+            MaxDimensionApplied: false,
+            SmartDownscaleFactor: 0.5
+        );
+
+        var config = Options.Create(
+            new UpscalerConfig { ModelsDirectory = _tempDir, UseCPU = true }
+        );
+        using var sessionFactory = new OnnxSessionFactory(
+            config,
+            NullLogger<OnnxSessionFactory>.Instance
+        );
+        var engine = new OnnxUpscaleEngine(
+            sessionFactory,
+            config,
+            Substitute.For<IDeviceMemoryCalibrator>(),
+            NullLogger<OnnxUpscaleEngine>.Instance
+        );
+
+        StagedUpscaleResult staged = await engine.UpscaleFileStagedWithMetadataAsync(
+            inputPath,
+            Path.Combine(_tempDir, "upscaled.webp"),
+            scale,
+            CompressionFormat.Webp,
+            quality: 80,
+            CancellationToken.None,
+            preprocessing: preprocessing
+        );
+        await staged.Write;
+
+        PageUpscaleMetadata metadata = staged.Metadata!;
+        Assert.Equal(200, metadata.OriginalWidth);
+        Assert.Equal(300, metadata.OriginalHeight);
+        Assert.Equal(100, metadata.PreprocessedWidth);
+        Assert.Equal(150, metadata.PreprocessedHeight);
+        // The engine decoded the 100x150 file and scaled it: 200x300 out.
+        Assert.Equal(200, metadata.UpscaledWidth);
+        Assert.Equal(300, metadata.UpscaledHeight);
+        Assert.Equal(1000, metadata.MaxDimension);
+        Assert.Equal(true, metadata.MaxDimensionSelected);
+        Assert.Equal(false, metadata.MaxDimensionApplied);
+        Assert.Equal(0.5, metadata.SmartDownscaleFactor);
+        Assert.Equal(ScaleFactor.TwoX, metadata.ScaleFactor);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UpscaleFileStagedWithMetadataAsync_ConsecutivePages_EachCarriesItsOwnMetadata()
+    {
+        // Two pages on one engine instance, each with different preprocessing: the second page's
+        // metadata must describe the second page only. A shared or mutated metadata object would
+        // leak the first page's decisions into the second.
+        const int scale = 2;
+        TinyOnnxModel.WriteNearestUpscaler(_tempDir, scale);
+        string inputPath = CreateTestJpeg(_tempDir, 100, 150);
+        PreprocessedPageMetadata first = new(
+            EntryName: "page.jpg",
+            Width: 100,
+            Height: 150,
+            IsGrayscale: null,
+            OriginalWidth: 200,
+            OriginalHeight: 300,
+            MaxDimension: 1000,
+            MaxDimensionSelected: true,
+            MaxDimensionApplied: false,
+            SmartDownscaleFactor: 0.5
+        );
+        PreprocessedPageMetadata second = new(
+            EntryName: "page.jpg",
+            Width: 100,
+            Height: 150,
+            IsGrayscale: null,
+            OriginalWidth: 100,
+            OriginalHeight: 150,
+            MaxDimension: 2000,
+            MaxDimensionSelected: false,
+            MaxDimensionApplied: true,
+            SmartDownscaleFactor: null
+        );
+
+        var config = Options.Create(
+            new UpscalerConfig { ModelsDirectory = _tempDir, UseCPU = true }
+        );
+        using var sessionFactory = new OnnxSessionFactory(
+            config,
+            NullLogger<OnnxSessionFactory>.Instance
+        );
+        var engine = new OnnxUpscaleEngine(
+            sessionFactory,
+            config,
+            Substitute.For<IDeviceMemoryCalibrator>(),
+            NullLogger<OnnxUpscaleEngine>.Instance
+        );
+
+        StagedUpscaleResult firstRun = await engine.UpscaleFileStagedWithMetadataAsync(
+            inputPath,
+            Path.Combine(_tempDir, "first.webp"),
+            scale,
+            CompressionFormat.Webp,
+            quality: 80,
+            CancellationToken.None,
+            preprocessing: first
+        );
+        await firstRun.Write;
+        StagedUpscaleResult secondRun = await engine.UpscaleFileStagedWithMetadataAsync(
+            inputPath,
+            Path.Combine(_tempDir, "second.webp"),
+            scale,
+            CompressionFormat.Webp,
+            quality: 80,
+            CancellationToken.None,
+            preprocessing: second
+        );
+        await secondRun.Write;
+
+        Assert.Equal(200, firstRun.Metadata.OriginalWidth);
+        Assert.Equal(1000, firstRun.Metadata.MaxDimension);
+        Assert.Equal(true, firstRun.Metadata.MaxDimensionSelected);
+        Assert.Equal(false, firstRun.Metadata.MaxDimensionApplied);
+        Assert.Equal(0.5, firstRun.Metadata.SmartDownscaleFactor);
+
+        // The second page ran without a resize and without smart downscale: none of the first
+        // page's decisions may survive into it.
+        Assert.Equal(100, secondRun.Metadata.OriginalWidth);
+        Assert.Equal(150, secondRun.Metadata.OriginalHeight);
+        Assert.Equal(2000, secondRun.Metadata.MaxDimension);
+        Assert.Equal(false, secondRun.Metadata.MaxDimensionSelected);
+        Assert.Equal(true, secondRun.Metadata.MaxDimensionApplied);
+        Assert.Null(secondRun.Metadata.SmartDownscaleFactor);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task UpscaleFileAsync_RunsEveryPageOnOneInferenceThreadOfItsOwn()
     {
         // ONNX Runtime's CUDA provider allocates a per-thread context the first time a thread runs a
@@ -2010,6 +2356,33 @@ public class OnnxUpscaleEngineTests : IDisposable
         using var rgb = noise.Bandjoin(noise).Bandjoin(noise);
         string path = Path.Combine(directory, "input.jpg");
         rgb.WriteToFile(path);
+        return path;
+    }
+
+    /// <summary>
+    /// A width×height page of one distinct solid colour (200, 100, 100): colour under any
+    /// detection threshold, with exact byte values PNG preserves. Non-square dimensions keep
+    /// width/height assertions from passing by swapping the two.
+    /// </summary>
+    private static string WriteSolidColorPng(string directory, int width, int height)
+    {
+        byte[] rgb = new byte[width * height * 3];
+        for (int i = 0; i < rgb.Length; i += 3)
+        {
+            rgb[i] = 200;
+            rgb[i + 1] = 100;
+            rgb[i + 2] = 100;
+        }
+
+        using Image image = Image.NewFromMemory(
+            rgb,
+            width,
+            height,
+            3,
+            NetVips.Enums.BandFormat.Uchar
+        );
+        string path = Path.Combine(directory, "input-colour.png");
+        image.WriteToFile(path);
         return path;
     }
 

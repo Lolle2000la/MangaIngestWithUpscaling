@@ -6,6 +6,7 @@ using MangaIngestWithUpscaling.Data.LogModel;
 using MangaIngestWithUpscaling.Data.Postgres;
 using MangaIngestWithUpscaling.Data.Sqlite;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
@@ -125,6 +126,11 @@ public static class DataMigrator
         {
             log("Resetting PostgreSQL sequences...");
             await ResetPostgresSequencesAsync(options.ToConnection, cancellationToken);
+        }
+        else if (options.ToProvider == DatabaseProvider.Sqlite)
+        {
+            log("Applying the SQLite UpscaleModelFiles sequence floor...");
+            await AdvanceSqliteUpscaleModelFilesSequenceAsync(target, cancellationToken);
         }
 
         if (logsPlan is not null)
@@ -305,6 +311,15 @@ public static class DataMigrator
         Add("MangaSeries", c => c.MangaSeries, target.MangaSeries);
         Add("MangaAlternativeTitles", c => c.MangaAlternativeTitles, target.MangaAlternativeTitles);
         Add("Chapters", c => c.Chapters, target.Chapters);
+        // UpscaleModelFiles is a shared lookup that ChapterPageUpscales references, so it must be
+        // copied before the pages that point at it (and cleared after them under --force).
+        Add("UpscaleModelFiles", c => c.UpscaleModelFiles, target.UpscaleModelFiles);
+        Add("ChapterPageUpscales", c => c.ChapterPageUpscales, target.ChapterPageUpscales);
+        Add(
+            "ChapterUpscaleSyncStates",
+            c => c.ChapterUpscaleSyncStates,
+            target.ChapterUpscaleSyncStates
+        );
         Add("MergedChapterInfos", c => c.MergedChapterInfos, target.MergedChapterInfos);
         Add("FilteredImages", c => c.FilteredImages, target.FilteredImages);
         Add(
@@ -730,6 +745,7 @@ public static class DataMigrator
         "MergedChapterInfos",
         "PersistedTasks",
         "StripSplitFindings",
+        "UpscaleModelFiles",
         "UpscalerProfiles",
     };
 
@@ -757,9 +773,55 @@ public static class DataMigrator
     /// </summary>
     internal static string BuildSequenceResetSql(string table)
     {
+        if (string.Equals(table, UpscaleModelFilesTable, StringComparison.Ordinal))
+        {
+            // UpscaleModelFiles reserves ids below CustomModelIdMinimum for shipped models and
+            // allocates custom ids at or above it, so a lookup table holding only shipped rows (or
+            // nothing) must still generate a custom id on its next insert. An empty table calls
+            // setval(1_000_000, false) so the very next id is 1_000_000; a non-empty table calls
+            // setval(GREATEST(MAX(Id), 999_999), true) so the next id is at least 1_000_000 (and
+            // 1_000_001 when a custom row already holds 1_000_000).
+            int customMinimum = UpscalerMarkerSchemaLimits.CustomModelIdMinimum;
+            return $"SELECT setval(pg_get_serial_sequence('\"{table}\"', 'Id'), "
+                + $"(SELECT GREATEST(COALESCE(MAX(\"Id\"), {customMinimum}), {customMinimum - 1}) FROM \"{table}\"), "
+                + $"EXISTS(SELECT 1 FROM \"{table}\"));";
+        }
+
         return $"SELECT setval(pg_get_serial_sequence('\"{table}\"', 'Id'), "
             + $"(SELECT COALESCE(MAX(\"Id\"), 1) FROM \"{table}\"), "
             + $"EXISTS(SELECT 1 FROM \"{table}\"));";
+    }
+
+    private const string UpscaleModelFilesTable = "UpscaleModelFiles";
+
+    /// <summary>
+    /// SQLite's AUTOINCREMENT advances <c>sqlite_sequence</c> only to the highest rowid inserted,
+    /// so a copied lookup table of shipped model ids (or an empty one) would hand out a reserved
+    /// id for the next custom row. Raise the sequence to the custom-id floor; a table whose copied
+    /// custom row already sits at or above the floor keeps its higher sequence.
+    /// </summary>
+    private static async Task AdvanceSqliteUpscaleModelFilesSequenceAsync(
+        ApplicationDbContext target,
+        CancellationToken cancellationToken
+    )
+    {
+        int floor = UpscalerMarkerSchemaLimits.CustomModelIdMinimum - 1;
+        await target.Database.ExecuteSqlAsync(
+            $"""
+            INSERT INTO sqlite_sequence (name, seq)
+            SELECT {UpscaleModelFilesTable}, {floor}
+            WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = {UpscaleModelFilesTable})
+            """,
+            cancellationToken
+        );
+        await target.Database.ExecuteSqlAsync(
+            $"""
+            UPDATE sqlite_sequence
+            SET seq = {floor}
+            WHERE name = {UpscaleModelFilesTable} AND seq < {floor}
+            """,
+            cancellationToken
+        );
     }
 
     /// <summary>

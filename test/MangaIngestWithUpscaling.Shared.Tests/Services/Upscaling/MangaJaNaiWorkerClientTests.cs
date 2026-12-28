@@ -43,16 +43,17 @@ public class MangaJaNaiWorkerClientTests
         // the spool intact (bounded by the soft-failure cap).
         var engine = Substitute.For<IOnnxUpscaleEngine>();
         engine
-            .UpscaleFileStagedAsync(
+            .UpscaleFileStagedWithMetadataAsync(
                 Arg.Any<string>(),
                 Arg.Any<string>(),
                 Arg.Any<int>(),
                 Arg.Any<CompressionFormat>(),
                 Arg.Any<int?>(),
                 Arg.Any<CancellationToken>(),
-                Arg.Any<double?>()
+                Arg.Any<double?>(),
+                Arg.Any<PreprocessedPageMetadata?>()
             )
-            .Returns(_ => Task.FromException<Task>(failure()));
+            .Returns(_ => Task.FromException<StagedUpscaleResult>(failure()));
 
         var client = new MangaJaNaiWorkerClient(
             engine,
@@ -106,17 +107,18 @@ public class MangaJaNaiWorkerClientTests
         // of the task being requeued with its spool.
         var engine = Substitute.For<IOnnxUpscaleEngine>();
         engine
-            .UpscaleFileStagedAsync(
+            .UpscaleFileStagedWithMetadataAsync(
                 Arg.Any<string>(),
                 Arg.Any<string>(),
                 Arg.Any<int>(),
                 Arg.Any<CompressionFormat>(),
                 Arg.Any<int?>(),
                 Arg.Any<CancellationToken>(),
-                Arg.Any<double?>()
+                Arg.Any<double?>(),
+                Arg.Any<PreprocessedPageMetadata?>()
             )
             .Returns(_ =>
-                Task.FromException<Task>(
+                Task.FromException<StagedUpscaleResult>(
                     new AggregateException(
                         new InvalidOperationException("permanent"),
                         new IOException("disk gone")
@@ -175,16 +177,21 @@ public class MangaJaNaiWorkerClientTests
         // raw OCE would escape as a permanent failure.
         var engine = Substitute.For<IOnnxUpscaleEngine>();
         engine
-            .UpscaleFileStagedAsync(
+            .UpscaleFileStagedWithMetadataAsync(
                 Arg.Any<string>(),
                 Arg.Any<string>(),
                 Arg.Any<int>(),
                 Arg.Any<CompressionFormat>(),
                 Arg.Any<int?>(),
                 Arg.Any<CancellationToken>(),
-                Arg.Any<double?>()
+                Arg.Any<double?>(),
+                Arg.Any<PreprocessedPageMetadata?>()
             )
-            .Returns(ci => Task.FromResult(NeverCompletingWrite(ci.Arg<CancellationToken>())));
+            .Returns(ci =>
+                Task.FromResult(
+                    new StagedUpscaleResult(NeverCompletingWrite(ci.Arg<CancellationToken>()), null)
+                )
+            );
 
         var client = new MangaJaNaiWorkerClient(
             engine,
@@ -242,19 +249,20 @@ public class MangaJaNaiWorkerClientTests
         double? forwarded = null;
         var engine = Substitute.For<IOnnxUpscaleEngine>();
         engine
-            .UpscaleFileStagedAsync(
+            .UpscaleFileStagedWithMetadataAsync(
                 Arg.Any<string>(),
                 Arg.Any<string>(),
                 Arg.Any<int>(),
                 Arg.Any<CompressionFormat>(),
                 Arg.Any<int?>(),
                 Arg.Any<CancellationToken>(),
-                Arg.Any<double?>()
+                Arg.Any<double?>(),
+                Arg.Any<PreprocessedPageMetadata?>()
             )
             .Returns(ci =>
             {
                 forwarded = ci.ArgAt<double?>(6);
-                return Task.FromResult(Task.CompletedTask);
+                return Task.FromResult(new StagedUpscaleResult(Task.CompletedTask, null));
             });
 
         var client = new MangaJaNaiWorkerClient(
@@ -288,15 +296,129 @@ public class MangaJaNaiWorkerClientTests
             Assert.Equal(threshold, forwarded);
             await engine
                 .Received(1)
-                .UpscaleFileStagedAsync(
+                .UpscaleFileStagedWithMetadataAsync(
                     Arg.Any<string>(),
                     Arg.Any<string>(),
                     Arg.Any<int>(),
                     Arg.Any<CompressionFormat>(),
                     Arg.Any<int?>(),
                     Arg.Any<CancellationToken>(),
-                    Arg.Any<double?>()
+                    Arg.Any<double?>(),
+                    Arg.Any<PreprocessedPageMetadata?>()
                 );
+        }
+        finally
+        {
+            Directory.Delete(outputDir, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunChapterAsync_CarriesPerPageMetadataAndStampsTheManifestIndex()
+    {
+        // The engine captured each page's metadata with page index 0 (it does not know the
+        // manifest position) and no execution side; the client must stamp the manifest index onto
+        // the file that reports the page. Two pages with different preprocessing also prove the
+        // metadata travels with its own page: a finalize step that read shared state instead of
+        // the pending tuple would describe both pages with the first page's model.
+        var engine = Substitute.For<IOnnxUpscaleEngine>();
+        List<PreprocessedPageMetadata?> forwardedPreprocessing = [];
+        int call = 0;
+        engine
+            .UpscaleFileStagedWithMetadataAsync(
+                Arg.Any<string>(),
+                Arg.Any<string>(),
+                Arg.Any<int>(),
+                Arg.Any<CompressionFormat>(),
+                Arg.Any<int?>(),
+                Arg.Any<CancellationToken>(),
+                Arg.Any<double?>(),
+                Arg.Any<PreprocessedPageMetadata?>()
+            )
+            .Returns(ci =>
+            {
+                forwardedPreprocessing.Add(ci.ArgAt<PreprocessedPageMetadata?>(7));
+                return Task.FromResult(
+                    new StagedUpscaleResult(
+                        Task.CompletedTask,
+                        new PageUpscaleMetadata
+                        {
+                            // The engine's placeholder: the client replaces it with the manifest
+                            // position of the page being reported.
+                            PageIndex = 99,
+                            ModelFileName = call++ == 0 ? "model-a.onnx" : "model-b.onnx",
+                            ExecutionSide = UpscaleExecutionSide.Unknown,
+                        }
+                    )
+                );
+            });
+
+        var client = new MangaJaNaiWorkerClient(
+            engine,
+            Substitute.For<IOnnxSessionFactory>(),
+            NullLogger<MangaJaNaiWorkerClient>.Instance
+        );
+
+        string outputDir = Directory.CreateTempSubdirectory("worker_client_metadata").FullName;
+        try
+        {
+            PreprocessedPageMetadata firstPreprocessing = new(
+                EntryName: "page0.png",
+                Width: 100,
+                Height: 150,
+                IsGrayscale: null,
+                MaxDimension: 1000,
+                MaxDimensionSelected: true,
+                MaxDimensionApplied: false,
+                SmartDownscaleFactor: 0.5
+            );
+            PreprocessedPageMetadata secondPreprocessing = new(
+                EntryName: "page1.png",
+                Width: 80,
+                Height: 120,
+                IsGrayscale: null,
+                MaxDimension: 2000,
+                MaxDimensionSelected: true,
+                MaxDimensionApplied: true,
+                SmartDownscaleFactor: null
+            );
+
+            var request = new ChapterJobRequest
+            {
+                Id = "job",
+                OutputFolder = outputDir,
+                Format = CompressionFormat.Webp,
+                Scale = ScaleFactor.TwoX,
+                TotalPages = 2,
+            };
+
+            UpscaleJobResult result = await client.RunChapterAsync(
+                request,
+                TwoPages(
+                    new ChapterPage(0, "page0.png", "page0.png", firstPreprocessing),
+                    new ChapterPage(1, "page1.png", "page1.png", secondPreprocessing)
+                ),
+                progress: null,
+                onPageDone: _ => { },
+                cancellationToken: CancellationToken.None,
+                timeout: null
+            );
+
+            Assert.Equal(2, result.Files.Count);
+            Assert.All(result.Files, file => Assert.Equal(UpscaleJobStatus.Success, file.Status));
+            Assert.NotNull(result.Files[0].Metadata);
+            Assert.Equal(0, result.Files[0].Metadata!.PageIndex);
+            Assert.Equal("model-a.onnx", result.Files[0].Metadata!.ModelFileName);
+            Assert.NotNull(result.Files[1].Metadata);
+            Assert.Equal(1, result.Files[1].Metadata!.PageIndex);
+            Assert.Equal("model-b.onnx", result.Files[1].Metadata!.ModelFileName);
+            // The streamed path reports metadata per file, not as a whole-chapter list.
+            Assert.Null(result.Pages);
+
+            // Each engine call received its own page's preprocessing metadata.
+            Assert.Same(firstPreprocessing, forwardedPreprocessing[0]);
+            Assert.Same(secondPreprocessing, forwardedPreprocessing[1]);
         }
         finally
         {
@@ -312,5 +434,13 @@ public class MangaJaNaiWorkerClientTests
     private static async IAsyncEnumerable<ChapterPage> OnePage()
     {
         yield return new ChapterPage(0, "page0.png", "page0.png");
+    }
+
+    private static async IAsyncEnumerable<ChapterPage> TwoPages(params ChapterPage[] pages)
+    {
+        foreach (ChapterPage page in pages)
+        {
+            yield return page;
+        }
     }
 }

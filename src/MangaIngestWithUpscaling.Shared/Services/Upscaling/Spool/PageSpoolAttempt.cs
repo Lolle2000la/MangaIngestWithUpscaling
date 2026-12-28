@@ -50,6 +50,16 @@ public sealed class PageSpoolAttempt : IDisposable
     /// <summary>Committed byte count per page index, so a replacement replaces rather than adds.</summary>
     public Dictionary<int, long> PageSizes { get; } = new();
 
+    /// <summary>
+    ///     Per-page execution metadata committed to this attempt, parallel to <see cref="Completed" />
+    ///     and <see cref="PageSizes" />: populated on every successful commit that carried metadata
+    ///     and on adoption from the journal records that hold it. A page whose journal record carries
+    ///     no metadata (an older spool, or a commit without metadata) simply has no entry here.
+    ///     Mutated only under <see cref="CommitGate" />; readers assembling a marker copy the entries
+    ///     they need.
+    /// </summary>
+    public Dictionary<int, PageUpscaleMetadata> PageMetadata { get; } = new();
+
     public long TotalBytes { get; internal set; }
 
     public long MaxTaskBytes { get; }

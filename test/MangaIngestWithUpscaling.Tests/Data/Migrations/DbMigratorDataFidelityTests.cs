@@ -6,6 +6,7 @@ using MangaIngestWithUpscaling.DbMigrator;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 
@@ -342,6 +343,66 @@ public class DbMigratorDataFidelityTests
             }
         );
 
+        // Per-page upscale metadata: a shared model-file lookup, a page row exercising every
+        // value-converted / nullable column, and the chapter's backfill sync state.
+        UpscaleModelFile customModelFile = new()
+        {
+            Id = UpscalerMarkerSchemaLimits.CustomModelIdMinimum,
+            FileName = "4x_漫画_Ünïcode.onnx",
+            Model = null,
+        };
+        UpscaleModelFile knownModelFile = new()
+        {
+            Id = (int)UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
+            FileName = UpscaleModelMapping.GetFileName(UpscaleModel.MangaJaNai2x1200pV1Esrgan70k)!,
+            Model = UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
+        };
+        context.UpscaleModelFiles.AddRange(customModelFile, knownModelFile);
+        await context.SaveChangesAsync(ct);
+
+        context.ChapterPageUpscales.Add(
+            new ChapterPageUpscale
+            {
+                ChapterId = chapter.Id,
+                PageIndex = 0,
+                Model = UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
+                ModelFileId = customModelFile.Id,
+                UpscalerVersion = "1.2.3",
+                ExecutionSide = UpscaleExecutionSide.Worker,
+                UpscaledAtUtc = new DateTime(2024, 5, 6, 7, 8, 9, DateTimeKind.Utc),
+                OriginalWidth = 1000,
+                OriginalHeight = 1500,
+                PreprocessedWidth = 1024,
+                PreprocessedHeight = 1536,
+                UpscaledWidth = 2048,
+                UpscaledHeight = 3072,
+                ScaleFactor = ScaleFactor.TwoX,
+                MaxDimension = 2048,
+                MaxDimensionSelected = true,
+                MaxDimensionApplied = false,
+                SmartDownscaleFactor = 0.75,
+                IsGrayscale = false,
+                // Identity + encoding snapshot: Avif stores as 0 (never NULL), so this row also
+                // proves the migrator does not confuse the defined 0 with an unknown value.
+                SourceEntryName = "第１話/001.jpg",
+                OutputEntryName = "第１話/001.avif",
+                CompressionFormat = CompressionFormat.Avif,
+                Quality = 85,
+            }
+        );
+        context.ChapterUpscaleSyncStates.Add(
+            new ChapterUpscaleSyncState
+            {
+                ChapterId = chapter.Id,
+                ArchiveLength = 1234567890123,
+                ArchiveLastWriteUtc = new DateTime(2024, 1, 2, 3, 4, 5, DateTimeKind.Utc),
+                Status = ChapterUpscaleSyncStatus.LegacyMarker,
+                LastAttemptUtc = new DateTime(2024, 6, 7, 8, 9, 10, DateTimeKind.Utc),
+                FailureCount = 2,
+                LastFailureMessage = UnicodeTitle,
+            }
+        );
+
         await context.SaveChangesAsync(ct);
     }
 
@@ -381,6 +442,59 @@ public class DbMigratorDataFidelityTests
         Manga manga = await context.MangaSeries.SingleAsync(ct);
         Assert.Equal(UnicodeTitle, manga.PrimaryTitle);
         Assert.Null(manga.Author);
+
+        // Both model-file lookup identities survive the round trip: the custom row keeps its
+        // reserved id and null Model, the shipped row keeps its deterministic enum identity.
+        List<UpscaleModelFile> copiedFiles = await context
+            .UpscaleModelFiles.OrderBy(f => f.Id)
+            .ToListAsync(ct);
+        Assert.Equal(2, copiedFiles.Count);
+        UpscaleModelFile copiedCustom = copiedFiles.Single(f =>
+            f.FileName == "4x_漫画_Ünïcode.onnx"
+        );
+        Assert.Equal(UpscalerMarkerSchemaLimits.CustomModelIdMinimum, copiedCustom.Id);
+        Assert.Null(copiedCustom.Model);
+        UpscaleModelFile copiedKnown = copiedFiles.Single(f =>
+            f.FileName == UpscaleModelMapping.GetFileName(UpscaleModel.MangaJaNai2x1200pV1Esrgan70k)
+        );
+        Assert.Equal((int)UpscaleModel.MangaJaNai2x1200pV1Esrgan70k, copiedKnown.Id);
+        Assert.Equal(UpscaleModel.MangaJaNai2x1200pV1Esrgan70k, copiedKnown.Model);
+
+        // The page row keeps every value-converted and nullable column across both providers.
+        ChapterPageUpscale page = await context
+            .ChapterPageUpscales.Include(p => p.ModelFile)
+            .SingleAsync(ct);
+        Assert.Equal(0, page.PageIndex);
+        Assert.Equal(UpscaleModel.MangaJaNai2x1200pV1Esrgan70k, page.Model);
+        Assert.Equal(UpscaleExecutionSide.Worker, page.ExecutionSide);
+        Assert.Equal(ScaleFactor.TwoX, page.ScaleFactor);
+        Assert.Equal("1.2.3", page.UpscalerVersion);
+        Assert.Equal("4x_漫画_Ünïcode.onnx", page.ModelFile!.FileName);
+        Assert.Equal(new DateTime(2024, 5, 6, 7, 8, 9, DateTimeKind.Utc), page.UpscaledAtUtc);
+        Assert.Equal(1000, page.OriginalWidth);
+        Assert.Equal(1500, page.OriginalHeight);
+        Assert.Equal(1024, page.PreprocessedWidth);
+        Assert.Equal(1536, page.PreprocessedHeight);
+        Assert.Equal(2048, page.UpscaledWidth);
+        Assert.Equal(3072, page.UpscaledHeight);
+        Assert.Equal(2048, page.MaxDimension);
+        Assert.Equal(true, page.MaxDimensionSelected);
+        Assert.Equal(false, page.MaxDimensionApplied);
+        Assert.Equal(0.75, page.SmartDownscaleFactor);
+        Assert.Equal(false, page.IsGrayscale);
+        Assert.Equal("第１話/001.jpg", page.SourceEntryName);
+        Assert.Equal("第１話/001.avif", page.OutputEntryName);
+        Assert.Equal(CompressionFormat.Avif, page.CompressionFormat);
+        Assert.Equal(85, page.Quality);
+
+        // The sync state keeps its status, archive fingerprint and failure bookkeeping.
+        ChapterUpscaleSyncState sync = await context.ChapterUpscaleSyncStates.SingleAsync(ct);
+        Assert.Equal(ChapterUpscaleSyncStatus.LegacyMarker, sync.Status);
+        Assert.Equal(1234567890123, sync.ArchiveLength);
+        Assert.Equal(new DateTime(2024, 1, 2, 3, 4, 5, DateTimeKind.Utc), sync.ArchiveLastWriteUtc);
+        Assert.Equal(new DateTime(2024, 6, 7, 8, 9, 10, DateTimeKind.Utc), sync.LastAttemptUtc);
+        Assert.Equal(2, sync.FailureCount);
+        Assert.Equal(UnicodeTitle, sync.LastFailureMessage);
     }
 
     private static Task MigrateAsync(

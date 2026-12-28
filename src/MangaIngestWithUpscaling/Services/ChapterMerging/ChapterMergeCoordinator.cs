@@ -8,6 +8,7 @@ using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
+using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
@@ -33,7 +34,10 @@ public class ChapterMergeCoordinator(
     ISplitProcessingCoordinator splitProcessingCoordinator,
     IStringLocalizer<ChapterMergeCoordinator> localizer,
     ILogger<ChapterMergeCoordinator> logger,
-    IChapterMergePostCommitRecoveryService? postCommitRecoveryService = null
+    IChapterMergePostCommitRecoveryService? postCommitRecoveryService = null,
+    IUpscalerJsonHandlingService? upscalerJsonHandlingService = null,
+    IChapterUpscaleSyncService? chapterUpscaleSyncService = null,
+    IChapterUpscaleMetadataService? pageMetadataService = null
 ) : IChapterMergeCoordinator
 {
     private static readonly AsyncLocal<Action<ChapterMergePlan>?> BeforeJournaledWriteHookForTest =
@@ -3097,6 +3101,26 @@ public class ChapterMergeCoordinator(
         // Mark the chapter as not upscaled since new parts were added
         existingMergedChapter.IsUpscaled = false;
 
+        // The transition to non-upscaled must not leave stale per-page rows or sync state behind:
+        // they described the upscaled archive that is about to be replaced. Removing them as
+        // tracked deletes commits them in the caller's same SaveChanges as the flag update, so a
+        // failed save leaves the rows (and the flag) intact and consistent.
+        List<ChapterPageUpscale> stalePageRows = await dbContext
+            .ChapterPageUpscales.Where(row => row.ChapterId == existingMergedChapter.Id)
+            .ToListAsync(cancellationToken);
+        if (stalePageRows.Count > 0)
+        {
+            dbContext.ChapterPageUpscales.RemoveRange(stalePageRows);
+        }
+
+        List<ChapterUpscaleSyncState> staleSyncStates = await dbContext
+            .ChapterUpscaleSyncStates.Where(state => state.ChapterId == existingMergedChapter.Id)
+            .ToListAsync(cancellationToken);
+        if (staleSyncStates.Count > 0)
+        {
+            dbContext.ChapterUpscaleSyncStates.RemoveRange(staleSyncStates);
+        }
+
         // Remove any existing upscaled version since it's now outdated
         string upscaledChapterPath = ChapterArchivePath.In(
             existingMergedChapter,
@@ -6000,7 +6024,8 @@ public class ChapterMergeCoordinator(
                         request,
                         metadataHandlingService,
                         logger,
-                        cancellationToken
+                        cancellationToken,
+                        upscalerJsonHandlingService
                     );
                 stagedWrites.Add(
                     new StagedPlanWrite(orderedPlan, request, chapterWritePaths, staged)
@@ -6207,6 +6232,79 @@ public class ChapterMergeCoordinator(
                         "Could not update merge journal {JournalPath} to DbCommitted.",
                         writeResult.JournalPath
                     );
+                }
+            }
+
+            // Align each merged target's per-page metadata rows with the marker actually published
+            // on disk: upscaled outputs are synced from their archive marker (the schema-2 marker
+            // the writer staged for complete pages, or the legacy schema-1 policy result), non-upscaled outputs keep no rows (the atomic clear in
+            // the database apply already removed them for existing targets; this is the
+            // idempotent safety net for every path). A crash before this point leaves IsUpscaled
+            // targets to the startup backfill and non-upscaled targets already clean; failures
+            // here never fail the committed merge.
+            if (chapterUpscaleSyncService is not null || pageMetadataService is not null)
+            {
+                for (int i = 0; i < written.Count; i++)
+                {
+                    (_, ChapterMergeWriteResult writeResult) = written[i];
+                    Chapter target = targets[i];
+                    try
+                    {
+                        if (writeResult.UpscaledWritten)
+                        {
+                            string? upscaledPath = writeResult.UpscaledTargetFullPath;
+                            if (
+                                string.IsNullOrWhiteSpace(upscaledPath)
+                                && !string.IsNullOrWhiteSpace(library.UpscaledLibraryPath)
+                            )
+                            {
+                                upscaledPath = ChapterArchivePath.In(
+                                    library.UpscaledLibraryPath,
+                                    writeResult.TargetRelativePath
+                                );
+                            }
+
+                            if (upscaledPath is not null && chapterUpscaleSyncService is not null)
+                            {
+                                ChapterUpscaleSyncResult syncResult =
+                                    await chapterUpscaleSyncService.SyncChapterAsync(
+                                        target.Id,
+                                        upscaledPath,
+                                        cancellationToken
+                                    );
+                                if (
+                                    syncResult.Outcome
+                                    is not (
+                                        ChapterUpscaleSyncOutcome.Synced
+                                        or ChapterUpscaleSyncOutcome.LegacyMarker
+                                    )
+                                )
+                                {
+                                    logger.LogWarning(
+                                        "Merged upscaled chapter {ChapterId} did not sync from '{Path}' after the merge commit ({Outcome}).",
+                                        target.Id,
+                                        upscaledPath,
+                                        syncResult.Outcome
+                                    );
+                                }
+                            }
+                        }
+                        else if (pageMetadataService is not null)
+                        {
+                            await pageMetadataService.ClearChapterPageMetadataAsync(
+                                target.Id,
+                                cancellationToken
+                            );
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogError(
+                            ex,
+                            "Could not sync per-page upscale metadata for merged chapter {ChapterId} after the commit; the startup backfill recovers upscaled targets and non-upscaled rows were already cleared with the commit.",
+                            target.Id
+                        );
+                    }
                 }
             }
 
@@ -6476,6 +6574,30 @@ public class ChapterMergeCoordinator(
         {
             target.IsUpscaled = false;
             target.UpscalerProfileId = null;
+
+            // A merged output that is genuinely original/non-upscaled must not keep the target's
+            // per-page rows or sync state. Removing them as tracked deletes commits them in the
+            // same SaveChanges as the row updates, so a crash can never leave stale rows behind
+            // for a non-upscaled target. (Consumed part rows cascade with their chapter rows; a
+            // new target row has none.)
+            if (targetId is int clearTargetId)
+            {
+                List<ChapterPageUpscale> pageRows = await dbContext
+                    .ChapterPageUpscales.Where(row => row.ChapterId == clearTargetId)
+                    .ToListAsync(cancellationToken);
+                if (pageRows.Count > 0)
+                {
+                    dbContext.ChapterPageUpscales.RemoveRange(pageRows);
+                }
+
+                List<ChapterUpscaleSyncState> syncStates = await dbContext
+                    .ChapterUpscaleSyncStates.Where(state => state.ChapterId == clearTargetId)
+                    .ToListAsync(cancellationToken);
+                if (syncStates.Count > 0)
+                {
+                    dbContext.ChapterUpscaleSyncStates.RemoveRange(syncStates);
+                }
+            }
         }
 
         MergedChapterInfo? info = targetId is int lookupTargetId

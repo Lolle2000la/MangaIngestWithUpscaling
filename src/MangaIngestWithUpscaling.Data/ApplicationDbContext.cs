@@ -5,6 +5,7 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Shared.Data.Abstractions;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using Microsoft.AspNetCore.DataProtection.EntityFrameworkCore;
 using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore;
@@ -36,6 +37,9 @@ public class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options
     public DbSet<FilteredImage> FilteredImages { get; set; }
     public DbSet<StripSplitFinding> StripSplitFindings { get; set; }
     public DbSet<ChapterSplitProcessingState> ChapterSplitProcessingStates { get; set; }
+    public DbSet<UpscaleModelFile> UpscaleModelFiles { get; set; }
+    public DbSet<ChapterPageUpscale> ChapterPageUpscales { get; set; }
+    public DbSet<ChapterUpscaleSyncState> ChapterUpscaleSyncStates { get; set; }
 
     public DbSet<DataProtectionKey> DataProtectionKeys { get; set; } = null!;
 
@@ -280,6 +284,131 @@ public class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options
         builder.Entity<ApiKey>(entity =>
         {
             entity.HasIndex(e => e.Key).IsUnique();
+        });
+
+        builder.Entity<UpscaleModelFile>(entity =>
+        {
+            entity.Property(e => e.FileName).HasMaxLength(255);
+            entity.HasIndex(e => e.FileName).IsUnique();
+
+            // Same tolerant enum storage as ChapterPageUpscale.Model: in-memory null, Unknown (0)
+            // or an undefined number is stored as DB NULL, and DB NULL/0/undefined reads as null.
+            entity
+                .Property(e => e.Model)
+                .HasConversion(
+                    v =>
+                        v.HasValue && v.Value != UpscaleModel.Unknown && Enum.IsDefined(v.Value)
+                            ? (int?)v.Value
+                            : null,
+                    v =>
+                        v.HasValue && v.Value != 0 && Enum.IsDefined((UpscaleModel)v.Value)
+                            ? (UpscaleModel?)v.Value
+                            : null
+                );
+            // One row per shipped model: the filter leaves custom rows (Model NULL) unconstrained
+            // while keeping the known-model identity unique. The quoted identifier works verbatim
+            // on both SQLite and PostgreSQL.
+            entity.HasIndex(e => e.Model).IsUnique().HasFilter("\"Model\" IS NOT NULL");
+        });
+
+        builder.Entity<ChapterPageUpscale>(entity =>
+        {
+            // Composite key: one row per page position within a chapter. ChapterId leads the key,
+            // so it needs no separate FK index.
+            entity.HasKey(e => new { e.ChapterId, e.PageIndex });
+
+            entity
+                .HasOne(e => e.Chapter)
+                .WithMany()
+                .HasForeignKey(e => e.ChapterId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            // The model-file lookup is shared and outlives chapters: a referenced file must not be
+            // deletable while a page still points at it.
+            entity
+                .HasOne(e => e.ModelFile)
+                .WithMany()
+                .HasForeignKey(e => e.ModelFileId)
+                .OnDelete(DeleteBehavior.Restrict);
+
+            // Tolerant enum storage: in-memory null, Unknown (0) or an undefined number is stored
+            // as DB NULL (never 0), and DB NULL/0/an undefined number reads back as null without
+            // throwing. DB NULL is the canonical "unknown" for these per-page columns.
+            entity
+                .Property(e => e.Model)
+                .HasConversion(
+                    v =>
+                        v.HasValue && v.Value != UpscaleModel.Unknown && Enum.IsDefined(v.Value)
+                            ? (int?)v.Value
+                            : null,
+                    v =>
+                        v.HasValue && v.Value != 0 && Enum.IsDefined((UpscaleModel)v.Value)
+                            ? (UpscaleModel?)v.Value
+                            : null
+                );
+            entity
+                .Property(e => e.ExecutionSide)
+                .HasConversion(
+                    v =>
+                        v.HasValue
+                        && v.Value != UpscaleExecutionSide.Unknown
+                        && Enum.IsDefined(v.Value)
+                            ? (int?)v.Value
+                            : null,
+                    v =>
+                        v.HasValue && v.Value != 0 && Enum.IsDefined((UpscaleExecutionSide)v.Value)
+                            ? (UpscaleExecutionSide?)v.Value
+                            : null
+                );
+            entity
+                .Property(e => e.ScaleFactor)
+                .HasConversion(
+                    v =>
+                        v.HasValue && v.Value != ScaleFactor.Unknown && Enum.IsDefined(v.Value)
+                            ? (int?)v.Value
+                            : null,
+                    v =>
+                        v.HasValue && v.Value != 0 && Enum.IsDefined((ScaleFactor)v.Value)
+                            ? (ScaleFactor?)v.Value
+                            : null
+                );
+            // CompressionFormat is the one per-page enum without an Unknown member: Avif (0) is a
+            // defined value and MUST round-trip as 0, never as NULL. So unlike the converters
+            // above, 0 is not filtered on write, and a stored 0 reads back as Avif; only NULL and
+            // an undefined number (0..3 are all defined) read as null.
+            entity
+                .Property(e => e.CompressionFormat)
+                .HasConversion(
+                    v => v.HasValue && Enum.IsDefined(v.Value) ? (int?)v.Value : null,
+                    v =>
+                        v.HasValue && Enum.IsDefined((CompressionFormat)v.Value)
+                            ? (CompressionFormat?)v.Value
+                            : null
+                );
+        });
+
+        builder.Entity<ChapterUpscaleSyncState>(entity =>
+        {
+            // One sync-state row per chapter; the chapter id is both the key and the foreign key.
+            entity.HasKey(e => e.ChapterId);
+
+            entity
+                .HasOne(e => e.Chapter)
+                .WithOne()
+                .HasForeignKey<ChapterUpscaleSyncState>(e => e.ChapterId)
+                .OnDelete(DeleteBehavior.Cascade);
+
+            // Unlike the per-page enums, Unknown (0) is a meaningful stored status here, so it is
+            // persisted as 0 (never NULL). Reads tolerate an undefined stored number as Unknown.
+            entity
+                .Property(e => e.Status)
+                .HasConversion(
+                    v => (int)v,
+                    v =>
+                        Enum.IsDefined((ChapterUpscaleSyncStatus)v)
+                            ? (ChapterUpscaleSyncStatus)v
+                            : ChapterUpscaleSyncStatus.Unknown
+                );
         });
     }
 }

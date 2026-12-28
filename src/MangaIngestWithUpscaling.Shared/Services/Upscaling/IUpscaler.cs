@@ -85,6 +85,49 @@ public interface IUpscaler
 public interface ISpoolContextUpscaler : IUpscaler { }
 
 /// <summary>
+///     Result of a whole-chapter upscale whose engine captured per-page execution metadata.
+///     <see cref="Pages" /> is null when the run produced no per-page metadata (the output already
+///     existed, or the producer could not describe the run); otherwise it holds one entry per
+///     upscaled page, sorted by page index.
+/// </summary>
+public sealed record UpscaledChapterResult(IReadOnlyList<PageUpscaleMetadata>? Pages);
+
+/// <summary>
+///     Marker for an <see cref="IUpscaler" /> whose upscale path returns the per-page execution
+///     metadata the engine captured, so a caller can persist it with the archive (full marker
+///     write). The plain <see cref="IUpscaler" /> members are unchanged; callers that need the
+///     metadata resolve this capability and call the metadata overloads.
+/// </summary>
+public interface IUpscalerWithMetadata : IUpscaler
+{
+    /// <summary>
+    ///     Preprocesses and upscales <paramref name="inputPath" />, returning the per-page execution
+    ///     metadata of the upscaled chapter.
+    /// </summary>
+    Task<UpscaledChapterResult> UpscaleWithMetadataAsync(
+        string inputPath,
+        string outputPath,
+        UpscalerProfile profile,
+        IProgress<UpscaleProgress>? progress,
+        PageUpscaleSpoolContext? spoolContext,
+        CancellationToken cancellationToken
+    );
+
+    /// <summary>
+    ///     Upscales a previously preprocessed input, returning the per-page execution metadata of
+    ///     the upscaled chapter.
+    /// </summary>
+    Task<UpscaledChapterResult> UpscalePreprocessedWithMetadataAsync(
+        IPreprocessedInput preprocessed,
+        string outputPath,
+        UpscalerProfile profile,
+        IProgress<UpscaleProgress>? progress,
+        PageUpscaleSpoolContext? spoolContext,
+        CancellationToken cancellationToken
+    );
+}
+
+/// <summary>
 /// Disposable handle to the archive (temporary preprocessed CBZ, or the original path) that
 /// should be upscaled. Disposing releases the temporary file when one was created.
 /// </summary>

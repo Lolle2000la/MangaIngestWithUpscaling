@@ -627,6 +627,13 @@ public class ImageResizeService(
     {
         using var image = Image.NewFromFile(imagePath);
 
+        // Raw decoded size before any resize: the per-page metadata must distinguish "unchanged"
+        // from "resized down to this size", which the final Width/Height alone cannot.
+        int originalWidth = image.Width;
+        int originalHeight = image.Height;
+        int? maxDimension = options.MaxDimension is > 0 ? options.MaxDimension : null;
+        bool maxDimensionSelected = options.MaxDimension is > 0;
+
         var needsResize =
             options.MaxDimension.HasValue
             && options.MaxDimension.Value > 0
@@ -695,14 +702,24 @@ public class ImageResizeService(
                 image.Width,
                 image.Height
             );
+            // Nothing renames the page, so the entry name before and after preprocessing is the
+            // same; both fields carry it.
+            string entryName = PreprocessedPageMetadata.NormalizeEntryName(
+                Path.GetRelativePath(directory, imagePath)
+            );
             return new PreprocessedPageMetadata(
-                PreprocessedPageMetadata.NormalizeEntryName(
-                    Path.GetRelativePath(directory, imagePath)
-                ),
+                entryName,
                 image.Width,
                 image.Height,
                 OnnxUpscaleEngine.IsGrayscale(image, options.GrayscaleDetectionThreshold),
-                HasConfidence: true
+                HasConfidence: true,
+                OriginalWidth: originalWidth,
+                OriginalHeight: originalHeight,
+                MaxDimension: maxDimension,
+                MaxDimensionSelected: maxDimensionSelected,
+                MaxDimensionApplied: false,
+                SmartDownscaleFactor: null,
+                OriginalEntryName: entryName
             );
         }
 
@@ -804,6 +821,8 @@ public class ImageResizeService(
             // Metadata is taken from the already-decoded (and possibly resized) image, so the
             // grouping scheduler never has to decode the page a second time. The final installed name
             // is used so a format conversion's new extension is what the archive entry will carry.
+            // OriginalEntryName keeps the pre-conversion entry: a conversion renames the page, and
+            // the caller pairs the result with the source entry through it.
             return new PreprocessedPageMetadata(
                 PreprocessedPageMetadata.NormalizeEntryName(
                     Path.GetRelativePath(directory, finalPath)
@@ -811,7 +830,16 @@ public class ImageResizeService(
                 processedImage.Width,
                 processedImage.Height,
                 OnnxUpscaleEngine.IsGrayscale(processedImage, options.GrayscaleDetectionThreshold),
-                HasConfidence: true
+                HasConfidence: true,
+                OriginalWidth: originalWidth,
+                OriginalHeight: originalHeight,
+                MaxDimension: maxDimension,
+                MaxDimensionSelected: maxDimensionSelected,
+                MaxDimensionApplied: needsResize,
+                SmartDownscaleFactor: needsSmartDownscale ? smartDownscaleFactor : null,
+                OriginalEntryName: PreprocessedPageMetadata.NormalizeEntryName(
+                    Path.GetRelativePath(directory, imagePath)
+                )
             );
         }
         finally

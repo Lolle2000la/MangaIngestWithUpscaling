@@ -15,6 +15,13 @@ using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+// The generated proto types share names with the shared DTOs/enum this file also uses; qualify
+// both sides so neither is ever resolved by accident.
+using ProtoPageUpscaleExecutionSide = MangaIngestWithUpscaling.Api.Upscaling.PageUpscaleExecutionSide;
+using ProtoPageUpscaleMetadata = MangaIngestWithUpscaling.Api.Upscaling.PageUpscaleMetadata;
+using ProtoScaleFactor = MangaIngestWithUpscaling.Api.Upscaling.ScaleFactor;
+using SharedCompressionFormat = MangaIngestWithUpscaling.Shared.Data.LibraryManagement.CompressionFormat;
+using SharedPageUpscaleMetadata = MangaIngestWithUpscaling.Shared.Services.Upscaling.PageUpscaleMetadata;
 using UpscalerProfile = MangaIngestWithUpscaling.Shared.Data.LibraryManagement.UpscalerProfile;
 
 namespace MangaIngestWithUpscaling.RemoteWorker.Background;
@@ -192,6 +199,12 @@ public sealed class PageStreamClient(
         Dictionary<int, string> nameByIndex = manifest.Pages.ToDictionary(
             p => p.Index,
             p => p.SourceName
+        );
+        // The manifest's output entry per index: the page's identity on the produced side, which
+        // the upload metadata carries (the worker-temp preprocessing name is not the archive's).
+        Dictionary<int, string> outputNameByIndex = manifest.Pages.ToDictionary(
+            p => p.Index,
+            p => p.OutputName
         );
         var indexByName = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (var page in manifest.Pages)
@@ -389,7 +402,19 @@ public sealed class PageStreamClient(
                 if (file.Status == UpscaleJobStatus.Success)
                 {
                     uploads.Writer.TryWrite(
-                        new PageUpload(doneIndex, file.Output, DeleteAfterUpload: true)
+                        new PageUpload(
+                            doneIndex,
+                            file.Output,
+                            DeleteAfterUpload: true,
+                            // The manifest names the page on both sides of the stream; the engine's
+                            // record cannot know the archive context, so stamp it here.
+                            Metadata: BuildPageUpscaleMetadata(
+                                doneIndex,
+                                file,
+                                nameByIndex.GetValueOrDefault(doneIndex),
+                                outputNameByIndex.GetValueOrDefault(doneIndex)
+                            )
+                        )
                     );
                     // The worker has finished this page, so its fetched source copy can go; this
                     // keeps the source directory from growing to a second copy of the chapter.
@@ -1087,6 +1112,7 @@ public sealed class PageStreamClient(
                     // currentPath — is what the engine must read, or it is handed a deleted file.
                     // Falling back to currentPath keeps the no-preprocessing and no-op cases correct.
                     string pagePath = currentPath;
+                    PreprocessedPageMetadata? preprocessedMetadata = null;
                     if (resizeService is not null)
                     {
                         // Preprocessing already decoded the page, so reuse the final dimensions and
@@ -1106,6 +1132,7 @@ public sealed class PageStreamClient(
                         if (preprocessed?.Metadata is { } pageMetadata)
                         {
                             fetchedMetadata?.TryAdd(currentIndex, pageMetadata);
+                            preprocessedMetadata = pageMetadata;
                         }
                     }
 
@@ -1114,7 +1141,15 @@ public sealed class PageStreamClient(
                     // a format conversion has already renamed away.
                     fetchedPaths?.TryAdd(currentIndex, pagePath);
 
-                    yield return new ChapterPage(currentIndex, currentName, pagePath);
+                    // Carry what preprocessing learned with the page, so the page-done side can copy
+                    // it into the page's execution metadata instead of decoding the page a second
+                    // time. Null when the page reached the engine unprocessed.
+                    yield return new ChapterPage(
+                        currentIndex,
+                        currentName,
+                        pagePath,
+                        preprocessedMetadata
+                    );
                 }
             }
         }
@@ -1285,7 +1320,10 @@ public sealed class PageStreamClient(
             }
 
             // Mark the end of the page so the server can reject a truncated upload (e.g. the worker
-            // died mid-page) instead of committing a partial page as if it were whole.
+            // died mid-page) instead of committing a partial page as if it were whole. The
+            // capability-gated per-page metadata rides on this final chunk only: a page whose upload
+            // is truncated never commits metadata for bytes the server never received, and a legacy
+            // server (capability not negotiated) keeps the previous wire shape.
             await call.RequestStream.WriteAsync(
                 new UploadPageChunk
                 {
@@ -1297,6 +1335,11 @@ public sealed class PageStreamClient(
                     ContentIdentity = identity,
                     EngineIdentity = engineIdentityValue,
                     AttemptId = attemptId,
+                    PageUpscaleMetadata = ServerCapabilities.Has(
+                        UpscalingCapabilities.PageUpscaleMetadata
+                    )
+                        ? ToProtoPageUpscaleMetadata(upload.Metadata)
+                        : null,
                 },
                 stoppingToken
             );
@@ -1384,7 +1427,217 @@ public sealed class PageStreamClient(
         }
     }
 
-    private sealed record PageUpload(int PageIndex, string Path, bool DeleteAfterUpload);
+    private sealed record PageUpload(
+        int PageIndex,
+        string Path,
+        bool DeleteAfterUpload,
+        SharedPageUpscaleMetadata? Metadata = null
+    );
+
+    /// <summary>
+    ///     Builds the per-page execution metadata carried on a page upload: the engine's record when
+    ///     it captured one (model, dimensions, encoding snapshot, preprocessing decisions), stamped
+    ///     with the facts this run knows and the engine cannot — the page's manifest index, the
+    ///     worker as the producing side, the manifest's source/output entry names and the upscaler
+    ///     build version. The manifest names override whatever a worker-temp preprocessing original
+    ///     name carried: they are the archive's truth for this page. A page the engine did not
+    ///     describe degrades to those facts alone; the server sanitizes whatever arrives.
+    /// </summary>
+    private static SharedPageUpscaleMetadata BuildPageUpscaleMetadata(
+        int pageIndex,
+        UpscaleJobFile file,
+        string? sourceEntryName = null,
+        string? outputEntryName = null
+    )
+    {
+        SharedPageUpscaleMetadata? engineMetadata = file.Metadata;
+        return (engineMetadata ?? new SharedPageUpscaleMetadata { PageIndex = pageIndex }) with
+        {
+            PageIndex = pageIndex,
+            ExecutionSide = UpscaleExecutionSide.Worker,
+            UpscalerVersion = engineMetadata?.UpscalerVersion ?? EngineIdentity.BuildVersion(),
+            UpscaledAtUtc = engineMetadata?.UpscaledAtUtc ?? DateTime.UtcNow,
+            ModelFileName = NormalizeModelFileName(engineMetadata?.ModelFileName),
+            SourceEntryName = NormalizeEntryNameOrNull(sourceEntryName),
+            OutputEntryName = NormalizeEntryNameOrNull(outputEntryName),
+        };
+    }
+
+    /// <summary>
+    ///     Normalizes a relative archive entry name to the canonical form (forward slashes, no
+    ///     leading <c>./</c> or <c>/</c>), or null when empty.
+    /// </summary>
+    private static string? NormalizeEntryNameOrNull(string? entryName)
+    {
+        if (string.IsNullOrWhiteSpace(entryName))
+        {
+            return null;
+        }
+
+        string normalized = PreprocessedPageMetadata.NormalizeEntryName(entryName);
+        return normalized.Length == 0 ? null : normalized;
+    }
+
+    /// <summary>
+    ///     Reduces a model file name or path to its base name (the form the marker and DB rows
+    ///     record), or null when empty. Both separators are handled because the worker may run on
+    ///     either platform.
+    /// </summary>
+    private static string? NormalizeModelFileName(string? fileName)
+    {
+        if (string.IsNullOrWhiteSpace(fileName))
+        {
+            return null;
+        }
+
+        string normalized = fileName!.Replace('\\', '/');
+        normalized = normalized[(normalized.LastIndexOf('/') + 1)..];
+        return normalized.Length == 0 ? null : normalized;
+    }
+
+    /// <summary>
+    ///     Maps the shared per-page metadata record onto its wire form. Every optional field is
+    ///     set only when the record carries a value, so "unknown" stays absent on the wire instead
+    ///     of traveling as a zero/empty placeholder the server would have to guess about.
+    /// </summary>
+    private static ProtoPageUpscaleMetadata? ToProtoPageUpscaleMetadata(
+        SharedPageUpscaleMetadata? metadata
+    )
+    {
+        if (metadata is null)
+        {
+            return null;
+        }
+
+        var proto = new ProtoPageUpscaleMetadata
+        {
+            PageIndex = metadata.PageIndex,
+            Model = (int)metadata.Model,
+            ExecutionSide = metadata.ExecutionSide switch
+            {
+                UpscaleExecutionSide.Server => ProtoPageUpscaleExecutionSide.Server,
+                UpscaleExecutionSide.Worker => ProtoPageUpscaleExecutionSide.Worker,
+                _ => ProtoPageUpscaleExecutionSide.Unspecified,
+            },
+            ScaleFactor = (ProtoScaleFactor)(int)metadata.ScaleFactor,
+        };
+
+        if (!string.IsNullOrEmpty(metadata.ModelFileName))
+        {
+            proto.ModelFileName = metadata.ModelFileName;
+        }
+
+        if (!string.IsNullOrEmpty(metadata.UpscalerVersion))
+        {
+            proto.UpscalerVersion = metadata.UpscalerVersion;
+        }
+
+        if (metadata.UpscaledAtUtc is { } upscaledAt)
+        {
+            // Mirror the marker mapping's normalization: a Local instant converts, an Unspecified
+            // one is read as UTC, so the wire value is always a true Unix millisecond instant.
+            DateTime utc = upscaledAt.Kind switch
+            {
+                DateTimeKind.Utc => upscaledAt,
+                DateTimeKind.Local => upscaledAt.ToUniversalTime(),
+                _ => DateTime.SpecifyKind(upscaledAt, DateTimeKind.Utc),
+            };
+            proto.UpscaledAtUnixMs = new DateTimeOffset(
+                utc,
+                TimeSpan.Zero
+            ).ToUnixTimeMilliseconds();
+        }
+
+        if (metadata.OriginalWidth is int originalWidth)
+        {
+            proto.OriginalWidth = originalWidth;
+        }
+
+        if (metadata.OriginalHeight is int originalHeight)
+        {
+            proto.OriginalHeight = originalHeight;
+        }
+
+        if (metadata.PreprocessedWidth is int preprocessedWidth)
+        {
+            proto.PreprocessedWidth = preprocessedWidth;
+        }
+
+        if (metadata.PreprocessedHeight is int preprocessedHeight)
+        {
+            proto.PreprocessedHeight = preprocessedHeight;
+        }
+
+        if (metadata.UpscaledWidth is int upscaledWidth)
+        {
+            proto.UpscaledWidth = upscaledWidth;
+        }
+
+        if (metadata.UpscaledHeight is int upscaledHeight)
+        {
+            proto.UpscaledHeight = upscaledHeight;
+        }
+
+        if (metadata.MaxDimension is int maxDimension)
+        {
+            proto.MaxDimension = maxDimension;
+        }
+
+        if (metadata.MaxDimensionSelected is bool maxDimensionSelected)
+        {
+            proto.MaxDimensionSelected = maxDimensionSelected;
+        }
+
+        if (metadata.MaxDimensionApplied is bool maxDimensionApplied)
+        {
+            proto.MaxDimensionApplied = maxDimensionApplied;
+        }
+
+        // A non-finite factor would fault protobuf serialization; the field is optional, so leave
+        // it absent (the server reads that as "none applied") instead of crashing the upload.
+        if (
+            metadata.SmartDownscaleFactor is double smartDownscaleFactor
+            && !double.IsNaN(smartDownscaleFactor)
+            && !double.IsInfinity(smartDownscaleFactor)
+        )
+        {
+            proto.SmartDownscaleFactor = smartDownscaleFactor;
+        }
+
+        if (metadata.IsGrayscale is bool isGrayscale)
+        {
+            proto.IsGrayscale = isGrayscale;
+        }
+
+        // The encoding snapshot and the page identity ride on the wire as optionals/strings: an
+        // unknown value stays absent instead of traveling as a zero/empty placeholder. The
+        // compression format uses the shared numbering where 0 (Avif) is a defined value, so its
+        // presence — not its number — carries "known".
+        if (
+            metadata.CompressionFormat is SharedCompressionFormat compressionFormat
+            && Enum.IsDefined(compressionFormat)
+        )
+        {
+            proto.CompressionFormat = (int)compressionFormat;
+        }
+
+        if (metadata.Quality is int quality)
+        {
+            proto.Quality = quality;
+        }
+
+        if (!string.IsNullOrEmpty(metadata.SourceEntryName))
+        {
+            proto.SourceEntryName = metadata.SourceEntryName;
+        }
+
+        if (!string.IsNullOrEmpty(metadata.OutputEntryName))
+        {
+            proto.OutputEntryName = metadata.OutputEntryName;
+        }
+
+        return proto;
+    }
 
     /// <summary>Deletes a temp file, logging (not throwing) any failure.</summary>
     private void TryDeleteFile(string path, int pageIndex)

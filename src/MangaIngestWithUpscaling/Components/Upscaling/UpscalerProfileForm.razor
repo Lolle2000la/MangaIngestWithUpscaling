@@ -15,6 +15,13 @@
                 @bind-Value:after="OnInputChanged" Required="true" HelperText="@Loc["ScalingFactorHelper"]">
                 @foreach (ScaleFactor factor in Enum.GetValues(typeof(ScaleFactor)))
                 {
+                    @* Unknown is not a selectable profile scale factor: it has no display name
+                       resource, and markers written with it would fail the marker's own strict
+                       root validation (scalingFactor >= 1). *@
+                    if (factor == ScaleFactor.Unknown)
+                    {
+                        continue;
+                    }
                     <MudSelectItem Value="@factor">@SharedLoc[$"ScaleFactor_{factor}"]</MudSelectItem>
                 }
             </MudSelect>
@@ -61,7 +68,12 @@
 
     private bool Validate()
     {
-        bool requiredElementsValid = !string.IsNullOrWhiteSpace(Profile.Name);
+        // The scale factor is validated, not just offered: a profile carrying Unknown (or an
+        // undefined enum number) must not validate into a save — the options loop only keeps the
+        // dropdown clean, it does not guard against a profile that arrives with a bad factor.
+        bool requiredElementsValid =
+            !string.IsNullOrWhiteSpace(Profile.Name)
+            && UpscalerProfileValidation.IsSelectableScalingFactor(Profile.ScalingFactor);
         return requiredElementsValid;
     }
 }

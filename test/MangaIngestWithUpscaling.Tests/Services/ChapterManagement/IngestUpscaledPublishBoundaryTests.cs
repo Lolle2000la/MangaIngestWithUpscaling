@@ -11,6 +11,7 @@ using MangaIngestWithUpscaling.Services.ChapterRecognition;
 using MangaIngestWithUpscaling.Services.ImageFiltering;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.LibraryFiltering;
+using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
@@ -90,6 +91,142 @@ public class IngestUpscaledPublishBoundaryTests : IAsyncDisposable
         Assert.DoesNotContain(Directory.GetFiles(Path.GetDirectoryName(targetPath)!), path =>
             path.EndsWith(".tmp", StringComparison.Ordinal)
         );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenUpscaledIngestMarksExistingChapterRow_SyncsMarkerIntoPerPageRows()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ApplicationDbContext db = _testDb.Context;
+        (Library library, Manga manga, string originalRoot, string upscaledRoot) = await SeedAsync(
+            db,
+            "sync-updated"
+        );
+
+        // The chapter row already exists: the guarded mark update commits immediately, so the
+        // marker sync must run right after the mark, against the published target path.
+        db.Chapters.Add(
+            new Chapter
+            {
+                FileName = "Chapter 1.cbz",
+                RelativePath = Path.Combine("Series", "Chapter 1.cbz"),
+                Manga = manga,
+            }
+        );
+        await db.SaveChangesAsync(ct);
+        int chapterId = (await db.Chapters.SingleAsync(c => c.FileName == "Chapter 1.cbz", ct)).Id;
+
+        IChapterUpscaleSyncService sync = RecordingUpscaleSyncService();
+        IngestSetup setup = BuildIngestProcessor(db, new GenericFileSystem(), sync);
+        FoundChapter chapter = CreateChapter();
+
+        string originalPath = Path.Combine(originalRoot, chapter.RelativePath);
+        string upscaledPath = Path.Combine(upscaledRoot, chapter.RelativePath);
+        CreateArchive(originalPath, 1);
+        CreateArchive(upscaledPath, 2);
+        string targetPath = Path.Combine(library.UpscaledLibraryPath!, "Series", "Chapter 1.cbz");
+
+        StubDependencies(setup, library, manga, originalRoot, upscaledRoot, upscaledPath, chapter);
+
+        await setup.Processor.ProcessAsync(library, ct);
+
+        Assert.True((await db.Chapters.SingleAsync(c => c.Id == chapterId, ct)).IsUpscaled);
+        Assert.True(File.Exists(targetPath));
+        await sync.Received(1)
+            .SyncChapterAsync(chapterId, targetPath, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenUpscaledIngestAddsChapterRow_SyncsMarkerAfterTheWorkUnitSave()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ApplicationDbContext db = _testDb.Context;
+        (Library library, Manga manga, string originalRoot, string upscaledRoot) = await SeedAsync(
+            db,
+            "sync-added"
+        );
+
+        // No row exists yet: the ingest adds it in-memory and the work-unit save persists it, so
+        // the marker sync must wait for that save and then run against the real chapter id.
+        IChapterUpscaleSyncService sync = RecordingUpscaleSyncService();
+        IngestSetup setup = BuildIngestProcessor(db, new GenericFileSystem(), sync);
+        FoundChapter chapter = CreateChapter();
+
+        string originalPath = Path.Combine(originalRoot, chapter.RelativePath);
+        string upscaledPath = Path.Combine(upscaledRoot, chapter.RelativePath);
+        CreateArchive(originalPath, 1);
+        CreateArchive(upscaledPath, 2);
+        string targetPath = Path.Combine(library.UpscaledLibraryPath!, "Series", "Chapter 1.cbz");
+
+        StubDependencies(setup, library, manga, originalRoot, upscaledRoot, upscaledPath, chapter);
+
+        await setup.Processor.ProcessAsync(library, ct);
+
+        Chapter stored = Assert.Single(
+            await db.Chapters.Where(c => c.FileName == "Chapter 1.cbz").ToListAsync(ct)
+        );
+        Assert.True(stored.IsUpscaled);
+        Assert.True(File.Exists(targetPath));
+        await sync.Received(1)
+            .SyncChapterAsync(stored.Id, targetPath, Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ProcessAsync_WhenUpscaleRowSyncFails_StillPublishesAndMarksTheChapter()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        ApplicationDbContext db = _testDb.Context;
+        (Library library, Manga manga, string originalRoot, string upscaledRoot) = await SeedAsync(
+            db,
+            "sync-failure"
+        );
+
+        db.Chapters.Add(
+            new Chapter
+            {
+                FileName = "Chapter 1.cbz",
+                RelativePath = Path.Combine("Series", "Chapter 1.cbz"),
+                Manga = manga,
+            }
+        );
+        await db.SaveChangesAsync(ct);
+        int chapterId = (await db.Chapters.SingleAsync(c => c.FileName == "Chapter 1.cbz", ct)).Id;
+
+        // A failing row sync must never abort the ingest: the archive is published, the row is
+        // marked and the failure is left for the integrity backfill to recover.
+        IChapterUpscaleSyncService sync = Substitute.For<IChapterUpscaleSyncService>();
+        sync.SyncChapterAsync(Arg.Any<int>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(
+                Task.FromException<ChapterUpscaleSyncResult>(
+                    new InvalidOperationException("db down")
+                )
+            );
+        IngestSetup setup = BuildIngestProcessor(db, new GenericFileSystem(), sync);
+        FoundChapter chapter = CreateChapter();
+
+        string originalPath = Path.Combine(originalRoot, chapter.RelativePath);
+        string upscaledPath = Path.Combine(upscaledRoot, chapter.RelativePath);
+        CreateArchive(originalPath, 1);
+        CreateArchive(upscaledPath, 2);
+        string targetPath = Path.Combine(library.UpscaledLibraryPath!, "Series", "Chapter 1.cbz");
+
+        StubDependencies(setup, library, manga, originalRoot, upscaledRoot, upscaledPath, chapter);
+
+        await setup.Processor.ProcessAsync(library, ct);
+
+        Assert.True((await db.Chapters.SingleAsync(c => c.Id == chapterId, ct)).IsUpscaled);
+        Assert.True(File.Exists(targetPath));
+    }
+
+    private static IChapterUpscaleSyncService RecordingUpscaleSyncService()
+    {
+        IChapterUpscaleSyncService sync = Substitute.For<IChapterUpscaleSyncService>();
+        sync.SyncChapterAsync(Arg.Any<int>(), Arg.Any<string>(), Arg.Any<CancellationToken>())
+            .Returns(new ChapterUpscaleSyncResult(ChapterUpscaleSyncOutcome.Synced, 1));
+        return sync;
     }
 
     [Fact]
@@ -1035,7 +1172,11 @@ public class IngestUpscaledPublishBoundaryTests : IAsyncDisposable
         setup.Cbz.FixImageExtensionsInCbz(Arg.Any<string>()).Returns(false);
     }
 
-    private static IngestSetup BuildIngestProcessor(ApplicationDbContext db, IFileSystem fileSystem)
+    private static IngestSetup BuildIngestProcessor(
+        ApplicationDbContext db,
+        IFileSystem fileSystem,
+        IChapterUpscaleSyncService? upscaleSyncService = null
+    )
     {
         var chapterRecognition = Substitute.For<IChapterInIngestRecognitionService>();
         var renaming = Substitute.For<ILibraryRenamingService>();
@@ -1107,7 +1248,8 @@ public class IngestUpscaledPublishBoundaryTests : IAsyncDisposable
             imageFilter,
             chapterProcessingService,
             splitCoordinator,
-            Substitute.For<IStringLocalizer<IngestProcessor>>()
+            Substitute.For<IStringLocalizer<IngestProcessor>>(),
+            upscaleSyncService
         );
 
         return new IngestSetup(

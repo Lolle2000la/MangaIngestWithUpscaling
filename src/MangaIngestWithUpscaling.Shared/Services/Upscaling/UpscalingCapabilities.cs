@@ -35,6 +35,14 @@ public enum UpscalingCapabilities
     /// </summary>
     SessionMetrics = 4,
 
+    /// <summary>
+    ///     Page uploads carry per-page execution metadata (model, dimensions, scale, timing) on the
+    ///     final chunk, so the server can journal it with the spooled page, write it into the
+    ///     assembled chapter's marker and persist it per page. Absent on a legacy peer; the server
+    ///     then degrades each page's metadata to what it can observe itself.
+    /// </summary>
+    PageUpscaleMetadata = 8,
+
     /// <summary>Every capability this build speaks.</summary>
-    Supported = DurableSpool | AttemptBoundUploads | SessionMetrics,
+    Supported = DurableSpool | AttemptBoundUploads | SessionMetrics | PageUpscaleMetadata,
 }
