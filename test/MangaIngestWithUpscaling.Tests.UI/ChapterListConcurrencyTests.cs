@@ -11,6 +11,7 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
@@ -29,6 +30,7 @@ using Microsoft.AspNetCore.Hosting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using MudBlazor;
 using MudBlazor.Services;
 using NSubstitute;
@@ -150,6 +152,13 @@ public class ChapterListConcurrencyTests : BunitContext
         Services.AddSingleton(_subMetadataHandler);
         Services.AddSingleton(_subWebHostEnvironment);
         Services.AddSingleton(_subTaskQueue);
+        Services.AddSingleton(sp => new UnifiedTaskScheduler(
+            sp.GetRequiredService<IServiceScopeFactory>(),
+            new TaskDefinitionCatalog(),
+            new TaskHandlerRegistry(),
+            new SpoolAdmissionController(() => 0L, () => long.MaxValue),
+            NullLogger<UnifiedTaskScheduler>.Instance
+        ));
         Services.AddSingleton(_subChapterChangedNotifier);
         Services.AddSingleton(_subChapterDeletion);
         Services.AddSingleton(_subLibraryIntegrityChecker);
@@ -533,11 +542,16 @@ public class ChapterListConcurrencyTests : BunitContext
             Assert.False(pending.IsCompleted);
 
             // While the confirmation dialog is open another gated action must still complete.
+            // UpscaleChapter now routes through UnifiedTaskScheduler.EnqueueUpscaleJobAsync
+            // rather than ITaskQueue.EnqueueAsync.
             Task upscale = component.InvokeAsync(() =>
                 InvokePrivateTask(component.Instance, "UpscaleChapter", chapter)
             );
-            await upscaleQueued.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
             await upscale.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            await using (ApplicationDbContext verifyDb = _testDb.CreateContext())
+            {
+                Assert.True(await verifyDb.TaskJobs.AnyAsync(j => j.Kind == "Upscale", ct));
+            }
             Assert.False(pending.IsCompleted);
             await _subTaskQueue.DidNotReceive().EnqueueAsync(Arg.Any<ApplySplitsTask>());
 

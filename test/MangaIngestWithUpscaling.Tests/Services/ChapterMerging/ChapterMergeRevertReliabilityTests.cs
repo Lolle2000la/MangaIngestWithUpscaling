@@ -4,6 +4,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.Integrations;
@@ -16,6 +17,7 @@ using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using MangaIngestWithUpscaling.Tests.Testing;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
@@ -115,7 +117,8 @@ public class ChapterMergeRevertReliabilityTests : IAsyncDisposable
                 NullLogger<MetadataHandlingService>.Instance,
                 new GenericFileSystem()
             ),
-            taskQueue
+            taskQueue,
+            scheduler: CreateFailingScheduler("queue failure")
         );
 
         List<Chapter> restored = await revertService.RevertMergedChapterAsync(mergedRow, ct);
@@ -801,7 +804,8 @@ public class ChapterMergeRevertReliabilityTests : IAsyncDisposable
                 NullLogger<MetadataHandlingService>.Instance,
                 new GenericFileSystem()
             ),
-            taskQueue
+            taskQueue,
+            scheduler: CreateFailingScheduler("queue failure")
         );
 
         InvalidOperationException failure = await Assert.ThrowsAsync<InvalidOperationException>(
@@ -1564,7 +1568,8 @@ public class ChapterMergeRevertReliabilityTests : IAsyncDisposable
             new UpscalerJsonHandlingService(
                 NullLogger<UpscalerJsonHandlingService>.Instance,
                 new GenericFileSystem()
-            )
+            ),
+            scheduler: CreateFailingScheduler("queue failure")
         );
 
         InvalidOperationException failure = await Assert.ThrowsAsync<InvalidOperationException>(
@@ -1948,7 +1953,8 @@ public class ChapterMergeRevertReliabilityTests : IAsyncDisposable
             PublishingFileSystem.Create(),
             Substitute.For<ISplitProcessingCoordinator>(),
             Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
-            NullLogger<ChapterMergeCoordinator>.Instance
+            NullLogger<ChapterMergeCoordinator>.Instance,
+            TestSchedulerFactory.CreateSubstitute()
         );
     }
 
@@ -1956,7 +1962,8 @@ public class ChapterMergeRevertReliabilityTests : IAsyncDisposable
         ApplicationDbContext db,
         IMetadataHandlingService metadata,
         ITaskQueue taskQueue,
-        IUpscalerJsonHandlingService? upscalerJson = null
+        IUpscalerJsonHandlingService? upscalerJson = null,
+        UnifiedTaskScheduler? scheduler = null
     )
     {
         var partMerger = new ChapterPartMerger(
@@ -1971,8 +1978,16 @@ public class ChapterMergeRevertReliabilityTests : IAsyncDisposable
             upscalerJson ?? Substitute.For<IUpscalerJsonHandlingService>(),
             taskQueue,
             Substitute.For<IStringLocalizer<ChapterMergeRevertService>>(),
-            NullLogger<ChapterMergeRevertService>.Instance
+            NullLogger<ChapterMergeRevertService>.Instance,
+            scheduler ?? TestSchedulerFactory.CreateSubstitute()
         );
+    }
+
+    private static UnifiedTaskScheduler CreateFailingScheduler(string message)
+    {
+        var scopeFactory = Substitute.For<IServiceScopeFactory>();
+        scopeFactory.CreateScope().Returns(_ => throw new InvalidOperationException(message));
+        return TestSchedulerFactory.Create(scopeFactory);
     }
 
     private sealed class ThrowingSaveContext(DbContextOptions<ApplicationDbContext> options)

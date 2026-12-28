@@ -62,6 +62,7 @@ public class CircuitDbContextGateIntegrationTests : BunitContext
         Services.AddSingleton(Substitute.For<IMangaMetadataChanger>());
         Services.AddSingleton(Substitute.For<ITaskQueue>());
         Services.AddSingleton(TaskQueueUiTestSupport.CreateInertTaskRegistry());
+        Services.AddSingleton(TaskQueueUiTestSupport.CreateSchedulerSubstitute());
         Services.AddSingleton(Substitute.For<IMangaLibraryMover>());
         Services.AddSingleton(Substitute.For<FolderPickerViewModel>());
 

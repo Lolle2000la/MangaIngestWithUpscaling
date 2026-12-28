@@ -430,7 +430,8 @@ public class MangaMetadataChangerMutationGapTests : IAsyncDisposable
             Substitute.For<ITaskQueue>(),
             new GenericFileSystem(),
             Substitute.For<IChapterChangedNotifier>(),
-            Substitute.For<IStringLocalizer<MangaMetadataChanger>>()
+            Substitute.For<IStringLocalizer<MangaMetadataChanger>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
     }
 

@@ -1106,6 +1106,7 @@ public class ChapterMergePendingRecoveryAdditionalRootsTests : IAsyncDisposable
             Substitute.For<ISplitProcessingCoordinator>(),
             Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
             NullLogger<ChapterMergeCoordinator>.Instance,
+            TestSchedulerFactory.CreateSubstitute(),
             postCommitRecoveryService: null
         );
     }

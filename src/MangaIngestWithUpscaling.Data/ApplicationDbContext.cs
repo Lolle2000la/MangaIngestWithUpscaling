@@ -31,7 +31,10 @@ public class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options
     public DbSet<MangaAlternativeTitle> MangaAlternativeTitles { get; set; }
     public DbSet<Chapter> Chapters { get; set; }
     public DbSet<UpscalerProfile> UpscalerProfiles { get; set; }
+    public DbSet<TaskJob> TaskJobs { get; set; }
     public DbSet<PersistedTask> PersistedTasks { get; set; }
+    public DbSet<PersistedTaskLock> PersistedTaskLocks { get; set; }
+    public DbSet<PersistedTaskDependency> PersistedTaskDependencies { get; set; }
     public DbSet<ApiKey> ApiKeys { get; set; }
     public DbSet<MergedChapterInfo> MergedChapterInfos { get; set; }
     public DbSet<FilteredImage> FilteredImages { get; set; }
@@ -170,8 +173,30 @@ public class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options
             entity.HasIndex(e => e.UpscalerProfileId);
         });
 
+        builder.Entity<TaskJob>(entity =>
+        {
+            entity.Property(e => e.Status).HasConversion<string>();
+            entity.HasIndex(e => e.Status);
+            entity.HasIndex(e => e.CreatedAt);
+            entity.HasIndex(e => e.FinishedAt);
+            entity.HasIndex(e => new
+            {
+                e.Status,
+                e.FinishedAt,
+                e.Id,
+            });
+            entity.HasIndex(e => e.StagingKey);
+        });
+
         builder.Entity<PersistedTask>(entity =>
         {
+            var capabilitiesComparer = new ValueComparer<List<string>>(
+                (a, b) =>
+                    (a == null && b == null) || (a != null && b != null && a.SequenceEqual(b)),
+                a => a == null ? 0 : a.Aggregate(0, (h, v) => HashCode.Combine(h, v.GetHashCode())),
+                a => a == null ? new List<string>() : a.ToList()
+            );
+
             entity
                 .Property(e => e.Data)
                 .HasConversion(
@@ -180,24 +205,93 @@ public class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options
                 )
                 .HasColumnType("jsonb");
 
+            entity
+                .Property(e => e.RequiredCapabilities)
+                .HasConversion(
+                    v => JsonSerializer.Serialize(v, JsonOptions),
+                    v => JsonSerializer.Deserialize<List<string>>(v, JsonOptions) ?? new()
+                )
+                .Metadata.SetValueComparer(capabilitiesComparer);
+
             entity.Property(e => e.Status).HasConversion<string>();
+            entity.Property(e => e.Locality).HasConversion<string>();
+            entity.Property(e => e.SlotPolicy).HasConversion<string>();
+            entity.Property(e => e.SpoolRole).HasConversion<string>();
+
+            entity
+                .HasOne(e => e.Job)
+                .WithMany(j => j.Tasks)
+                .HasForeignKey(e => e.JobId)
+                .OnDelete(DeleteBehavior.Cascade);
 
             // Order is always assigned by the application (see TaskQueue); it is not
             // store-generated. Keeping it provider-agnostic avoids the SQL Server-only
             // sequence API that used to be required here.
             entity.Property(e => e.Order).ValueGeneratedNever();
 
+            entity.HasIndex(e => e.JobId);
+            entity.HasIndex(e => e.TaskType);
             entity.HasIndex(e => e.Status);
             entity.HasIndex(e => e.CreatedAt);
             entity.HasIndex(e => e.ProcessedAt);
             entity.HasIndex(e => e.Order);
+            entity.HasIndex(e => new { e.DedupKey, e.Status });
             entity.HasIndex(e => new { e.Status, e.CreatedAt });
+            entity.HasIndex(e => new
+            {
+                e.Status,
+                e.ProcessedAt,
+                e.Id,
+            });
+            entity.HasIndex(e => new
+            {
+                e.Status,
+                e.Priority,
+                e.SortOrder,
+                e.Id,
+            });
             entity.HasIndex(t => new
             {
                 t.Status,
                 t.Order,
                 t.Id,
             });
+        });
+
+        builder.Entity<PersistedTaskLock>(entity =>
+        {
+            entity.HasKey(e => new
+            {
+                e.TaskId,
+                e.ScopeKind,
+                e.ScopeId,
+                e.Mode,
+            });
+            entity.Property(e => e.ScopeKind).HasConversion<string>();
+            entity.Property(e => e.Mode).HasConversion<string>();
+            entity
+                .HasOne(e => e.Task)
+                .WithMany(t => t.Locks)
+                .HasForeignKey(e => e.TaskId)
+                .OnDelete(DeleteBehavior.Cascade);
+            entity.HasIndex(e => new { e.ScopeKind, e.ScopeId });
+        });
+
+        builder.Entity<PersistedTaskDependency>(entity =>
+        {
+            entity.HasKey(e => new { e.TaskId, e.DependsOnTaskId });
+            entity.Property(e => e.Condition).HasConversion<string>();
+            entity
+                .HasOne(e => e.Task)
+                .WithMany(t => t.Dependencies)
+                .HasForeignKey(e => e.TaskId)
+                .OnDelete(DeleteBehavior.Cascade);
+            entity
+                .HasOne(e => e.DependsOnTask)
+                .WithMany()
+                .HasForeignKey(e => e.DependsOnTaskId)
+                .OnDelete(DeleteBehavior.Restrict);
+            entity.HasIndex(e => e.DependsOnTaskId);
         });
 
         builder.Entity<LibraryIngestPath>(entity =>

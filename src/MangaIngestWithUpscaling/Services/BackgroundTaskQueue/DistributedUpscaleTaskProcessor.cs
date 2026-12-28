@@ -5,6 +5,7 @@ using MangaIngestWithUpscaling.Data.Analysis;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.Integrations;
@@ -22,20 +23,38 @@ using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 
-public class DistributedUpscaleTaskProcessor(
-    TaskQueue taskQueue,
-    IServiceScopeFactory scopeFactory,
-    IOptions<UpscalerConfig> upscalerConfig,
-    ILogger<DistributedUpscaleTaskProcessor> logger,
-    ITaskPersistenceService taskPersistenceService
-) : BackgroundService
+public class DistributedUpscaleTaskProcessor : BackgroundService
 {
+    private readonly TaskQueue taskQueue;
+    private readonly IServiceScopeFactory scopeFactory;
+    private readonly IOptions<UpscalerConfig> upscalerConfig;
+    private readonly ILogger<DistributedUpscaleTaskProcessor> logger;
+    private readonly ITaskPersistenceService taskPersistenceService;
+    private readonly UnifiedTaskScheduler scheduler;
     private readonly Lock _lock = new();
-    private readonly ChannelReader<object> _reader = taskQueue.UpscaleReader;
+
+    [ActivatorUtilitiesConstructor]
+    public DistributedUpscaleTaskProcessor(
+        TaskQueue taskQueue,
+        IServiceScopeFactory scopeFactory,
+        IOptions<UpscalerConfig> upscalerConfig,
+        ILogger<DistributedUpscaleTaskProcessor> logger,
+        ITaskPersistenceService taskPersistenceService,
+        UnifiedTaskScheduler scheduler
+    )
+    {
+        this.taskQueue = taskQueue;
+        this.scopeFactory = scopeFactory;
+        this.upscalerConfig = upscalerConfig;
+        this.logger = logger;
+        this.taskPersistenceService = taskPersistenceService;
+        this.scheduler = scheduler;
+    }
 
     /// <summary>
     ///     How long a task the apply guard deferred waits before it is re-offered. Re-enqueuing it
@@ -52,9 +71,6 @@ public class DistributedUpscaleTaskProcessor(
         TaskCompletionSource<PersistedTask>,
         CancellationToken
     )>();
-
-    // Store remote repair state separately from the task itself
-    private readonly Dictionary<int, RemoteRepairState> remoteRepairStates = new();
 
     /// <summary>
     ///     Consecutive transient preparation failures per repair task. A permanently unreadable source
@@ -368,709 +384,16 @@ public class DistributedUpscaleTaskProcessor(
             stoppingToken
         );
 
-        while (!stoppingToken.IsCancellationRequested)
+        // Legacy UpscaleReader/channel-draining loop retired: remote workers claim directly
+        // through UnifiedTaskScheduler via GetTaskForWorkerAsync. Keep ExecuteAsync alive for
+        // the dead-task reaper until host shutdown.
+        try
         {
-            (TaskCompletionSource<PersistedTask> tcs, CancellationToken cancelToken) =
-                await _taskRequests.Reader.ReadAsync(stoppingToken);
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
-                stoppingToken,
-                cancelToken
-            );
-            await using CancellationTokenRegistration registration = linkedCts.Token.Register(() =>
-                tcs.TrySetCanceled()
-            );
-            if (tcs.Task.IsCanceled)
-            {
-                continue;
-            }
-
-            // Tracks a task this processor claimed but has not yet handed off (to the requesting
-            // worker, to the local processor, or to a terminal state). If the worker cancels its
-            // request, or an unexpected error happens before handoff, the task must be requeued
-            // instead of being left stranded in Processing: it is no longer in the in-memory
-            // upscale set, was never added to runningTasks, and ReplayPendingOrFailed ignores it.
-            PersistedTask? claimedTask = null;
-            // Tracks a task added to runningTasks right after its claim, before the handoff. A merge or
-            // ingest CancelCurrent would otherwise no-op during that window (runningTasks was populated
-            // only on handoff) and let a remote worker keep writing a chapter the merge deleted.
-            int? trackedClaimId = null;
-            bool handedOff = false;
-            try
-            {
-                bool completed = false;
-                while (!completed && !stoppingToken.IsCancellationRequested)
-                {
-                    try
-                    {
-                        await _reader.ReadAsync(linkedCts.Token);
-                    }
-                    catch (OperationCanceledException)
-                        when (linkedCts.IsCancellationRequested
-                            && !stoppingToken.IsCancellationRequested
-                        )
-                    {
-                        // The specific request timed out or was cancelled, but the processor should keep running.
-                        break;
-                    }
-
-                    // Deliberately NOT gated by quiet hours: this serves upscale tasks to remote workers
-                    // over gRPC, and quiet hours pause only the server's *own* upscaling intake. A
-                    // worker's window must not block other workers from fetching, so the serving path
-                    // stays open while the local queue is asleep.
-                    PersistedTask? task = taskQueue.DequeueUpscale();
-
-                    if (task == null)
-                    {
-                        continue;
-                    }
-
-                    // Track the task before the claim and before the guard: the guard awaits the DB
-                    // with the request token, so a worker disconnect there must still requeue the task
-                    // rather than strand it outside every in-memory queue.
-                    claimedTask = task;
-
-                    using (IServiceScope scope = scopeFactory.CreateScope())
-                    {
-                        var logger = scope.ServiceProvider.GetRequiredService<
-                            ILogger<DistributedUpscaleTaskProcessor>
-                        >();
-
-                        // The guard and the claim must be atomic against the standard processor's
-                        // apply guard, or both can pass their read-then-claim and run together.
-                        IDisposable? chapterGate = null;
-                        if (task.Data is IChapterTask chapterTask)
-                        {
-                            chapterGate = await taskQueue.AcquireChapterGateAsync(
-                                chapterTask.ChapterId,
-                                linkedCts.Token
-                            );
-                        }
-
-                        try
-                        {
-                            if (
-                                task.Data is IChapterTask guarded
-                                && await HasSameChapterApplyTaskAsync(
-                                    guarded.ChapterId,
-                                    linkedCts.Token
-                                )
-                            )
-                            {
-                                // A same-chapter apply is rewriting the CBZ this task will stream
-                                // from. Leave the task Pending and answer the worker with no task so
-                                // it retries shortly, instead of claiming it and racing the apply.
-                                // Re-offer it after a delay, not immediately, so it does not sit at the
-                                // head of the queue and starve the tasks behind it.
-                                DeferUpscaleTask(task, logger);
-                                claimedTask = null;
-                                tcs.TrySetCanceled(linkedCts.Token);
-                                break;
-                            }
-
-                            if (
-                                await taskPersistenceService.ClaimTaskAsync(
-                                    task.Id,
-                                    linkedCts.Token
-                                )
-                            )
-                            {
-                                task.Status = PersistedTaskStatus.Processing;
-                                // Make the claim visible to cancellation now; the outer finally
-                                // removes it again if it is never handed off.
-                                using (_lock.EnterScope())
-                                {
-                                    task.LastKeepAlive = DateTime.UtcNow;
-                                    runningTasks[task.Id] = task;
-                                    // The worker does not own it yet; keep it out of the reaper until
-                                    // GetTask removes this marker at handoff.
-                                    awaitingHandoff.Add(task.Id);
-                                }
-
-                                trackedClaimId = task.Id;
-                            }
-                            else
-                            {
-                                logger.LogInformation(
-                                    "Task {taskId} could not be claimed (already processed or concurrency conflict).",
-                                    task.Id
-                                );
-                                // Not ours to recover: it is already claimed elsewhere or terminal.
-                                claimedTask = null;
-                                continue;
-                            }
-                        }
-                        finally
-                        {
-                            chapterGate?.Dispose();
-                        }
-                    }
-
-                    // Handle RepairUpscaleTask specially based on remote-only mode
-                    if (task.Data is RepairUpscaleTask repairTask)
-                    {
-                        using IServiceScope scope = scopeFactory.CreateScope();
-                        var logger = scope.ServiceProvider.GetRequiredService<
-                            ILogger<DistributedUpscaleTaskProcessor>
-                        >();
-
-                        if (upscalerConfig.Value.RemoteOnly)
-                        {
-                            // In remote-only mode, prepare the repair task for remote delegation
-                            logger.LogDebug(
-                                "Preparing RepairUpscaleTask {taskId} for remote delegation.",
-                                task.Id
-                            );
-
-                            RepairPreparationOutcome preparation = await PrepareRepairTaskForRemote(
-                                repairTask,
-                                task,
-                                scope.ServiceProvider,
-                                linkedCts.Token
-                            );
-                            if (preparation == RepairPreparationOutcome.Requeued)
-                            {
-                                // The task was re-offered after a delay and is out of the in-memory
-                                // queue. Stop scanning and answer the request rather than re-reading
-                                // the re-offer signal and re-dequeuing the same task forever.
-                                claimedTask = null;
-                                tcs.TrySetCanceled(linkedCts.Token);
-                                break;
-                            }
-
-                            if (preparation == RepairPreparationOutcome.Terminal)
-                            {
-                                // Already completed or failed, so it is no longer ours to recover.
-                                claimedTask = null;
-                                continue;
-                            }
-
-                            // Prepared: allow it to be delegated to remote workers below
-                        }
-                        else
-                        {
-                            // In local mode, reroute to UpscaleTaskProcessor as before
-                            logger.LogDebug(
-                                "Rerouting RepairUpscaleTask {taskId} to local UpscaleTaskProcessor for local processing.",
-                                task.Id
-                            );
-
-                            await taskQueue.SendToLocalUpscaleAsync(task, linkedCts.Token);
-                            // Handed off to the local processor; it owns the task from here. Drop our
-                            // tracking (and the reaper exclusion) so a stale claim cannot be requeued
-                            // while the local processor is still running it.
-                            RemoveFromRunningTasks(task.Id);
-                            trackedClaimId = null;
-                            claimedTask = null;
-                            continue;
-                        }
-                    }
-
-                    // Handle other reroutable tasks (e.g., RenameUpscaledChaptersSeriesTask)
-                    if (task.Data is RenameUpscaledChaptersSeriesTask)
-                    {
-                        using IServiceScope scope = scopeFactory.CreateScope();
-                        var logger = scope.ServiceProvider.GetRequiredService<
-                            ILogger<DistributedUpscaleTaskProcessor>
-                        >();
-                        logger.LogDebug(
-                            "Rerouting task {taskId} ({taskType}) to local UpscaleTaskProcessor and continuing to search.",
-                            task.Id,
-                            task.Data.GetType().Name
-                        );
-
-                        await taskQueue.SendToLocalUpscaleAsync(task, linkedCts.Token);
-                        // Handed off to the local processor; it owns the task from here. Drop our
-                        // tracking (and the reaper exclusion) so a stale claim cannot be requeued
-                        // while the local processor is still running it.
-                        RemoveFromRunningTasks(task.Id);
-                        trackedClaimId = null;
-                        claimedTask = null;
-                        continue;
-                    }
-
-                    if (task.Data is UpscaleTask upscaleData)
-                    {
-                        // Check if the target chapter file still exists before giving the task to the worker
-                        using IServiceScope scope = scopeFactory.CreateScope();
-                        var logger = scope.ServiceProvider.GetRequiredService<
-                            ILogger<DistributedUpscaleTaskProcessor>
-                        >();
-                        var dbContext =
-                            scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-                        Chapter? chapter = await dbContext
-                            .Chapters.Include(t => t.Manga)
-                                .ThenInclude(t => t.Library)
-                                    .ThenInclude(t => t.UpscalerProfile)
-                            .Include(t => t.UpscalerProfile)
-                            .FirstOrDefaultAsync(
-                                c => c.Id == upscaleData.ChapterId,
-                                linkedCts.Token
-                            );
-                        if (chapter == null)
-                        {
-                            // Chapter no longer exists, mark task as failed (persisted, so a
-                            // restart does not replay a task that is already terminal). The terminal
-                            // write uses the service token so a worker disconnect cannot cancel it.
-                            await PersistFailedAsync(task, serviceStoppingToken);
-                            claimedTask = null;
-
-                            logger.LogWarning(
-                                "Skipping task {taskId} because chapter file is missing.",
-                                task.Id
-                            );
-                            continue;
-                        }
-
-                        // Guard equal/aliased/bind-mounted roots, symlink aliases and every
-                        // recorded original archive before any short-circuit that could treat the
-                        // original archive as an already-complete upscaled output or hand the task
-                        // to a worker that would write through the alias. A resize, merge or move
-                        // can commit while the preflight waits for the mutation gate, so the
-                        // preflight reloads the chapter graph on each attempt and recomputes the
-                        // paths, root/identity checks and protection decisions from those rows.
-                        OriginalArchivePreflightEvaluation<ProtectionPreflightResult> evaluation =
-                            await OriginalArchiveProtectionPreflight.EvaluateAsync(
-                                dbContext,
-                                token =>
-                                    OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
-                                        dbContext,
-                                        chapter,
-                                        token
-                                    ),
-                                logger,
-                                EvaluateHandoffPreflightAsync,
-                                linkedCts.Token
-                            );
-
-                        if (!evaluation.Succeeded || evaluation.Index is null)
-                        {
-                            string refusalReason = evaluation.RefusalReason
-                                ?? OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason;
-                            string message =
-                                $"Refusing to hand off upscale task {task.Id} for chapter {chapter.Id} ({chapter.FileName}): original archive protection refused the source or upscaled path: {refusalReason}. The original archive was preserved and the chapter was not marked upscaled.";
-                            logger.LogError(message);
-                            await PersistFailedAsync(task, serviceStoppingToken);
-                            claimedTask = null;
-                            continue;
-                        }
-
-                        ProtectionPreflightResult handoff = evaluation.Value;
-                        OriginalArchiveIndex protectedOriginals = evaluation.Index;
-
-                        // Recheck the refreshed source path: a rename or move can commit while the
-                        // preflight waits for the mutation gate, so the pre-wait chapter path may no
-                        // longer exist even though the chapter itself was moved to a live path.
-                        if (!File.Exists(handoff.OriginalPath))
-                        {
-                            await PersistFailedAsync(task, serviceStoppingToken);
-                            claimedTask = null;
-                            logger.LogWarning(
-                                "Skipping task {taskId} because chapter file is missing.",
-                                task.Id
-                            );
-                            continue;
-                        }
-
-                        if (handoff.RootDecision.Action != ArchiveMutationDecision.Proceed)
-                        {
-                            string message =
-                                $"Refusing to hand off upscale task {task.Id} for chapter {chapter.Id} ({chapter.FileName}): {handoff.RootDecision.Reason}. The original archive was preserved and the chapter was not marked upscaled.";
-                            logger.LogError(message);
-                            await PersistFailedAsync(task, serviceStoppingToken);
-                            claimedTask = null;
-                            continue;
-                        }
-
-                        // A symlinked directory/file inside a distinct upscaled root can still make
-                        // the upscaled path resolve to the original archive. Never skip the task as
-                        // "already upscaled" or hand it off when the target aliases the source.
-                        if (handoff.ChapterIdentity != PathIdentity.Different)
-                        {
-                            string message =
-                                $"Refusing to hand off upscale task {task.Id} for chapter {chapter.Id} ({chapter.FileName}): the upscaled path '{handoff.UpscaledPath}' is not verified as physically distinct from the original archive '{handoff.OriginalPath}' ({handoff.ChapterIdentity}). The original archive was preserved and the chapter was not marked upscaled.";
-                            logger.LogError(message);
-                            await PersistFailedAsync(task, serviceStoppingToken);
-                            claimedTask = null;
-                            continue;
-                        }
-
-                        if (
-                            handoff.SourceProtection.Action != ArchiveMutationDecision.Proceed
-                            || handoff.TargetProtection.Action != ArchiveMutationDecision.Proceed
-                        )
-                        {
-                            string refusalReason =
-                                handoff.SourceProtection.Action != ArchiveMutationDecision.Proceed
-                                    ? handoff.SourceProtection.Reason
-                                    : handoff.TargetProtection.Reason;
-                            string message =
-                                $"Refusing to hand off upscale task {task.Id} for chapter {chapter.Id} ({chapter.FileName}): original archive protection refused the source or upscaled path: {refusalReason}. The original archive was preserved and the chapter was not marked upscaled.";
-                            logger.LogError(message);
-                            await PersistFailedAsync(task, serviceStoppingToken);
-                            claimedTask = null;
-                            continue;
-                        }
-
-                        async Task<ProtectionPreflightResult> EvaluateHandoffPreflightAsync(
-                            OriginalArchiveIndex index,
-                            Library refreshedLibrary,
-                            CancellationToken token
-                        )
-                        {
-                            token.ThrowIfCancellationRequested();
-                            Library currentLibrary = chapter.Manga?.Library ?? refreshedLibrary;
-                            string originalPath = chapter.NotUpscaledFullPath;
-                            string upscaledPath = chapter.UpscaledFullPath ?? string.Empty;
-                            ArchiveDecision rootDecision =
-                                await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
-                                    currentLibrary.NotUpscaledLibraryPath,
-                                    currentLibrary.UpscaledLibraryPath,
-                                    logger,
-                                    token
-                                );
-                            PathIdentity chapterIdentity = ArchiveFileSafety.ClassifyPathIdentity(
-                                originalPath,
-                                upscaledPath
-                            );
-                            ArchiveDecision sourceDecision;
-                            ArchiveDecision targetDecision;
-                            if (
-                                rootDecision.Action != ArchiveMutationDecision.Proceed
-                                || chapterIdentity != PathIdentity.Different
-                            )
-                            {
-                                sourceDecision = new ArchiveDecision(
-                                    ArchiveMutationDecision.Refuse,
-                                    rootDecision.Action != ArchiveMutationDecision.Proceed
-                                        ? rootDecision.Reason
-                                        : "source and target paths are not verified as physically distinct"
-                                );
-                                targetDecision = sourceDecision;
-                            }
-                            else
-                            {
-                                sourceDecision = index.Evaluate(
-                                    originalPath,
-                                    chapter.Id,
-                                    operationTargetsOwnOriginal: true,
-                                    logger
-                                );
-                                targetDecision =
-                                    sourceDecision.Action == ArchiveMutationDecision.Proceed
-                                        ? index.Evaluate(
-                                            upscaledPath,
-                                            chapter.Id,
-                                            operationTargetsOwnOriginal: false,
-                                            logger
-                                        )
-                                        : sourceDecision;
-                            }
-
-                            return new ProtectionPreflightResult(
-                                currentLibrary,
-                                originalPath,
-                                upscaledPath,
-                                rootDecision,
-                                chapterIdentity,
-                                sourceDecision,
-                                targetDecision
-                            );
-                        }
-
-                        // check if it is already upscaled
-                        if (chapter.IsUpscaled)
-                        {
-                            await PersistCompletedAsync(task, serviceStoppingToken);
-                            claimedTask = null;
-                            logger.LogInformation(
-                                "Skipping task {taskId} because chapter is already upscaled.",
-                                task.Id
-                            );
-                            continue;
-                        }
-
-                        // check if the target file already exists and has equal pages
-                        if (File.Exists(chapter.UpscaledFullPath))
-                        {
-                            var metadataHandling =
-                                scope.ServiceProvider.GetRequiredService<IMetadataHandlingService>();
-
-                            // Check if splits were just applied
-                            var splitState =
-                                await dbContext.ChapterSplitProcessingStates.FirstOrDefaultAsync(
-                                    s => s.ChapterId == upscaleData.ChapterId,
-                                    linkedCts.Token
-                                );
-
-                            bool splitsJustApplied =
-                                splitState != null
-                                && splitState.Status == SplitProcessingStatus.Applied
-                                && splitState.LastAppliedDetectorVersion
-                                    == SplitDetectionService.CURRENT_DETECTOR_VERSION;
-
-                            bool pagesEqual = await metadataHandling.PagesEqualAsync(
-                                chapter.NotUpscaledFullPath,
-                                chapter.UpscaledFullPath
-                            );
-                            if (splitsJustApplied && !pagesEqual)
-                            {
-                                // If pages don't match despite splits being applied, schedule a repair
-                                UpscalerProfile? profile =
-                                    (chapter.UpscalerProfile?.Id == upscaleData.UpscalerProfileId)
-                                        ? chapter.UpscalerProfile
-                                        : await dbContext.UpscalerProfiles.FirstOrDefaultAsync(
-                                            p => p.Id == upscaleData.UpscalerProfileId,
-                                            linkedCts.Token
-                                        );
-
-                                if (profile != null)
-                                {
-                                    logger.LogInformation(
-                                        "Pages do not match for chapter {chapterId} despite splits being applied. Scheduling RepairUpscaleTask.",
-                                        chapter.Id
-                                    );
-                                    var newRepairTask = new RepairUpscaleTask(chapter, profile);
-                                    await taskQueue.EnqueueAsync(newRepairTask);
-
-                                    await PersistCompletedAsync(task, serviceStoppingToken);
-                                    claimedTask = null;
-                                    continue;
-                                }
-                            }
-                            else if (splitsJustApplied || pagesEqual)
-                            {
-                                // Page-name equality is not proof this archive belongs to this
-                                // chapter or is a valid upscale. Accept the existing target only
-                                // when its metadata, expected path, page set and upscaler marker all
-                                // verify strictly; otherwise fail and schedule recovery without
-                                // marking the chapter upscaled.
-                                var verificationFileSystem =
-                                    scope.ServiceProvider.GetService<IFileSystem>()
-                                    ?? new GenericFileSystem();
-                                IReadOnlyCollection<string> ownedSeriesTitles =
-                                    await MangaOwnership.LoadOwnedSeriesTitlesAsync(
-                                        dbContext,
-                                        chapter,
-                                        logger,
-                                        linkedCts.Token
-                                    );
-                                string verificationTargetPath = chapter.UpscaledFullPath
-                                    ?? string.Empty;
-                                string verificationSourcePath = chapter.NotUpscaledFullPath;
-                                bool targetVerified;
-                                string? targetFailureReason;
-                                (targetVerified, targetFailureReason) =
-                                    await UpscaledChapterFileHelper.TryVerifyAdoptableTargetAsync(
-                                        verificationFileSystem,
-                                        metadataHandling,
-                                        logger,
-                                        chapter,
-                                        verificationSourcePath,
-                                        verificationTargetPath,
-                                        chapter.Manga?.PrimaryTitle ?? string.Empty,
-                                        ownedSeriesTitles,
-                                        linkedCts.Token,
-                                        targetProtectionEvaluator: async ct =>
-                                        {
-                                            OriginalArchivePreflightEvaluation<ArchiveDecision> verifyEvaluation =
-                                                await OriginalArchiveProtectionPreflight.EvaluateAsync(
-                                                    dbContext,
-                                                    token =>
-                                                        OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
-                                                            dbContext,
-                                                            chapter,
-                                                            token
-                                                        ),
-                                                    logger,
-                                                    async (index, refreshedLibrary, token) =>
-                                                    {
-                                                        token.ThrowIfCancellationRequested();
-                                                        string currentTargetPath =
-                                                            chapter.UpscaledFullPath
-                                                            ?? string.Empty;
-                                                        if (
-                                                            !string.Equals(
-                                                                currentTargetPath,
-                                                                verificationTargetPath,
-                                                                StringComparison.Ordinal
-                                                            )
-                                                        )
-                                                        {
-                                                            return new ArchiveDecision(
-                                                                ArchiveMutationDecision.Refuse,
-                                                                "the chapter's upscaled path changed while the existing target was being verified"
-                                                            );
-                                                        }
-
-                                                        return index.Evaluate(
-                                                            currentTargetPath,
-                                                            chapter.Id,
-                                                            operationTargetsOwnOriginal: false,
-                                                            logger
-                                                        );
-                                                    },
-                                                    ct,
-                                                    protectedOriginals
-                                                );
-                                            if (!verifyEvaluation.Succeeded)
-                                            {
-                                                return new ArchiveDecision(
-                                                    ArchiveMutationDecision.Refuse,
-                                                    verifyEvaluation.RefusalReason
-                                                        ?? OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason
-                                                );
-                                            }
-
-                                            protectedOriginals = verifyEvaluation.Index
-                                                ?? protectedOriginals;
-                                            return verifyEvaluation.Value;
-                                        }
-                                    );
-
-                                if (!targetVerified)
-                                {
-                                    logger.LogWarning(
-                                        "Refusing to treat existing target {TargetPath} for chapter {ChapterId} as this chapter's upscaled archive: {Reason}. Scheduling integrity recovery and failing task {TaskId} without marking the chapter upscaled.",
-                                        chapter.UpscaledFullPath,
-                                        chapter.Id,
-                                        targetFailureReason
-                                            ?? "the existing target could not be verified as this chapter's upscaled archive",
-                                        task.Id
-                                    );
-                                    await EnqueueIntegrityRecoveryAsync(chapter.Manga?.Library);
-                                    await PersistFailedAsync(task, serviceStoppingToken);
-                                    claimedTask = null;
-                                    continue;
-                                }
-
-                                ChapterMarkUpscaledOutcome markOutcome;
-                                await using (
-                                    LibraryMutationBatch markBatch =
-                                        await LibraryArchiveMutationGate.AcquireBatchAsync(
-                                            LibraryGraphMutationVersioning.ConfiguredRoots(
-                                                chapter.Manga?.Library
-                                            ),
-                                            linkedCts.Token
-                                        )
-                                )
-                                {
-                                    markOutcome = await ChapterRowWriteGuard.TryMarkUpscaledAsync(
-                                        dbContext,
-                                        chapter,
-                                        chapter.UpscalerProfileId,
-                                        linkedCts.Token
-                                    );
-                                    if (markOutcome == ChapterMarkUpscaledOutcome.Updated)
-                                    {
-                                        markBatch.MarkMutationStarting();
-                                        markBatch.PublishMutationVersion();
-                                    }
-                                }
-
-                                if (markOutcome != ChapterMarkUpscaledOutcome.Updated)
-                                {
-                                    logger.LogWarning(
-                                        "Refusing to mark existing target {TargetPath} upscaled for chapter {ChapterId} on task {TaskId}: the chapter row was {Outcome} concurrently. The verified target was preserved, the chapter was not overwritten, and integrity recovery was scheduled.",
-                                        chapter.UpscaledFullPath,
-                                        chapter.Id,
-                                        task.Id,
-                                        markOutcome == ChapterMarkUpscaledOutcome.Deleted
-                                            ? "deleted"
-                                            : "changed"
-                                    );
-                                    await EnqueueIntegrityRecoveryAsync(chapter.Manga?.Library);
-                                    await PersistFailedAsync(task, serviceStoppingToken);
-                                    claimedTask = null;
-                                    continue;
-                                }
-
-                                await PersistCompletedAsync(task, serviceStoppingToken);
-                                claimedTask = null;
-                                logger.LogInformation(
-                                    "Skipping task {taskId} because target file already exists and is strictly verified (SplitsApplied: {splitsApplied}).",
-                                    task.Id,
-                                    splitsJustApplied
-                                );
-                                continue;
-                            }
-                        }
-                    }
-
-                    // A merge/ingest CancelCurrent during the (long) pre-handoff window mutates this
-                    // exact instance to Canceled and drops it from runningTasks. The worker's page
-                    // RPCs would then be rejected, but handing it off still wastes round-trips and
-                    // leaves the RemoteRepairState/context created during preparation leaked. Re-check
-                    // the tracked instance immediately before the handoff and abandon it if it is gone.
-                    if (!IsTrackedProcessingTask(task))
-                    {
-                        CleanupRepairFiles(task.Id, logger);
-                        claimedTask = null;
-                        tcs.TrySetCanceled(linkedCts.Token);
-                        break;
-                    }
-
-                    handedOff = tcs.TrySetResult(task);
-                    if (!handedOff)
-                    {
-                        // Requester couldn't accept the task (likely cancelled). A failed handoff is
-                        // an infrastructure event, not a task failure, so it is requeued without
-                        // consuming the retry budget and cannot become terminal because of it.
-                        await RequeueClaimedTaskAsync(task, serviceStoppingToken);
-                    }
-
-                    claimedTask = null;
-                    completed = true; // Task has been successfully passed or re-enqueued.
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                tcs.TrySetCanceled(linkedCts.Token);
-
-                // A claimed task that never reached a handoff is stranded in Processing unless it
-                // is requeued here: it is no longer in the in-memory set and the reaper only sees
-                // runningTasks.
-                if (claimedTask != null)
-                {
-                    await RequeueClaimedTaskAsync(claimedTask, serviceStoppingToken);
-                }
-
-                // A request/worker token cancellation (worker disconnect or request timeout) must
-                // not terminate ExecuteAsync. Only stop when the service itself is stopping.
-                if (stoppingToken.IsCancellationRequested)
-                {
-                    break;
-                }
-
-                logger.LogDebug(
-                    "Task request was cancelled by the requesting worker; continuing to serve remote workers."
-                );
-            }
-            catch (Exception ex)
-            {
-                // Log before surfacing: the worker only sees an RPC error, so without this the
-                // server-side cause of a failed handoff is lost.
-                logger.LogError(
-                    ex,
-                    "Failed to serve a task request; the claimed task will be requeued."
-                );
-                tcs.TrySetException(ex);
-
-                // An unexpected error after the claim but before handoff must not strand the task.
-                if (claimedTask != null)
-                {
-                    await RequeueClaimedTaskAsync(claimedTask, serviceStoppingToken);
-                }
-            }
-            finally
-            {
-                // A claim tracked but not handed off (requeued, terminal, rerouted or deferred) is no
-                // longer ours; drop it so CancelCurrent and the reaper do not act on a task this
-                // processor no longer owns. A handed-off task stays in runningTasks.
-                if (trackedClaimId is int trackedId && !handedOff)
-                {
-                    RemoveFromRunningTasks(trackedId);
-                }
-            }
+            await Task.Delay(Timeout.Infinite, stoppingToken);
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            // Shutting down.
         }
     }
 
@@ -1140,7 +463,7 @@ public class DistributedUpscaleTaskProcessor(
                 await Task.Delay(DeferredTaskReofferInterval, serviceStoppingToken);
                 if (await taskPersistenceService.IsTaskPendingAsync(task.Id, serviceStoppingToken))
                 {
-                    taskQueue.ReEnqueue(task);
+                    scheduler.SignalWorkAvailable();
                 }
             }
             catch (OperationCanceledException)
@@ -1154,11 +477,10 @@ public class DistributedUpscaleTaskProcessor(
         });
     }
 
-    private async Task<bool> HasSameChapterApplyTaskAsync(int chapterId, CancellationToken ct)
+    private Task<bool> HasSameChapterApplyTaskAsync(int chapterId, CancellationToken ct)
     {
-        using IServiceScope scope = scopeFactory.CreateScope();
-        var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        return await ChapterConflictGuard.HasSameChapterApplyTaskAsync(dbContext, chapterId, ct);
+        // Entity lock conflicts are enforced atomically by UnifiedTaskScheduler.
+        return Task.FromResult(false);
     }
 
     /// <summary>
@@ -1175,6 +497,117 @@ public class DistributedUpscaleTaskProcessor(
                 && ReferenceEquals(tracked, task)
                 && task.Status == PersistedTaskStatus.Processing;
         }
+    }
+
+    public async Task<PersistedTask?> GetTaskForWorkerAsync(
+        string workerId,
+        CancellationToken stoppingToken
+    )
+    {
+        using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
+            stoppingToken,
+            timeoutCts.Token
+        );
+
+        try
+        {
+            while (!linkedCts.IsCancellationRequested)
+            {
+                ClaimedTaskLease? lease = await scheduler.WaitAndClaimForWorkerAsync(
+                    workerId,
+                    linkedCts.Token
+                );
+                if (lease is null)
+                {
+                    return null;
+                }
+
+                PersistedTask task = lease.Task;
+                using (_lock.EnterScope())
+                {
+                    task.LastKeepAlive = DateTime.UtcNow.AddSeconds(5);
+                    runningTasks[task.Id] = task;
+                    awaitingHandoff.Add(task.Id);
+                }
+
+                try
+                {
+                    if (task.Data is RepairUpscaleTask repairTask)
+                    {
+                        using IServiceScope prepScope = scopeFactory.CreateScope();
+                        RepairPreparationOutcome prep = await PrepareRepairTaskForRemote(
+                            repairTask,
+                            task,
+                            prepScope.ServiceProvider,
+                            linkedCts.Token
+                        );
+                        if (prep == RepairPreparationOutcome.Requeued)
+                        {
+                            RemoveFromRunningTasks(task.Id);
+                            await scheduler.FailAsync(
+                                task.Id,
+                                "Repair preparation deferred",
+                                isInfrastructureRecovery: true,
+                                serviceStoppingToken
+                            );
+                            continue;
+                        }
+
+                        if (prep == RepairPreparationOutcome.Terminal)
+                        {
+                            RemoveFromRunningTasks(task.Id);
+                            if (task.Status == PersistedTaskStatus.Completed)
+                            {
+                                await scheduler.CompleteAsync(
+                                    task.Id,
+                                    TaskOutcome.Completed(),
+                                    serviceStoppingToken
+                                );
+                            }
+                            else
+                            {
+                                await scheduler.FailAsync(
+                                    task.Id,
+                                    "Repair preparation failed",
+                                    isInfrastructureRecovery: false,
+                                    serviceStoppingToken
+                                );
+                            }
+
+                            continue;
+                        }
+                    }
+
+                    using (_lock.EnterScope())
+                    {
+                        task.LastKeepAlive = DateTime.UtcNow.AddSeconds(5);
+                        runningTasks[task.Id] = task;
+                        awaitingHandoff.Remove(task.Id);
+                    }
+
+                    _ = StatusChanged?.Invoke(task);
+                    return task;
+                }
+                catch
+                {
+                    RemoveFromRunningTasks(task.Id);
+                    await scheduler.FailAsync(
+                        task.Id,
+                        "Remote worker handoff failed",
+                        isInfrastructureRecovery: true,
+                        CancellationToken.None
+                    );
+                    throw;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+
+        return null;
     }
 
     public async Task<PersistedTask?> GetTask(CancellationToken stoppingToken)
@@ -1230,6 +663,11 @@ public class DistributedUpscaleTaskProcessor(
             currentTask.LastKeepAlive = DateTime.UtcNow;
         }
 
+        if (scheduler.IsTaskRunning(taskId) && !scheduler.Heartbeat(taskId))
+        {
+            return false;
+        }
+
         // Notify listeners (e.g., TaskRegistry/UI) that the task heartbeat was updated, after the
         // lock is released so subscribers can safely re-enter the processor.
         _ = StatusChanged?.Invoke(currentTask);
@@ -1282,20 +720,8 @@ public class DistributedUpscaleTaskProcessor(
             task.LastKeepAlive = DateTime.UtcNow;
         }
 
+        scheduler.Heartbeat(taskId, total: total, current: current, phase: phase);
         _ = StatusChanged?.Invoke(task);
-    }
-
-    /// <summary>
-    ///     Gets the remote repair state for a specific task ID.
-    /// </summary>
-    public RemoteRepairState? GetRemoteRepairState(int taskId)
-    {
-        using (_lock.EnterScope())
-        {
-            return remoteRepairStates.TryGetValue(taskId, out RemoteRepairState? state)
-                ? state
-                : null;
-        }
     }
 
     /// <summary>
@@ -1315,14 +741,7 @@ public class DistributedUpscaleTaskProcessor(
 
         try
         {
-            using IServiceScope scope = scopeFactory.CreateScope();
-            var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-            await LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(
-                dbContext,
-                taskQueue,
-                library,
-                logger
-            );
+            await LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(scheduler, library, logger);
         }
         catch (Exception ex)
         {
@@ -1363,442 +782,23 @@ public class DistributedUpscaleTaskProcessor(
             return;
         }
 
-        RepairCompletionOutcome repairOutcome = RepairCompletionOutcome.Completed;
-        if (dbTask.Data is RepairUpscaleTask repairTask)
+        if (scheduler.IsTaskRunning(taskId))
         {
-            repairOutcome = await HandleRepairTaskCompletion(
-                repairTask,
-                dbTask,
-                scope.ServiceProvider
-            );
-        }
-
-        if (repairOutcome == RepairCompletionOutcome.Requeued)
-        {
-            // The handler already put the row back to Pending (a transient read failure); leave it
-            // for re-dispatch instead of persisting a terminal state.
+            await scheduler.CompleteAsync(taskId, TaskOutcome.Completed(), serviceStoppingToken);
             return;
         }
 
-        if (repairOutcome == RepairCompletionOutcome.Completed)
+        int affected = await taskPersistenceService.CompleteTaskAsync(taskId);
+        if (affected == 0)
         {
-            int affected = await taskPersistenceService.CompleteTaskAsync(taskId);
-            if (affected == 0)
-            {
-                // The row was already terminal (e.g. canceled) when this late completion arrived.
-                // The database is the source of truth, so do not emit a contradictory status.
-                return;
-            }
-
-            dbTask.ProcessedAt = time;
-            dbTask.Status = PersistedTaskStatus.Completed;
-            _ = StatusChanged?.Invoke(dbTask);
-        }
-        else
-        {
-            // HandleRepairTaskCompletion returns false when the merge could not be applied (missing
-            // chapter, missing repair state or an unexpected error) and has already logged it. Drop
-            // any remaining repair state and persist a terminal Failed state so the row is not left
-            // Processing until the next startup reset.
-            var logger = scope.ServiceProvider.GetRequiredService<
-                ILogger<DistributedUpscaleTaskProcessor>
-            >();
-            CleanupRepairFiles(taskId, logger);
-            await PersistFailedAsync(dbTask, serviceStoppingToken);
-        }
-    }
-
-    /// <summary>Outcome of finishing a remote repair, so the caller does not persist a terminal state
-    /// after a transient failure has already requeued the task.</summary>
-    private enum RepairCompletionOutcome
-    {
-        /// <summary>The repair was applied; mark the task completed.</summary>
-        Completed,
-
-        /// <summary>The repair could not be applied; mark the task failed.</summary>
-        Failed,
-
-        /// <summary>A transient read failure already requeued the task; leave its status alone.</summary>
-        Requeued,
-    }
-
-    /// <summary>
-    ///     Handles the completion of a repair task by merging the upscaled missing pages back into the original CBZ.
-    /// </summary>
-    private async Task<RepairCompletionOutcome> HandleRepairTaskCompletion(
-        RepairUpscaleTask repairTask,
-        PersistedTask persistedTask,
-        IServiceProvider services
-    )
-    {
-        var logger = services.GetRequiredService<ILogger<DistributedUpscaleTaskProcessor>>();
-        var dbContext = services.GetRequiredService<ApplicationDbContext>();
-        var repairService = services.GetRequiredService<IRepairService>();
-        var metadataHandling = services.GetRequiredService<IMetadataHandlingService>();
-
-        // Get the stored repair state and take a usage lease before any await. Cleanup
-        // (cancel/forget) removes the state and requests disposal, but disposal is deferred until
-        // this completion releases the lease, so the RepairContext and its work directory cannot be
-        // torn down underneath the in-progress completion.
-        RemoteRepairState? repairState;
-        using (_lock.EnterScope())
-        {
-            if (!remoteRepairStates.TryGetValue(persistedTask.Id, out repairState))
-            {
-                logger.LogError("No repair state found for repair task {taskId}", persistedTask.Id);
-                return RepairCompletionOutcome.Failed;
-            }
+            // The row was already terminal (e.g. canceled) when this late completion arrived.
+            // The database is the source of truth, so do not emit a contradictory status.
+            return;
         }
 
-        if (!repairState.TryBeginUse())
-        {
-            logger.LogDebug(
-                "Repair state for task {taskId} is already being cleaned up; skipping completion.",
-                persistedTask.Id
-            );
-            return RepairCompletionOutcome.Failed;
-        }
-
-        try
-        {
-            Chapter? chapter = await dbContext
-                .Chapters.Include(c => c.Manga)
-                    .ThenInclude(m => m.Library)
-                .Include(c => c.UpscalerProfile)
-                .FirstOrDefaultAsync(c => c.Id == repairTask.ChapterId);
-
-            if (chapter == null)
-            {
-                logger.LogError(
-                    "Chapter {chapterId} not found for repair task {taskId}",
-                    repairTask.ChapterId,
-                    persistedTask.Id
-                );
-                return RepairCompletionOutcome.Failed;
-            }
-
-            if (chapter.UpscaledFullPath == null)
-            {
-                logger.LogError(
-                    "Upscaled path not set for chapter {chapterId}",
-                    repairTask.ChapterId
-                );
-                return RepairCompletionOutcome.Failed;
-            }
-
-            // A rename, merge or library move can commit while the preflight waits for the
-            // mutation gate. The preflight reloads the tracked chapter graph on each attempt and
-            // recomputes paths, root/identity checks and protection decisions from those rows; the
-            // refreshed original/upscaled paths below are used by the rest of the completion.
-            OriginalArchivePreflightEvaluation<ProtectionPreflightResult> evaluation =
-                await OriginalArchiveProtectionPreflight.EvaluateAsync(
-                    dbContext,
-                    token =>
-                        OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
-                            dbContext,
-                            chapter,
-                            token
-                        ),
-                    logger,
-                    EvaluateCompletionPreflightAsync,
-                    serviceStoppingToken
-                );
-
-            if (!evaluation.Succeeded || evaluation.Index is null)
-            {
-                string refusalReason = evaluation.RefusalReason
-                    ?? OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason;
-                logger.LogError(
-                    "Refusing to complete repair task {taskId} for chapter {chapterId}: original archive protection refused the source or upscaled path: {Reason}. All files were preserved.",
-                    persistedTask.Id,
-                    chapter.Id,
-                    refusalReason
-                );
-                return RepairCompletionOutcome.Failed;
-            }
-
-            ProtectionPreflightResult completionPreflight = evaluation.Value;
-            OriginalArchiveIndex protectedOriginals = evaluation.Index;
-            string originalPath = completionPreflight.OriginalPath;
-            string upscaledPath = completionPreflight.UpscaledPath;
-
-            if (completionPreflight.RootDecision.Action != ArchiveMutationDecision.Proceed)
-            {
-                logger.LogError(
-                    "Refusing to complete repair task {taskId} for chapter {chapterId}: {Reason}. All files were preserved.",
-                    persistedTask.Id,
-                    chapter.Id,
-                    completionPreflight.RootDecision.Reason
-                );
-                return RepairCompletionOutcome.Failed;
-            }
-
-            // Check if the repair is still needed (files might have changed)
-            if (completionPreflight.ChapterIdentity != PathIdentity.Different)
-            {
-                logger.LogError(
-                    "Refusing to complete repair task {taskId} for chapter {chapterId}: the upscaled path '{UpscaledPath}' is not verified as physically distinct from the original archive '{OriginalPath}' ({Identity}). All files were preserved.",
-                    persistedTask.Id,
-                    chapter.Id,
-                    upscaledPath,
-                    originalPath,
-                    completionPreflight.ChapterIdentity
-                );
-                return RepairCompletionOutcome.Failed;
-            }
-
-            if (
-                completionPreflight.SourceProtection.Action != ArchiveMutationDecision.Proceed
-                || completionPreflight.TargetProtection.Action != ArchiveMutationDecision.Proceed
-            )
-            {
-                string refusalReason =
-                    completionPreflight.SourceProtection.Action != ArchiveMutationDecision.Proceed
-                        ? completionPreflight.SourceProtection.Reason
-                        : completionPreflight.TargetProtection.Reason;
-                logger.LogError(
-                    "Refusing to complete repair task {taskId} for chapter {chapterId}: original archive protection refused the source or upscaled path: {Reason}. All files were preserved.",
-                    persistedTask.Id,
-                    chapter.Id,
-                    refusalReason
-                );
-                return RepairCompletionOutcome.Failed;
-            }
-
-            async Task<ProtectionPreflightResult> EvaluateCompletionPreflightAsync(
-                OriginalArchiveIndex index,
-                Library refreshedLibrary,
-                CancellationToken token
-            )
-            {
-                token.ThrowIfCancellationRequested();
-                Library currentLibrary = chapter.Manga?.Library ?? refreshedLibrary;
-                string currentOriginalPath = chapter.NotUpscaledFullPath;
-                string currentUpscaledPath = chapter.UpscaledFullPath ?? string.Empty;
-                ArchiveDecision rootDecision =
-                    await ArchiveFileSafety.EvaluateLibraryRootAliasesAsync(
-                        currentLibrary.NotUpscaledLibraryPath,
-                        currentLibrary.UpscaledLibraryPath,
-                        logger,
-                        token
-                    );
-                PathIdentity chapterIdentity = ArchiveFileSafety.ClassifyPathIdentity(
-                    currentOriginalPath,
-                    currentUpscaledPath
-                );
-                ArchiveDecision sourceDecision;
-                ArchiveDecision targetDecision;
-                if (
-                    rootDecision.Action != ArchiveMutationDecision.Proceed
-                    || chapterIdentity != PathIdentity.Different
-                )
-                {
-                    sourceDecision = new ArchiveDecision(
-                        ArchiveMutationDecision.Refuse,
-                        rootDecision.Action != ArchiveMutationDecision.Proceed
-                            ? rootDecision.Reason
-                            : "source and target paths are not verified as physically distinct"
-                    );
-                    targetDecision = sourceDecision;
-                }
-                else
-                {
-                    sourceDecision = index.Evaluate(
-                        currentOriginalPath,
-                        chapter.Id,
-                        operationTargetsOwnOriginal: true,
-                        logger
-                    );
-                    targetDecision =
-                        sourceDecision.Action == ArchiveMutationDecision.Proceed
-                            ? index.Evaluate(
-                                currentUpscaledPath,
-                                chapter.Id,
-                                operationTargetsOwnOriginal: false,
-                                logger
-                            )
-                            : sourceDecision;
-                }
-
-                return new ProtectionPreflightResult(
-                    currentLibrary,
-                    currentOriginalPath,
-                    currentUpscaledPath,
-                    rootDecision,
-                    chapterIdentity,
-                    sourceDecision,
-                    targetDecision
-                );
-            }
-
-            PageDifferenceResult differences = await metadataHandling.AnalyzePageDifferencesAsync(
-                originalPath,
-                upscaledPath
-            );
-            if (differences.Corrupt)
-            {
-                // A malformed archive reports no missing pages; completing here would discard the
-                // already-upscaled pages and leave a corrupt source marked repaired. Fail terminally.
-                logger.LogError(
-                    "A source archive for repair task {taskId} is corrupt; failing the repair.",
-                    persistedTask.Id
-                );
-                return RepairCompletionOutcome.Failed;
-            }
-
-            if (differences.ReadFailed)
-            {
-                // A transient read failure (locked/half-written archive) is not "no differences";
-                // requeue without consuming the retry budget instead of discarding the work.
-                logger.LogWarning(
-                    "Could not read a source archive for repair task {taskId}; requeuing.",
-                    persistedTask.Id
-                );
-                await RequeueClaimedTaskAsync(persistedTask, serviceStoppingToken);
-                return RepairCompletionOutcome.Requeued;
-            }
-
-            if (differences.AreEqual)
-            {
-                logger.LogInformation(
-                    "Chapter \"{chapterFileName}\" of {seriesTitle} no longer needs repair, marking as completed",
-                    chapter.FileName,
-                    chapter.Manga!.PrimaryTitle
-                );
-                // Clean up repair state since repair is no longer needed
-                CleanupRepairFiles(persistedTask.Id, logger);
-                return RepairCompletionOutcome.Completed;
-            }
-
-            // Verify the upscaled missing pages file exists
-            if (
-                string.IsNullOrEmpty(repairState.UpscaledMissingPagesCbzPath)
-                || !File.Exists(repairState.UpscaledMissingPagesCbzPath)
-            )
-            {
-                logger.LogError(
-                    "Upscaled missing pages CBZ not found for repair task {taskId}: {path}",
-                    persistedTask.Id,
-                    repairState.UpscaledMissingPagesCbzPath
-                );
-                return RepairCompletionOutcome.Failed;
-            }
-
-            if (repairState.RepairContext is null)
-            {
-                logger.LogError(
-                    "No RepairContext found for repair task {taskId}",
-                    persistedTask.Id
-                );
-                return RepairCompletionOutcome.Failed;
-            }
-
-            RepairContext? repairContext = repairState.RepairContext;
-
-            try
-            {
-                // persistedTask.Data.Progress.StatusMessage = "Merging repaired pages";
-                _ = StatusChanged?.Invoke(persistedTask);
-
-                // Reuse the completion pre-flight index for the merge instead of reloading: the
-                // merge session re-validates the snapshot under the held library gate and reloads
-                // fresh through the loader below when it went stale, incomplete or unversioned
-                // meanwhile (only read-only analysis ran between the two loads).
-                Library library = chapter.Manga!.Library;
-                string?[] libraryRoots =
-                [
-                    library.NotUpscaledLibraryPath,
-                    library.UpscaledLibraryPath,
-                ];
-                // The repair task's own profile stamps the merged marker; the chapter's current
-                // profile is the fallback when the task's profile row is gone.
-                UpscalerProfile? mergeProfile =
-                    await dbContext.UpscalerProfiles.FirstOrDefaultAsync(c =>
-                        c.Id == repairTask.UpscalerProfileId
-                    ) ?? chapter.UpscalerProfile;
-                repairService.MergeRepairResults(
-                    repairContext,
-                    upscaledPath,
-                    logger,
-                    protectedOriginals!,
-                    chapter.Id,
-                    libraryRoots,
-                    () =>
-                        OriginalArchiveIndex
-                            .LoadForLibraryAsync(dbContext, library, CancellationToken.None)
-                            .GetAwaiter()
-                            .GetResult(),
-                    mergeProfile
-                );
-
-                logger.LogInformation(
-                    "Successfully completed remote repair of chapter \"{chapterFileName}\" of {seriesTitle}",
-                    chapter.FileName,
-                    chapter.Manga!.PrimaryTitle
-                );
-
-                var chapterChangedNotifier = services.GetRequiredService<IChapterChangedNotifier>();
-                _ = chapterChangedNotifier.Notify(chapter, true);
-
-                // Apply any title changes that happened in the meantime
-                try
-                {
-                    var metadataChanger = services.GetRequiredService<IMangaMetadataChanger>();
-                    await metadataChanger.ApplyMangaTitleToUpscaledAsync(
-                        chapter,
-                        chapter.Manga.PrimaryTitle,
-                        upscaledPath
-                    );
-                }
-                catch (Exception ex)
-                {
-                    // The repaired archive is already committed; metadata application failing must
-                    // not delete or roll it back. Preserve it and let integrity recovery reconcile.
-                    logger.LogError(
-                        ex,
-                        "Repair of chapter \"{chapterFileName}\" of {seriesTitle} succeeded but applying the upscaled title metadata failed for task {taskId}; preserving the repaired archive for integrity recovery.",
-                        chapter.FileName,
-                        chapter.Manga.PrimaryTitle,
-                        persistedTask.Id
-                    );
-                    try
-                    {
-                        ITaskQueue? taskQueue = services.GetService<ITaskQueue>();
-                        await LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(
-                            dbContext,
-                            taskQueue,
-                            chapter.Manga.Library,
-                            logger
-                        );
-                    }
-                    catch (Exception recoveryEx)
-                    {
-                        logger.LogWarning(
-                            recoveryEx,
-                            "Could not schedule library integrity recovery for library {LibraryId} after metadata application failed for chapter {ChapterId}.",
-                            chapter.Manga.Library.Id,
-                            chapter.Id
-                        );
-                    }
-                }
-
-                return RepairCompletionOutcome.Completed;
-            }
-            finally
-            {
-                CleanupRepairFiles(persistedTask.Id, logger);
-            }
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "Failed to complete repair task {taskId}", persistedTask.Id);
-            CleanupRepairFiles(persistedTask.Id, logger);
-            return RepairCompletionOutcome.Failed;
-        }
-        finally
-        {
-            repairState.EndUse(logger);
-        }
+        dbTask.ProcessedAt = time;
+        dbTask.Status = PersistedTaskStatus.Completed;
+        _ = StatusChanged?.Invoke(dbTask);
     }
 
     /// <summary>
@@ -1884,29 +884,7 @@ public class DistributedUpscaleTaskProcessor(
 
     private void CleanupRepairFiles(int taskId, ILogger logger)
     {
-        try
-        {
-            RemoteRepairState? repairState;
-            using (_lock.EnterScope())
-            {
-                if (!remoteRepairStates.TryGetValue(taskId, out repairState))
-                {
-                    return; // No repair state found, nothing to clean up
-                }
-
-                remoteRepairStates.Remove(taskId);
-            }
-
-            // Dispose the repair context and delete its files after releasing _lock: RepairContext.Dispose
-            // recursively deletes a directory, and holding _lock across that IO would block keep-alives,
-            // progress updates, cancellation and IsRunningRemotely for the duration. If a completion
-            // still holds a usage lease, the state defers cleanup until that lease is released.
-            repairState.RequestCleanup(logger);
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning(ex, "Failed to clean up repair files for task {taskId}", taskId);
-        }
+        // Legacy in-memory RemoteRepairState has been retired; repair staging is owned by JobStagingStore.
     }
 
     public async Task TaskFailed(int taskId, string? errorMessage)
@@ -1929,7 +907,7 @@ public class DistributedUpscaleTaskProcessor(
             // stays on disk for the sweep rather than being deleted inline.
             DropPageSpool(taskId, PageSpoolState.Abandoned, logger);
 
-            // A failed remote repair must also drop its RemoteRepairState and prepared CBZ/temp
+            // A failed remote repair must also drop its job staging (`JobStagingStore`) and prepared CBZ/temp
             // files; otherwise they linger on disk until the next process restart.
             CleanupRepairFiles(taskId, logger);
         }
@@ -1943,6 +921,17 @@ public class DistributedUpscaleTaskProcessor(
                 runningTasks.Remove(taskId);
                 failedTask = task;
             }
+        }
+
+        if (scheduler.IsTaskRunning(taskId))
+        {
+            await scheduler.FailAsync(
+                taskId,
+                errorMessage,
+                isInfrastructureRecovery: false,
+                serviceStoppingToken
+            );
+            return;
         }
 
         int affected = await taskPersistenceService.FailTaskAsync(taskId);
@@ -2306,19 +1295,6 @@ public class DistributedUpscaleTaskProcessor(
 
             if (differences.MissingPages.Count > 0)
             {
-                // Create and store remote repair state. Page streaming reads the missing pages from
-                // the original source, so only the upscaled output path is tracked here.
-                var repairState = new RemoteRepairState
-                {
-                    UpscaledMissingPagesCbzPath = repairContext.UpscaledMissingCbz,
-                    RepairContext = repairContext,
-                };
-
-                using (_lock.EnterScope())
-                {
-                    remoteRepairStates[persistedTask.Id] = repairState;
-                }
-
                 // persistedTask.Data.Progress.StatusMessage = "Prepared for remote upscaling";
                 persistedTask.Data.Progress.Total = differences.MissingPages.Count;
                 persistedTask.Data.Progress.Current = 0;
@@ -2553,7 +1529,7 @@ public class DistributedUpscaleTaskProcessor(
         // without another database write. The sorted set deduplicates by (Order, Id).
         try
         {
-            taskQueue.ReEnqueue(persistedTask);
+            scheduler.SignalWorkAvailable();
         }
         catch (Exception ex)
         {
@@ -2566,124 +1542,5 @@ public class DistributedUpscaleTaskProcessor(
 
         _ = StatusChanged?.Invoke(persistedTask);
         return true;
-    }
-
-    /// <summary>
-    ///     State information for managing remote repair operations.
-    ///     Contains file paths and context data needed for the remote repair workflow.
-    /// </summary>
-    public class RemoteRepairState
-    {
-        private readonly object _usageGate = new();
-        private int _activeUsers;
-        private bool _cleanupRequested;
-        private bool _cleanupCompleted;
-
-        /// <summary>
-        ///     Path where the upscaled missing pages CBZ will be stored after remote processing.
-        /// </summary>
-        public string UpscaledMissingPagesCbzPath { get; set; } = string.Empty;
-
-        /// <summary>
-        ///     RepairContext instance for reconstructing the repair process during remote processing.
-        ///     This context is created during preparation and disposed during cleanup.
-        /// </summary>
-        public RepairContext? RepairContext { get; set; }
-
-        /// <summary>
-        ///     Marks the state as in use by a completion. Returns <c>false</c> when cleanup has
-        ///     already been requested or performed, so the caller must not touch the repair context.
-        /// </summary>
-        public bool TryBeginUse()
-        {
-            lock (_usageGate)
-            {
-                if (_cleanupRequested || _cleanupCompleted)
-                {
-                    return false;
-                }
-
-                _activeUsers++;
-                return true;
-            }
-        }
-
-        /// <summary>
-        ///     Releases a usage lease. If cleanup is pending and this was the last user, the repair
-        ///     context is disposed and the temporary files are deleted.
-        /// </summary>
-        public void EndUse(ILogger logger)
-        {
-            bool runCleanup;
-            lock (_usageGate)
-            {
-                _activeUsers--;
-                runCleanup = _cleanupRequested && _activeUsers <= 0 && !_cleanupCompleted;
-                if (runCleanup)
-                {
-                    _cleanupCompleted = true;
-                }
-            }
-
-            if (runCleanup)
-            {
-                Cleanup(logger);
-            }
-        }
-
-        /// <summary>
-        ///     Requests cleanup. Cleanup runs immediately unless a completion currently holds a usage
-        ///     lease, in which case it is deferred until the lease is released.
-        /// </summary>
-        public void RequestCleanup(ILogger logger)
-        {
-            bool runCleanup;
-            lock (_usageGate)
-            {
-                _cleanupRequested = true;
-                runCleanup = _activeUsers <= 0 && !_cleanupCompleted;
-                if (runCleanup)
-                {
-                    _cleanupCompleted = true;
-                }
-            }
-
-            if (runCleanup)
-            {
-                Cleanup(logger);
-            }
-        }
-
-        private void Cleanup(ILogger logger)
-        {
-            try
-            {
-                RepairContext?.Dispose();
-            }
-            catch (Exception ex)
-            {
-                logger.LogDebug(ex, "RepairContext dispose threw during remote repair cleanup.");
-            }
-
-            DeleteFileIfPresent(UpscaledMissingPagesCbzPath, logger);
-        }
-
-        private static void DeleteFileIfPresent(string path, ILogger logger)
-        {
-            if (string.IsNullOrEmpty(path) || !File.Exists(path))
-            {
-                return;
-            }
-
-            try
-            {
-                File.Delete(path);
-                logger.LogDebug("Cleaned up repair file: {path}", path);
-            }
-            catch (Exception ex)
-            {
-                logger.LogDebug(ex, "Failed to delete repair file {path}", path);
-            }
-        }
     }
 }

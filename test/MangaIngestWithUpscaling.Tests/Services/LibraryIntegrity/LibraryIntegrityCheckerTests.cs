@@ -11,7 +11,9 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.ChapterRecognition;
@@ -30,6 +32,7 @@ using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -71,6 +74,20 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         await _db.DisposeAsync();
+    }
+
+    private UnifiedTaskScheduler CreateRealScheduler() =>
+        TestSchedulerFactory.Create(new DbContextScopeFactory(_factory));
+
+    private sealed class DbContextScopeFactory(IDbContextFactory<ApplicationDbContext> dbFactory)
+        : IServiceScopeFactory
+    {
+        public IServiceScope CreateScope()
+        {
+            var services = new ServiceCollection();
+            services.AddScoped(_ => dbFactory.CreateDbContext());
+            return services.BuildServiceProvider().CreateScope();
+        }
     }
 
     [Fact]
@@ -149,7 +166,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 _factory,
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         bool changed = await checker.CheckIntegrity(chapter, TestContext.Current.CancellationToken);
@@ -230,7 +248,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 _factory,
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await checker.CheckIntegrity(manga, ct);
@@ -324,7 +343,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 _factory,
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         bool result = await checker.CheckIntegrity(chapter, TestContext.Current.CancellationToken);
@@ -396,7 +416,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 _factory,
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         // Act - file does not exist
@@ -476,7 +497,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 _factory,
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         // Act
@@ -559,7 +581,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 _factory,
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         int? total = null;
@@ -667,17 +690,24 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 _factory,
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            CreateRealScheduler()
         );
 
         bool changed = await checker.CheckIntegrity(chapter, TestContext.Current.CancellationToken);
 
         Assert.True(changed);
-#pragma warning disable xUnit1051 // Mocked API doesn't accept token
-        await _taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<RepairUpscaleTask>(t => t.ChapterId == chapter.Id));
-#pragma warning restore xUnit1051
+        await using (
+            ApplicationDbContext verify = await _factory.CreateDbContextAsync(
+                TestContext.Current.CancellationToken
+            )
+        )
+        {
+            List<PersistedTask> tasks = await verify.PersistedTasks.ToListAsync(
+                TestContext.Current.CancellationToken
+            );
+            Assert.Contains(tasks, t => t.Data is PrepareRepairTask p && p.ChapterId == chapter.Id);
+        }
         // Ensure file not deleted
         Assert.True(File.Exists(Path.Combine(lib.UpscaledLibraryPath!, rel)));
     }
@@ -751,7 +781,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 _factory,
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         bool changed = await checker.CheckIntegrity(chapter, TestContext.Current.CancellationToken);
@@ -852,7 +883,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 _factory,
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         bool changed = await checker.CheckIntegrity(chapter, TestContext.Current.CancellationToken);
@@ -949,7 +981,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 _factory,
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         bool changed = await checker.CheckIntegrity(chapter, TestContext.Current.CancellationToken);
@@ -1023,7 +1056,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 _factory,
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         bool changed = await checker.CheckIntegrity(chapter, TestContext.Current.CancellationToken);
@@ -1117,18 +1151,25 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 _factory,
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            CreateRealScheduler()
         );
 
         bool changed = await checker.CheckIntegrity(chapter, TestContext.Current.CancellationToken);
 
         Assert.True(changed);
         // Should enqueue a repair task and keep the upscaled file
-#pragma warning disable xUnit1051
-        await _taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<RepairUpscaleTask>(t => t.ChapterId == chapter.Id));
-#pragma warning restore xUnit1051
+        await using (
+            ApplicationDbContext verify = await _factory.CreateDbContextAsync(
+                TestContext.Current.CancellationToken
+            )
+        )
+        {
+            List<PersistedTask> tasks = await verify.PersistedTasks.ToListAsync(
+                TestContext.Current.CancellationToken
+            );
+            Assert.Contains(tasks, t => t.Data is PrepareRepairTask p && p.ChapterId == chapter.Id);
+        }
         Assert.True(File.Exists(Path.Combine(lib.UpscaledLibraryPath!, rel)));
     }
 
@@ -1189,7 +1230,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 _factory,
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         bool changed = await checker.CheckIntegrity(chapter, TestContext.Current.CancellationToken);
@@ -1356,7 +1398,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 _factory,
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         bool changed = await checker.CheckIntegrity(lib, TestContext.Current.CancellationToken);
@@ -1607,7 +1650,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 _factory,
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         bool changed = await checker.CheckIntegrity(lib, TestContext.Current.CancellationToken);
@@ -1847,7 +1891,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 _factory,
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         bool changed = await checker.CheckIntegrity(lib, TestContext.Current.CancellationToken);
@@ -1987,7 +2032,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 _factory,
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         bool changed = await checker.CheckIntegrity(lib, TestContext.Current.CancellationToken);
@@ -2083,7 +2129,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 _factory,
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         bool changed = await checker.CheckIntegrity(lib, TestContext.Current.CancellationToken);
@@ -2182,7 +2229,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 _factory,
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         bool changed = await checker.CheckIntegrity(lib, TestContext.Current.CancellationToken);
@@ -2301,7 +2349,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 _factory,
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         bool changed = await checker.CheckIntegrity(lib, TestContext.Current.CancellationToken);
@@ -2398,7 +2447,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 _factory,
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         bool changed = await checker.CheckIntegrity(lib, TestContext.Current.CancellationToken);
@@ -2503,7 +2553,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 _factory,
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         bool changed = await checker.CheckIntegrity(chapter, TestContext.Current.CancellationToken);
@@ -2606,7 +2657,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 _factory,
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         bool changed = await checker.CheckIntegrity(chapter, TestContext.Current.CancellationToken);
@@ -2694,7 +2746,8 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 _factory,
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
-            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>()
+            Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         bool changed = await checker.CheckIntegrity(chapter, TestContext.Current.CancellationToken);
@@ -2776,6 +2829,7 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                 NullLogger<SplitProcessingStateManager>.Instance
             ),
             Substitute.For<IStringLocalizer<LibraryIntegrityChecker>>(),
+            TestSchedulerFactory.Create(new DbContextScopeFactory(factory ?? _factory)),
             postCommitRecoveryService: null,
             archiveInspector: archiveInspector,
             deletionMarkers: deletionMarkers
@@ -11954,9 +12008,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
                     StringComparison.Ordinal
                 )
             );
-            await _taskQueue
-                .Received(1)
-                .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == lib.Id));
+            List<PersistedTask> checks = (await ctx.PersistedTasks.AsNoTracking().ToListAsync(ct))
+                .Where(t => t.Data is LibraryIntegrityCheckTask check && check.LibraryId == lib.Id)
+                .ToList();
+            Assert.Single(checks);
         }
         finally
         {
@@ -14297,9 +14352,10 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
             && entry.Message.Contains("invalid", StringComparison.Ordinal)
         );
         Assert.DoesNotContain(logger.Entries, entry => entry.Level == LogLevel.Error);
-        await _taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == lib.Id));
+        List<PersistedTask> checks = (await ctx.PersistedTasks.AsNoTracking().ToListAsync(ct))
+            .Where(t => t.Data is LibraryIntegrityCheckTask check && check.LibraryId == lib.Id)
+            .ToList();
+        Assert.Single(checks);
     }
 
     [Fact]

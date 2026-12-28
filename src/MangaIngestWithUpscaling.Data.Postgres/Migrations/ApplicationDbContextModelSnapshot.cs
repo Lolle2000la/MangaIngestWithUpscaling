@@ -205,6 +205,12 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
 
                     NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
 
+                    b.Property<string>("AssignedWorkerId")
+                        .HasColumnType("text");
+
+                    b.Property<int>("Attempt")
+                        .HasColumnType("integer");
+
                     b.Property<DateTime>("CreatedAt")
                         .HasColumnType("timestamp with time zone");
 
@@ -212,14 +218,169 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                         .IsRequired()
                         .HasColumnType("jsonb");
 
+                    b.Property<string>("DedupKey")
+                        .HasColumnType("text");
+
+                    b.Property<string>("ErrorSummary")
+                        .HasColumnType("text");
+
+                    b.Property<string>("GroupKey")
+                        .HasColumnType("text");
+
+                    b.Property<bool>("IsCancellable")
+                        .HasColumnType("boolean");
+
+                    b.Property<int?>("JobId")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTime?>("LastHeartbeatUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTime?>("LeaseExpiresAtUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Locality")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<DateTime?>("NotBeforeUtc")
+                        .HasColumnType("timestamp with time zone");
+
                     b.Property<int>("Order")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("PreferredEngineIdentity")
+                        .HasColumnType("text");
+
+                    b.Property<int>("Priority")
                         .HasColumnType("integer");
 
                     b.Property<DateTime?>("ProcessedAt")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<string>("RequiredCapabilities")
+                        .IsRequired()
+                        .HasColumnType("text");
+
                     b.Property<int>("RetryCount")
                         .HasColumnType("integer");
+
+                    b.Property<string>("SlotPolicy")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<int>("SortOrder")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("SpoolRole")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<DateTime?>("StartedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("TaskType")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CreatedAt");
+
+                    b.HasIndex("JobId");
+
+                    b.HasIndex("Order");
+
+                    b.HasIndex("ProcessedAt");
+
+                    b.HasIndex("Status");
+
+                    b.HasIndex("TaskType");
+
+                    b.HasIndex("DedupKey", "Status");
+
+                    b.HasIndex("Status", "CreatedAt");
+
+                    b.HasIndex("Status", "Order", "Id");
+
+                    b.HasIndex("Status", "ProcessedAt", "Id");
+
+                    b.HasIndex("Status", "Priority", "SortOrder", "Id");
+
+                    b.ToTable("PersistedTasks");
+                });
+
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.BackgroundTaskQueue.PersistedTaskDependency", b =>
+                {
+                    b.Property<int>("TaskId")
+                        .HasColumnType("integer");
+
+                    b.Property<int>("DependsOnTaskId")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Condition")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.HasKey("TaskId", "DependsOnTaskId");
+
+                    b.HasIndex("DependsOnTaskId");
+
+                    b.ToTable("PersistedTaskDependencies");
+                });
+
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.BackgroundTaskQueue.PersistedTaskLock", b =>
+                {
+                    b.Property<int>("TaskId")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("ScopeKind")
+                        .HasColumnType("text");
+
+                    b.Property<int>("ScopeId")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("Mode")
+                        .HasColumnType("text");
+
+                    b.HasKey("TaskId", "ScopeKind", "ScopeId", "Mode");
+
+                    b.HasIndex("ScopeKind", "ScopeId");
+
+                    b.ToTable("PersistedTaskLocks");
+                });
+
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.BackgroundTaskQueue.TaskJob", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("ErrorSummary")
+                        .HasColumnType("text");
+
+                    b.Property<DateTime?>("FinishedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("Origin")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("StagingKey")
+                        .HasColumnType("text");
 
                     b.Property<string>("Status")
                         .IsRequired()
@@ -229,17 +390,15 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
 
                     b.HasIndex("CreatedAt");
 
-                    b.HasIndex("Order");
+                    b.HasIndex("FinishedAt");
 
-                    b.HasIndex("ProcessedAt");
+                    b.HasIndex("StagingKey");
 
                     b.HasIndex("Status");
 
-                    b.HasIndex("Status", "CreatedAt");
+                    b.HasIndex("Status", "FinishedAt", "Id");
 
-                    b.HasIndex("Status", "Order", "Id");
-
-                    b.ToTable("PersistedTasks");
+                    b.ToTable("TaskJobs");
                 });
 
             modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.Chapter", b =>
@@ -954,6 +1113,46 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                     b.Navigation("User");
                 });
 
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.BackgroundTaskQueue.PersistedTask", b =>
+                {
+                    b.HasOne("MangaIngestWithUpscaling.Data.BackgroundTaskQueue.TaskJob", "Job")
+                        .WithMany("Tasks")
+                        .HasForeignKey("JobId")
+                        .OnDelete(DeleteBehavior.Cascade);
+
+                    b.Navigation("Job");
+                });
+
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.BackgroundTaskQueue.PersistedTaskDependency", b =>
+                {
+                    b.HasOne("MangaIngestWithUpscaling.Data.BackgroundTaskQueue.PersistedTask", "DependsOnTask")
+                        .WithMany()
+                        .HasForeignKey("DependsOnTaskId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("MangaIngestWithUpscaling.Data.BackgroundTaskQueue.PersistedTask", "Task")
+                        .WithMany("Dependencies")
+                        .HasForeignKey("TaskId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("DependsOnTask");
+
+                    b.Navigation("Task");
+                });
+
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.BackgroundTaskQueue.PersistedTaskLock", b =>
+                {
+                    b.HasOne("MangaIngestWithUpscaling.Data.BackgroundTaskQueue.PersistedTask", "Task")
+                        .WithMany("Locks")
+                        .HasForeignKey("TaskId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Task");
+                });
+
             modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.Chapter", b =>
                 {
                     b.HasOne("MangaIngestWithUpscaling.Data.LibraryManagement.Manga", "Manga")
@@ -1141,6 +1340,18 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                         .HasForeignKey("UserId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
+                });
+
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.BackgroundTaskQueue.PersistedTask", b =>
+                {
+                    b.Navigation("Dependencies");
+
+                    b.Navigation("Locks");
+                });
+
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.BackgroundTaskQueue.TaskJob", b =>
+                {
+                    b.Navigation("Tasks");
                 });
 
             modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.Library", b =>

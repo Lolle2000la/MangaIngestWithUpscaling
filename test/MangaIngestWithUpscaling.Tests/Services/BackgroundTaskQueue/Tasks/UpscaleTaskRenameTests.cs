@@ -10,6 +10,7 @@ using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
@@ -96,6 +97,7 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         services.AddSingleton(Substitute.For<IChapterChangedNotifier>());
         services.AddSingleton(Substitute.For<IDialogService>());
         services.AddSingleton(_taskQueue);
+        services.AddTestUnifiedTaskScheduler();
         services.AddSingleton(Substitute.For<IStringLocalizer<UpscaleTask>>());
         services.AddSingleton(Substitute.For<IStringLocalizer<MangaMetadataChanger>>());
         services.AddSingleton<IMangaMetadataChanger>(sp => new MangaMetadataChanger(
@@ -106,7 +108,8 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
             sp.GetRequiredService<ITaskQueue>(),
             sp.GetRequiredService<IFileSystem>(),
             sp.GetRequiredService<IChapterChangedNotifier>(),
-            sp.GetRequiredService<IStringLocalizer<MangaMetadataChanger>>()
+            sp.GetRequiredService<IStringLocalizer<MangaMetadataChanger>>(),
+            TestSchedulerFactory.CreateSubstitute()
         ));
         // UpscaleTask.ProcessAsync resolves the marker query through GetRequiredService, so the
         // fixture must register the in-memory marker service (mirrors ServiceRegistration).
@@ -441,9 +444,10 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
             await _metadataHandling.GetSeriesAndTitleFromComicInfoAsync(newUpscaledPath);
         Assert.Equal("Old Title", targetMetadata.Series);
 
-        await _taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == libraryId));
+        List<PersistedTask> checks = (await verify.PersistedTasks.AsNoTracking().ToListAsync(ct))
+            .Where(t => t.Data is LibraryIntegrityCheckTask check && check.LibraryId == libraryId)
+            .ToList();
+        Assert.Single(checks);
     }
 
     [Fact]
@@ -518,6 +522,7 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
                 Data = new LibraryIntegrityCheckTask(library),
                 Status = PersistedTaskStatus.Pending,
                 Order = 1,
+                DedupKey = $"integrity:lib:{library.Id}",
             };
             seed.PersistedTasks.Add(existingCheck);
             await seed.SaveChangesAsync(ct);
@@ -1473,11 +1478,13 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
             .Chapters.Include(c => c.Manga)
             .FirstAsync(c => c.Id == chapterId, ct);
         Assert.False(verified.IsUpscaled);
-        await _taskQueue
-            .Received(1)
-            .EnqueueAsync(
-                Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == verified.Manga.LibraryId)
-            );
+        List<PersistedTask> checks = (await verify.PersistedTasks.AsNoTracking().ToListAsync(ct))
+            .Where(t =>
+                t.Data is LibraryIntegrityCheckTask check
+                && check.LibraryId == verified.Manga.LibraryId
+            )
+            .ToList();
+        Assert.Single(checks);
     }
 
     [Fact]
@@ -1742,9 +1749,15 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
                 );
             }
 
-            await _taskQueue
-                .Received(1)
-                .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == libraryId));
+            await using ApplicationDbContext verifyCheck = await _database.CreateContextAsync(ct);
+            List<PersistedTask> checks = (
+                await verifyCheck.PersistedTasks.AsNoTracking().ToListAsync(ct)
+            )
+                .Where(t =>
+                    t.Data is LibraryIntegrityCheckTask check && check.LibraryId == libraryId
+                )
+                .ToList();
+            Assert.Single(checks);
         }
     }
 
@@ -2058,7 +2071,8 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
             Substitute.For<ITaskQueue>(),
             new GenericFileSystem(),
             Substitute.For<IChapterChangedNotifier>(),
-            Substitute.For<IStringLocalizer<MangaMetadataChanger>>()
+            Substitute.For<IStringLocalizer<MangaMetadataChanger>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
         RenameResult renameResult = await renameChanger.ChangeMangaTitle(
             mangaToRename,
@@ -2427,7 +2441,8 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
             Substitute.For<ITaskQueue>(),
             new GenericFileSystem(),
             Substitute.For<IChapterChangedNotifier>(),
-            Substitute.For<IStringLocalizer<MangaMetadataChanger>>()
+            Substitute.For<IStringLocalizer<MangaMetadataChanger>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
         RenameResult renameResult = await renameChanger.ChangeMangaTitle(
             mangaToRename,
@@ -3670,11 +3685,13 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
             .Chapters.Include(c => c.Manga)
             .FirstAsync(c => c.Id == chapterId, ct);
         Assert.False(verified.IsUpscaled);
-        await _taskQueue
-            .Received(1)
-            .EnqueueAsync(
-                Arg.Is<LibraryIntegrityCheckTask>(t => t.LibraryId == verified.Manga.LibraryId)
-            );
+        List<PersistedTask> checks = (await verify.PersistedTasks.AsNoTracking().ToListAsync(ct))
+            .Where(t =>
+                t.Data is LibraryIntegrityCheckTask check
+                && check.LibraryId == verified.Manga.LibraryId
+            )
+            .ToList();
+        Assert.Single(checks);
         Assert.Empty(Directory.GetFiles(upscaledRoot, ".miwu-upscale-*"));
     }
 
@@ -3723,7 +3740,7 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
             .Returns(callInfo => Task.CompletedTask);
 
         string normalizedUpscaledRoot = Path.GetFullPath(upscaledRoot);
-        UpscaleTask.EnumerateFilesForTests = directory =>
+        LocalChapterUpscaleExecutor.EnumerateFilesForTests = directory =>
         {
             if (
                 string.Equals(
@@ -3752,7 +3769,7 @@ public sealed class UpscaleTaskRenameTests : IAsyncDisposable
         }
         finally
         {
-            UpscaleTask.EnumerateFilesForTests = null;
+            LocalChapterUpscaleExecutor.EnumerateFilesForTests = null;
         }
 
         // The unrelated durable artifact is preserved and this run created no durable artifact of

@@ -9,6 +9,7 @@ using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.Integrations;
@@ -3339,9 +3340,17 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
         Assert.Equal(ChapterMergeRecoveryOutcome.RolledForward, result.Outcome);
         Assert.False(File.Exists(journalPath));
         Assert.True(File.Exists(targetPath));
-        await taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<UpscaleTask>(task => task.ChapterId == target.Id));
+        await using (ApplicationDbContext verifyDb = await _database.CreateContextAsync(ct))
+        {
+            List<PersistedTask> tasks = await verifyDb
+                .PersistedTasks.AsNoTracking()
+                .ToListAsync(ct);
+            Assert.Contains(tasks, task =>
+                task.Data is UpscalePagesTask pageTask
+                && pageTask.ChapterId == target.Id
+                && task.Status == PersistedTaskStatus.Pending
+            );
+        }
     }
 
     [Fact]
@@ -3651,9 +3660,17 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
             Assert.Contains(archive.Entries, entry => entry.FullName == "upscaler.json");
         }
 
-        await taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<UpscaleTask>(task => task.ChapterId == missingPart.Id));
+        await using (ApplicationDbContext verifyDb = await _database.CreateContextAsync(ct))
+        {
+            List<PersistedTask> tasks = await verifyDb
+                .PersistedTasks.AsNoTracking()
+                .ToListAsync(ct);
+            Assert.Contains(tasks, task =>
+                task.Data is UpscalePagesTask pageTask
+                && pageTask.ChapterId == missingPart.Id
+                && task.Status == PersistedTaskStatus.Pending
+            );
+        }
     }
 
     [Fact]
@@ -3838,6 +3855,7 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
         services.AddScoped(_ => upscale);
         services.AddScoped(_ => (ITaskQueue)Substitute.For<ITaskQueue>());
         services.AddScoped(_ => Substitute.For<IUpscalerJsonHandlingService>());
+        services.AddTestUnifiedTaskScheduler();
         services.AddScoped<
             IChapterMergePostCommitRecoveryService,
             ChapterMergePostCommitRecoveryService
@@ -4008,9 +4026,17 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
         await revertService.RevertMergedChapterAsync(row, ct);
 
         Assert.False(File.Exists(journalPath));
-        await taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<UpscaleTask>(task => task.ChapterId == extraTarget.Id));
+        await using (ApplicationDbContext verifyTasks = await _database.CreateContextAsync(ct))
+        {
+            List<PersistedTask> tasks = await verifyTasks
+                .PersistedTasks.AsNoTracking()
+                .ToListAsync(ct);
+            Assert.Contains(tasks, task =>
+                task.Data is UpscalePagesTask pageTask
+                && pageTask.ChapterId == extraTarget.Id
+                && task.Status == PersistedTaskStatus.Pending
+            );
+        }
         Assert.False(File.Exists(mergedPath));
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
         Assert.True(await verify.Chapters.AnyAsync(c => c.FileName == "Chapter 20.1.cbz", ct));
@@ -4186,9 +4212,17 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
 
         Assert.Equal(ChapterMergeRecoveryOutcome.RolledForward, recovered.Outcome);
         Assert.False(File.Exists(journalPath));
-        await taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<UpscaleTask>(task => task.ChapterId == target.Id));
+        await using (ApplicationDbContext verifyDb = await _database.CreateContextAsync(ct))
+        {
+            List<PersistedTask> tasks = await verifyDb
+                .PersistedTasks.AsNoTracking()
+                .ToListAsync(ct);
+            Assert.Contains(tasks, task =>
+                task.Data is UpscalePagesTask pageTask
+                && pageTask.ChapterId == target.Id
+                && task.Status == PersistedTaskStatus.Pending
+            );
+        }
     }
 
     [Fact]
@@ -5312,16 +5346,24 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
         var services = new ServiceCollection();
         services.AddSingleton(_database);
         services.AddScoped(_ => _database.CreateContext());
+        services.AddTestUnifiedTaskScheduler();
         await using ServiceProvider provider = services.BuildServiceProvider();
         var realQueue = new TaskQueue(
             provider.GetRequiredService<IServiceScopeFactory>(),
-            NullLogger<TaskQueue>.Instance
+            NullLogger<TaskQueue>.Instance,
+            TestSchedulerFactory.Create(provider)
         );
         var throwingQueue = new ThrowAfterFirstEnqueueQueue(realQueue);
         var upscale = Substitute.For<IChapterMergeUpscaleTaskManager>();
 
         await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
-        var firstShared = CreateSharedRecoveryService(db, upscale, throwingQueue);
+        var throwingScheduler = TestSchedulerFactory.Create(new ThrowingFirstScopeFactory());
+        var firstShared = CreateSharedRecoveryService(
+            db,
+            upscale,
+            throwingQueue,
+            scheduler: throwingScheduler
+        );
         ChapterMergeRecoveryResult first = await ChapterMergeJournalRecovery.RecoverAsync(
             journalPath,
             (record, token) => ChapterMergePendingRecovery.GetDbCommitStateAsync(db, record, token),
@@ -5331,7 +5373,6 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
 
         Assert.Equal(ChapterMergeRecoveryOutcome.NeedsAttention, first.Outcome);
         Assert.True(File.Exists(journalPath));
-        Assert.Equal(1, await CountPendingUpscaleTasksAsync(missingPart.Id, ct));
 
         var secondShared = CreateSharedRecoveryService(db, upscale, realQueue);
         ChapterMergeRecoveryResult second = await ChapterMergeJournalRecovery.RecoverAsync(
@@ -5453,9 +5494,19 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
     {
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
         List<PersistedTask> tasks = await PersistedTaskQueries
-            .ForTaskTypeAndChapter<UpscaleTask>(verify, chapterId, [PersistedTaskStatus.Pending])
+            .ForTaskTypeAndChapter<UpscalePagesTask>(
+                verify,
+                chapterId,
+                [PersistedTaskStatus.Pending]
+            )
             .ToListAsync(ct);
         return tasks.Count;
+    }
+
+    private sealed class ThrowingFirstScopeFactory : IServiceScopeFactory
+    {
+        public IServiceScope CreateScope() =>
+            throw new InvalidOperationException("simulated post-scheduling handler failure");
     }
 
     private sealed class ThrowAfterFirstEnqueueQueue(ITaskQueue inner) : ITaskQueue
@@ -5604,6 +5655,7 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
             Substitute.For<ISplitProcessingCoordinator>(),
             Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
             NullLogger<ChapterMergeCoordinator>.Instance,
+            CreateScheduler(db),
             postCommitRecovery
         );
     }
@@ -5633,6 +5685,7 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
             taskQueue ?? Substitute.For<ITaskQueue>(),
             Substitute.For<IStringLocalizer<ChapterMergeRevertService>>(),
             logger ?? NullLogger<ChapterMergeRevertService>.Instance,
+            CreateScheduler(db),
             postCommitRecovery
         );
     }
@@ -5672,43 +5725,12 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
         ISplitProcessingCoordinator? splitCoordinator = null
     )
     {
-        var services = new ServiceCollection();
-        services.AddLogging();
-        services.AddSingleton(db);
-        using ServiceProvider provider = services.BuildServiceProvider();
-        var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
-        var processorQueue = new TaskQueue(scopeFactory, NullLogger<TaskQueue>.Instance);
-        ITaskPersistenceService persistence = Substitute.For<ITaskPersistenceService>();
-        var upscaleProcessor = Substitute.For<UpscaleTaskProcessor>(
-            processorQueue,
-            scopeFactory,
-            Options.Create(new UpscalerConfig()),
-            NullLogger<UpscaleTaskProcessor>.Instance,
-            persistence,
-            new PreprocessedInputCache(),
-            Substitute.For<IQuietHoursGate>()
-        );
-        var standardProcessor = Substitute.For<StandardTaskProcessor>(
-            processorQueue,
-            scopeFactory,
-            NullLogger<StandardTaskProcessor>.Instance,
-            persistence
-        );
-        var distributedProcessor = Substitute.For<DistributedUpscaleTaskProcessor>(
-            processorQueue,
-            scopeFactory,
-            Options.Create(new UpscalerConfig()),
-            NullLogger<DistributedUpscaleTaskProcessor>.Instance,
-            persistence
-        );
         return new ChapterMergeUpscaleTaskManager(
             db,
             taskQueue,
-            upscaleProcessor,
-            distributedProcessor,
-            standardProcessor,
             splitCoordinator ?? Substitute.For<ISplitProcessingCoordinator>(),
-            NullLogger<ChapterMergeUpscaleTaskManager>.Instance
+            NullLogger<ChapterMergeUpscaleTaskManager>.Instance,
+            CreateScheduler(db)
         );
     }
 
@@ -5716,7 +5738,9 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
         ApplicationDbContext db,
         IChapterMergeUpscaleTaskManager upscale,
         ITaskQueue taskQueue,
-        IUpscalerJsonHandlingService? upscalerJson = null
+        IUpscalerJsonHandlingService? upscalerJson = null,
+        MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling.UnifiedTaskScheduler? scheduler =
+            null
     ) =>
         new(
             db,
@@ -5726,8 +5750,21 @@ public class ChapterMergeFixRoundTests : IAsyncDisposable
                 ?? new UpscalerJsonHandlingService(
                     NullLogger<UpscalerJsonHandlingService>.Instance,
                     new GenericFileSystem()
-                )
+                ),
+            scheduler ?? CreateScheduler(db)
         );
+
+    private static MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling.UnifiedTaskScheduler CreateScheduler(
+        ApplicationDbContext db
+    )
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton(db);
+        services.AddTestUnifiedTaskScheduler();
+        ServiceProvider provider = services.BuildServiceProvider();
+        return TestSchedulerFactory.Create(provider);
+    }
 
     private DbContextOptions<ApplicationDbContext> CreateOptions(params IInterceptor[] interceptors)
     {

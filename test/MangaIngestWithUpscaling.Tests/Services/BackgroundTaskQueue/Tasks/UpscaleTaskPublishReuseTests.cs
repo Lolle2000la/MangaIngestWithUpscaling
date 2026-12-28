@@ -5,6 +5,7 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
+using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
@@ -163,8 +164,9 @@ public class UpscaleTaskPublishReuseTests : IAsyncDisposable
         CancellationToken ct
     )
     {
-        var task = new UpscaleTask();
-        MethodInfo method = typeof(UpscaleTask).GetMethod(
+        IServiceProvider services = Substitute.For<IServiceProvider>();
+        var executor = new LocalChapterUpscaleExecutor(services);
+        MethodInfo method = typeof(LocalChapterUpscaleExecutor).GetMethod(
             "PublishAndReconcileUpscaledOutputAsync",
             BindingFlags.Instance | BindingFlags.NonPublic
         ) ?? throw new InvalidOperationException("publish method not found");
@@ -176,9 +178,9 @@ public class UpscaleTaskPublishReuseTests : IAsyncDisposable
             );
         Task publish = (Task)(
             method.Invoke(
-                task,
+                executor,
                 [
-                    Substitute.For<IServiceProvider>(),
+                    services,
                     // The publish guard reads the in-memory marker service; an empty one keeps
                     // the marker clauses inert for these reuse tests.
                     new DeletionMarkerService(),
@@ -194,6 +196,7 @@ public class UpscaleTaskPublishReuseTests : IAsyncDisposable
                     stagingPath,
                     new List<string>(),
                     null,
+                    false,
                     ct,
                 ]
             ) ?? throw new InvalidOperationException("publish returned null")

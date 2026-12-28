@@ -1229,7 +1229,8 @@ public class ChapterMergeRevertStagingTests : IAsyncDisposable
             upscalerJson,
             Substitute.For<ITaskQueue>(),
             Substitute.For<IStringLocalizer<ChapterMergeRevertService>>(),
-            NullLogger<ChapterMergeRevertService>.Instance
+            NullLogger<ChapterMergeRevertService>.Instance,
+            TestSchedulerFactory.CreateSubstitute()
         );
     }
 

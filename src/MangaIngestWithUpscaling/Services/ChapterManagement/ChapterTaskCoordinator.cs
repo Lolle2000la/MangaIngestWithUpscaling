@@ -2,6 +2,7 @@ using AutoRegisterInject;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using Microsoft.EntityFrameworkCore;
 
 namespace MangaIngestWithUpscaling.Services.ChapterManagement;
@@ -17,10 +18,7 @@ namespace MangaIngestWithUpscaling.Services.ChapterManagement;
 [RegisterScoped]
 public class ChapterTaskCoordinator(
     IDbContextFactory<ApplicationDbContext> dbContextFactory,
-    ITaskQueue taskQueue,
-    UpscaleTaskProcessor upscaleTaskProcessor,
-    DistributedUpscaleTaskProcessor distributedUpscaleTaskProcessor,
-    StandardTaskProcessor standardTaskProcessor,
+    UnifiedTaskScheduler taskScheduler,
     ILogger<ChapterTaskCoordinator> logger
 )
 {
@@ -82,8 +80,8 @@ public class ChapterTaskCoordinator(
                     // means the task type refuses pending cancellation. Either way the deletion
                     // proceeds — the publish-time deletion-marker guard is the safety net for any
                     // output a surviving task might still publish.
-                    PendingCancelOutcome cancelOutcome = await taskQueue
-                        .TryCancelPendingAsync(task.Id)
+                    PendingCancelOutcome cancelOutcome = await taskScheduler
+                        .TryCancelPendingAsync(task.Id, cancellationToken)
                         .ConfigureAwait(false);
                     if (cancelOutcome == PendingCancelOutcome.Removed)
                     {
@@ -108,19 +106,10 @@ public class ChapterTaskCoordinator(
                     continue;
                 }
 
-                // Processing: request cancellation on the processor(s) that may own the task.
-                // A genuine upscale is owned by the distributed processor in RemoteOnly (the local
-                // upscale processor only drains rerouted tasks there), so the upscale family is
-                // asked on both; everything else runs on the standard processor.
-                if (TaskQueue.IsUpscaleTask(task.Data))
-                {
-                    upscaleTaskProcessor.CancelCurrent(task);
-                    await distributedUpscaleTaskProcessor.CancelCurrent(task).ConfigureAwait(false);
-                }
-                else
-                {
-                    standardTaskProcessor.CancelCurrent(task);
-                }
+                // Processing: request cancellation through the unified task scheduler.
+                await taskScheduler
+                    .TryCancelRunningAsync(task.Id, cancellationToken)
+                    .ConfigureAwait(false);
 
                 logger.LogInformation(
                     "Requested cancellation of processing {TaskType} task {TaskId} for chapter {ChapterId} before deletion; active work is not awaited (the publish-time deletion-marker guard is the safety net).",

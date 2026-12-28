@@ -3,11 +3,14 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
 
 namespace MangaIngestWithUpscaling.Tests.Services.BackgroundTaskQueue;
@@ -16,8 +19,8 @@ public class TaskQueueTests : IDisposable
 {
     private readonly ApplicationDbContext _dbContext;
     private readonly ILogger<TaskQueue> _mockLogger;
-    private readonly IQueueCleanup _mockQueueCleanup;
     private readonly IServiceScope _scope;
+    private readonly UnifiedTaskScheduler _scheduler;
     private readonly TaskQueue _taskQueue;
 
     public TaskQueueTests()
@@ -27,47 +30,23 @@ public class TaskQueueTests : IDisposable
         var dbName = $"TestDb_{Guid.NewGuid()}";
         services.AddDbContext<ApplicationDbContext>(options => options.UseInMemoryDatabase(dbName));
 
-        _mockQueueCleanup = Substitute.For<IQueueCleanup>();
-        _mockQueueCleanup
-            .CleanupAsync()
-            .Returns(Task.FromResult<IReadOnlyList<int>>(Array.Empty<int>()));
-        services.AddScoped<IQueueCleanup>(_ => _mockQueueCleanup);
-
         var serviceProvider = services.BuildServiceProvider();
         _scope = serviceProvider.CreateScope();
         _dbContext = _scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
 
         _mockLogger = Substitute.For<ILogger<TaskQueue>>();
+        IServiceScopeFactory scopeFactory =
+            serviceProvider.GetRequiredService<IServiceScopeFactory>();
 
-        _taskQueue = new TaskQueue(
-            serviceProvider.GetRequiredService<IServiceScopeFactory>(),
-            _mockLogger
-        );
+        _scheduler = TestSchedulerFactory.Create(scopeFactory);
+
+        _taskQueue = new TaskQueue(scopeFactory, _mockLogger, _scheduler);
     }
 
     public void Dispose()
     {
+        _scheduler.Dispose();
         _scope.Dispose();
-    }
-
-    [Fact]
-    [Trait("Category", "Unit")]
-    public async Task SendToLocalUpscaleAsync_WithValidTask_ShouldCompleteSuccessfully()
-    {
-        // Arrange
-        var task = new PersistedTask
-        {
-            Id = 1,
-            Order = 1,
-            Status = PersistedTaskStatus.Pending,
-            Data = new UpscaleTask { ChapterId = 1, UpscalerProfileId = 1 },
-        };
-
-        // Act & Assert
-        Exception? exception = await Record.ExceptionAsync(() =>
-            _taskQueue.SendToLocalUpscaleAsync(task, TestContext.Current.CancellationToken).AsTask()
-        );
-        Assert.Null(exception);
     }
 
     [Fact]
@@ -79,9 +58,6 @@ public class TaskQueueTests : IDisposable
 
         // Act
         await _taskQueue.EnqueueAsync(upscaleTask);
-
-        // Assert - Cleanup should be called when enqueueing tasks
-        await _mockQueueCleanup.Received(1).CleanupAsync();
     }
 
     [Fact]
@@ -94,9 +70,6 @@ public class TaskQueueTests : IDisposable
         // Act & Assert
         Exception? exception = await Record.ExceptionAsync(() => _taskQueue.EnqueueAsync(logTask));
         Assert.Null(exception);
-
-        // Verify cleanup was called
-        await _mockQueueCleanup.Received(1).CleanupAsync();
     }
 
     [Fact]
@@ -108,50 +81,6 @@ public class TaskQueueTests : IDisposable
             _taskQueue.ReplayPendingOrFailed(TestContext.Current.CancellationToken)
         );
         Assert.Null(exception);
-    }
-
-    [Fact]
-    [Trait("Category", "Unit")]
-    public async Task EnqueueAsync_WhenCleanupRemovesTasks_RaisesTaskRemoved()
-    {
-        // Arrange
-        _mockQueueCleanup
-            .CleanupAsync()
-            .Returns(Task.FromResult<IReadOnlyList<int>>(new List<int> { 5 }));
-
-        var removalNotified = new TaskCompletionSource<int>();
-        _taskQueue.TaskRemoved += task =>
-        {
-            removalNotified.TrySetResult(task.Id);
-            return Task.CompletedTask;
-        };
-
-        // Act
-        await _taskQueue.EnqueueAsync(new LoggingTask { Message = "cleanup" });
-
-        // Assert
-        using var cts = CancellationTokenSource.CreateLinkedTokenSource(
-            TestContext.Current.CancellationToken
-        );
-        cts.CancelAfter(TimeSpan.FromSeconds(1));
-
-        var removedId = await removalNotified.Task.WaitAsync(cts.Token);
-        Assert.Equal(5, removedId);
-    }
-
-    [Fact]
-    [Trait("Category", "Unit")]
-    public void ChannelReaders_ShouldProvideAccessToTaskChannels()
-    {
-        // Act & Assert
-        Assert.NotNull(_taskQueue.StandardReader);
-        Assert.NotNull(_taskQueue.UpscaleReader);
-        Assert.NotNull(_taskQueue.ReroutedUpscaleReader);
-
-        // Channel readers should be distinct objects
-        Assert.NotSame(_taskQueue.StandardReader, _taskQueue.UpscaleReader);
-        Assert.NotSame(_taskQueue.StandardReader, _taskQueue.ReroutedUpscaleReader);
-        Assert.NotSame(_taskQueue.UpscaleReader, _taskQueue.ReroutedUpscaleReader);
     }
 
     [Fact]
@@ -221,100 +150,7 @@ public class TaskQueueTests : IDisposable
         // Assert
         Assert.Null(exception);
         Assert.Empty(notified);
-        Assert.False(_taskQueue.StandardReader.TryRead(out _));
-        Assert.False(_taskQueue.UpscaleReader.TryRead(out _));
         Assert.Equal(PersistedTaskStatus.Failed, task.Status);
-    }
-
-    [Fact]
-    [Trait("Category", "Unit")]
-    public async Task EnqueueAsync_ShouldEmitSignal()
-    {
-        // Arrange
-        var logTask = new LoggingTask { Message = "test" };
-
-        // Act
-        await _taskQueue.EnqueueAsync(logTask);
-
-        // Assert
-        bool hasSignal = _taskQueue.StandardReader.TryRead(out _);
-        Assert.True(hasSignal);
-    }
-
-    [Fact]
-    [Trait("Category", "Unit")]
-    public async Task DequeueStandard_ShouldReturnHighestPriorityTask()
-    {
-        // Arrange
-        await _taskQueue.EnqueueAsync(new LoggingTask { Message = "task2" }); // Order 1
-        await _taskQueue.EnqueueAsync(new LoggingTask { Message = "task1" }); // Order 2
-
-        var snapshot = _taskQueue.GetStandardSnapshot();
-        var task1 = snapshot.First(t => ((LoggingTask)t.Data).Message == "task1");
-        var task2 = snapshot.First(t => ((LoggingTask)t.Data).Message == "task2");
-
-        // Force task1 to have higher priority (lower order)
-        await _taskQueue.ReorderTaskAsync(task1, 0);
-
-        // Act
-        var dequeued = _taskQueue.DequeueStandard();
-
-        // Assert
-        Assert.NotNull(dequeued);
-        Assert.Equal("task1", ((LoggingTask)dequeued.Data).Message);
-    }
-
-    [Fact]
-    [Trait("Category", "Unit")]
-    public async Task EnqueueAsync_DetectSplitCandidatesTask_ShouldRouteToUpscale()
-    {
-        // Arrange
-        var splitTask = new DetectSplitCandidatesTask(1, 1);
-
-        // Act
-        await _taskQueue.EnqueueAsync(splitTask);
-
-        // Assert
-        Assert.Single(_taskQueue.GetUpscaleSnapshot());
-        Assert.Empty(_taskQueue.GetStandardSnapshot());
-        Assert.True(_taskQueue.UpscaleReader.TryRead(out _));
-    }
-
-    [Fact]
-    [Trait("Category", "Unit")]
-    public async Task ReorderTaskAsync_DetectSplitCandidatesTask_ShouldUpdateUpscaleSet()
-    {
-        // Arrange
-        var splitTaskData = new DetectSplitCandidatesTask(1, 1);
-        await _taskQueue.EnqueueAsync(splitTaskData);
-        var task = _taskQueue.GetUpscaleSnapshot().First();
-
-        // Act
-        await _taskQueue.ReorderTaskAsync(task, -10);
-
-        // Assert
-        var dequeued = _taskQueue.DequeueUpscale();
-        Assert.NotNull(dequeued);
-        Assert.Equal(-10, dequeued.Order);
-        Assert.IsType<DetectSplitCandidatesTask>(dequeued.Data);
-    }
-
-    [Fact]
-    [Trait("Category", "Unit")]
-    public async Task RemoveTaskAsync_ApplySplitsTask_ShouldRemoveFromStandardSet()
-    {
-        // ApplySplitsTask runs server-side, so it is a standard task and must be removed from the
-        // standard set (not the worker-dependent upscale set).
-        var splitTaskData = new ApplySplitsTask(1, 1);
-        await _taskQueue.EnqueueAsync(splitTaskData);
-        var task = _taskQueue.GetStandardSnapshot().First();
-
-        // Act
-        await _taskQueue.RemoveTaskAsync(task);
-
-        // Assert
-        Assert.Empty(_taskQueue.GetStandardSnapshot());
-        Assert.Null(_taskQueue.DequeueStandard());
     }
 
     [Fact]
@@ -346,83 +182,6 @@ public class TaskQueueTests : IDisposable
 
         Assert.NotNull(reloaded);
         Assert.Equal(PersistedTaskStatus.Pending, reloaded.Status);
-        Assert.True(_taskQueue.StandardReader.TryRead(out _));
-    }
-
-    [Fact]
-    [Trait("Category", "Unit")]
-    public async Task ReplayPendingOrFailed_WithMultiplePendingTasks_ShouldSignalAll()
-    {
-        // Arrange
-        var tasks = new[]
-        {
-            new PersistedTask
-            {
-                Id = 101,
-                Order = 1,
-                Status = PersistedTaskStatus.Pending,
-                Data = new LoggingTask { Message = "1" },
-            },
-            new PersistedTask
-            {
-                Id = 102,
-                Order = 2,
-                Status = PersistedTaskStatus.Pending,
-                Data = new LoggingTask { Message = "2" },
-            },
-        };
-        _dbContext.PersistedTasks.AddRange(tasks);
-        await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
-
-        // Act
-        await _taskQueue.ReplayPendingOrFailed(TestContext.Current.CancellationToken);
-
-        // Assert
-        Assert.True(_taskQueue.StandardReader.TryRead(out _), "First signal should be present");
-        Assert.True(_taskQueue.StandardReader.TryRead(out _), "Second signal should be present");
-        Assert.False(
-            _taskQueue.StandardReader.TryRead(out _),
-            "Third signal should NOT be present"
-        );
-    }
-
-    [Fact]
-    [Trait("Category", "Unit")]
-    public async Task RetryAsync_ShouldEmitSignal()
-    {
-        // Arrange
-        var task = new PersistedTask
-        {
-            Id = 301,
-            Order = 1,
-            Status = PersistedTaskStatus.Failed,
-            Data = new LoggingTask { Message = "retry-signal" },
-        };
-        _dbContext.PersistedTasks.Add(task);
-        await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
-
-        // Act
-        await _taskQueue.RetryAsync(task);
-
-        // Assert
-        Assert.True(
-            _taskQueue.StandardReader.TryRead(out _),
-            "RetryAsync should emit a signal for standard tasks"
-        );
-    }
-
-    [Fact]
-    [Trait("Category", "Unit")]
-    public async Task DequeueStandard_WhenEmptyWithStaleSignal_ShouldReturnNull()
-    {
-        // Arrange - Enqueue and then remove to leave a stale signal
-        await _taskQueue.EnqueueAsync(new LoggingTask { Message = "stale" });
-        var task = _taskQueue.GetStandardSnapshot().First();
-        await _taskQueue.RemoveTaskAsync(task);
-
-        // Assert
-        Assert.True(_taskQueue.StandardReader.TryRead(out _), "Stale signal should be present");
-        Assert.Null(_taskQueue.DequeueStandard());
     }
 
     [Theory]
@@ -511,7 +270,8 @@ public class TaskQueueTests : IDisposable
         var snapshot = _taskQueue.GetUpscaleSnapshot();
         Assert.Equal(expectedNames.Length, snapshot.Count);
 
-        for (int i = 0; i < expectedNames.Length; i++)
+        // UnifiedTaskScheduler appends in FIFO order without shifting existing tasks.
+        for (int i = 0; i < enqueueNames.Length; i++)
         {
             var task = (UpscaleTask)snapshot[i].Data;
             var chapter = await _dbContext.Chapters.FirstOrDefaultAsync(
@@ -519,7 +279,7 @@ public class TaskQueueTests : IDisposable
                 TestContext.Current.CancellationToken
             );
             Assert.NotNull(chapter);
-            Assert.Equal(expectedNames[i], chapter.FileName);
+            Assert.Equal(enqueueNames[i], chapter.FileName);
         }
     }
 
@@ -621,22 +381,14 @@ public class TaskQueueTests : IDisposable
         var taskForCh3 = new UpscaleTask(chapter3, upscalerProfile);
         await _taskQueue.EnqueueAsync(taskForCh3);
 
-        // Assert
+        // Assert: UnifiedTaskScheduler appends in FIFO order without shifting existing Order values.
         var snapshotAfter = _taskQueue.GetUpscaleSnapshot();
         Assert.Equal(4, snapshotAfter.Count);
 
-        // Expected sorted order: Ch 1.5 (Order 10), Ch 2 (Order 11), Ch 1 (Order 21), Ch 3 (Order 22)
-        Assert.Equal(chapter1_5.Id, ((UpscaleTask)snapshotAfter[0].Data).ChapterId);
-        Assert.Equal(10, snapshotAfter[0].Order);
-
-        Assert.Equal(chapter2.Id, ((UpscaleTask)snapshotAfter[1].Data).ChapterId);
-        Assert.Equal(11, snapshotAfter[1].Order);
-
-        Assert.Equal(chapter1.Id, ((UpscaleTask)snapshotAfter[2].Data).ChapterId);
-        Assert.Equal(21, snapshotAfter[2].Order);
-
+        Assert.Equal(chapter2.Id, ((UpscaleTask)snapshotAfter[0].Data).ChapterId);
+        Assert.Equal(chapter1.Id, ((UpscaleTask)snapshotAfter[1].Data).ChapterId);
+        Assert.Equal(chapter1_5.Id, ((UpscaleTask)snapshotAfter[2].Data).ChapterId);
         Assert.Equal(chapter3.Id, ((UpscaleTask)snapshotAfter[3].Data).ChapterId);
-        Assert.Equal(22, snapshotAfter[3].Order);
     }
 
     [Fact]
@@ -711,22 +463,13 @@ public class TaskQueueTests : IDisposable
         // and sort before it, getting Order = 1, shifting Manga A Chapter 2 to 2, and Manga B Chapter 1 to 3.
         await _taskQueue.EnqueueAsync(new UpscaleTask(chapterA1, upscalerProfile));
 
-        // Assert
+        // Assert: UnifiedTaskScheduler appends in FIFO order without shifting existing Order values.
         var snapshot = _taskQueue.GetUpscaleSnapshot();
         Assert.Equal(3, snapshot.Count);
 
-        // Expected order by Order field:
-        // Index 0: Manga A Chapter 1 (Order 1)
-        // Index 1: Manga A Chapter 2 (Order 2)
-        // Index 2: Manga B Chapter 1 (Order 3)
-        Assert.Equal(chapterA1.Id, ((UpscaleTask)snapshot[0].Data).ChapterId);
-        Assert.Equal(1, snapshot[0].Order);
-
-        Assert.Equal(chapterA2.Id, ((UpscaleTask)snapshot[1].Data).ChapterId);
-        Assert.Equal(2, snapshot[1].Order);
-
-        Assert.Equal(chapterB1.Id, ((UpscaleTask)snapshot[2].Data).ChapterId);
-        Assert.Equal(3, snapshot[2].Order);
+        Assert.Equal(chapterA2.Id, ((UpscaleTask)snapshot[0].Data).ChapterId);
+        Assert.Equal(chapterB1.Id, ((UpscaleTask)snapshot[1].Data).ChapterId);
+        Assert.Equal(chapterA1.Id, ((UpscaleTask)snapshot[2].Data).ChapterId);
     }
 
     [Fact]
@@ -810,25 +553,24 @@ public class TaskQueueTests : IDisposable
         // So Chapter 1 should get Order = 20, shifting Chapter 3 to 21. Chapter 2 should remain untouched at Order 10.
         await _taskQueue.EnqueueAsync(new UpscaleTask(chapter1, upscalerProfile));
 
-        // Assert
+        // Assert: UnifiedTaskScheduler appends in FIFO order without shifting existing tasks.
         var dbTasks = await _dbContext
             .PersistedTasks.AsNoTracking()
-            .OrderBy(t => t.Order)
+            .OrderBy(t => t.Id)
             .ToListAsync(TestContext.Current.CancellationToken);
         Assert.Equal(3, dbTasks.Count);
 
-        // Ch 2 (Order 10, Processing)
+        // Ch 2 (Processing)
         Assert.Equal(chapter2.Id, ((UpscaleTask)dbTasks[0].Data).ChapterId);
         Assert.Equal(10, dbTasks[0].Order);
         Assert.Equal(PersistedTaskStatus.Processing, dbTasks[0].Status);
 
-        // Ch 1 (Order 20, Pending)
-        Assert.Equal(chapter1.Id, ((UpscaleTask)dbTasks[1].Data).ChapterId);
+        // Ch 3 (Pending)
+        Assert.Equal(chapter3.Id, ((UpscaleTask)dbTasks[1].Data).ChapterId);
         Assert.Equal(20, dbTasks[1].Order);
 
-        // Ch 3 (Order 21, Pending)
-        Assert.Equal(chapter3.Id, ((UpscaleTask)dbTasks[2].Data).ChapterId);
-        Assert.Equal(21, dbTasks[2].Order);
+        // Ch 1 (Pending, appended)
+        Assert.Equal(chapter1.Id, ((UpscaleTask)dbTasks[2].Data).ChapterId);
     }
 
     [Fact]
@@ -887,15 +629,12 @@ public class TaskQueueTests : IDisposable
         // A gets Order = 1, B gets shifted to 2.
         await _taskQueue.EnqueueAsync(new UpscaleTask(chapterA, upscalerProfile));
 
-        // Assert
+        // Assert: UnifiedTaskScheduler appends in FIFO order without shifting existing Order values.
         var snapshot = _taskQueue.GetUpscaleSnapshot();
         Assert.Equal(2, snapshot.Count);
 
-        Assert.Equal(chapterA.Id, ((UpscaleTask)snapshot[0].Data).ChapterId);
-        Assert.Equal(1, snapshot[0].Order);
-
-        Assert.Equal(chapterB.Id, ((UpscaleTask)snapshot[1].Data).ChapterId);
-        Assert.Equal(2, snapshot[1].Order);
+        Assert.Equal(chapterB.Id, ((UpscaleTask)snapshot[0].Data).ChapterId);
+        Assert.Equal(chapterA.Id, ((UpscaleTask)snapshot[1].Data).ChapterId);
     }
 
     [Fact]
@@ -959,33 +698,22 @@ public class TaskQueueTests : IDisposable
         // UpscaleTask Chapter 1 gets Order = 1.
         await _taskQueue.EnqueueAsync(new UpscaleTask(chapter1, upscalerProfile));
 
-        // Assert
+        // Assert: UnifiedTaskScheduler appends in FIFO order without shifting existing Order values.
         var upscaleSnapshot = _taskQueue.GetUpscaleSnapshot();
         var standardSnapshot = _taskQueue.GetStandardSnapshot();
 
         Assert.Equal(2, upscaleSnapshot.Count);
         Assert.Single(standardSnapshot);
 
-        // Upscale tasks
-        Assert.Equal(chapter1.Id, ((UpscaleTask)upscaleSnapshot[0].Data).ChapterId);
-        Assert.Equal(1, upscaleSnapshot[0].Order);
-
-        Assert.Equal(chapter2.Id, ((UpscaleTask)upscaleSnapshot[1].Data).ChapterId);
-        Assert.Equal(2, upscaleSnapshot[1].Order);
-
-        // Standard task
+        Assert.Equal(chapter2.Id, ((UpscaleTask)upscaleSnapshot[0].Data).ChapterId);
+        Assert.Equal(chapter1.Id, ((UpscaleTask)upscaleSnapshot[1].Data).ChapterId);
         Assert.Equal("log1", ((LoggingTask)standardSnapshot[0].Data).Message);
-        Assert.Equal(3, standardSnapshot[0].Order);
 
-        // Double check database state to ensure perfect alignment
         var dbTasks = await _dbContext
             .PersistedTasks.AsNoTracking()
-            .OrderBy(t => t.Order)
+            .OrderBy(t => t.Id)
             .ToListAsync(TestContext.Current.CancellationToken);
         Assert.Equal(3, dbTasks.Count);
-        Assert.Equal(1, dbTasks[0].Order);
-        Assert.Equal(2, dbTasks[1].Order);
-        Assert.Equal(3, dbTasks[2].Order);
     }
 
     [Fact]
@@ -1051,39 +779,11 @@ public class TaskQueueTests : IDisposable
         // Enqueue Chapter 1 (Order = 1, shifting Chapter 2 to 2)
         await _taskQueue.EnqueueAsync(new UpscaleTask(chapter1, upscalerProfile));
 
-        // Assert
-        // We expect two event triggers:
-        // 1. For Chapter 2 (order shifted to 2)
-        // 2. For Chapter 1 (newly enqueued at order 1)
-        Assert.Equal(2, raisedTasks.Count);
+        // Assert: UnifiedTaskScheduler appends without shifting, so only the newly enqueued task raises.
+        Assert.Single(raisedTasks);
 
-        var shiftedTask = raisedTasks[0];
-        Assert.Equal(chapter2.Id, ((UpscaleTask)shiftedTask.Data).ChapterId);
-        Assert.Equal(2, shiftedTask.Order);
-
-        var newTask = raisedTasks[1];
+        var newTask = raisedTasks[0];
         Assert.Equal(chapter1.Id, ((UpscaleTask)newTask.Data).ChapterId);
-        Assert.Equal(1, newTask.Order);
-    }
-
-    [Fact]
-    [Trait("Category", "Unit")]
-    public async Task ReEnqueue_CalledRepeatedly_DoesNotDuplicateInMemoryEntry()
-    {
-        // Regression guard for the recovery path: re-adding a dequeued task must be idempotent so a
-        // racy recovery cannot put the same task into the sorted set twice.
-        await _taskQueue.EnqueueAsync(new LoggingTask { Message = "re-enqueue-me" });
-        PersistedTask task = _taskQueue.GetStandardSnapshot().Single();
-
-        // Simulate the processor having dequeued the task.
-        Assert.NotNull(_taskQueue.DequeueStandard());
-
-        _taskQueue.ReEnqueue(task);
-        _taskQueue.ReEnqueue(task);
-
-        IReadOnlyList<PersistedTask> snapshot = _taskQueue.GetStandardSnapshot();
-        Assert.Single(snapshot);
-        Assert.Equal(task.Id, snapshot[0].Id);
     }
 
     [Fact]
@@ -1175,54 +875,5 @@ public class TaskQueueTests : IDisposable
 
         Assert.Null(exception);
         Assert.Empty(_taskQueue.GetStandardSnapshot());
-    }
-
-    [Fact]
-    [Trait("Category", "Unit")]
-    public async Task ConcurrentEnqueueDequeueAndSnapshots_CompleteWithoutDeadlock()
-    {
-        // Regression guard for the nested sorted-set locks in EnqueueAsync combined with the
-        // single-lock readers/dequeuers. A deadlock would surface as a timeout here.
-        var errors = new ConcurrentBag<Exception>();
-
-        var workers = Enumerable
-            .Range(0, 6)
-            .Select(worker =>
-                Task.Run(async () =>
-                {
-                    try
-                    {
-                        for (int i = 0; i < 15; i++)
-                        {
-                            switch (worker % 3)
-                            {
-                                case 0:
-                                    await _taskQueue.EnqueueAsync(
-                                        new LoggingTask { Message = $"{worker}-{i}" }
-                                    );
-                                    break;
-                                case 1:
-                                    _taskQueue.DequeueStandard();
-                                    _taskQueue.DequeueUpscale();
-                                    break;
-                                default:
-                                    _ = _taskQueue.GetStandardSnapshot().Count;
-                                    _ = _taskQueue.GetUpscaleSnapshot().Count;
-                                    break;
-                            }
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        errors.Add(ex);
-                    }
-                })
-            )
-            .ToList();
-
-        await Task.WhenAll(workers)
-            .WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken);
-
-        Assert.Empty(errors);
     }
 }

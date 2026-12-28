@@ -41,10 +41,12 @@ public class LibrariesPageConcurrencyTests : BunitContext
         Services.AddSingleton(_dialog);
         Services.AddSingleton(_snackbar);
         Services.AddSingleton<ILogger<LibrariesPage>>(_logger);
+        var scheduler =
+            MangaIngestWithUpscaling.Tests.UI.Helpers.TaskQueueUiTestSupport.CreateSchedulerSubstitute();
+        Services.AddSingleton(scheduler);
         Services.AddSingleton(
-            Substitute.For<TaskQueue>(
-                Substitute.For<IServiceScopeFactory>(),
-                Substitute.For<ILogger<TaskQueue>>()
+            MangaIngestWithUpscaling.Tests.UI.Helpers.TaskQueueUiTestSupport.CreateQueueSubstitute(
+                scheduler
             )
         );
 

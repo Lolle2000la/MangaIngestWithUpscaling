@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Services.QuietHours;
@@ -150,42 +151,32 @@ public class TaskRegistryTests
         services.AddSingleton<IOptions<UpscalerConfig>>(
             Options.Create(new UpscalerConfig { RemoteOnly = true })
         );
-        var cleanup = Substitute.For<IQueueCleanup>();
-        cleanup.CleanupAsync().Returns(Task.FromResult<IReadOnlyList<int>>(Array.Empty<int>()));
-        services.AddScoped<IQueueCleanup>(_ => cleanup);
         services.AddSingleton(Substitute.For<ITaskPersistenceService>());
 
         using ServiceProvider provider = services.BuildServiceProvider();
         var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
 
+        var scheduler = new UnifiedTaskScheduler(
+            scopeFactory,
+            new TaskDefinitionCatalog(),
+            new TaskHandlerRegistry(),
+            new SpoolAdmissionController(() => 0, () => 0),
+            provider.GetRequiredService<ILogger<UnifiedTaskScheduler>>()
+        );
         var queueLogger = provider.GetRequiredService<ILogger<TaskQueue>>();
-        var taskQueue = new TaskQueue(scopeFactory, queueLogger);
+        var taskQueue = new TaskQueue(scopeFactory, queueLogger, scheduler);
 
         var persistence = provider.GetRequiredService<ITaskPersistenceService>();
-        var standard = new StandardTaskProcessor(
-            taskQueue,
-            scopeFactory,
-            Substitute.For<ILogger<StandardTaskProcessor>>(),
-            persistence
-        );
-        var upscaler = new UpscaleTaskProcessor(
-            taskQueue,
-            scopeFactory,
-            provider.GetRequiredService<IOptions<UpscalerConfig>>(),
-            Substitute.For<ILogger<UpscaleTaskProcessor>>(),
-            persistence,
-            new PreprocessedInputCache(),
-            Substitute.For<IQuietHoursGate>()
-        );
         var distributed = new DistributedUpscaleTaskProcessor(
             taskQueue,
             scopeFactory,
             provider.GetRequiredService<IOptions<UpscalerConfig>>(),
             Substitute.For<ILogger<DistributedUpscaleTaskProcessor>>(),
-            persistence
+            persistence,
+            scheduler
         );
 
-        var registry = new TaskRegistry(scopeFactory, taskQueue, standard, upscaler, distributed);
+        var registry = new TaskRegistry(scopeFactory, taskQueue, distributed, scheduler);
         try
         {
             await registry.StartAsync(TestContext.Current.CancellationToken);
@@ -426,9 +417,6 @@ public class TaskRegistryTests
             Options.Create(new UpscalerConfig { RemoteOnly = true })
         );
 
-        var cleanup = Substitute.For<IQueueCleanup>();
-        cleanup.CleanupAsync().Returns(Task.FromResult<IReadOnlyList<int>>(Array.Empty<int>()));
-        services.AddScoped<IQueueCleanup>(_ => cleanup);
         services.AddSingleton(Substitute.For<ITaskPersistenceService>());
 
         return services.BuildServiceProvider();
@@ -437,33 +425,30 @@ public class TaskRegistryTests
     private static TaskRegistry BuildRegistry(ServiceProvider provider, out TaskQueue taskQueue)
     {
         var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
-        taskQueue = new TaskQueue(scopeFactory, provider.GetRequiredService<ILogger<TaskQueue>>());
+        var scheduler = new UnifiedTaskScheduler(
+            scopeFactory,
+            new TaskDefinitionCatalog(),
+            new TaskHandlerRegistry(),
+            new SpoolAdmissionController(() => 0, () => 0),
+            provider.GetRequiredService<ILogger<UnifiedTaskScheduler>>()
+        );
+        taskQueue = new TaskQueue(
+            scopeFactory,
+            provider.GetRequiredService<ILogger<TaskQueue>>(),
+            scheduler
+        );
 
         var persistence = provider.GetRequiredService<ITaskPersistenceService>();
-        var standard = new StandardTaskProcessor(
-            taskQueue,
-            scopeFactory,
-            Substitute.For<ILogger<StandardTaskProcessor>>(),
-            persistence
-        );
-        var upscaler = new UpscaleTaskProcessor(
-            taskQueue,
-            scopeFactory,
-            provider.GetRequiredService<IOptions<UpscalerConfig>>(),
-            Substitute.For<ILogger<UpscaleTaskProcessor>>(),
-            persistence,
-            new PreprocessedInputCache(),
-            Substitute.For<IQuietHoursGate>()
-        );
         var distributed = new DistributedUpscaleTaskProcessor(
             taskQueue,
             scopeFactory,
             provider.GetRequiredService<IOptions<UpscalerConfig>>(),
             Substitute.For<ILogger<DistributedUpscaleTaskProcessor>>(),
-            persistence
+            persistence,
+            scheduler
         );
 
-        return new TaskRegistry(scopeFactory, taskQueue, standard, upscaler, distributed);
+        return new TaskRegistry(scopeFactory, taskQueue, distributed, scheduler);
     }
 
     private static async Task WaitUntilAsync(

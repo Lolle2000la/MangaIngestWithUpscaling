@@ -1,9 +1,11 @@
 ﻿using System.Data;
 using System.Linq.Expressions;
 using MangaIngestWithUpscaling.Data;
+using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
@@ -22,6 +24,7 @@ public class MangaLibraryMover(
     ApplicationDbContext dbContext,
     ITaskQueue taskQueue,
     IFileSystem fileSystem,
+    UnifiedTaskScheduler taskScheduler,
     IChapterMergePostCommitRecoveryService? postCommitRecoveryService = null,
     IDbContextFactory<ApplicationDbContext>? dbContextFactory = null
 ) : IMangaLibraryMover
@@ -109,6 +112,14 @@ public class MangaLibraryMover(
             // The manga is already in the target library. Nothing to do.
             return;
         }
+
+        // Preempt cancellable tasks overlapping this manga. Existing DB/filesystem gates remain the
+        // authoritative barrier.
+        using IDisposable? schedulerLease = await taskScheduler.AcquireExclusiveOrPreemptAsync(
+            [TaskLockRequest.Manga(manga.Id, TaskLockMode.Exclusive)],
+            $"Moving manga {manga.Id} to library {targetLibrary.Id}",
+            cancellationToken: cancellationToken
+        );
 
         // first, let's load the chapters and the library if they are not already loaded.
         if (!dbContext.Entry(manga).Collection(m => m.Chapters).IsLoaded)

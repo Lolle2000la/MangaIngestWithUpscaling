@@ -3,6 +3,7 @@ using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
@@ -33,7 +34,8 @@ public sealed class ChapterMergePostCommitRecoveryService(
     ApplicationDbContext dbContext,
     IChapterMergeUpscaleTaskManager upscaleTaskManager,
     ITaskQueue taskQueue,
-    IUpscalerJsonHandlingService upscalerJsonHandlingService
+    IUpscalerJsonHandlingService upscalerJsonHandlingService,
+    UnifiedTaskScheduler taskScheduler
 ) : IChapterMergePostCommitRecoveryService
 {
     public Task HandleAsync(
@@ -46,7 +48,8 @@ public sealed class ChapterMergePostCommitRecoveryService(
             taskQueue,
             upscalerJsonHandlingService,
             request,
-            cancellationToken
+            cancellationToken,
+            taskScheduler
         );
 }
 
@@ -64,7 +67,8 @@ internal static class ChapterMergePostCommitRecoveryCore
         ITaskQueue taskQueue,
         IUpscalerJsonHandlingService? upscalerJsonHandlingService,
         ChapterMergeRecoveryPostCommitRequest request,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        UnifiedTaskScheduler taskScheduler
     )
     {
         ArgumentNullException.ThrowIfNull(request);
@@ -84,7 +88,8 @@ internal static class ChapterMergePostCommitRecoveryCore
                     request,
                     record,
                     postCommit,
-                    cancellationToken
+                    cancellationToken,
+                    taskScheduler
                 );
                 return;
             case ChapterMergeJournalKind.Revert:
@@ -95,7 +100,8 @@ internal static class ChapterMergePostCommitRecoveryCore
                     request,
                     record,
                     postCommit,
-                    cancellationToken
+                    cancellationToken,
+                    taskScheduler
                 );
                 return;
             default:
@@ -111,7 +117,8 @@ internal static class ChapterMergePostCommitRecoveryCore
         ChapterMergeRecoveryPostCommitRequest request,
         ChapterMergeJournalRecord record,
         ChapterMergeJournalPostCommitActions postCommit,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        UnifiedTaskScheduler taskScheduler
     )
     {
         if (
@@ -215,7 +222,8 @@ internal static class ChapterMergePostCommitRecoveryCore
         ChapterMergeRecoveryPostCommitRequest request,
         ChapterMergeJournalRecord record,
         ChapterMergeJournalPostCommitActions postCommit,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        UnifiedTaskScheduler taskScheduler
     )
     {
         if (postCommit.RequiresFullUpscale)
@@ -375,7 +383,8 @@ internal static class ChapterMergePostCommitRecoveryCore
                     taskQueue,
                     partChapter,
                     profile,
-                    cancellationToken
+                    cancellationToken,
+                    taskScheduler
                 );
             }
         }
@@ -391,7 +400,8 @@ internal static class ChapterMergePostCommitRecoveryCore
         ITaskQueue taskQueue,
         Chapter chapter,
         UpscalerProfile profile,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        UnifiedTaskScheduler scheduler
     )
     {
         List<PersistedTask> existing = await PersistedTaskQueries
@@ -410,7 +420,13 @@ internal static class ChapterMergePostCommitRecoveryCore
             return false;
         }
 
-        await taskQueue.EnqueueAsync(new UpscaleTask(chapter, profile));
+        await scheduler.EnqueueUpscaleJobAsync(
+            chapter.Id,
+            profile.Id,
+            origin: "ChapterMergeRecovery",
+            cancellationToken: cancellationToken
+        );
+
         return true;
     }
 }

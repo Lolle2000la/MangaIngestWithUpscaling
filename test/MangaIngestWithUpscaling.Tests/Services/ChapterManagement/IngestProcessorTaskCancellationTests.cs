@@ -5,6 +5,7 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.ChapterRecognition;
@@ -70,30 +71,13 @@ public class IngestProcessorTaskCancellationTests : IAsyncDisposable
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSingleton(db);
-        services.AddScoped<IQueueCleanup, QueueCleanup>();
         ServiceProvider provider = services.BuildServiceProvider();
         var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
-        var taskQueue = new TaskQueue(scopeFactory, Substitute.For<ILogger<TaskQueue>>());
-        IOptions<UpscalerConfig> upscalerOptions = Options.Create(
-            new UpscalerConfig { RemoteOnly = true }
-        );
-        var processorLogger = Substitute.For<ILogger<UpscaleTaskProcessor>>();
-        var taskPersistenceService = Substitute.For<ITaskPersistenceService>();
-        var processor = new UpscaleTaskProcessor(
-            taskQueue,
+        var scheduler = TestSchedulerFactory.Create(scopeFactory);
+        var taskQueue = new TaskQueue(
             scopeFactory,
-            upscalerOptions,
-            processorLogger,
-            taskPersistenceService,
-            new PreprocessedInputCache(),
-            Substitute.For<IQuietHoursGate>()
-        );
-        var distributedProcessor = Substitute.For<DistributedUpscaleTaskProcessor>(
-            taskQueue,
-            scopeFactory,
-            upscalerOptions,
-            Substitute.For<ILogger<DistributedUpscaleTaskProcessor>>(),
-            taskPersistenceService
+            Substitute.For<ILogger<TaskQueue>>(),
+            scheduler
         );
 
         // SUT
@@ -121,12 +105,11 @@ public class IngestProcessorTaskCancellationTests : IAsyncDisposable
             changedNotifier,
             chapterPartMerger,
             mergeCoordinator,
-            processor,
-            distributedProcessor,
             imageFilter,
             chapterProcessingService,
             splitCoordinator,
-            Substitute.For<IStringLocalizer<IngestProcessor>>()
+            Substitute.For<IStringLocalizer<IngestProcessor>>(),
+            scheduler
         );
 
         // Library and series
@@ -291,7 +274,7 @@ public class IngestProcessorTaskCancellationTests : IAsyncDisposable
 
         // Exactly one task for the merged chapter
         Assert.Contains(snapshot, t =>
-            t.Data is UpscaleTask ut && ut.ChapterId != ch11.Id && ut.ChapterId != ch12.Id
+            t.Data is UpscalePagesTask ut && ut.ChapterId != ch11.Id && ut.ChapterId != ch12.Id
         );
     }
 }

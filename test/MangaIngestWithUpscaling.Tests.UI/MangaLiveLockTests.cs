@@ -68,6 +68,7 @@ public class MangaLiveLockTests : BunitContext
         Services.AddSingleton(Substitute.For<IMangaMetadataChanger>());
         Services.AddSingleton(_taskQueue);
         Services.AddSingleton(_taskRegistry);
+        Services.AddSingleton(TaskQueueUiTestSupport.CreateSchedulerSubstitute());
         Services.AddSingleton(Substitute.For<IDialogService>());
         Services.AddSingleton(_snackbar);
         Services.AddSingleton(new CircuitDbContextGate());

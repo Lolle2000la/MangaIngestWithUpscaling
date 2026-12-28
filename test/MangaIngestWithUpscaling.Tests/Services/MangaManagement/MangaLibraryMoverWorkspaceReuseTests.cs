@@ -59,7 +59,8 @@ public class MangaLibraryMoverWorkspaceReuseTests : IAsyncDisposable
             Substitute.For<ILogger<MangaLibraryMover>>(),
             db,
             Substitute.For<ITaskQueue>(),
-            new GenericFileSystem()
+            new GenericFileSystem(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await mover.MoveMangaAsync(manga, target, ct);
@@ -98,7 +99,8 @@ public class MangaLibraryMoverWorkspaceReuseTests : IAsyncDisposable
             Substitute.For<ILogger<MangaLibraryMover>>(),
             db,
             Substitute.For<ITaskQueue>(),
-            new GenericFileSystem()
+            new GenericFileSystem(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await mover.MoveMangaAsync(manga, target, ct);

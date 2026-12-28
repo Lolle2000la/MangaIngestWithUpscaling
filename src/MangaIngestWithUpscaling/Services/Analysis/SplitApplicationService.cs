@@ -7,6 +7,7 @@ using MangaIngestWithUpscaling.Data.Analysis;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Shared.Constants;
@@ -24,10 +25,10 @@ public class SplitApplicationService(
     ApplicationDbContext dbContext,
     ISplitProcessingCoordinator splitProcessingCoordinator,
     ISplitApplier splitApplier,
-    ITaskQueue taskQueue,
     IFileSystem fileSystem,
     ILogger<SplitApplicationService> logger,
-    IStringLocalizer<SplitApplicationService> localizer
+    IStringLocalizer<SplitApplicationService> localizer,
+    UnifiedTaskScheduler taskScheduler
 ) : ISplitApplicationService
 {
     public async Task ApplySplitsAsync(
@@ -321,8 +322,8 @@ public class SplitApplicationService(
             librarySession = null;
 
             // 2. An already-upscaled chapter is repaired by a RepairUpscaleTask, never upscaled here.
-            // This apply runs on the standard task processor, concurrently with the ML loop
-            // (UpscaleTaskProcessor) that owns the engine; upscaling the split pages inline would be a
+            // This apply runs on the standard task processor, concurrently with the ML worker
+            // (`UnifiedTaskScheduler` / `LocalWorkerHost`) that owns the engine; upscaling the split pages inline would be a
             // second copy of the repair algorithm racing that loop for the same engine. The repair
             // instead diffs the page names: it upscales exactly the pages the split renamed (from this
             // now-committed original), drops the renamed-away page and reuses every other page.
@@ -352,7 +353,13 @@ public class SplitApplicationService(
                         "Enqueuing a repair of the split pages of upscaled chapter {ChapterId}.",
                         chapterId
                     );
-                    await taskQueue.EnqueueAsync(new RepairUpscaleTask(chapter, effectiveProfile));
+                    await taskScheduler.EnqueueRepairJobAsync(
+                        chapter.Id,
+                        effectiveProfile.Id,
+                        chapter.FileName,
+                        origin: "SplitApplication",
+                        cancellationToken: cancellationToken
+                    );
                 }
             }
 

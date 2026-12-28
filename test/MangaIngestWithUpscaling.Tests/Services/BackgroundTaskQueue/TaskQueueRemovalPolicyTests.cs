@@ -2,6 +2,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -34,10 +35,6 @@ public class TaskQueueRemovalPolicyTests : IAsyncDisposable
             options.UseSqlite($"Data Source={_dbFile}")
         );
 
-        var cleanup = Substitute.For<IQueueCleanup>();
-        cleanup.CleanupAsync().Returns(Task.FromResult<IReadOnlyList<int>>(Array.Empty<int>()));
-        services.AddScoped<IQueueCleanup>(_ => cleanup);
-
         _provider = services.BuildServiceProvider();
         using (var scope = _provider.CreateScope())
         {
@@ -45,9 +42,11 @@ public class TaskQueueRemovalPolicyTests : IAsyncDisposable
             db.Database.EnsureCreated();
         }
 
+        IServiceScopeFactory scopeFactory = _provider.GetRequiredService<IServiceScopeFactory>();
         _taskQueue = new TaskQueue(
-            _provider.GetRequiredService<IServiceScopeFactory>(),
-            _provider.GetRequiredService<ILogger<TaskQueue>>()
+            scopeFactory,
+            _provider.GetRequiredService<ILogger<TaskQueue>>(),
+            TestSchedulerFactory.Create(scopeFactory)
         );
     }
 
@@ -219,7 +218,6 @@ public class TaskQueueRemovalPolicyTests : IAsyncDisposable
         Assert.NotNull(row);
         Assert.Equal(PersistedTaskStatus.Failed, row!.Status);
         Assert.Equal(0, row.RetryCount);
-        Assert.Contains(_taskQueue.GetStandardSnapshot(), t => t.Id == task.Id);
         Assert.Empty(removedIds);
     }
 

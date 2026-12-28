@@ -8,6 +8,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Services.QuietHours;
@@ -53,53 +54,49 @@ internal static class TaskQueueUiTestSupport
     /// The processors are substitutes so the real constructor's event bookkeeping has something to
     /// subscribe to without a live queue behind it.
     /// </summary>
+    public static UnifiedTaskScheduler CreateSchedulerSubstitute() =>
+        Substitute.For<UnifiedTaskScheduler>(
+            Substitute.For<IServiceScopeFactory>(),
+            new TaskDefinitionCatalog(),
+            new TaskHandlerRegistry(),
+            new SpoolAdmissionController(() => 0, () => 0),
+            NullLogger<UnifiedTaskScheduler>.Instance,
+            null,
+            null,
+            null
+        );
+
     public static TaskRegistry CreateInertTaskRegistry(TaskQueue? queue = null)
     {
-        queue ??= CreateQueueSubstitute();
+        UnifiedTaskScheduler scheduler = CreateSchedulerSubstitute();
+        queue ??= CreateQueueSubstitute(scheduler);
         return Substitute.For<TaskRegistry>(
             Substitute.For<IServiceScopeFactory>(),
             queue,
-            CreateStandardProcessorSubstitute(queue),
-            CreateUpscaleProcessorSubstitute(queue),
-            CreateDistributedProcessorSubstitute(queue),
+            CreateDistributedProcessorSubstitute(queue, scheduler),
+            scheduler,
             NullLogger<TaskRegistry>.Instance
         );
     }
 
-    public static TaskQueue CreateQueueSubstitute() =>
+    public static TaskQueue CreateQueueSubstitute(UnifiedTaskScheduler? scheduler = null) =>
         Substitute.For<TaskQueue>(
             Substitute.For<IServiceScopeFactory>(),
-            Substitute.For<ILogger<TaskQueue>>()
-        );
-
-    public static StandardTaskProcessor CreateStandardProcessorSubstitute(TaskQueue queue) =>
-        Substitute.For<StandardTaskProcessor>(
-            queue,
-            Substitute.For<IServiceScopeFactory>(),
-            Substitute.For<ILogger<StandardTaskProcessor>>(),
-            Substitute.For<ITaskPersistenceService>()
-        );
-
-    public static UpscaleTaskProcessor CreateUpscaleProcessorSubstitute(TaskQueue queue) =>
-        Substitute.For<UpscaleTaskProcessor>(
-            queue,
-            Substitute.For<IServiceScopeFactory>(),
-            Options.Create(new UpscalerConfig()),
-            Substitute.For<ILogger<UpscaleTaskProcessor>>(),
-            Substitute.For<ITaskPersistenceService>(),
-            new PreprocessedInputCache(),
-            Substitute.For<IQuietHoursGate>()
+            Substitute.For<ILogger<TaskQueue>>(),
+            scheduler ?? CreateSchedulerSubstitute()
         );
 
     public static DistributedUpscaleTaskProcessor CreateDistributedProcessorSubstitute(
-        TaskQueue queue
+        TaskQueue queue,
+        UnifiedTaskScheduler? scheduler = null
     ) =>
         Substitute.For<DistributedUpscaleTaskProcessor>(
             queue,
             Substitute.For<IServiceScopeFactory>(),
             Options.Create(new UpscalerConfig()),
             Substitute.For<ILogger<DistributedUpscaleTaskProcessor>>(),
-            Substitute.For<ITaskPersistenceService>()
+            Substitute.For<ITaskPersistenceService>(),
+            scheduler ?? CreateSchedulerSubstitute()
         );
 
     /// <summary>
@@ -109,13 +106,13 @@ internal static class TaskQueueUiTestSupport
     /// </summary>
     public static TaskRegistry CreateUnstartedRegistry()
     {
-        TaskQueue queue = CreateQueueSubstitute();
+        UnifiedTaskScheduler scheduler = CreateSchedulerSubstitute();
+        TaskQueue queue = CreateQueueSubstitute(scheduler);
         return new TaskRegistry(
             Substitute.For<IServiceScopeFactory>(),
             queue,
-            CreateStandardProcessorSubstitute(queue),
-            CreateUpscaleProcessorSubstitute(queue),
-            CreateDistributedProcessorSubstitute(queue),
+            CreateDistributedProcessorSubstitute(queue, scheduler),
+            scheduler,
             NullLogger<TaskRegistry>.Instance
         );
     }
@@ -203,19 +200,28 @@ internal sealed class LiveTaskHost : IAsyncDisposable
     {
         _testDb = testDb;
         ScopeFactory = new PerScopeContextFactory(testDb.CreateContext);
-        Queue = new TaskQueue(ScopeFactory, NullLogger<TaskQueue>.Instance);
-        StandardProcessor = TaskQueueUiTestSupport.CreateStandardProcessorSubstitute(Queue);
-        UpscaleProcessor = TaskQueueUiTestSupport.CreateUpscaleProcessorSubstitute(Queue);
-        DistributedProcessor = TaskQueueUiTestSupport.CreateDistributedProcessorSubstitute(Queue);
+        Scheduler = new UnifiedTaskScheduler(
+            ScopeFactory,
+            new TaskDefinitionCatalog(),
+            new TaskHandlerRegistry(),
+            new SpoolAdmissionController(() => 0, () => 0),
+            NullLogger<UnifiedTaskScheduler>.Instance
+        );
+        Queue = new TaskQueue(ScopeFactory, NullLogger<TaskQueue>.Instance, Scheduler);
+        DistributedProcessor = TaskQueueUiTestSupport.CreateDistributedProcessorSubstitute(
+            Queue,
+            Scheduler
+        );
         Registry = new TaskRegistry(
             ScopeFactory,
             Queue,
-            StandardProcessor,
-            UpscaleProcessor,
             DistributedProcessor,
+            Scheduler,
             NullLogger<TaskRegistry>.Instance
         );
     }
+
+    public UnifiedTaskScheduler Scheduler { get; }
 
     public TaskQueue Queue { get; }
 
@@ -223,20 +229,15 @@ internal sealed class LiveTaskHost : IAsyncDisposable
 
     public IServiceScopeFactory ScopeFactory { get; }
 
-    public StandardTaskProcessor StandardProcessor { get; }
-
-    public UpscaleTaskProcessor UpscaleProcessor { get; }
-
     public DistributedUpscaleTaskProcessor DistributedProcessor { get; }
 
-    /// <summary>Registers the live queue and registry (plus the processors the tasks page injects).</summary>
+    /// <summary>Registers the live queue and registry (plus the scheduler the tasks page injects).</summary>
     public void Register(IServiceCollection services)
     {
+        services.AddSingleton(Scheduler);
         services.AddSingleton(Queue);
         services.AddSingleton<ITaskQueue>(Queue);
         services.AddSingleton(Registry);
-        services.AddSingleton(StandardProcessor);
-        services.AddSingleton(UpscaleProcessor);
         services.AddSingleton(DistributedProcessor);
     }
 
@@ -325,8 +326,7 @@ internal sealed class LiveTaskHost : IAsyncDisposable
 
     /// <summary>
     /// One fresh <see cref="ApplicationDbContext" /> per scope, so the queue's writers never share
-    /// the component-scoped context. <see cref="IQueueCleanup" /> resolves to a substitute that
-    /// reports no removed ids (the queue dereferences its result right after every enqueue).
+    /// the component-scoped context.
     /// </summary>
     private sealed class PerScopeContextFactory : IServiceScopeFactory
     {
@@ -344,13 +344,8 @@ internal sealed class LiveTaskHost : IAsyncDisposable
             public Scope(ApplicationDbContext context)
             {
                 _context = context;
-                IQueueCleanup queueCleanup = Substitute.For<IQueueCleanup>();
-                queueCleanup
-                    .CleanupAsync()
-                    .Returns(Task.FromResult<IReadOnlyList<int>>(Array.Empty<int>()));
                 ServiceProvider = new ServiceCollection()
                     .AddSingleton(context)
-                    .AddSingleton(queueCleanup)
                     .BuildServiceProvider();
             }
 

@@ -7,6 +7,7 @@ using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Shared.Configuration;
@@ -1476,7 +1477,8 @@ public class ChapterMergeRevertServiceTests : IAsyncDisposable
             null!,
             taskQueue,
             Substitute.For<IStringLocalizer<ChapterMergeRevertService>>(),
-            mockLogger
+            mockLogger,
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         // Create test data
@@ -2367,7 +2369,8 @@ public class UpscaledChapterHandlingTests : IAsyncDisposable
                 upscalerJsonService,
                 taskQueue,
                 Substitute.For<IStringLocalizer<ChapterMergeRevertService>>(),
-                logger
+                logger,
+                TestSchedulerFactory.CreateSubstitute()
             );
 
             // Act - Revert the merged chapter
@@ -2513,7 +2516,8 @@ public class UpscaledChapterHandlingTests : IAsyncDisposable
                 upscalerJsonService,
                 taskQueue,
                 Substitute.For<IStringLocalizer<ChapterMergeRevertService>>(),
-                logger
+                logger,
+                TestSchedulerFactory.CreateSubstitute()
             );
 
             // Act - Revert the merged chapter
@@ -2649,7 +2653,8 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
             PublishingFileSystem.Create(),
             Substitute.For<ISplitProcessingCoordinator>(),
             Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
-            logger
+            logger,
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         // Create test library and manga
@@ -2765,54 +2770,21 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
         var taskQueue = Substitute.For<ITaskQueue>();
         var taskManagerLogger = Substitute.For<ILogger<ChapterMergeUpscaleTaskManager>>();
 
-        // Build minimal services to satisfy UpscaleTaskProcessor constructor
+        // Build minimal services to satisfy UnifiedTaskScheduler / TestSchedulerFactory
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSingleton(context);
-        services.AddScoped<IQueueCleanup, QueueCleanup>();
+        services.AddTestUnifiedTaskScheduler();
         var provider = services.BuildServiceProvider();
         var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
-        var realQueueForProcessor = new TaskQueue(
-            scopeFactory,
-            Substitute.For<ILogger<TaskQueue>>()
-        );
-        var upscalerOptions = Options.Create(new UpscalerConfig { RemoteOnly = true });
-        var processorLogger = Substitute.For<ILogger<UpscaleTaskProcessor>>();
-        var taskPersistenceService = Substitute.For<ITaskPersistenceService>();
-        var processor = new UpscaleTaskProcessor(
-            realQueueForProcessor,
-            scopeFactory,
-            upscalerOptions,
-            processorLogger,
-            taskPersistenceService,
-            new PreprocessedInputCache(),
-            Substitute.For<IQuietHoursGate>()
-        );
-
-        // ApplySplitsTask runs on the standard processor, so its cancellation has to go there.
-        var standardProcessor = new StandardTaskProcessor(
-            realQueueForProcessor,
-            scopeFactory,
-            Substitute.For<ILogger<StandardTaskProcessor>>(),
-            taskPersistenceService
-        );
-
-        var distributedProcessor = new DistributedUpscaleTaskProcessor(
-            realQueueForProcessor,
-            scopeFactory,
-            upscalerOptions,
-            Substitute.For<ILogger<DistributedUpscaleTaskProcessor>>(),
-            taskPersistenceService
-        );
+        var scheduler = TestSchedulerFactory.Create(scopeFactory);
         var splitCoordinator = Substitute.For<ISplitProcessingCoordinator>();
         var realTaskManager = new ChapterMergeUpscaleTaskManager(
             context,
             taskQueue,
-            processor,
-            distributedProcessor,
-            standardProcessor,
             splitCoordinator,
-            taskManagerLogger
+            taskManagerLogger,
+            scheduler
         );
 
         await realTaskManager.HandleUpscaleTaskManagementAsync(
@@ -2830,9 +2802,11 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
         Assert.Equal(3, result.TotalPartsCount);
 
         // Verify a repair task was scheduled for the merged chapter due to partial upscaling
-        await taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<RepairUpscaleTask>(t => t.ChapterId == chapters.First().Id));
+        Assert.True(
+            await PersistedTaskQueries
+                .ForTaskTypeAndChapter<PrepareRepairTask>(context, chapters.First().Id)
+                .AnyAsync(TestContext.Current.CancellationToken)
+        );
 
         // Verify that chapterPartMerger.MergeChapterPartsAsync was called for the partial merge
         await chapterPartMerger
@@ -2891,55 +2865,22 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
 
         var taskQueue = Substitute.For<ITaskQueue>();
 
-        // Build minimal services to satisfy UpscaleTaskProcessor constructor
+        // Build minimal services to satisfy UnifiedTaskScheduler / TestSchedulerFactory
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSingleton(context);
+        services.AddTestUnifiedTaskScheduler();
         var provider = services.BuildServiceProvider();
         var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
-        var realQueueForProcessor = new TaskQueue(
-            scopeFactory,
-            Substitute.For<ILogger<TaskQueue>>()
-        );
-        var upscalerOptions = Options.Create(new UpscalerConfig { RemoteOnly = true });
-        var processorLogger = Substitute.For<ILogger<UpscaleTaskProcessor>>();
-        var taskPersistenceService = Substitute.For<ITaskPersistenceService>();
-        var upscaleTaskProcessor = new UpscaleTaskProcessor(
-            realQueueForProcessor,
-            scopeFactory,
-            upscalerOptions,
-            processorLogger,
-            taskPersistenceService,
-            new PreprocessedInputCache(),
-            Substitute.For<IQuietHoursGate>()
-        );
-
+        var scheduler = TestSchedulerFactory.Create(scopeFactory);
         var splitCoordinator = Substitute.For<ISplitProcessingCoordinator>();
         var taskManagerLogger = Substitute.For<ILogger<ChapterMergeUpscaleTaskManager>>();
-
-        // ApplySplitsTask runs on the standard processor, so its cancellation has to go there.
-        var standardProcessor = new StandardTaskProcessor(
-            realQueueForProcessor,
-            scopeFactory,
-            Substitute.For<ILogger<StandardTaskProcessor>>(),
-            taskPersistenceService
-        );
-
-        var distributedProcessor = new DistributedUpscaleTaskProcessor(
-            realQueueForProcessor,
-            scopeFactory,
-            upscalerOptions,
-            Substitute.For<ILogger<DistributedUpscaleTaskProcessor>>(),
-            taskPersistenceService
-        );
         var taskManager = new ChapterMergeUpscaleTaskManager(
             context,
             taskQueue,
-            upscaleTaskProcessor,
-            distributedProcessor,
-            standardProcessor,
             splitCoordinator,
-            taskManagerLogger
+            taskManagerLogger,
+            scheduler
         );
 
         // Act
@@ -2993,29 +2934,13 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
 
         var taskQueue = Substitute.For<ITaskQueue>();
 
-        // Build minimal services to satisfy UpscaleTaskProcessor constructor
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSingleton(context);
+        services.AddTestUnifiedTaskScheduler();
         var provider = services.BuildServiceProvider();
         var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
-        var realQueueForProcessor = new TaskQueue(
-            scopeFactory,
-            Substitute.For<ILogger<TaskQueue>>()
-        );
-        var upscalerOptions = Options.Create(new UpscalerConfig { RemoteOnly = true });
-        var processorLogger = Substitute.For<ILogger<UpscaleTaskProcessor>>();
-        var taskPersistenceService = Substitute.For<ITaskPersistenceService>();
-        var upscaleTaskProcessor = new UpscaleTaskProcessor(
-            realQueueForProcessor,
-            scopeFactory,
-            upscalerOptions,
-            processorLogger,
-            taskPersistenceService,
-            new PreprocessedInputCache(),
-            Substitute.For<IQuietHoursGate>()
-        );
-
+        var scheduler = TestSchedulerFactory.Create(scopeFactory);
         var splitCoordinator = Substitute.For<ISplitProcessingCoordinator>();
         var taskManagerLogger = Substitute.For<ILogger<ChapterMergeUpscaleTaskManager>>();
 
@@ -3024,29 +2949,12 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
             .EnqueueDetectionIfPlausibleAsync(chapter.Id, context, Arg.Any<CancellationToken>())
             .Returns(true);
 
-        // ApplySplitsTask runs on the standard processor, so its cancellation has to go there.
-        var standardProcessor = new StandardTaskProcessor(
-            realQueueForProcessor,
-            scopeFactory,
-            Substitute.For<ILogger<StandardTaskProcessor>>(),
-            taskPersistenceService
-        );
-
-        var distributedProcessor = new DistributedUpscaleTaskProcessor(
-            realQueueForProcessor,
-            scopeFactory,
-            upscalerOptions,
-            Substitute.For<ILogger<DistributedUpscaleTaskProcessor>>(),
-            taskPersistenceService
-        );
         var taskManager = new ChapterMergeUpscaleTaskManager(
             context,
             taskQueue,
-            upscaleTaskProcessor,
-            distributedProcessor,
-            standardProcessor,
             splitCoordinator,
-            taskManagerLogger
+            taskManagerLogger,
+            scheduler
         );
 
         // Act
@@ -3090,7 +2998,8 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
             PublishingFileSystem.Create(),
             Substitute.For<ISplitProcessingCoordinator>(),
             Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
-            logger
+            logger,
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         // Create test setup
@@ -3218,7 +3127,8 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
             PublishingFileSystem.Create(),
             Substitute.For<ISplitProcessingCoordinator>(),
             Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
-            logger
+            logger,
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         var library = CreateTestLibrary();
@@ -3322,7 +3232,8 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
             PublishingFileSystem.Create(),
             splitCoordinator,
             Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
-            logger
+            logger,
+            CreateScheduler(context)
         );
 
         var library = CreateTestLibrary();
@@ -3423,7 +3334,8 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
             PublishingFileSystem.Create(),
             splitCoordinator,
             Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
-            logger
+            logger,
+            CreateScheduler(context)
         );
 
         var library = CreateTestLibrary();
@@ -3546,7 +3458,27 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
         );
         // The outdated upscaled archive is queued for removal and the re-upscale is queued.
         Assert.Contains(upscaledPath, deferredDeletions);
-        await taskQueue.Received(1).EnqueueAsync(Arg.Any<UpscaleTask>());
+        Assert.Equal(
+            1,
+            await PersistedTaskQueries
+                .ForTaskTypeAndChapter<UpscalePagesTask>(
+                    context,
+                    existingMergedChapter.Id,
+                    [PersistedTaskStatus.Pending]
+                )
+                .CountAsync(TestContext.Current.CancellationToken)
+        );
+    }
+
+    private static MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling.UnifiedTaskScheduler CreateScheduler(
+        ApplicationDbContext db
+    )
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton(db);
+        services.AddTestUnifiedTaskScheduler();
+        return TestSchedulerFactory.Create(services.BuildServiceProvider());
     }
 
     private Library CreateTestLibrary()
@@ -3686,7 +3618,8 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
             upscalerJsonHandling,
             taskQueue,
             Substitute.For<IStringLocalizer<ChapterMergeRevertService>>(),
-            logger
+            logger,
+            CreateScheduler(context)
         );
 
         // Create test data
@@ -3811,9 +3744,14 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
         Chapter expectedMissing = context.Chapters.Single(c =>
             c.MangaId == manga.Id && c.FileName == "Chapter 5.2.cbz"
         );
-        await taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<UpscaleTask>(t => t.ChapterId == expectedMissing.Id));
+        Assert.True(
+            await PersistedTaskQueries
+                .ForTaskTypeAndChapter<UpscalePagesTask>(context, expectedMissing.Id)
+                .AnyAsync(
+                    t => t.Status == PersistedTaskStatus.Pending,
+                    TestContext.Current.CancellationToken
+                )
+        );
     }
 
     [Fact]
@@ -3836,7 +3774,8 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
             upscalerJsonHandling,
             taskQueue2,
             Substitute.For<IStringLocalizer<ChapterMergeRevertService>>(),
-            logger
+            logger,
+            CreateScheduler(context)
         );
 
         // Create test data
@@ -3961,9 +3900,14 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
         Chapter expectedMissing = context.Chapters.Single(c =>
             c.MangaId == manga.Id && c.FileName == "Chapter 6.3.cbz"
         );
-        await taskQueue2
-            .Received(1)
-            .EnqueueAsync(Arg.Is<UpscaleTask>(t => t.ChapterId == expectedMissing.Id));
+        Assert.True(
+            await PersistedTaskQueries
+                .ForTaskTypeAndChapter<UpscalePagesTask>(context, expectedMissing.Id)
+                .AnyAsync(
+                    t => t.Status == PersistedTaskStatus.Pending,
+                    TestContext.Current.CancellationToken
+                )
+        );
     }
 
     [Fact]
@@ -3985,7 +3929,8 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
             upscalerJsonHandling,
             taskQueue,
             Substitute.For<IStringLocalizer<ChapterMergeRevertService>>(),
-            logger
+            logger,
+            CreateScheduler(context)
         );
 
         var library = CreateTestLibrary();
@@ -4107,12 +4052,22 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
         var missing3 = context.Chapters.Single(c =>
             c.MangaId == manga.Id && c.FileName == "Chapter 7.3.cbz"
         );
-        await taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<UpscaleTask>(t => t.ChapterId == missing2.Id));
-        await taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<UpscaleTask>(t => t.ChapterId == missing3.Id));
+        Assert.True(
+            await PersistedTaskQueries
+                .ForTaskTypeAndChapter<UpscalePagesTask>(context, missing2.Id)
+                .AnyAsync(
+                    t => t.Status == PersistedTaskStatus.Pending,
+                    TestContext.Current.CancellationToken
+                )
+        );
+        Assert.True(
+            await PersistedTaskQueries
+                .ForTaskTypeAndChapter<UpscalePagesTask>(context, missing3.Id)
+                .AnyAsync(
+                    t => t.Status == PersistedTaskStatus.Pending,
+                    TestContext.Current.CancellationToken
+                )
+        );
 
         // The single available upscaled part should receive upscaler.json once
         await upscalerJsonHandling
@@ -4143,7 +4098,8 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
             upscalerJsonHandling,
             taskQueue,
             Substitute.For<IStringLocalizer<ChapterMergeRevertService>>(),
-            logger
+            logger,
+            CreateScheduler(context)
         );
 
         var library = CreateTestLibrary();
@@ -4210,7 +4166,8 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
             upscalerJsonHandling,
             taskQueue,
             Substitute.For<IStringLocalizer<ChapterMergeRevertService>>(),
-            logger
+            logger,
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         var library = CreateTestLibrary();
@@ -4314,7 +4271,8 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
             upscalerJsonHandling,
             taskQueue,
             localizer,
-            logger
+            logger,
+            CreateScheduler(context)
         );
 
         var library = CreateTestLibrary();
@@ -4440,7 +4398,8 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
             upscalerJsonHandling,
             taskQueue,
             Substitute.For<IStringLocalizer<ChapterMergeRevertService>>(),
-            logger
+            logger,
+            TestSchedulerFactory.Create(new ThrowingScopeFactory("Queue failure"))
         );
 
         var library = CreateTestLibrary();
@@ -4563,10 +4522,14 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSingleton(context);
-        services.AddScoped<IQueueCleanup, QueueCleanup>();
+        services.AddTestUnifiedTaskScheduler();
         ServiceProvider provider = services.BuildServiceProvider();
         var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
-        var taskQueue = new TaskQueue(scopeFactory, Substitute.For<ILogger<TaskQueue>>());
+        var taskQueue = new TaskQueue(
+            scopeFactory,
+            Substitute.For<ILogger<TaskQueue>>(),
+            TestSchedulerFactory.Create(scopeFactory)
+        );
 
         var revertService = new ChapterMergeRevertService(
             context,
@@ -4575,7 +4538,8 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
             upscalerJsonHandling,
             taskQueue,
             Substitute.For<IStringLocalizer<ChapterMergeRevertService>>(),
-            logger
+            logger,
+            TestSchedulerFactory.Create(scopeFactory)
         );
 
         Library library = CreateTestLibrary();
@@ -4681,11 +4645,33 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
             t.Data is RepairUpscaleTask r && r.ChapterId == merged.Id
         );
 
-        // And a per-part UpscaleTask should be scheduled for the missing upscaled part (20.2)
+        // And a per-part UpscalePagesTask should be scheduled for the missing upscaled part (20.2)
         Chapter restored20_2 = restored.Single(c => c.FileName == "Chapter 20.2.cbz");
-        Assert.Contains(upscaleSnapshot, t =>
-            t.Data is UpscaleTask u && u.ChapterId == restored20_2.Id
+        Assert.True(
+            await PersistedTaskQueries
+                .ForTaskTypeAndChapter<UpscalePagesTask>(
+                    context,
+                    restored20_2.Id,
+                    [PersistedTaskStatus.Pending]
+                )
+                .AnyAsync(TestContext.Current.CancellationToken)
         );
+    }
+
+    private static MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling.UnifiedTaskScheduler CreateScheduler(
+        ApplicationDbContext db
+    )
+    {
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddSingleton(db);
+        services.AddTestUnifiedTaskScheduler();
+        return TestSchedulerFactory.Create(services.BuildServiceProvider());
+    }
+
+    private sealed class ThrowingScopeFactory(string message) : IServiceScopeFactory
+    {
+        public IServiceScope CreateScope() => throw new InvalidOperationException(message);
     }
 
     [Fact]
@@ -4707,7 +4693,8 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
             upscalerJsonHandling,
             taskQueue,
             Substitute.For<IStringLocalizer<ChapterMergeRevertService>>(),
-            logger
+            logger,
+            CreateScheduler(context)
         );
 
         var library = CreateTestLibrary();
@@ -4844,19 +4831,33 @@ public class ChapterMergeRevertCornerCaseTests : IAsyncDisposable
         );
 
         // Should enqueue only for Series A restored chapters
-        await taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<UpscaleTask>(t => t.ChapterId == restoredA1.Id));
-        await taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<UpscaleTask>(t => t.ChapterId == restoredA2.Id));
+        Assert.True(
+            await PersistedTaskQueries
+                .ForTaskTypeAndChapter<UpscalePagesTask>(context, restoredA1.Id)
+                .AnyAsync(
+                    t => t.Status == PersistedTaskStatus.Pending,
+                    TestContext.Current.CancellationToken
+                )
+        );
+        Assert.True(
+            await PersistedTaskQueries
+                .ForTaskTypeAndChapter<UpscalePagesTask>(context, restoredA2.Id)
+                .AnyAsync(
+                    t => t.Status == PersistedTaskStatus.Pending,
+                    TestContext.Current.CancellationToken
+                )
+        );
         // And must not accidentally target Series B chapters with same filenames
-        await taskQueue
-            .DidNotReceive()
-            .EnqueueAsync(Arg.Is<UpscaleTask>(t => t.ChapterId == partB1.Id));
-        await taskQueue
-            .DidNotReceive()
-            .EnqueueAsync(Arg.Is<UpscaleTask>(t => t.ChapterId == partB2.Id));
+        Assert.False(
+            await PersistedTaskQueries
+                .ForTaskTypeAndChapter<UpscalePagesTask>(context, partB1.Id)
+                .AnyAsync(TestContext.Current.CancellationToken)
+        );
+        Assert.False(
+            await PersistedTaskQueries
+                .ForTaskTypeAndChapter<UpscalePagesTask>(context, partB2.Id)
+                .AnyAsync(TestContext.Current.CancellationToken)
+        );
     }
 
     private List<FoundChapter> MaterializeRestoredParts(
@@ -5088,7 +5089,8 @@ public class ChapterPartDeletionTests : IAsyncDisposable
             PublishingFileSystem.Create(),
             Substitute.For<ISplitProcessingCoordinator>(),
             Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
-            Substitute.For<ILogger<ChapterMergeCoordinator>>()
+            Substitute.For<ILogger<ChapterMergeCoordinator>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await coordinator.MergeChaptersAsync(
@@ -5768,7 +5770,8 @@ public class ChapterMergeSaveOrderingTests : IAsyncDisposable
             PublishingFileSystem.Create(),
             Substitute.For<ISplitProcessingCoordinator>(),
             Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
-            Substitute.For<ILogger<ChapterMergeCoordinator>>()
+            Substitute.For<ILogger<ChapterMergeCoordinator>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
     private static void CreateZipWithPages(string path, params string[] entryNames)

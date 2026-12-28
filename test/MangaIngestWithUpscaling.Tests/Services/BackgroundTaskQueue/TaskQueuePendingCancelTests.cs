@@ -2,8 +2,10 @@ using System.Data.Common;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
+using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -205,9 +207,12 @@ public class TaskQueuePendingCancelTests : IAsyncDisposable
         _dbFiles.Add(racingDbFile);
         EnsureCreated(racingProvider);
 
+        IServiceScopeFactory racingScopeFactory =
+            racingProvider.GetRequiredService<IServiceScopeFactory>();
         TaskQueue racingQueue = new(
-            racingProvider.GetRequiredService<IServiceScopeFactory>(),
-            racingProvider.GetRequiredService<ILogger<TaskQueue>>()
+            racingScopeFactory,
+            racingProvider.GetRequiredService<ILogger<TaskQueue>>(),
+            CreateScheduler(racingProvider)
         );
         PersistedTask seeded = await EnqueueLastAsync(
             racingProvider,
@@ -247,9 +252,12 @@ public class TaskQueuePendingCancelTests : IAsyncDisposable
         _dbFiles.Add(racingDbFile);
         EnsureCreated(racingProvider);
 
+        IServiceScopeFactory racingScopeFactory =
+            racingProvider.GetRequiredService<IServiceScopeFactory>();
         TaskQueue racingQueue = new(
-            racingProvider.GetRequiredService<IServiceScopeFactory>(),
-            racingProvider.GetRequiredService<ILogger<TaskQueue>>()
+            racingScopeFactory,
+            racingProvider.GetRequiredService<ILogger<TaskQueue>>(),
+            CreateScheduler(racingProvider)
         );
         PersistedTask seeded = await EnqueueLastAsync(
             racingProvider,
@@ -323,22 +331,30 @@ public class TaskQueuePendingCancelTests : IAsyncDisposable
             }
         });
 
-        var cleanup = Substitute.For<IQueueCleanup>();
-        cleanup.CleanupAsync().Returns(Task.FromResult<IReadOnlyList<int>>(Array.Empty<int>()));
-        services.AddScoped<IQueueCleanup>(_ => cleanup);
-
         // The queue marks/unmarks deletion markers through the singleton service; registering
         // the same instance for both interfaces keeps every provider built here in sync.
         services.AddSingleton<IDeletionMarkerManager>(_markers);
         services.AddSingleton<IDeletionMarkerQuery>(_markers);
 
         ServiceProvider provider = services.BuildServiceProvider();
+        IServiceScopeFactory scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
         TaskQueue queue = new(
-            provider.GetRequiredService<IServiceScopeFactory>(),
-            provider.GetRequiredService<ILogger<TaskQueue>>()
+            scopeFactory,
+            provider.GetRequiredService<ILogger<TaskQueue>>(),
+            CreateScheduler(provider)
         );
         return (provider, queue);
     }
+
+    private UnifiedTaskScheduler CreateScheduler(IServiceProvider provider) =>
+        new(
+            provider.GetRequiredService<IServiceScopeFactory>(),
+            new TaskDefinitionCatalog(),
+            new TaskHandlerRegistry(),
+            new SpoolAdmissionController(() => 0L, () => long.MaxValue),
+            provider.GetRequiredService<ILogger<UnifiedTaskScheduler>>(),
+            deletionMarkers: _markers
+        );
 
     private static void EnsureCreated(ServiceProvider provider)
     {

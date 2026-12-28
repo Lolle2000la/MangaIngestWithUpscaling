@@ -436,25 +436,13 @@ public class IngestMergeSafetyTests : IAsyncDisposable
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSingleton(db);
-        services.AddScoped<IQueueCleanup, QueueCleanup>();
         ServiceProvider provider = services.BuildServiceProvider();
         var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
-        var taskQueue = new TaskQueue(scopeFactory, Substitute.For<ILogger<TaskQueue>>());
-        var processor = new UpscaleTaskProcessor(
-            taskQueue,
+        var scheduler = TestSchedulerFactory.Create(scopeFactory);
+        var taskQueue = new TaskQueue(
             scopeFactory,
-            Options.Create(new UpscalerConfig { RemoteOnly = true }),
-            Substitute.For<ILogger<UpscaleTaskProcessor>>(),
-            Substitute.For<ITaskPersistenceService>(),
-            new PreprocessedInputCache(),
-            Substitute.For<IQuietHoursGate>()
-        );
-        var distributedProcessor = Substitute.For<DistributedUpscaleTaskProcessor>(
-            taskQueue,
-            scopeFactory,
-            Options.Create(new UpscalerConfig { RemoteOnly = true }),
-            Substitute.For<ILogger<DistributedUpscaleTaskProcessor>>(),
-            Substitute.For<ITaskPersistenceService>()
+            Substitute.For<ILogger<TaskQueue>>(),
+            scheduler
         );
 
         return new IngestProcessor(
@@ -469,12 +457,11 @@ public class IngestMergeSafetyTests : IAsyncDisposable
             Substitute.For<IChapterChangedNotifier>(),
             chapterPartMerger,
             Substitute.For<IChapterMergeCoordinator>(),
-            processor,
-            distributedProcessor,
             Substitute.For<IImageFilterService>(),
             processing,
             Substitute.For<ISplitProcessingCoordinator>(),
-            Substitute.For<IStringLocalizer<IngestProcessor>>()
+            Substitute.For<IStringLocalizer<IngestProcessor>>(),
+            scheduler
         );
     }
 

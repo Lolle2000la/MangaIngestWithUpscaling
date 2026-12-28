@@ -4,6 +4,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
@@ -30,6 +31,7 @@ public class MangaMetadataChanger(
     IFileSystem fileSystem,
     IChapterChangedNotifier chapterChangedNotifier,
     IStringLocalizer<MangaMetadataChanger> loc,
+    UnifiedTaskScheduler taskScheduler,
     IChapterMergePostCommitRecoveryService? postCommitRecoveryService = null,
     IDbContextFactory<ApplicationDbContext>? dbContextFactory = null
 ) : IMangaMetadataChanger
@@ -4221,13 +4223,7 @@ public class MangaMetadataChanger(
         // tasks or enqueue must never break the rename/reconcile caller that already preserved files.
         try
         {
-            await using ApplicationDbContext recoveryQueryContext = CreateFreshDbContext();
-            await LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(
-                recoveryQueryContext,
-                taskQueue,
-                library,
-                logger
-            );
+            await LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(taskScheduler, library, logger);
         }
         catch (Exception ex)
         {

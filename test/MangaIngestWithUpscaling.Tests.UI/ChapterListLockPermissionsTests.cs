@@ -149,6 +149,7 @@ public class ChapterListLockPermissionsTests : BunitContext
         Services.AddSingleton(_subMetadataHandler);
         Services.AddSingleton(_subWebHostEnvironment);
         Services.AddSingleton(_subTaskQueue);
+        Services.AddSingleton(TaskQueueUiTestSupport.CreateSchedulerSubstitute());
         Services.AddSingleton(_subChapterChangedNotifier);
         Services.AddSingleton(_subChapterDeletion);
         Services.AddSingleton(_subLibraryIntegrityChecker);

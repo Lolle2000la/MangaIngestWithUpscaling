@@ -5,6 +5,7 @@ using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Shared.Configuration;
@@ -31,7 +32,7 @@ public class ChapterDeletionTests : IAsyncDisposable
     private readonly ChapterDeletion _deletion;
     private readonly ServiceProvider _provider;
     private readonly IServiceScopeFactory _scopeFactory;
-    private readonly TaskQueue _queue;
+    private readonly UnifiedTaskScheduler _scheduler;
     private readonly ChapterTaskCoordinator _coordinator;
 
     public ChapterDeletionTests()
@@ -42,39 +43,17 @@ public class ChapterDeletionTests : IAsyncDisposable
         _tempRoot = Directory.CreateTempSubdirectory().FullName;
 
         // The coordinator only coordinates chapter-scoped queue tasks before a deletion; these
-        // tests never enqueue any, so a real queue over the test database plus inert processor
-        // substitutes are enough (same pattern as ChapterTaskCoordinatorTests).
+        // tests never enqueue any, so a real scheduler over the test database is enough
+        // (same pattern as ChapterTaskCoordinatorTests).
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddDbContext<ApplicationDbContext>(options => _database.Configure(options));
         _provider = services.BuildServiceProvider();
         _scopeFactory = _provider.GetRequiredService<IServiceScopeFactory>();
-        _queue = new TaskQueue(_scopeFactory, NullLogger<TaskQueue>.Instance);
+        _scheduler = TestSchedulerFactory.Create(_scopeFactory);
         _coordinator = new ChapterTaskCoordinator(
             _factory,
-            _queue,
-            Substitute.For<UpscaleTaskProcessor>(
-                _queue,
-                _scopeFactory,
-                Options.Create(new UpscalerConfig()),
-                NullLogger<UpscaleTaskProcessor>.Instance,
-                Substitute.For<ITaskPersistenceService>(),
-                new PreprocessedInputCache(),
-                Substitute.For<IQuietHoursGate>()
-            ),
-            Substitute.For<DistributedUpscaleTaskProcessor>(
-                _queue,
-                _scopeFactory,
-                Options.Create(new UpscalerConfig()),
-                NullLogger<DistributedUpscaleTaskProcessor>.Instance,
-                Substitute.For<ITaskPersistenceService>()
-            ),
-            Substitute.For<StandardTaskProcessor>(
-                _queue,
-                _scopeFactory,
-                NullLogger<StandardTaskProcessor>.Instance,
-                Substitute.For<ITaskPersistenceService>()
-            ),
+            _scheduler,
             NullLogger<ChapterTaskCoordinator>.Instance
         );
         _deletion = new ChapterDeletion(
@@ -87,6 +66,7 @@ public class ChapterDeletionTests : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        _scheduler.Dispose();
         _provider.Dispose();
         await _database.DisposeAsync();
         if (Directory.Exists(_tempRoot))

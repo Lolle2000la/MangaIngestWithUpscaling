@@ -1,14 +1,26 @@
 using AutoRegisterInject;
+using MangaIngestWithUpscaling.Data;
+using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.LibraryIntegrity;
+using Microsoft.EntityFrameworkCore;
 
 namespace MangaIngestWithUpscaling.Services.Background;
 
 public class PeriodicIntegrityChecker : BackgroundService
 {
     private readonly IServiceScopeFactory _serviceScopeFactory;
+    private readonly UnifiedTaskScheduler _taskScheduler;
 
-    public PeriodicIntegrityChecker(IServiceScopeFactory serviceScopeFactory) =>
+    public PeriodicIntegrityChecker(
+        IServiceScopeFactory serviceScopeFactory,
+        UnifiedTaskScheduler taskScheduler
+    )
+    {
         _serviceScopeFactory = serviceScopeFactory;
+        _taskScheduler = taskScheduler;
+    }
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -21,12 +33,21 @@ public class PeriodicIntegrityChecker : BackgroundService
                 ILogger<PeriodicIntegrityChecker>
             >();
 
-            // Ensure the library integrity. This will at this point primarily check for missing files.
-            var libraryIntegrityChecker =
-                scope.ServiceProvider.GetRequiredService<ILibraryIntegrityChecker>();
             try
             {
-                await libraryIntegrityChecker.CheckIntegrity(stoppingToken);
+                var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+                List<Library> libraries = await dbContext
+                    .Libraries.AsNoTracking()
+                    .ToListAsync(stoppingToken);
+                foreach (Library library in libraries)
+                {
+                    await _taskScheduler.TryEnqueueDedupAsync(
+                        new LibraryIntegrityCheckTask(library),
+                        origin: "Periodic",
+                        priorityOverride: UnifiedTaskScheduler.PriorityMaintenance,
+                        cancellationToken: stoppingToken
+                    );
+                }
             }
             catch (OperationCanceledException)
             {

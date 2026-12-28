@@ -133,7 +133,7 @@ operation):
   exact-root preflight snapshot costs zero loader calls and zero extra index loads in the merge,
   while a stale, wider, incomplete, unversioned or uncovered snapshot reloads once under the held
   gate if a loader is supplied, and the reloaded snapshot must also be exact-root; no loader or an
-  invalid loaded snapshot fails closed. `RepairUpscaleTask` and
+  invalid loaded snapshot fails closed. `LocalChapterRepairExecutor` and
   `DistributedUpscaleTaskProcessor` repair completion/preparation merge reuse the preflight
   snapshot through this path (tests pin exactly one index load across
   `RepairUpscaleTask.ProcessAsync` and zero extra loader/SQL selects for an exact-root snapshot).
@@ -311,9 +311,9 @@ operation):
   staging directories are tracked and removed only when still empty (non-recursive), so a
   partial/concurrent file in a created directory is preserved.
 - **Read-only protection preflight (shared read lease, optimistic load)**: read-only callers
-  (`UpscaleTask`, `RepairUpscaleTask`, `DistributedUpscaleTaskProcessor` handoff/repair
-  completion/preparation, `UpscalingDistributionService.Pages` assembly, and the planning
-  preflight of `MangaLibraryMover` and `MangaMerger`) load and evaluate the original-archive
+  (`LocalChapterUpscaleExecutor`, `LocalChapterRepairExecutor`, `DistributedUpscaleTaskProcessor`
+  `GetTaskForWorkerAsync`/repair completion/preparation, `UpscalingDistributionService.Pages`
+  assembly, and the planning preflight of `MangaLibraryMover` and `MangaMerger`) load and evaluate the original-archive
   index outside any library gate through `OriginalArchiveProtectionPreflight.EvaluateAsync` /
   `EvaluateManyAsync`, then hold only a brief shared read lease
   (`LibraryArchiveMutationGate.AcquireReadAsync`) to revalidate every loaded index against the
@@ -494,9 +494,9 @@ stage under the chapter gate only and revalidate under their own library session
   single held-batch restructure for Pages is deferred. Still separate/unavoidable loads: the
   post-merge `ApplyMangaTitleToUpscaledAsync` performs its own load because the merge published a
   version and invalidated the snapshot (the pre-merge snapshot is unsafe);
-  `DistributedUpscaleTaskProcessor` `GetTask` handoff (~620) and preparation (~1803) preflight
-  loads are required and run opportunistically outside the library gate (see the read-only
-  protection preflight bullet above); DTP/RepairUpscaleTask post-merge metadata reuse is unsafe.
+  `DistributedUpscaleTaskProcessor` `GetTaskForWorkerAsync` handoff and preparation preflight
+  loads (via `UnifiedTaskScheduler`) are required and run opportunistically outside the library gate (see the read-only
+  protection preflight bullet above); DTP/`LocalChapterRepairExecutor` post-merge metadata reuse is unsafe.
 - **MangaMerger metadata-ensure observability**: settlement exists (a rewrite settles the source
   root — and the target slot for a same-library merge — under one batch; failed ensures expect no
   publication; deviation fails closed and logs a warning); no deeper publication-level

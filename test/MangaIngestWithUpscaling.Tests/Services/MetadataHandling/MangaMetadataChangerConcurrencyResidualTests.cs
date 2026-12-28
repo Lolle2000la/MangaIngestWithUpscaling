@@ -15,6 +15,7 @@ using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
 using MudBlazor;
@@ -513,15 +514,22 @@ public class MangaMetadataChangerConcurrencyResidualTests : IAsyncDisposable
         );
 
         Assert.True(externallyChanged);
-        await taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(task => task.LibraryId == library.Id));
         Assert.Equal(oldRelative, trackedChapter.RelativePath);
         Assert.Equal(EntityState.Unchanged, db.Entry(trackedChapter).State);
         Assert.True(File.Exists(expectedTarget));
         Assert.False(File.Exists(oldUpscaled));
         await using (ApplicationDbContext verify = await _database.CreateContextAsync(ct))
         {
+            List<PersistedTask> pendingRecovery = await verify
+                .PersistedTasks.AsNoTracking()
+                .Where(t =>
+                    t.TaskType == nameof(LibraryIntegrityCheckTask)
+                    && t.Status == PersistedTaskStatus.Pending
+                )
+                .ToListAsync(ct);
+            Assert.Single(pendingRecovery, t =>
+                t.Data is LibraryIntegrityCheckTask task && task.LibraryId == library.Id
+            );
             Chapter stored = await verify
                 .Chapters.AsNoTracking()
                 .SingleAsync(c => c.Id == chapter.Id, ct);
@@ -2448,6 +2456,9 @@ public class MangaMetadataChangerConcurrencyResidualTests : IAsyncDisposable
                     "Upscaled library path not set"
                 )
             );
+        var services = new ServiceCollection();
+        services.AddSingleton(db);
+        services.AddTestUnifiedTaskScheduler();
         return new MangaMetadataChanger(
             metadata ?? CreateMetadata(),
             db,
@@ -2456,7 +2467,8 @@ public class MangaMetadataChangerConcurrencyResidualTests : IAsyncDisposable
             taskQueue ?? Substitute.For<ITaskQueue>(),
             fileSystem ?? new GenericFileSystem(),
             notifier ?? Substitute.For<IChapterChangedNotifier>(),
-            localizer
+            localizer,
+            TestSchedulerFactory.Create(services.BuildServiceProvider())
         );
     }
 

@@ -6,6 +6,7 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
@@ -15,6 +16,8 @@ using MangaIngestWithUpscaling.Shared.Services.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
@@ -63,7 +66,7 @@ public class SplitApplicationMutationGateTests : IAsyncDisposable
             new GenericFileSystem(),
             coordinator,
             splitApplier,
-            Substitute.For<ITaskQueue>()
+            TestSchedulerFactory.CreateSubstitute()
         );
         string root = fixture.Library.NotUpscaledLibraryPath;
         string?[] roots = [root];
@@ -147,7 +150,7 @@ public class SplitApplicationMutationGateTests : IAsyncDisposable
             fileSystem,
             Substitute.For<ISplitProcessingCoordinator>(),
             CreateSplitApplier(),
-            Substitute.For<ITaskQueue>()
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await service.ApplySplitsAsync(fixture.Chapter.Id, 1, ct);
@@ -179,14 +182,14 @@ public class SplitApplicationMutationGateTests : IAsyncDisposable
 
         long versionDuringEnqueue = -1;
         int referencesDuringEnqueue = -1;
-        var taskQueue = Substitute.For<ITaskQueue>();
-        taskQueue
-            .EnqueueAsync(Arg.Any<RepairUpscaleTask>())
+        var failingScopeFactory = Substitute.For<IServiceScopeFactory>();
+        failingScopeFactory
+            .CreateScope()
             .Returns(_ =>
             {
                 versionDuringEnqueue = MutationGateTestSupport.Version(root);
                 referencesDuringEnqueue = LibraryArchiveMutationGate.ReferencesFor(root);
-                return Task.FromException(new InvalidOperationException("queue unavailable"));
+                throw new InvalidOperationException("queue unavailable");
             });
         ISplitProcessingCoordinator coordinator = Substitute.For<ISplitProcessingCoordinator>();
         SplitApplicationService service = CreateService(
@@ -194,7 +197,7 @@ public class SplitApplicationMutationGateTests : IAsyncDisposable
             new GenericFileSystem(),
             coordinator,
             CreateSplitApplier(),
-            taskQueue
+            TestSchedulerFactory.Create(failingScopeFactory)
         );
 
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
@@ -250,15 +253,20 @@ public class SplitApplicationMutationGateTests : IAsyncDisposable
                 versionDuringCommit = MutationGateTestSupport.Version(root);
             },
         };
-        var taskQueue = Substitute.For<ITaskQueue>();
-        taskQueue
-            .EnqueueAsync(Arg.Any<RepairUpscaleTask>())
+        var services = new ServiceCollection();
+        services.AddScoped(_ => _database.CreateContext());
+        using ServiceProvider realProvider = services.BuildServiceProvider();
+        var realScopeFactory = realProvider.GetRequiredService<IServiceScopeFactory>();
+        var observingScopeFactory = Substitute.For<IServiceScopeFactory>();
+        observingScopeFactory
+            .CreateScope()
             .Returns(_ =>
             {
                 referencesDuringEnqueue = LibraryArchiveMutationGate.ReferencesFor(root);
                 versionDuringEnqueue = MutationGateTestSupport.Version(root);
-                return Task.CompletedTask;
+                return realScopeFactory.CreateScope();
             });
+        UnifiedTaskScheduler scheduler = TestSchedulerFactory.Create(observingScopeFactory);
         ISplitProcessingCoordinator coordinator = Substitute.For<ISplitProcessingCoordinator>();
         coordinator
             .OnSplitsAppliedAsync(Arg.Any<int>(), Arg.Any<int>(), Arg.Any<CancellationToken>())
@@ -275,7 +283,7 @@ public class SplitApplicationMutationGateTests : IAsyncDisposable
             fileSystem,
             coordinator,
             CreateSplitApplier(),
-            taskQueue
+            scheduler
         );
 
         await service.ApplySplitsAsync(fixture.Chapter.Id, 1, ct);
@@ -296,7 +304,8 @@ public class SplitApplicationMutationGateTests : IAsyncDisposable
         Assert.Equal(before + 1, MutationGateTestSupport.Version(root));
         Assert.False(LibraryArchiveMutationGate.IsTracked(root));
         AssertNoTempSiblings(fixture.Library.NotUpscaledLibraryPath);
-        await taskQueue.Received(1).EnqueueAsync(Arg.Any<RepairUpscaleTask>());
+        var jobs = await _dbContext.TaskJobs.ToListAsync(ct);
+        Assert.Single(jobs, j => j.Kind == "RepairUpscale");
         await coordinator
             .Received(1)
             .OnSplitsAppliedAsync(fixture.Chapter.Id, 1, Arg.Any<CancellationToken>());
@@ -335,7 +344,7 @@ public class SplitApplicationMutationGateTests : IAsyncDisposable
             new GenericFileSystem(),
             Substitute.For<ISplitProcessingCoordinator>(),
             splitApplier,
-            Substitute.For<ITaskQueue>()
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
@@ -392,7 +401,7 @@ public class SplitApplicationMutationGateTests : IAsyncDisposable
             new GenericFileSystem(),
             Substitute.For<ISplitProcessingCoordinator>(),
             CreateSplitApplier(),
-            Substitute.For<ITaskQueue>()
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await service.ApplySplitsAsync(fixture.Chapter.Id, 1, ct);
@@ -445,7 +454,7 @@ public class SplitApplicationMutationGateTests : IAsyncDisposable
             new GenericFileSystem(),
             Substitute.For<ISplitProcessingCoordinator>(),
             splitApplier,
-            Substitute.For<ITaskQueue>()
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
@@ -489,7 +498,7 @@ public class SplitApplicationMutationGateTests : IAsyncDisposable
             new GenericFileSystem(),
             coordinator,
             splitApplier,
-            Substitute.For<ITaskQueue>()
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await service.ApplySplitsAsync(fixture.Chapter.Id, 1, ct);
@@ -542,7 +551,7 @@ public class SplitApplicationMutationGateTests : IAsyncDisposable
             fileSystem,
             Substitute.For<ISplitProcessingCoordinator>(),
             splitApplier,
-            Substitute.For<ITaskQueue>()
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await service.ApplySplitsAsync(fixture.Chapter.Id, 1, ct);
@@ -586,7 +595,7 @@ public class SplitApplicationMutationGateTests : IAsyncDisposable
             new GenericFileSystem(),
             Substitute.For<ISplitProcessingCoordinator>(),
             splitApplier,
-            Substitute.For<ITaskQueue>()
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
@@ -632,7 +641,7 @@ public class SplitApplicationMutationGateTests : IAsyncDisposable
             new GenericFileSystem(),
             Substitute.For<ISplitProcessingCoordinator>(),
             splitApplier,
-            Substitute.For<ITaskQueue>()
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         await Assert.ThrowsAsync<OperationCanceledException>(() =>
@@ -661,16 +670,16 @@ public class SplitApplicationMutationGateTests : IAsyncDisposable
         IFileSystem fileSystem,
         ISplitProcessingCoordinator coordinator,
         ISplitApplier splitApplier,
-        ITaskQueue taskQueue
+        UnifiedTaskScheduler taskScheduler
     ) =>
         new(
             db,
             coordinator,
             splitApplier,
-            taskQueue,
             fileSystem,
             NullLogger<SplitApplicationService>.Instance,
-            Substitute.For<IStringLocalizer<SplitApplicationService>>()
+            Substitute.For<IStringLocalizer<SplitApplicationService>>(),
+            taskScheduler
         );
 
     private static ISplitApplier CreateSplitApplier(Action? onSplit = null)

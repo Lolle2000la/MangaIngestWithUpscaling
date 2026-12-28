@@ -94,7 +94,8 @@ public sealed class UpscaleTaskSpoolContextTests : IAsyncDisposable
             sp.GetRequiredService<ITaskQueue>(),
             sp.GetRequiredService<IFileSystem>(),
             sp.GetRequiredService<IChapterChangedNotifier>(),
-            sp.GetRequiredService<IStringLocalizer<MangaMetadataChanger>>()
+            sp.GetRequiredService<IStringLocalizer<MangaMetadataChanger>>(),
+            TestSchedulerFactory.CreateSubstitute()
         ));
         // UpscaleTask.ProcessAsync resolves the marker query through GetRequiredService, so the
         // fixture must register the in-memory marker service (mirrors ServiceRegistration).

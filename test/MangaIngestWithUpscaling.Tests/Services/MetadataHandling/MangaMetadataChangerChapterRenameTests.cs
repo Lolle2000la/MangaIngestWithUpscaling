@@ -16,6 +16,7 @@ using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
 using MudBlazor;
@@ -506,9 +507,7 @@ public class MangaMetadataChangerChapterRenameTests : IAsyncDisposable
         }
 
         // The rollback could not restore the pre-rename state: integrity recovery is enqueued once.
-        await taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(task => task.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, ct);
         Assert.False(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
         Assert.Equal(0, LibraryArchiveMutationGate.ReferencesFor(library.NotUpscaledLibraryPath));
     }
@@ -570,9 +569,7 @@ public class MangaMetadataChangerChapterRenameTests : IAsyncDisposable
         );
 
         // The rollback could not restore the moved original archive: recovery is enqueued once.
-        await taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(task => task.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, ct);
         // Fail closed: the moved original is preserved at the target and the upscaled archive,
         // which never moved, is preserved at the source. Nothing was deleted.
         Assert.False(File.Exists(oldOriginal));
@@ -663,9 +660,7 @@ public class MangaMetadataChangerChapterRenameTests : IAsyncDisposable
 
         Assert.Equal(1, interceptor.TriggerCount);
         // The rollback could not restore either moved archive: recovery is enqueued once.
-        await taskQueue
-            .Received(1)
-            .EnqueueAsync(Arg.Is<LibraryIntegrityCheckTask>(task => task.LibraryId == library.Id));
+        await AssertPendingRecoveryCountAsync(library.Id, 1, ct);
         // Fail closed: both moved archives are preserved at the targets. Nothing was deleted.
         Assert.True(File.Exists(newOriginal));
         Assert.False(File.Exists(oldOriginal));
@@ -897,11 +892,7 @@ public class MangaMetadataChangerChapterRenameTests : IAsyncDisposable
         // once and the archive is preserved fail-closed at the target.
         Assert.True(originalMoved);
         Assert.True(interceptor.Triggered);
-        await taskQueue
-            .Received(1)
-            .EnqueueAsync(
-                Arg.Is<LibraryIntegrityCheckTask>(task => task.LibraryId == fixture.Library.Id)
-            );
+        await AssertPendingRecoveryCountAsync(fixture.Library.Id, 1, ct);
         Assert.True(File.Exists(newOriginal));
         Assert.False(File.Exists(fixture.OldOriginal));
         // The upscaled archive never moved: it is preserved at its source.
@@ -1702,6 +1693,9 @@ public class MangaMetadataChangerChapterRenameTests : IAsyncDisposable
                 Substitute.For<ILogger<MetadataHandlingService>>(),
                 new GenericFileSystem()
             );
+        var services = new ServiceCollection();
+        services.AddSingleton(db);
+        services.AddTestUnifiedTaskScheduler();
         return new MangaMetadataChanger(
             effectiveMetadata,
             db,
@@ -1710,8 +1704,29 @@ public class MangaMetadataChangerChapterRenameTests : IAsyncDisposable
             taskQueue ?? Substitute.For<ITaskQueue>(),
             effectiveFileSystem,
             notifier ?? Substitute.For<IChapterChangedNotifier>(),
-            Substitute.For<IStringLocalizer<MangaMetadataChanger>>()
+            Substitute.For<IStringLocalizer<MangaMetadataChanger>>(),
+            TestSchedulerFactory.Create(services.BuildServiceProvider())
         );
+    }
+
+    private async Task AssertPendingRecoveryCountAsync(
+        int libraryId,
+        int expectedCount,
+        CancellationToken ct
+    )
+    {
+        await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
+        List<PersistedTask> pending = await verify
+            .PersistedTasks.AsNoTracking()
+            .Where(t =>
+                t.TaskType == nameof(LibraryIntegrityCheckTask)
+                && t.Status == PersistedTaskStatus.Pending
+            )
+            .ToListAsync(ct);
+        int count = pending.Count(t =>
+            t.Data is LibraryIntegrityCheckTask task && task.LibraryId == libraryId
+        );
+        Assert.Equal(expectedCount, count);
     }
 
     private async Task<RenameFixture> SeedRenameFixtureAsync(CancellationToken ct)

@@ -1436,7 +1436,8 @@ public class ChapterMergeStagingTests : IAsyncDisposable
             new GenericFileSystem(),
             Substitute.For<ISplitProcessingCoordinator>(),
             Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
-            logger ?? NullLogger<ChapterMergeCoordinator>.Instance
+            logger ?? NullLogger<ChapterMergeCoordinator>.Instance,
+            TestSchedulerFactory.CreateSubstitute()
         );
         await Task.CompletedTask;
         return (coordinator, upscale);

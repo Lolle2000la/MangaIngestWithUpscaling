@@ -1,7 +1,9 @@
 using System.Collections.Concurrent;
 using MangaIngestWithUpscaling.Data;
+using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.ImageFiltering;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using Microsoft.EntityFrameworkCore;
@@ -159,121 +161,180 @@ public class ApplyImageFiltersTask : BaseTask
             CancellationToken = cancellationToken,
             MaxDegreeOfParallelism = ResolveChapterConcurrency(Environment.ProcessorCount),
         };
-        await Parallel.ForEachAsync(chapters, parallelOptions, async (chapter, token) =>
-        {
-            try
-            {
-                // Build paths for original and upscaled chapters
-                string originalPath = chapter.NotUpscaledFullPath;
-                string? upscaledPath = null;
+        const int maxLeaseRetries = 3;
+        TaskExecutionScope? executionScope = TaskExecutionContext.Current;
+        List<Chapter> pendingChapters = chapters;
 
-                if (chapter.IsUpscaled && !string.IsNullOrEmpty(library.UpscaledLibraryPath))
+        for (int attempt = 0; attempt <= maxLeaseRetries && pendingChapters.Count > 0; attempt++)
+        {
+            if (attempt > 0)
+            {
+                logger.LogInformation(
+                    "Retrying {DeferredCount} deferred chapter(s) for image filter application in library {LibraryName} (pass {Pass}/{MaxPasses})",
+                    pendingChapters.Count,
+                    library.Name,
+                    attempt,
+                    maxLeaseRetries
+                );
+                await Task.Delay(TimeSpan.FromMilliseconds(250 * attempt), cancellationToken);
+            }
+
+            var deferredChapters = new ConcurrentBag<Chapter>();
+            await Parallel.ForEachAsync(pendingChapters, parallelOptions, async (chapter, token) =>
+            {
+                IDisposable? chapterLease = null;
+                if (executionScope is not null)
                 {
-                    upscaledPath = chapter.UpscaledFullPath;
-                    if (!File.Exists(upscaledPath))
+                    chapterLease = await executionScope.TryAcquireDynamicLeaseAsync(
+                        [TaskLockRequest.Chapter(chapter.Id, TaskLockMode.Exclusive)],
+                        token
+                    );
+                    if (chapterLease is null)
                     {
-                        upscaledPath = null; // Don't pass invalid path
+                        if (attempt < maxLeaseRetries)
+                        {
+                            deferredChapters.Add(chapter);
+                        }
+                        else
+                        {
+                            logger.LogWarning(
+                                "Skipping chapter {ChapterFile} (ID {ChapterId}) in library {LibraryName}: dynamic lease remained busy after {MaxRetries} retries",
+                                chapter.FileName,
+                                chapter.Id,
+                                library.Name,
+                                maxLeaseRetries
+                            );
+                        }
+
+                        return;
                     }
                 }
 
-                // Apply filters to both original and upscaled using the new optimized method.
-                // The mutation scope routes each destructive rewrite through the library mutation
-                // gate and validates a fresh complete versioned original archive index under that
-                // gate. Sessions take the shared library gate per chapter, so parallel chapter
-                // workers serialize without holding the gate across the read-only scan pass. The
-                // operation workspace reuses one settled snapshot per library across chapters:
-                // each chapter still acquires its own batch, marks and publishes exactly one
-                // mutation version.
-                if (File.Exists(originalPath))
-                {
-                    var mutationScope = new ImageFilterLibraryMutationScope
+                using (chapterLease)
+                    try
                     {
-                        LibraryRoots = libraryRoots,
-                        OriginalLibraryRoots = originalLibraryRoots,
-                        UpscaledLibraryRoots = upscaledLibraryRoots,
-                        FreshOriginalsLoader = LoadFreshOriginalsAsync,
-                        OriginalsWorkspace = originalsWorkspace,
-                        OriginalsWorkspaceSlot = OriginalsWorkspaceSlot,
-                        OriginalsWorkspaceRoots = originalsRoots,
-                        OwnerChapterId = chapter.Id,
-                    };
-                    var result = await imageFilterService.ApplyFiltersToChapterAsync(
-                        originalPath,
-                        upscaledPath,
-                        libraryFilters,
-                        mutationScope,
-                        token
-                    );
+                        // Build paths for original and upscaled chapters
+                        string originalPath = chapter.NotUpscaledFullPath;
+                        string? upscaledPath = null;
 
-                    if (result.ErrorMessages.Count > 0)
-                    {
-                        logger.LogWarning(
-                            "Image filter application for chapter {ChapterFile} reported errors: {Errors}",
-                            chapter.FileName,
-                            string.Join("; ", result.ErrorMessages)
-                        );
-                    }
-
-                    // Atomically increment the total filtered images and aggregate per-filter match
-                    // counts; the shared filter entities are only mutated on the main thread below.
-                    Interlocked.Add(ref filteredImages, result.FilteredCount);
-                    foreach ((FilteredImage filter, int count) in result.FilterMatchCounts)
-                    {
-                        if (count > 0 && libraryFilterSet.Contains(filter))
+                        if (
+                            chapter.IsUpscaled && !string.IsNullOrEmpty(library.UpscaledLibraryPath)
+                        )
                         {
-                            filterMatchCounts.AddOrUpdate(filter, count, (_, existing) =>
-                                existing + count
+                            upscaledPath = chapter.UpscaledFullPath;
+                            if (!File.Exists(upscaledPath))
+                            {
+                                upscaledPath = null; // Don't pass invalid path
+                            }
+                        }
+
+                        // Apply filters to both original and upscaled using the new optimized method.
+                        // The mutation scope routes each destructive rewrite through the library mutation
+                        // gate and validates a fresh complete versioned original archive index under that
+                        // gate. Sessions take the shared library gate per chapter, so parallel chapter
+                        // workers serialize without holding the gate across the read-only scan pass. The
+                        // operation workspace reuses one settled snapshot per library across chapters:
+                        // each chapter still acquires its own batch, marks and publishes exactly one
+                        // mutation version.
+                        if (File.Exists(originalPath))
+                        {
+                            var mutationScope = new ImageFilterLibraryMutationScope
+                            {
+                                LibraryRoots = libraryRoots,
+                                OriginalLibraryRoots = originalLibraryRoots,
+                                UpscaledLibraryRoots = upscaledLibraryRoots,
+                                FreshOriginalsLoader = LoadFreshOriginalsAsync,
+                                OriginalsWorkspace = originalsWorkspace,
+                                OriginalsWorkspaceSlot = OriginalsWorkspaceSlot,
+                                OriginalsWorkspaceRoots = originalsRoots,
+                                OwnerChapterId = chapter.Id,
+                            };
+                            var result = await imageFilterService.ApplyFiltersToChapterAsync(
+                                originalPath,
+                                upscaledPath,
+                                libraryFilters,
+                                mutationScope,
+                                token
+                            );
+
+                            if (result.ErrorMessages.Count > 0)
+                            {
+                                logger.LogWarning(
+                                    "Image filter application for chapter {ChapterFile} reported errors: {Errors}",
+                                    chapter.FileName,
+                                    string.Join("; ", result.ErrorMessages)
+                                );
+                            }
+
+                            // Atomically increment the total filtered images and aggregate per-filter match
+                            // counts; the shared filter entities are only mutated on the main thread below.
+                            Interlocked.Add(ref filteredImages, result.FilteredCount);
+                            foreach ((FilteredImage filter, int count) in result.FilterMatchCounts)
+                            {
+                                if (count > 0 && libraryFilterSet.Contains(filter))
+                                {
+                                    filterMatchCounts.AddOrUpdate(filter, count, (_, existing) =>
+                                        existing + count
+                                    );
+                                }
+                            }
+
+                            if (result.FilteredCount > 0)
+                            {
+                                var message =
+                                    upscaledPath != null
+                                        ? $"Filtered {result.FilteredCount} images from chapter {chapter.FileName} (both original and upscaled)"
+                                        : $"Filtered {result.FilteredCount} images from original chapter {chapter.FileName}";
+                                logger.LogInformation(message);
+                            }
+                        }
+                        else
+                        {
+                            logger.LogWarning(
+                                "Original chapter file not found: {OriginalPath}",
+                                originalPath
+                            );
+                        }
+
+                        // Use Interlocked for thread-safe increment of processed chapters
+                        int currentCount = Interlocked.Increment(ref processedChapters);
+
+                        // Use a lock to update the progress object
+                        lock (Progress)
+                        {
+                            Progress.Current = currentCount;
+                            // Progress.StatusMessage = $"Processed: {chapter.FileName}";
+                        }
+
+                        if (currentCount % 10 == 0)
+                        {
+                            logger.LogInformation(
+                                "Progress: {ProcessedChapters}/{TotalChapters} chapters processed, {FilteredImages} images filtered",
+                                currentCount,
+                                filteredImages,
+                                totalChapters
                             );
                         }
                     }
-
-                    if (result.FilteredCount > 0)
+                    catch (OperationCanceledException)
+                        when (token.IsCancellationRequested
+                            || cancellationToken.IsCancellationRequested
+                        )
                     {
-                        var message =
-                            upscaledPath != null
-                                ? $"Filtered {result.FilteredCount} images from chapter {chapter.FileName} (both original and upscaled)"
-                                : $"Filtered {result.FilteredCount} images from original chapter {chapter.FileName}";
-                        logger.LogInformation(message);
+                        throw;
                     }
-                }
-                else
-                {
-                    logger.LogWarning(
-                        "Original chapter file not found: {OriginalPath}",
-                        originalPath
-                    );
-                }
+                    catch (Exception ex)
+                    {
+                        logger.LogError(
+                            ex,
+                            "Error processing chapter {ChapterFile}",
+                            chapter.FileName
+                        );
+                    }
+            });
 
-                // Use Interlocked for thread-safe increment of processed chapters
-                int currentCount = Interlocked.Increment(ref processedChapters);
-
-                // Use a lock to update the progress object
-                lock (Progress)
-                {
-                    Progress.Current = currentCount;
-                    // Progress.StatusMessage = $"Processed: {chapter.FileName}";
-                }
-
-                if (currentCount % 10 == 0)
-                {
-                    logger.LogInformation(
-                        "Progress: {ProcessedChapters}/{TotalChapters} chapters processed, {FilteredImages} images filtered",
-                        currentCount,
-                        filteredImages,
-                        totalChapters
-                    );
-                }
-            }
-            catch (OperationCanceledException)
-                when (token.IsCancellationRequested || cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                logger.LogError(ex, "Error processing chapter {ChapterFile}", chapter.FileName);
-            }
-        });
+            pendingChapters = deferredChapters.ToList();
+        }
 
         // Apply aggregated occurrence counts to the tracked filters on the main thread.
         foreach ((FilteredImage filter, int count) in filterMatchCounts)

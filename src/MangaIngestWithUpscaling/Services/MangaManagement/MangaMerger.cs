@@ -1,9 +1,11 @@
 ﻿using System.Data;
 using System.Linq.Expressions;
 using MangaIngestWithUpscaling.Data;
+using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.Integrations;
@@ -27,8 +29,8 @@ public class MangaMerger(
     ILogger<MangaMerger> logger,
     IFileSystem fileSystem,
     IChapterChangedNotifier chapterChangedNotifier,
+    UnifiedTaskScheduler taskScheduler,
     IDbContextFactory<ApplicationDbContext>? dbContextFactory = null,
-    ITaskQueue? taskQueue = null,
     IDeletionMarkerQuery? deletionMarkers = null
 ) : IMangaMerger
 {
@@ -112,8 +114,7 @@ public class MangaMerger(
             )
             {
                 await LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(
-                    recoveryContext,
-                    taskQueue,
+                    taskScheduler,
                     library,
                     logger,
                     CancellationToken.None
@@ -193,6 +194,20 @@ public class MangaMerger(
         }
 
         List<Manga> sourceCandidates = mergedInto.ToList();
+
+        // Preempt cancellable tasks overlapping the primary or source mangas. Existing
+        // DB/filesystem gates remain the authoritative barrier.
+        using IDisposable? schedulerLease = await taskScheduler.AcquireExclusiveOrPreemptAsync(
+            sourceCandidates
+                .Select(m => m.Id)
+                .Append(primary.Id)
+                .Distinct()
+                .Select(id => TaskLockRequest.Manga(id, TaskLockMode.Exclusive))
+                .ToArray(),
+            $"Merging {sourceCandidates.Count} manga(s) into {primary.Id}",
+            cancellationToken: cancellationToken
+        );
+
         List<Manga> activeSourceMangas = [];
         List<int> missingSourceMangas = [];
         Manga? plannedPrimary = null;

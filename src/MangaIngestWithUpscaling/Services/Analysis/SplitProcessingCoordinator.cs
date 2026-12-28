@@ -4,6 +4,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.Analysis;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Shared.Constants;
@@ -18,11 +19,11 @@ namespace MangaIngestWithUpscaling.Services.Analysis;
 [RegisterScoped]
 public class SplitProcessingCoordinator(
     IDbContextFactory<ApplicationDbContext> dbContextFactory,
-    ITaskQueue taskQueue,
     IChapterChangedNotifier chapterChangedNotifier,
     IFileSystem fileSystem,
     ILogger<SplitProcessingCoordinator> logger,
-    ISplitProcessingStateManager stateManager
+    ISplitProcessingStateManager stateManager,
+    UnifiedTaskScheduler taskScheduler
 ) : ISplitProcessingCoordinator
 {
     public async Task<bool> ShouldProcessAsync(
@@ -282,28 +283,13 @@ public class SplitProcessingCoordinator(
             SplitDetectionService.CURRENT_DETECTOR_VERSION
         );
 
-        var chapter = await db
-            .Chapters.Include(c => c.Manga)
-            .FirstOrDefaultAsync(c => c.Id == chapterId, cancellationToken);
-
-        if (chapter != null)
-        {
-            await taskQueue.EnqueueAsync(
-                new DetectSplitCandidatesTask(
-                    chapter,
-                    SplitDetectionService.CURRENT_DETECTOR_VERSION
-                )
-            );
-        }
-        else
-        {
-            await taskQueue.EnqueueAsync(
-                new DetectSplitCandidatesTask(
-                    chapterId,
-                    SplitDetectionService.CURRENT_DETECTOR_VERSION
-                )
-            );
-        }
+        await taskScheduler.EnqueueSplitPipelineAsync(
+            chapterId,
+            SplitDetectionService.CURRENT_DETECTOR_VERSION,
+            autoApply: false,
+            origin: "SplitDetection",
+            cancellationToken: cancellationToken
+        );
     }
 
     public async Task EnqueueDetectionBatchAsync(
@@ -326,10 +312,6 @@ public class SplitProcessingCoordinator(
             ? await dbContextFactory.CreateDbContextAsync(cancellationToken)
             : null;
         var db = context ?? owned!;
-        var chapters = await db
-            .Chapters.Include(c => c.Manga)
-            .Where(c => ids.Contains(c.Id))
-            .ToDictionaryAsync(c => c.Id, cancellationToken);
 
         foreach (var id in ids)
         {
@@ -346,24 +328,13 @@ public class SplitProcessingCoordinator(
                 continue;
             }
 
-            if (chapters.TryGetValue(id, out var chapter))
-            {
-                await taskQueue.EnqueueAsync(
-                    new DetectSplitCandidatesTask(
-                        chapter,
-                        SplitDetectionService.CURRENT_DETECTOR_VERSION
-                    )
-                );
-            }
-            else
-            {
-                await taskQueue.EnqueueAsync(
-                    new DetectSplitCandidatesTask(
-                        id,
-                        SplitDetectionService.CURRENT_DETECTOR_VERSION
-                    )
-                );
-            }
+            await taskScheduler.EnqueueSplitPipelineAsync(
+                id,
+                SplitDetectionService.CURRENT_DETECTOR_VERSION,
+                autoApply: false,
+                origin: "SplitDetection",
+                cancellationToken: cancellationToken
+            );
         }
     }
 
@@ -533,6 +504,11 @@ public class SplitProcessingCoordinator(
             && chapter.Manga.Library.UpscalerProfileId != null
         )
         {
+            var effectiveProfile = chapter.UpscalerProfile
+                ?? chapter.Manga?.EffectiveUpscalerProfile
+                ?? throw new InvalidOperationException(
+                    $"Chapter {chapter.Id} does not have an effective upscaler profile."
+                );
             if (
                 chapter.IsUpscaled
                 || (
@@ -541,11 +517,24 @@ public class SplitProcessingCoordinator(
                 )
             )
             {
-                await taskQueue.EnqueueAsync(new RepairUpscaleTask(chapter));
+                await taskScheduler.EnqueueRepairJobAsync(
+                    chapter.Id,
+                    effectiveProfile.Id,
+                    chapter.FileName,
+                    origin: "SplitsApplied",
+                    cancellationToken: cancellationToken
+                );
             }
             else
             {
-                await taskQueue.EnqueueAsync(new UpscaleTask(chapter));
+                await taskScheduler.EnqueueUpscaleJobAsync(
+                    chapter.Id,
+                    effectiveProfile.Id,
+                    updateIfProfileNew: false,
+                    friendlyEntryName: chapter.FileName,
+                    origin: "SplitsApplied",
+                    cancellationToken: cancellationToken
+                );
             }
         }
     }

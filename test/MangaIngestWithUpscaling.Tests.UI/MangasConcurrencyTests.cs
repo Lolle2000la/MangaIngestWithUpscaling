@@ -11,6 +11,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
@@ -22,6 +23,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using MudBlazor;
 using MudBlazor.Services;
 using NSubstitute;
@@ -51,6 +53,7 @@ public class MangasConcurrencyTests : BunitContext
         Services.AddSingleton(_metadataChanger);
         Services.AddSingleton(_taskQueue);
         Services.AddSingleton(TaskQueueUiTestSupport.CreateInertTaskRegistry());
+        Services.AddSingleton(TaskQueueUiTestSupport.CreateSchedulerSubstitute());
         Services.AddSingleton(_dialogService);
         Services.AddSingleton(_snackbar);
         Services.AddSingleton(new CircuitDbContextGate());
@@ -127,9 +130,24 @@ public class MangasConcurrencyTests : BunitContext
     public async Task Mangas_UpscaleSpecific_WhenEnqueueThrows_ReportsErrorAndResetsBusyState()
     {
         await SeedUpscaleMangaAsync();
-        _taskQueue
-            .EnqueueAsync(Arg.Any<UpscaleTask>())
-            .Returns(call => Task.FromException(new InvalidOperationException("enqueue boom")));
+        int enqueueAttempts = 0;
+        var throwingScopeFactory = Substitute.For<IServiceScopeFactory>();
+        throwingScopeFactory
+            .CreateScope()
+            .Returns(_ =>
+            {
+                enqueueAttempts++;
+                throw new InvalidOperationException("enqueue boom");
+            });
+        Services.AddSingleton(
+            new UnifiedTaskScheduler(
+                throwingScopeFactory,
+                new TaskDefinitionCatalog(),
+                new TaskHandlerRegistry(),
+                new SpoolAdmissionController(() => 0L, () => long.MaxValue),
+                NullLogger<UnifiedTaskScheduler>.Instance
+            )
+        );
 
         IRenderedComponent<Mangas> component = RenderMangas();
         component.WaitForAssertion(
@@ -159,7 +177,7 @@ public class MangasConcurrencyTests : BunitContext
         component.WaitForAssertion(
             () =>
             {
-                _taskQueue.Received(2).EnqueueAsync(Arg.Any<UpscaleTask>());
+                Assert.Equal(2, enqueueAttempts);
                 Assert.False((bool)GetPrivateField(component.Instance, "_isProcessing"));
             },
             TimeSpan.FromSeconds(10)

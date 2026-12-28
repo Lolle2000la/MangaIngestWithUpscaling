@@ -426,7 +426,8 @@ public class RenameUpscaledChaptersSeriesTaskTests : IAsyncDisposable
                     Substitute.For<ILogger<MangaLibraryMover>>(),
                     moverContext,
                     taskQueue,
-                    new GenericFileSystem()
+                    new GenericFileSystem(),
+                    TestSchedulerFactory.CreateSubstitute()
                 );
 
                 await mover.MoveMangaAsync(moverManga, moverTargetLibrary, ct);
@@ -456,7 +457,8 @@ public class RenameUpscaledChaptersSeriesTaskTests : IAsyncDisposable
                 Substitute.For<ITaskQueue>(),
                 provider.GetRequiredService<IFileSystem>(),
                 Substitute.For<IChapterChangedNotifier>(),
-                Substitute.For<IStringLocalizer<MangaMetadataChanger>>()
+                Substitute.For<IStringLocalizer<MangaMetadataChanger>>(),
+                TestSchedulerFactory.CreateSubstitute()
             ));
             // Same marker registration as the fixture provider: the task resolves the query
             // through GetRequiredService before doing any work.
@@ -709,7 +711,8 @@ public class RenameUpscaledChaptersSeriesTaskTests : IAsyncDisposable
                 Substitute.For<ITaskQueue>(),
                 provider.GetRequiredService<IFileSystem>(),
                 Substitute.For<IChapterChangedNotifier>(),
-                Substitute.For<IStringLocalizer<MangaMetadataChanger>>()
+                Substitute.For<IStringLocalizer<MangaMetadataChanger>>(),
+                TestSchedulerFactory.CreateSubstitute()
             ));
             // Same marker registration as the fixture provider: the task resolves the query
             // through GetRequiredService before doing any work.

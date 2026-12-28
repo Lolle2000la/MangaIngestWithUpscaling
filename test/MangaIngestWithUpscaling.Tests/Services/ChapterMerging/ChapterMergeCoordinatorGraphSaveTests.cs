@@ -159,7 +159,8 @@ public class ChapterMergeCoordinatorGraphSaveTests : IAsyncDisposable
             new GenericFileSystem(),
             Substitute.For<ISplitProcessingCoordinator>(),
             Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
-            Substitute.For<ILogger<ChapterMergeCoordinator>>()
+            Substitute.For<ILogger<ChapterMergeCoordinator>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
         long versionBefore = MutationGateTestSupport.Version(_libraryRoot);
 
@@ -325,7 +326,8 @@ public class ChapterMergeCoordinatorGraphSaveTests : IAsyncDisposable
             new GenericFileSystem(),
             Substitute.For<ISplitProcessingCoordinator>(),
             Substitute.For<IStringLocalizer<ChapterMergeCoordinator>>(),
-            Substitute.For<ILogger<ChapterMergeCoordinator>>()
+            Substitute.For<ILogger<ChapterMergeCoordinator>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
         long versionBefore = MutationGateTestSupport.Version(_libraryRoot);
 

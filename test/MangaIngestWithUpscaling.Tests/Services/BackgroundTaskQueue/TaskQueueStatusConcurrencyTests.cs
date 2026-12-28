@@ -4,6 +4,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
@@ -36,10 +37,6 @@ public class TaskQueueStatusConcurrencyTests : IAsyncDisposable
             options.UseSqlite($"Data Source={_dbFile}").AddInterceptors(_deleteBeforeUpdate)
         );
 
-        var cleanup = Substitute.For<IQueueCleanup>();
-        cleanup.CleanupAsync().Returns(Task.FromResult<IReadOnlyList<int>>(Array.Empty<int>()));
-        services.AddScoped<IQueueCleanup>(_ => cleanup);
-
         _provider = services.BuildServiceProvider();
         using (var scope = _provider.CreateScope())
         {
@@ -49,7 +46,8 @@ public class TaskQueueStatusConcurrencyTests : IAsyncDisposable
 
         _taskQueue = new TaskQueue(
             _provider.GetRequiredService<IServiceScopeFactory>(),
-            _provider.GetRequiredService<ILogger<TaskQueue>>()
+            _provider.GetRequiredService<ILogger<TaskQueue>>(),
+            TestSchedulerFactory.Create(_provider)
         );
     }
 
@@ -86,7 +84,6 @@ public class TaskQueueStatusConcurrencyTests : IAsyncDisposable
         Assert.Equal(PersistedTaskStatus.Pending, await GetStatusAsync(id, ct));
         Assert.Equal(PersistedTaskStatus.Pending, detached.Status);
         Assert.Contains(_taskQueue.GetStandardSnapshot(), t => t.Id == id);
-        Assert.True(_taskQueue.StandardReader.TryRead(out _));
         PersistedTask raised = Assert.Single(notified);
         Assert.Equal(id, raised.Id);
         Assert.Equal(PersistedTaskStatus.Pending, raised.Status);
@@ -114,8 +111,6 @@ public class TaskQueueStatusConcurrencyTests : IAsyncDisposable
         Assert.Equal(PersistedTaskStatus.Failed, detached.Status);
         Assert.Empty(notified);
         Assert.Empty(_taskQueue.GetStandardSnapshot());
-        Assert.False(_taskQueue.StandardReader.TryRead(out _));
-        Assert.False(_taskQueue.UpscaleReader.TryRead(out _));
         Assert.Null(await FindTaskAsync(id, ct));
     }
 
@@ -148,7 +143,6 @@ public class TaskQueueStatusConcurrencyTests : IAsyncDisposable
         Assert.Equal(PersistedTaskStatus.Failed, stale.Status);
         Assert.Empty(notified);
         Assert.Empty(_taskQueue.GetStandardSnapshot());
-        Assert.False(_taskQueue.StandardReader.TryRead(out _));
     }
 
     [Fact]
@@ -170,7 +164,6 @@ public class TaskQueueStatusConcurrencyTests : IAsyncDisposable
         Assert.Equal(PersistedTaskStatus.Pending, await GetStatusAsync(id, ct));
         Assert.Equal(PersistedTaskStatus.Pending, detached.Status);
         Assert.Contains(_taskQueue.GetStandardSnapshot(), t => t.Id == id);
-        Assert.True(_taskQueue.StandardReader.TryRead(out _));
         PersistedTask raised = Assert.Single(notified);
         Assert.Equal(id, raised.Id);
         Assert.Equal(PersistedTaskStatus.Pending, raised.Status);
@@ -198,7 +191,6 @@ public class TaskQueueStatusConcurrencyTests : IAsyncDisposable
         PersistedTask raised = Assert.Single(notified);
         Assert.Equal(task.Id, raised.Id);
         Assert.Equal(-5, raised.Order);
-        Assert.Equal(-5, _taskQueue.DequeueStandard()!.Order);
     }
 
     [Fact]
@@ -224,9 +216,8 @@ public class TaskQueueStatusConcurrencyTests : IAsyncDisposable
 
         Assert.Null(exception);
         Assert.Equal(originalOrder, task.Order);
-        PersistedTask snapshot = Assert.Single(_taskQueue.GetStandardSnapshot());
-        Assert.Equal(task.Id, snapshot.Id);
-        Assert.Equal(originalOrder, snapshot.Order);
+        // The snapshot is DB-backed, so a concurrently deleted row is not present as a ghost entry.
+        Assert.Empty(_taskQueue.GetStandardSnapshot());
         Assert.Empty(notified);
         Assert.Null(await FindTaskAsync(task.Id, ct));
     }
@@ -248,7 +239,6 @@ public class TaskQueueStatusConcurrencyTests : IAsyncDisposable
 
         Assert.Equal(PersistedTaskStatus.Pending, await GetStatusAsync(id, ct));
         Assert.Contains(_taskQueue.GetStandardSnapshot(), t => t.Id == id);
-        Assert.True(_taskQueue.StandardReader.TryRead(out _));
         PersistedTask raised = Assert.Single(notified);
         Assert.Equal(id, raised.Id);
         Assert.Equal(PersistedTaskStatus.Pending, raised.Status);
@@ -273,9 +263,6 @@ public class TaskQueueStatusConcurrencyTests : IAsyncDisposable
         Assert.Equal(PersistedTaskStatus.Pending, await GetStatusAsync(failedId, ct));
         Assert.Equal(PersistedTaskStatus.Pending, await GetStatusAsync(pendingId, ct));
         Assert.Equal(2, _taskQueue.GetStandardSnapshot().Count);
-        Assert.True(_taskQueue.StandardReader.TryRead(out _));
-        Assert.True(_taskQueue.StandardReader.TryRead(out _));
-        Assert.False(_taskQueue.StandardReader.TryRead(out _));
         PersistedTask raised = Assert.Single(notified);
         Assert.Equal(failedId, raised.Id);
     }
@@ -301,7 +288,6 @@ public class TaskQueueStatusConcurrencyTests : IAsyncDisposable
         Assert.Null(exception);
         Assert.Empty(notified);
         Assert.Empty(_taskQueue.GetStandardSnapshot());
-        Assert.False(_taskQueue.StandardReader.TryRead(out _));
     }
 
     [Fact]
@@ -330,7 +316,6 @@ public class TaskQueueStatusConcurrencyTests : IAsyncDisposable
         Assert.Equal(PersistedTaskStatus.Completed, await GetStatusAsync(id, ct));
         Assert.Empty(notified);
         Assert.Empty(_taskQueue.GetStandardSnapshot());
-        Assert.False(_taskQueue.StandardReader.TryRead(out _));
     }
 
     [Fact]
@@ -365,8 +350,6 @@ public class TaskQueueStatusConcurrencyTests : IAsyncDisposable
         Assert.Equal(PersistedTaskStatus.Pending, await GetStatusAsync(survivingId, ct));
         PersistedTask snapshot = Assert.Single(_taskQueue.GetStandardSnapshot());
         Assert.Equal(survivingId, snapshot.Id);
-        Assert.True(_taskQueue.StandardReader.TryRead(out _));
-        Assert.False(_taskQueue.StandardReader.TryRead(out _));
         PersistedTask raised = Assert.Single(notified);
         Assert.Equal(survivingId, raised.Id);
     }
@@ -419,8 +402,6 @@ public class TaskQueueStatusConcurrencyTests : IAsyncDisposable
         Assert.Equal(PersistedTaskStatus.Pending, await GetStatusAsync(firstId, ct));
         PersistedTask snapshot = Assert.Single(_taskQueue.GetStandardSnapshot());
         Assert.Equal(firstId, snapshot.Id);
-        Assert.True(_taskQueue.StandardReader.TryRead(out _));
-        Assert.False(_taskQueue.StandardReader.TryRead(out _));
         PersistedTask raised = Assert.Single(notified);
         Assert.Equal(firstId, raised.Id);
         Assert.Equal(PersistedTaskStatus.Pending, raised.Status);

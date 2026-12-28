@@ -27,9 +27,14 @@ message UploadDetectionResultResponse {
   bool terminal = 3;
 }
 
-// Backward-compatible request with optional hints
+// Backward-compatible request with optional hints and worker capability metadata
 message RequestTaskRequest {
   optional bool prefetch = 1; // If true, this request is a prefetch reservation
+  optional string worker_id = 2;
+  optional string group_id = 3;
+  repeated string capabilities = 4;
+  optional string engine_identity = 5;
+  optional int32 slot_count = 6;
 }
 
 message KeepAliveRequest {
@@ -58,6 +63,12 @@ message CheckConnectionRequest {
   // "legacy worker" that advertises no capabilities; the server may only rely on the intersection
   // with its own.
   int32 capabilities = 5;
+  // Optional fine-grained worker identity and capability tokens for scheduler routing.
+  optional string worker_id = 6;
+  optional string group_id = 7;
+  repeated string capability_tokens = 8;
+  optional string engine_identity = 9;
+  optional int32 slot_count = 10;
 }
 
 message CheckConnectionResponse {
@@ -265,9 +276,7 @@ message UploadPageDetectionRequest {
 }
 
 service UpscalingService {
-  // Request a task to be upscaled
-  rpc RequestUpscaleTask(google.protobuf.Empty) returns (UpscaleTaskDelegationResponse);
-  // New method accepting hints (e.g., prefetch). Older clients use RequestUpscaleTask.
+  // Request a task to be upscaled, with hints (e.g., prefetch) and worker capability metadata.
   rpc RequestUpscaleTaskWithHint(RequestTaskRequest) returns (UpscaleTaskDelegationResponse);
   rpc KeepAlive(KeepAliveRequest) returns (KeepAliveResponse);
   rpc CheckConnection(CheckConnectionRequest) returns (CheckConnectionResponse);

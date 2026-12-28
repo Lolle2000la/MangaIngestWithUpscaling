@@ -12,6 +12,7 @@ using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using MangaIngestWithUpscaling.Tests.Testing;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
 using NSubstitute;
@@ -302,7 +303,8 @@ public class ChapterMergeRevertGateTests : IAsyncDisposable
             Substitute.For<IUpscalerJsonHandlingService>(),
             Substitute.For<ITaskQueue>(),
             Substitute.For<IStringLocalizer<ChapterMergeRevertService>>(),
-            Substitute.For<ILogger<ChapterMergeRevertService>>()
+            Substitute.For<ILogger<ChapterMergeRevertService>>(),
+            TestSchedulerFactory.CreateSubstitute()
         );
 
         return (chapter, mergedPath, service);
@@ -591,6 +593,10 @@ public class ChapterMergeRevertSaveAndSafetyTests : IAsyncDisposable
             Substitute.For<IStringLocalizer<ChapterPartMerger>>(),
             Substitute.For<ILogger<ChapterPartMerger>>()
         );
+        var services = new ServiceCollection();
+        services.AddSingleton(context);
+        services.AddTestUnifiedTaskScheduler();
+        ServiceProvider provider = services.BuildServiceProvider();
         return new ChapterMergeRevertService(
             context,
             partMerger,
@@ -598,7 +604,8 @@ public class ChapterMergeRevertSaveAndSafetyTests : IAsyncDisposable
             Substitute.For<IUpscalerJsonHandlingService>(),
             Substitute.For<ITaskQueue>(),
             Substitute.For<IStringLocalizer<ChapterMergeRevertService>>(),
-            Substitute.For<ILogger<ChapterMergeRevertService>>()
+            Substitute.For<ILogger<ChapterMergeRevertService>>(),
+            TestSchedulerFactory.Create(provider)
         );
     }
 

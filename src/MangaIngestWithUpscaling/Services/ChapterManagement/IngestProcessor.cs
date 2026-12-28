@@ -10,6 +10,7 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.ChapterRecognition;
@@ -47,12 +48,11 @@ public partial class IngestProcessor(
     IChapterChangedNotifier chapterChangedNotifier,
     IChapterPartMerger chapterPartMerger,
     IChapterMergeCoordinator chapterMergeCoordinator,
-    UpscaleTaskProcessor upscaleTaskProcessor,
-    DistributedUpscaleTaskProcessor distributedUpscaleTaskProcessor,
     IImageFilterService imageFilterService,
     IChapterProcessingService chapterProcessingService,
     ISplitProcessingCoordinator splitProcessingCoordinator,
     IStringLocalizer<IngestProcessor> localizer,
+    UnifiedTaskScheduler taskScheduler,
     IChapterUpscaleSyncService? upscaleSyncService = null
 ) : IIngestProcessor
 {
@@ -62,8 +62,11 @@ public partial class IngestProcessor(
 
         // Every caller (PeriodicIngestWatcher, ScanIngestTask, tests) serializes per library here;
         // the lease is released on every early return, exception or cancellation.
-        using IDisposable lease = await LibraryIngestGate
-            .AcquireAsync(library.Id, cancellationToken)
+        using IDisposable lease = await taskScheduler
+            .AcquireDynamicLeaseAsync(
+                [TaskLockRequest.Ingest(library.Id)],
+                cancellationToken: cancellationToken
+            )
             .ConfigureAwait(false);
         await ProcessAsyncCore(library, cancellationToken).ConfigureAwait(false);
     }
@@ -1975,8 +1978,21 @@ public partial class IngestProcessor(
         {
             if (!chaptersDeferredForSplit.Contains(chapterTuple.Id))
             {
-                var upscaleTask = new UpscaleTask(chapterTuple);
-                await taskQueue.EnqueueAsync(upscaleTask);
+                if (chapterTuple.Manga.Library.UpscalerProfile is null)
+                {
+                    throw new InvalidOperationException(
+                        $"Cannot enqueue upscale job for chapter {chapterTuple.Id} ({chapterTuple.FileName}): library {chapterTuple.Manga.Library.Id} has no upscaler profile configured."
+                    );
+                }
+
+                await taskScheduler.EnqueueUpscaleJobAsync(
+                    chapterTuple.Id,
+                    chapterTuple.Manga.Library.UpscalerProfile.Id,
+                    updateIfProfileNew: false,
+                    friendlyEntryName: chapterTuple.FileName,
+                    origin: "Ingest",
+                    cancellationToken: cancellationToken
+                );
             }
             else
             {
@@ -2400,8 +2416,7 @@ public partial class IngestProcessor(
     /// </summary>
     private async Task CancelRunningUpscaleTaskAsync(PersistedTask task)
     {
-        upscaleTaskProcessor.CancelCurrent(task);
-        await distributedUpscaleTaskProcessor.CancelCurrent(task);
+        await taskScheduler.TryCancelRunningAsync(task.Id);
     }
 
     /// <summary>
@@ -4120,8 +4135,7 @@ public partial class IngestProcessor(
         try
         {
             enqueued = await LibraryIntegrityRecoveryScheduler.TryEnqueueAsync(
-                dbContext,
-                taskQueue,
+                taskScheduler,
                 library,
                 logger,
                 cancellationToken

@@ -79,44 +79,16 @@ public class ChapterMergeTaskCancellationTests : IAsyncDisposable
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSingleton(context);
+        services.AddTestUnifiedTaskScheduler();
         using ServiceProvider provider = services.BuildServiceProvider();
-        var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
-        var queue = new TaskQueue(scopeFactory, NullLogger<TaskQueue>.Instance);
-        var persistence = Substitute.For<ITaskPersistenceService>();
-
-        // Substitutes only to observe which processor was asked: CancelCurrent is a no-op unless that
-        // processor is running the task, which is the whole failure mode.
-        var upscaleProcessor = Substitute.For<UpscaleTaskProcessor>(
-            queue,
-            scopeFactory,
-            Options.Create(new UpscalerConfig()),
-            NullLogger<UpscaleTaskProcessor>.Instance,
-            persistence,
-            new PreprocessedInputCache(),
-            Substitute.For<IQuietHoursGate>()
-        );
-        var standardProcessor = Substitute.For<StandardTaskProcessor>(
-            queue,
-            scopeFactory,
-            NullLogger<StandardTaskProcessor>.Instance,
-            persistence
-        );
-        var distributedProcessor = Substitute.For<DistributedUpscaleTaskProcessor>(
-            queue,
-            scopeFactory,
-            Options.Create(new UpscalerConfig()),
-            NullLogger<DistributedUpscaleTaskProcessor>.Instance,
-            persistence
-        );
+        var scheduler = TestSchedulerFactory.CreateSubstitute();
 
         var manager = new ChapterMergeUpscaleTaskManager(
             context,
             Substitute.For<ITaskQueue>(),
-            upscaleProcessor,
-            distributedProcessor,
-            standardProcessor,
             Substitute.For<ISplitProcessingCoordinator>(),
-            NullLogger<ChapterMergeUpscaleTaskManager>.Instance
+            NullLogger<ChapterMergeUpscaleTaskManager>.Instance,
+            scheduler
         );
 
         await manager.HandleUpscaleTaskManagementAsync(
@@ -137,25 +109,8 @@ public class ChapterMergeTaskCancellationTests : IAsyncDisposable
         );
 
         // At least once: the manager re-cancels after its cancellation wait when the task is still
-        // Processing, so the exact count is not the point — which processor was asked is.
-        upscaleProcessor.Received().CancelCurrent(Arg.Is<PersistedTask>(t => t.Id == upscale.Id));
-        standardProcessor.Received().CancelCurrent(Arg.Is<PersistedTask>(t => t.Id == apply.Id));
-        // RemoteOnly owns genuine upscales in the distributed processor, so the upscale must be
-        // cancelled there too or the merge proceeds while a worker is still writing the chapter.
-        await distributedProcessor
-            .Received()
-            .CancelCurrent(Arg.Is<PersistedTask>(t => t.Id == upscale.Id));
-
-        // Regression guard: the apply used to be cancelled through the upscale processor, and the
-        // upscale-family task is never cancelled through the standard one.
-        upscaleProcessor
-            .DidNotReceive()
-            .CancelCurrent(Arg.Is<PersistedTask>(t => t.Id == apply.Id));
-        standardProcessor
-            .DidNotReceive()
-            .CancelCurrent(Arg.Is<PersistedTask>(t => t.Id == upscale.Id));
-        await distributedProcessor
-            .DidNotReceive()
-            .CancelCurrent(Arg.Is<PersistedTask>(t => t.Id == apply.Id));
+        // Processing. Both upscale and apply tasks are now cancelled through the unified scheduler.
+        await scheduler.Received().TryCancelRunningAsync(upscale.Id, Arg.Any<CancellationToken>());
+        await scheduler.Received().TryCancelRunningAsync(apply.Id, Arg.Any<CancellationToken>());
     }
 }

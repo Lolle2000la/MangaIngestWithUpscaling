@@ -69,6 +69,7 @@ public class SimpleComponentTests : BunitContext
         Services.AddSingleton(_dbContext);
         Services.AddSingleton(_mockTaskQueue);
         Services.AddSingleton(TaskQueueUiTestSupport.CreateInertTaskRegistry());
+        Services.AddSingleton(TaskQueueUiTestSupport.CreateSchedulerSubstitute());
         Services.AddSingleton(_mockMetadataChanger);
         Services.AddSingleton(_mockImageFilterService);
         Services.AddSingleton(_mockDialogService);
