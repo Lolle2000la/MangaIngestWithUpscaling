@@ -617,7 +617,6 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
         PageStreamSession session = _spool.GetOrCreateSession(taskId, Identity, Engine, 1);
         Assert.True(_spool.TryBeginAssembly(session, Identity));
 
-        using var sealStarted = new ManualResetEventSlim(false);
         using var sealFinished = new ManualResetEventSlim(false);
         using var manifestFinished = new ManualResetEventSlim(false);
         bool? sealResult = null;
@@ -629,7 +628,6 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
         {
             try
             {
-                sealStarted.Set();
                 sealResult = _spool.SealSession(session, PageSpoolState.Published);
             }
             catch (Exception ex)
@@ -666,42 +664,76 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
             Name = "spool-manifest-waiter",
         };
 
-        // Hold the gate the way an in-flight assembly does; the sealer must wait before it removes
-        // the current session, and a concurrent manifest must block on the task gate rather than
-        // observe a missing session and wrap the still-open attempt.
-        using (session.Gate.EnterScope())
+        // Deterministic contention seams: the sealer signals when its session-gate probe fails and
+        // it waits outside the task monitor; the manifest signals when it parks on the sealer's
+        // pending-finalizer completion signal instead of racing for the gate.
+        using var sealerGateContended = new ManualResetEventSlim(false);
+        using var manifestPendingFinalizeWait = new ManualResetEventSlim(false);
+        _spool.SessionGateContendedForTests = id =>
         {
-            sealer.Start();
-            Assert.True(
-                sealStarted.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)
-            );
-            Assert.True(
-                SpinWait.SpinUntil(
-                    () => (sealer.ThreadState & ThreadState.WaitSleepJoin) != 0,
-                    TimeSpan.FromSeconds(10)
-                ),
-                "SealSession did not wait on the session gate."
-            );
-            Assert.False(sealFinished.IsSet);
-            Assert.Same(session, _spool.TryGetSession(taskId));
+            if (id == taskId)
+            {
+                sealerGateContended.Set();
+            }
+        };
+        _spool.PendingFinalizeWaitForTests = id =>
+        {
+            if (id == taskId)
+            {
+                manifestPendingFinalizeWait.Set();
+            }
+        };
 
-            manifester.Start();
-            // Deterministic blocking observation: the manifest waits on the task gate the sealer
-            // holds (it never reaches the session gate), so it is alive and blocked — not merely
-            // "has not finished within some timeout".
-            Assert.True(
-                SpinWait.SpinUntil(
-                    () => (manifester.ThreadState & ThreadState.WaitSleepJoin) != 0,
-                    TimeSpan.FromSeconds(10)
-                ),
-                "The manifest did not block while the assembly gate was held."
-            );
-            Assert.True(manifester.IsAlive);
-            Assert.False(manifestFinished.IsSet);
+        bool sealerStarted = false;
+        bool manifesterStarted = false;
+        try
+        {
+            // Hold the gate the way an in-flight assembly does; the sealer must wait outside the
+            // task monitor before it removes the current session, and a concurrent manifest must
+            // park behind the pending finalizer rather than observe a missing session and wrap the
+            // still-open attempt.
+            using (session.Gate.EnterScope())
+            {
+                sealer.Start();
+                sealerStarted = true;
+                Assert.True(
+                    sealerGateContended.Wait(
+                        TimeSpan.FromSeconds(10),
+                        TestContext.Current.CancellationToken
+                    ),
+                    "SealSession did not wait on the session gate."
+                );
+                Assert.False(sealFinished.IsSet);
+                Assert.Same(session, _spool.TryGetSession(taskId));
+
+                manifester.Start();
+                manifesterStarted = true;
+                Assert.True(
+                    manifestPendingFinalizeWait.Wait(
+                        TimeSpan.FromSeconds(10),
+                        TestContext.Current.CancellationToken
+                    ),
+                    "The manifest did not park behind the pending finalizer."
+                );
+                Assert.True(manifester.IsAlive);
+                Assert.False(manifestFinished.IsSet);
+            }
+        }
+        finally
+        {
+            _spool.SessionGateContendedForTests = null;
+            _spool.PendingFinalizeWaitForTests = null;
+            if (sealerStarted && sealer.IsAlive)
+            {
+                Assert.True(sealer.Join(TimeSpan.FromSeconds(10)));
+            }
+
+            if (manifesterStarted && manifester.IsAlive)
+            {
+                Assert.True(manifester.Join(TimeSpan.FromSeconds(10)));
+            }
         }
 
-        Assert.True(sealer.Join(TimeSpan.FromSeconds(10)));
-        Assert.True(manifester.Join(TimeSpan.FromSeconds(10)));
         Assert.Null(sealError);
         Assert.True(sealResult);
         // The task gate serializes the manifest behind the seal: by the time the manifest takes the
@@ -735,6 +767,18 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
         {
             removed.Set();
             release.Wait();
+        };
+
+        // The manifest's lease no longer stops behind the paused finalizer, so it reaches
+        // EnterTaskMonitor and the contention seam fires before it parks on the task monitor
+        // the finalizer holds through the post-removal window.
+        using var manifestContended = new ManualResetEventSlim(false);
+        _spool.TaskLifecycleContendedForTests = id =>
+        {
+            if (id == taskId)
+            {
+                manifestContended.Set();
+            }
         };
 
         bool? sealResult = null;
@@ -794,8 +838,8 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
             Assert.Equal("Published", File.ReadAllText(session.Attempt.StatePath).Trim());
             Assert.True(Directory.Exists(session.Directory));
 
-            // A manifest starting in this window blocks on the task gate the finalizer still holds:
-            // it can neither wrap the attempt being closed nor race its terminal STATE.
+            // A manifest starting in this window blocks on the task lifecycle the finalizer still
+            // holds: it can neither wrap the attempt being closed nor race its terminal STATE.
             manifester.Start();
             manifesterStarted = true;
             Assert.True(
@@ -805,10 +849,13 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
                 ),
                 "The manifester did not start."
             );
+            // Deterministic blocking observation: the contention seam fires when the manifest's
+            // non-blocking task-monitor probe fails, proving it is parked behind the paused
+            // finalizer — not merely "has not finished within some fixed timeout".
             Assert.True(
-                SpinWait.SpinUntil(
-                    () => (manifester.ThreadState & ThreadState.WaitSleepJoin) != 0,
-                    TimeSpan.FromSeconds(10)
+                manifestContended.Wait(
+                    TimeSpan.FromSeconds(10),
+                    TestContext.Current.CancellationToken
                 ),
                 "The manifest did not block on the task gate behind the finalize."
             );
@@ -816,6 +863,7 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
         }
         finally
         {
+            _spool.TaskLifecycleContendedForTests = null;
             _spool.AfterSessionRemovedForTests = null;
             release.Set();
             if (sealerStarted && sealer.IsAlive)
@@ -879,6 +927,18 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
                 store.CloseAttempt(attempt, state);
             };
 
+            // The second finalizer's lease no longer stops behind the first finalizer's monitor,
+            // so it reaches EnterTaskMonitor and the contention seam fires before it parks on the
+            // task monitor the first finalizer holds through the paused close.
+            using var secondContended = new ManualResetEventSlim(false);
+            spool.TaskLifecycleContendedForTests = id =>
+            {
+                if (id == taskId)
+                {
+                    secondContended.Set();
+                }
+            };
+
             bool? firstResult = null;
             Exception? firstError = null;
             var first = new Thread(() =>
@@ -930,13 +990,13 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
 
                 second.Start();
                 secondStarted = true;
-                // Deterministic blocking observation: the second finalizer waits on the task gate
-                // the first holds inside CloseAttempt — alive and blocked on the lock, not merely
-                // "has not finished within some fixed timeout".
+                // Deterministic blocking observation: the contention seam fires when the second
+                // finalizer's non-blocking task-monitor probe fails, proving it is parked behind
+                // the first finalizer — not merely "has not finished within some fixed timeout".
                 Assert.True(
-                    SpinWait.SpinUntil(
-                        () => (second.ThreadState & ThreadState.WaitSleepJoin) != 0,
-                        TimeSpan.FromSeconds(10)
+                    secondContended.Wait(
+                        TimeSpan.FromSeconds(10),
+                        TestContext.Current.CancellationToken
                     ),
                     "The concurrent finalizer did not block behind the first finalizer."
                 );
@@ -954,6 +1014,7 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
             }
             finally
             {
+                spool.TaskLifecycleContendedForTests = null;
                 spool.CloseAttemptForTests = null;
                 release.Set();
                 if (firstStarted && first.IsAlive)
@@ -976,6 +1037,7 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
         }
         finally
         {
+            spool.TaskLifecycleContendedForTests = null;
             spool.CloseAttemptForTests = null;
             spool.ShutdownGracefully();
         }
@@ -1180,7 +1242,11 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
             string taskDirectory = Path.GetDirectoryName(attemptDirectory)!;
 
             // Hold the root lock for the whole test: the delete must wait on it until released.
-            using PageSpoolRootLock rootLock = PageSpoolRootLock.Acquire(spool.SpoolParent);
+            using PageSpoolRootLock rootLock = PageSpoolRootLock.Acquire(
+                spool.SpoolParent,
+                timeout: null,
+                TestContext.Current.CancellationToken
+            );
             using var contended = new ManualResetEventSlim(false);
             store.RootLockContendedForTests = contended.Set;
             using var removeFinished = new ManualResetEventSlim(false);
@@ -1268,6 +1334,18 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
             release.Wait();
         };
 
+        // The manifest's lease no longer stops behind the paused remover, so it reaches
+        // EnterTaskMonitor and the contention seam fires before it parks on the task monitor
+        // the remover holds through the post-removal window.
+        using var manifestContended = new ManualResetEventSlim(false);
+        _spool.TaskLifecycleContendedForTests = id =>
+        {
+            if (id == taskId)
+            {
+                manifestContended.Set();
+            }
+        };
+
         Exception? removeError = null;
         var remover = new Thread(() =>
         {
@@ -1334,10 +1412,13 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
                 ),
                 "The manifester did not start."
             );
+            // Deterministic blocking observation: the contention seam fires when the manifest's
+            // non-blocking task-monitor probe fails, proving it is parked behind the paused
+            // remover — not merely "has not finished within some fixed timeout".
             Assert.True(
-                SpinWait.SpinUntil(
-                    () => (manifester.ThreadState & ThreadState.WaitSleepJoin) != 0,
-                    TimeSpan.FromSeconds(10)
+                manifestContended.Wait(
+                    TimeSpan.FromSeconds(10),
+                    TestContext.Current.CancellationToken
                 ),
                 "The manifest did not block on the task gate behind the remove."
             );
@@ -1345,6 +1426,7 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
         }
         finally
         {
+            _spool.TaskLifecycleContendedForTests = null;
             _spool.AfterSessionRemovedForTests = null;
             release.Set();
             if (removerStarted && remover.IsAlive)
@@ -1371,6 +1453,779 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
             WritePage(manifested, Identity, Engine, 0, new byte[] { 4, 5 })
         );
         Assert.True(File.Exists(manifested.PagePath(0)));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void CollidingTaskIds_UnrelatedTaskLifecycleIsNotBlocked()
+    {
+        // These two task ids hashed to the same stripe under the old fixed-256 task gates
+        // (1 % 256 == 257 % 256). The per-task lifecycle entries must not serialize unrelated
+        // tasks: a task-A finalizer paused mid-close must not hold up a task-B open/seal.
+        const int taskA = 1;
+        const int taskB = 257;
+        var config = Options.Create(new UpscalerConfig { SpoolDirectory = _spoolDirectory });
+        var store = new PageSpoolStore(config, Substitute.For<ILogger<PageSpoolStore>>());
+        var spool = new PageStreamSpool(Substitute.For<ILogger<PageStreamSpool>>(), config, store);
+        try
+        {
+            PageStreamSession sessionA = spool.GetOrCreateSession(taskA, Identity, Engine, 1);
+
+            using var entered = new ManualResetEventSlim(false);
+            using var release = new ManualResetEventSlim(false);
+            spool.CloseAttemptForTests = (attempt, state) =>
+            {
+                if (ReferenceEquals(attempt, sessionA.Attempt))
+                {
+                    entered.Set();
+                    Assert.True(release.Wait(TimeSpan.FromSeconds(10)));
+                }
+
+                store.CloseAttempt(attempt, state);
+            };
+
+            bool? sealAResult = null;
+            Exception? sealAError = null;
+            var sealerA = new Thread(() =>
+            {
+                try
+                {
+                    sealAResult = spool.SealSession(sessionA, PageSpoolState.Published);
+                }
+                catch (Exception ex)
+                {
+                    sealAError = ex;
+                }
+            })
+            {
+                IsBackground = true,
+                Name = "spool-colliding-seal-a",
+            };
+
+            PageStreamSession? sessionB = null;
+            bool? sealBResult = null;
+            Exception? unrelatedError = null;
+            using var unrelatedFinished = new ManualResetEventSlim(false);
+            Thread? unrelated = null;
+            bool sealerStarted = false;
+            bool unrelatedStarted = false;
+            try
+            {
+                sealerA.Start();
+                sealerStarted = true;
+                Assert.True(
+                    entered.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken),
+                    "SealSession did not reach CloseAttemptForTests."
+                );
+
+                // Task B's whole lifecycle must run to completion while task A's finalizer is
+                // paused mid-close: a shared lifecycle entry would block this until A released.
+                unrelated = new Thread(() =>
+                {
+                    try
+                    {
+                        sessionB = spool.GetOrCreateSession(taskB, Identity, Engine, 1);
+                        sealBResult = spool.SealSession(sessionB, PageSpoolState.Published);
+                    }
+                    catch (Exception ex)
+                    {
+                        unrelatedError = ex;
+                    }
+                    finally
+                    {
+                        unrelatedFinished.Set();
+                    }
+                })
+                {
+                    IsBackground = true,
+                    Name = "spool-colliding-unrelated-b",
+                };
+
+                unrelated.Start();
+                unrelatedStarted = true;
+                Assert.True(
+                    unrelatedFinished.Wait(
+                        TimeSpan.FromSeconds(10),
+                        TestContext.Current.CancellationToken
+                    ),
+                    "Task B's lifecycle was blocked by task A's paused close."
+                );
+
+                release.Set();
+                Assert.True(
+                    sealerA.Join(TimeSpan.FromSeconds(10)),
+                    "Task A's finalizer did not return after the close was released."
+                );
+                Assert.True(unrelated.Join(TimeSpan.FromSeconds(10)));
+            }
+            finally
+            {
+                release.Set();
+                if (sealerStarted && sealerA.IsAlive)
+                {
+                    sealerA.Join(TimeSpan.FromSeconds(10));
+                }
+
+                if (unrelatedStarted && unrelated?.IsAlive == true)
+                {
+                    unrelated.Join(TimeSpan.FromSeconds(10));
+                }
+            }
+
+            Assert.Null(sealAError);
+            Assert.True(sealAResult);
+            Assert.Null(unrelatedError);
+            Assert.True(sealBResult);
+            Assert.NotNull(sessionB);
+            Assert.Equal("Published", File.ReadAllText(sessionA.Attempt.StatePath).Trim());
+            Assert.Equal("Published", File.ReadAllText(sessionB!.Attempt.StatePath).Trim());
+        }
+        finally
+        {
+            spool.CloseAttemptForTests = null;
+            spool.ShutdownGracefully();
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void SweepStale_SameTaskManifestWaitsBehindSweepAndOpensFreshUsableSession()
+    {
+        // Finding 6: a same-task manifest arriving while a sweep is paused must serialize behind
+        // the sweep's lifecycle monitor instead of proceeding (or wrapping the attempt being
+        // closed), and must then open a fresh usable session beside the interrupted one.
+        const int taskId = 305;
+        PageStreamSession session = _spool.GetOrCreateSession(taskId, Identity, Engine, 1);
+        session.LastTouchedUtc = DateTime.UtcNow - TimeSpan.FromHours(48);
+
+        using var removed = new ManualResetEventSlim(false);
+        using var release = new ManualResetEventSlim(false);
+        _spool.AfterSessionRemovedForTests = () =>
+        {
+            removed.Set();
+            release.Wait();
+        };
+
+        // The manifest's lease no longer stops behind the paused sweep, so it reaches
+        // EnterTaskMonitor and the contention seam fires before it parks on the task monitor
+        // the sweep holds through the post-removal window.
+        using var manifestContended = new ManualResetEventSlim(false);
+        _spool.TaskLifecycleContendedForTests = id =>
+        {
+            if (id == taskId)
+            {
+                manifestContended.Set();
+            }
+        };
+
+        Exception? sweepError = null;
+        var sweeper = new Thread(() =>
+        {
+            try
+            {
+                _spool.SweepStale(SweepRetention);
+            }
+            catch (Exception ex)
+            {
+                sweepError = ex;
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "spool-sweep-paused-removed",
+        };
+
+        PageStreamSession? manifested = null;
+        Exception? manifestError = null;
+        var manifester = new Thread(() =>
+        {
+            try
+            {
+                manifested = _spool.GetOrCreateSession(taskId, Identity, Engine, 1);
+            }
+            catch (Exception ex)
+            {
+                manifestError = ex;
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "spool-manifest-behind-sweep",
+        };
+
+        bool sweeperStarted = false;
+        bool manifesterStarted = false;
+        try
+        {
+            sweeper.Start();
+            sweeperStarted = true;
+            Assert.True(
+                removed.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken),
+                "SweepStale did not reach the post-removal window."
+            );
+
+            // While the sweep is paused the session is already gone, finalized and marked
+            // Interrupted on disk; the directory stays for the store's own reclaim.
+            Assert.Null(_spool.TryGetSession(taskId));
+            Assert.True(session.Finalized);
+            Assert.Equal("Interrupted", File.ReadAllText(session.Attempt.StatePath).Trim());
+            Assert.True(Directory.Exists(session.Directory));
+
+            manifester.Start();
+            manifesterStarted = true;
+            // Deterministic blocking observation: the contention seam fires when the manifest's
+            // non-blocking task-monitor probe fails, proving it is parked behind the paused
+            // sweep — not merely "has not finished within some fixed timeout".
+            Assert.True(
+                manifestContended.Wait(
+                    TimeSpan.FromSeconds(10),
+                    TestContext.Current.CancellationToken
+                ),
+                "The manifest did not block behind the sweep's task lifecycle."
+            );
+            Assert.True(manifester.IsAlive);
+        }
+        finally
+        {
+            _spool.TaskLifecycleContendedForTests = null;
+            _spool.AfterSessionRemovedForTests = null;
+            release.Set();
+            if (sweeperStarted && sweeper.IsAlive)
+            {
+                Assert.True(sweeper.Join(TimeSpan.FromSeconds(10)));
+            }
+
+            if (manifesterStarted && manifester.IsAlive)
+            {
+                Assert.True(manifester.Join(TimeSpan.FromSeconds(10)));
+            }
+        }
+
+        Assert.Null(sweepError);
+        Assert.Null(manifestError);
+        Assert.NotNull(manifested);
+        Assert.NotSame(session, manifested);
+        Assert.Same(manifested, _spool.TryGetSession(taskId));
+        Assert.False(_spool.IsFinalized(manifested!));
+        // Interrupted is not a terminal adoption state (only Abandoned/Published/Quarantined are):
+        // the matching manifest resumes the same attempt directory inside the retention window,
+        // in a fresh session instance wrapping a freshly opened handle on it.
+        Assert.Equal(session.Directory, manifested!.Directory);
+        Assert.True(session.Finalized);
+        Assert.True(Directory.Exists(session.Directory));
+        // The fresh session is fully usable.
+        Assert.Equal(
+            CommitPageResult.Committed,
+            WritePage(manifested, Identity, Engine, 0, new byte[] { 7, 8 })
+        );
+        Assert.True(File.Exists(manifested.PagePath(0)));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void GetOrCreateSession_ReusesActiveSessionWhenSpoolOverSoftLimitDespiteFailedNewIdentityOpen()
+    {
+        // The soft limit is 1 byte and the session holds a committed 3-byte page, so the spool
+        // is over the limit with its only attempt active. A repeat manifest with the SAME
+        // identity must reuse the live session without running the reconcile/capacity check at
+        // all (the held short-circuit); a manifest with a DIFFERENT identity cannot reuse, and
+        // the capacity check must then refuse the fresh open because the sweep cannot reclaim
+        // the active attempt.
+        const int taskId = 306;
+        string directory = Path.Combine(_spoolDirectory, "soft-limit");
+        Directory.CreateDirectory(directory);
+        var config = Options.Create(
+            new UpscalerConfig { SpoolDirectory = directory, SpoolSoftLimitBytes = "1" }
+        );
+        var store = new PageSpoolStore(config, Substitute.For<ILogger<PageSpoolStore>>());
+        var spool = new PageStreamSpool(Substitute.For<ILogger<PageStreamSpool>>(), config, store);
+        try
+        {
+            PageStreamSession session = spool.GetOrCreateSession(taskId, IdentityA, Engine, 1);
+
+            // Push the spool over its 1-byte soft limit: one committed 3-byte page.
+            string temp;
+            using (FileStream output = spool.BeginPageWrite(session, 0, out temp))
+            {
+                output.Write([1, 2, 3]);
+            }
+
+            Assert.Equal(
+                CommitPageResult.Committed,
+                spool.TryCommitPage(session, IdentityA, Engine, 0, temp, 3)
+            );
+            Assert.True(store.ApproxTotalBytes > 1);
+
+            // Same identity: the held session is reused as-is — no reconcile, no capacity
+            // check, same instance, still current.
+            PageStreamSession reused = spool.GetOrCreateSession(taskId, IdentityA, Engine, 1);
+            Assert.Same(session, reused);
+            Assert.False(spool.IsFinalized(reused));
+            Assert.Same(session, spool.TryGetSession(taskId));
+
+            // Different identity: the old attempt is still active and the sweep cannot reclaim
+            // it, so the fresh open is refused by the capacity check.
+            Assert.Throws<PageSpoolCapacityException>(() =>
+                spool.GetOrCreateSession(taskId, IdentityB, Engine, 1)
+            );
+
+            // The refused open left the live session untouched: still current, not finalized,
+            // its attempt still open, and no second attempt was ever created.
+            Assert.Same(session, spool.TryGetSession(taskId));
+            Assert.False(spool.IsFinalized(session));
+            Assert.False(session.Attempt.Closed);
+            Assert.Equal(1, store.OpenAttemptCount);
+
+            // The same-identity manifest still reuses the session after the refused open.
+            Assert.Same(session, spool.GetOrCreateSession(taskId, IdentityA, Engine, 1));
+        }
+        finally
+        {
+            spool.ShutdownGracefully();
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void OpenSession_ExistingSessionLease_HoldsSessionGateAcrossStoreOpen()
+    {
+        // The existing-session mismatch path holds the old session's gate across the store's
+        // open as the attempt ownership lease: a concurrent seal of the old session must wait
+        // on that gate instead of closing the attempt mid-open. If the lease were dropped
+        // before OpenOrAdopt, the seal would succeed while the open is paused and the
+        // contention seam would never fire.
+        const int taskId = 307;
+        PageStreamSession old = _spool.GetOrCreateSession(taskId, IdentityA, Engine, 1);
+
+        using var storeOpened = new ManualResetEventSlim(false);
+        using var releaseOpen = new ManualResetEventSlim(false);
+        using var gateContended = new ManualResetEventSlim(false);
+        _spool.AfterStoreOpenForTests = () =>
+        {
+            storeOpened.Set();
+            Assert.True(releaseOpen.Wait(TimeSpan.FromSeconds(10)));
+        };
+        _spool.SessionGateContendedForTests = id =>
+        {
+            if (id == taskId)
+            {
+                gateContended.Set();
+            }
+        };
+
+        PageStreamSession? opened = null;
+        Exception? openError = null;
+        var opener = new Thread(() =>
+        {
+            try
+            {
+                opened = _spool.GetOrCreateSession(taskId, IdentityB, Engine, 1);
+            }
+            catch (Exception ex)
+            {
+                openError = ex;
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "spool-open-lease-holder",
+        };
+
+        bool? sealResult = null;
+        Exception? sealError = null;
+        var sealer = new Thread(() =>
+        {
+            try
+            {
+                sealResult = _spool.SealSession(old, PageSpoolState.Published);
+            }
+            catch (Exception ex)
+            {
+                sealError = ex;
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "spool-seal-vs-open-lease",
+        };
+
+        bool openerStarted = false;
+        bool sealerStarted = false;
+        try
+        {
+            opener.Start();
+            openerStarted = true;
+            Assert.True(
+                storeOpened.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken),
+                "The open did not reach the post-store-open window."
+            );
+
+            // The open is paused after the store open while still holding the old session's
+            // gate (the attempt ownership lease). The seal's non-blocking gate probe must fail
+            // and it must wait outside the task monitor; the old session is still current.
+            sealer.Start();
+            sealerStarted = true;
+            Assert.True(
+                gateContended.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken),
+                "SealSession did not contend on the session gate held by the open."
+            );
+            Assert.True(sealer.IsAlive);
+            Assert.Same(old, _spool.TryGetSession(taskId));
+
+            releaseOpen.Set();
+            Assert.True(
+                opener.Join(TimeSpan.FromSeconds(10)),
+                "The open did not finish after the store window was released."
+            );
+            Assert.True(
+                sealer.Join(TimeSpan.FromSeconds(10)),
+                "The seal did not finish after the open released the session gate."
+            );
+        }
+        finally
+        {
+            _spool.AfterStoreOpenForTests = null;
+            _spool.SessionGateContendedForTests = null;
+            releaseOpen.Set();
+            if (openerStarted && opener.IsAlive)
+            {
+                opener.Join(TimeSpan.FromSeconds(10));
+            }
+
+            if (sealerStarted && sealer.IsAlive)
+            {
+                sealer.Join(TimeSpan.FromSeconds(10));
+            }
+        }
+
+        Assert.Null(openError);
+        Assert.Null(sealError);
+        Assert.NotNull(opened);
+        Assert.Equal(IdentityB, opened!.Identity);
+        Assert.Same(opened, _spool.TryGetSession(taskId));
+        Assert.False(_spool.IsFinalized(opened));
+        Assert.Equal(
+            CommitPageResult.Committed,
+            WritePage(opened, IdentityB, Engine, 0, new byte[] { 4, 5 })
+        );
+        Assert.True(File.Exists(opened.PagePath(0)));
+
+        // The seal waited out the open: by the time it took the gate the replacement session
+        // was already in place, so its compare-and-remove failed and it never touched the
+        // replacement's attempt. The old session was finalized by the replacement, and its
+        // mismatched attempt was abandoned by the store's open (directory left for the sweep).
+        Assert.False(sealResult);
+        Assert.True(old.Finalized);
+        Assert.Equal("Abandoned", File.ReadAllText(old.Attempt.StatePath).Trim());
+        Assert.True(Directory.Exists(old.Directory));
+        Assert.False(opened.Attempt.Closed);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void ShutdownGracefully_WaitsForInFlightOpenAndInterruptsItsSession()
+    {
+        // Finding 3: a shutdown parked behind an in-flight open must not race the session install;
+        // once the open completes, the shutdown finalizes the session it installed (Interrupted)
+        // and closes its attempt before clearing the store.
+        const int taskId = 300;
+        string directory = Directory
+            .CreateTempSubdirectory("page_stream_spool_shutdown_vs_open")
+            .FullName;
+        var config = Options.Create(new UpscalerConfig { SpoolDirectory = directory });
+        var store = new PageSpoolStore(config, Substitute.For<ILogger<PageSpoolStore>>());
+        var spool = new PageStreamSpool(Substitute.For<ILogger<PageStreamSpool>>(), config, store);
+
+        using var storeReturned = new ManualResetEventSlim(false);
+        using var releaseOpen = new ManualResetEventSlim(false);
+        using var shutdownContended = new ManualResetEventSlim(false);
+        spool.AfterStoreOpenForTests = () =>
+        {
+            storeReturned.Set();
+            Assert.True(releaseOpen.Wait(TimeSpan.FromSeconds(10)));
+        };
+        spool.ShutdownContendedForTests = shutdownContended.Set;
+
+        PageStreamSession? opened = null;
+        Exception? openError = null;
+        var opener = new Thread(() =>
+        {
+            try
+            {
+                opened = spool.GetOrCreateSession(taskId, Identity, Engine, 1);
+            }
+            catch (Exception ex)
+            {
+                openError = ex;
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "spool-open-paused-after-store",
+        };
+
+        Exception? shutdownError = null;
+        var shutdown = new Thread(() =>
+        {
+            try
+            {
+                spool.ShutdownGracefully();
+            }
+            catch (Exception ex)
+            {
+                shutdownError = ex;
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "spool-shutdown-vs-open",
+        };
+
+        bool openerStarted = false;
+        bool shutdownStarted = false;
+        try
+        {
+            opener.Start();
+            openerStarted = true;
+            Assert.True(
+                storeReturned.Wait(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken),
+                "The open did not reach the post-store-open window."
+            );
+
+            // The open holds the lifecycle read lock with its attempt in the store but no session
+            // installed yet; the shutdown must wait for it instead of racing the install.
+            shutdown.Start();
+            shutdownStarted = true;
+            Assert.True(
+                shutdownContended.Wait(
+                    TimeSpan.FromSeconds(10),
+                    TestContext.Current.CancellationToken
+                ),
+                "Shutdown did not contend on the lifecycle lock held by the open."
+            );
+
+            Assert.False(store.IsShutDown);
+            Assert.Null(spool.TryGetSession(taskId));
+            Assert.True(shutdown.IsAlive);
+
+            releaseOpen.Set();
+            Assert.True(
+                opener.Join(TimeSpan.FromSeconds(10)),
+                "The open did not complete after the store window was released."
+            );
+            Assert.True(
+                shutdown.Join(TimeSpan.FromSeconds(10)),
+                "The shutdown did not complete after the open released the lifecycle lock."
+            );
+
+            Assert.Null(openError);
+            Assert.Null(shutdownError);
+            Assert.NotNull(opened);
+            // The shutdown finalized the session the open installed while it was paused:
+            // Interrupted on disk, removed from the map, attempt closed and its lock released.
+            Assert.True(opened.Finalized);
+            Assert.Null(spool.TryGetSession(taskId));
+            Assert.Equal("Interrupted", File.ReadAllText(opened.Attempt.StatePath).Trim());
+            Assert.True(Directory.Exists(opened.Directory));
+            Assert.True(store.IsShutDown);
+            Assert.Equal(0, store.OpenAttemptCount);
+
+            using (
+                PageSpoolAttemptLock? released = PageSpoolAttemptLock.TryAcquire(opened.Directory)
+            )
+            {
+                Assert.NotNull(released);
+            }
+
+            // After the shutdown the spool refuses new sessions.
+            Assert.Throws<PageSpoolException>(() =>
+                spool.GetOrCreateSession(taskId, Identity, Engine, 1)
+            );
+        }
+        finally
+        {
+            spool.AfterStoreOpenForTests = null;
+            spool.ShutdownContendedForTests = null;
+            releaseOpen.Set();
+            if (openerStarted && opener.IsAlive)
+            {
+                opener.Join(TimeSpan.FromSeconds(10));
+            }
+
+            if (shutdownStarted && shutdown.IsAlive)
+            {
+                shutdown.Join(TimeSpan.FromSeconds(10));
+            }
+
+            try
+            {
+                if (Directory.Exists(directory))
+                {
+                    Directory.Delete(directory, recursive: true);
+                }
+            }
+            catch (IOException)
+            {
+                // Best-effort cleanup of the test temp directory.
+            }
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void SealSession_ThrowingClose_StillDetachesRemovesAndRunsRemovalHook()
+    {
+        // Finding 2 at the spool layer: an attempt close whose lock dispose throws must propagate,
+        // but the detach, the session removal and the post-removal hook must still run.
+        const int taskId = 301;
+        var config = Options.Create(new UpscalerConfig { SpoolDirectory = _spoolDirectory });
+        var store = new PageSpoolStore(config, Substitute.For<ILogger<PageSpoolStore>>());
+        var spool = new PageStreamSpool(Substitute.For<ILogger<PageStreamSpool>>(), config, store);
+        PageSpoolAttemptLock? attemptLock = null;
+        try
+        {
+            PageStreamSession session = spool.GetOrCreateSession(taskId, Identity, Engine, 1);
+            attemptLock = session.Attempt.AttemptLock;
+            Assert.NotNull(attemptLock);
+
+            // The close writes the STATE, then the lock dispose throws after the OS lock is already
+            // released: the exception must propagate out of SealSession.
+            attemptLock.AfterDisposeForTests = () =>
+                throw new UnauthorizedAccessException("injected");
+
+            using var removed = new ManualResetEventSlim(false);
+            spool.AfterSessionRemovedForTests = removed.Set;
+
+            Assert.Throws<UnauthorizedAccessException>(() =>
+                spool.SealSession(session, PageSpoolState.Published)
+            );
+
+            Assert.True(removed.IsSet);
+            Assert.True(session.Finalized);
+            Assert.Null(spool.TryGetSession(taskId));
+            Assert.Equal(0, store.OpenAttemptCount);
+            Assert.Equal("Published", File.ReadAllText(session.Attempt.StatePath).Trim());
+
+            // The hook ran after the stream dispose, so the attempt lock is genuinely free.
+            using (
+                PageSpoolAttemptLock? reacquired = PageSpoolAttemptLock.TryAcquire(
+                    session.Directory
+                )
+            )
+            {
+                Assert.NotNull(reacquired);
+            }
+        }
+        finally
+        {
+            spool.AfterSessionRemovedForTests = null;
+            // The attempt is closed and its lock reference cleared; the captured handle is the
+            // only place the seam is still reachable, and clearing it keeps it from leaking.
+            attemptLock?.AfterDisposeForTests = null;
+            spool.ShutdownGracefully();
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void SweepStale_ContinuesPastAThrowingClose()
+    {
+        // Finding 2 sweep resilience: one session's close throwing must not abort the sweep of the
+        // remaining sessions — every idle session is still interrupted, removed and unlocked.
+        const int firstTaskId = 302;
+        const int secondTaskId = 303;
+        var config = Options.Create(new UpscalerConfig { SpoolDirectory = _spoolDirectory });
+        var store = new PageSpoolStore(config, Substitute.For<ILogger<PageSpoolStore>>());
+        var spool = new PageStreamSpool(Substitute.For<ILogger<PageStreamSpool>>(), config, store);
+        try
+        {
+            PageStreamSession first = spool.GetOrCreateSession(firstTaskId, Identity, Engine, 1);
+            PageStreamSession second = spool.GetOrCreateSession(secondTaskId, Identity, Engine, 1);
+            first.LastTouchedUtc = DateTime.UtcNow - TimeSpan.FromHours(48);
+            second.LastTouchedUtc = DateTime.UtcNow - TimeSpan.FromHours(48);
+
+            // The close always runs; the first attempt's close additionally throws after closing.
+            spool.CloseAttemptForTests = (attempt, state) =>
+            {
+                store.CloseAttempt(attempt, state);
+                if (ReferenceEquals(attempt, first.Attempt))
+                {
+                    throw new UnauthorizedAccessException("injected");
+                }
+            };
+
+            // Must not throw: one throwing close must not abort the rest of the sweep.
+            spool.SweepStale(SweepRetention);
+
+            Assert.Null(spool.TryGetSession(firstTaskId));
+            Assert.Null(spool.TryGetSession(secondTaskId));
+            Assert.True(first.Finalized);
+            Assert.True(second.Finalized);
+            Assert.Equal("Interrupted", File.ReadAllText(first.Attempt.StatePath).Trim());
+            Assert.Equal("Interrupted", File.ReadAllText(second.Attempt.StatePath).Trim());
+            Assert.True(Directory.Exists(first.Directory));
+            Assert.True(Directory.Exists(second.Directory));
+            Assert.Equal(0, store.OpenAttemptCount);
+
+            using (
+                PageSpoolAttemptLock? firstLock = PageSpoolAttemptLock.TryAcquire(first.Directory)
+            )
+            {
+                Assert.NotNull(firstLock);
+            }
+
+            using (
+                PageSpoolAttemptLock? secondLock = PageSpoolAttemptLock.TryAcquire(second.Directory)
+            )
+            {
+                Assert.NotNull(secondLock);
+            }
+        }
+        finally
+        {
+            spool.CloseAttemptForTests = null;
+            spool.ShutdownGracefully();
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void SealSession_STATEWriteUnauthorized_StillClosesRemovesAndReleasesLock()
+    {
+        // The STATE write is best effort: a throwing hook proves the seal survives a failed STATE
+        // write — the lock is still released, the attempt closed and the session still removed.
+        const int taskId = 304;
+        var config = Options.Create(new UpscalerConfig { SpoolDirectory = _spoolDirectory });
+        var store = new PageSpoolStore(config, Substitute.For<ILogger<PageSpoolStore>>());
+        var spool = new PageStreamSpool(Substitute.For<ILogger<PageStreamSpool>>(), config, store);
+        try
+        {
+            PageStreamSession session = spool.GetOrCreateSession(taskId, Identity, Engine, 1);
+            session.Attempt.BeforeStateWriteForTests = () =>
+                throw new UnauthorizedAccessException("injected");
+
+            Assert.True(spool.SealSession(session, PageSpoolState.Published));
+            Assert.True(session.Finalized);
+            Assert.Null(spool.TryGetSession(taskId));
+            Assert.Equal(0, store.OpenAttemptCount);
+            Assert.True(session.Attempt.Closed);
+
+            using (
+                PageSpoolAttemptLock? reacquired = PageSpoolAttemptLock.TryAcquire(
+                    session.Directory
+                )
+            )
+            {
+                Assert.NotNull(reacquired);
+            }
+
+            // The STATE file is best effort and may still hold the pre-seal state; assert the
+            // cleanup, not the exact STATE content.
+        }
+        finally
+        {
+            spool.ShutdownGracefully();
+        }
     }
 
     /// <summary>

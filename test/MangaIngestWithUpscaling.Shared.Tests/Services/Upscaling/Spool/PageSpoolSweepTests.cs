@@ -32,7 +32,10 @@ public class PageSpoolSweepTests
             DateTime.UtcNow
         );
 
-        PageSpoolSweepResult result = env.Store.Sweep(TimeSpan.FromHours(24));
+        PageSpoolSweepResult result = env.Store.Sweep(
+            TimeSpan.FromHours(24),
+            TestContext.Current.CancellationToken
+        );
 
         Assert.Equal(2, result.DeletedCount);
         Assert.False(Directory.Exists(staleInterrupted));
@@ -62,7 +65,10 @@ public class PageSpoolSweepTests
             DateTime.UtcNow
         );
 
-        PageSpoolSweepResult result = env.Store.Sweep(TimeSpan.FromHours(24));
+        PageSpoolSweepResult result = env.Store.Sweep(
+            TimeSpan.FromHours(24),
+            TestContext.Current.CancellationToken
+        );
 
         Assert.Equal(1, result.DeletedCount);
         Assert.False(Directory.Exists(crashed));
@@ -120,7 +126,10 @@ public class PageSpoolSweepTests
             pageBytes: 5
         );
 
-        PageSpoolSweepResult result = env.Store.Sweep(TimeSpan.FromHours(24));
+        PageSpoolSweepResult result = env.Store.Sweep(
+            TimeSpan.FromHours(24),
+            TestContext.Current.CancellationToken
+        );
 
         Assert.Equal(2, result.DeletedCount);
         Assert.Equal(50, result.DeletedBytes);
@@ -159,7 +168,10 @@ public class PageSpoolSweepTests
         env.Store.RenameForDeletionBlockerForTests = directory =>
             string.Equals(directory, blocked, StringComparison.Ordinal);
 
-        PageSpoolSweepResult result = env.Store.Sweep(TimeSpan.FromHours(24));
+        PageSpoolSweepResult result = env.Store.Sweep(
+            TimeSpan.FromHours(24),
+            TestContext.Current.CancellationToken
+        );
 
         Assert.Equal(1, result.DeletedCount);
         Assert.Equal(60, result.DeletedBytes);
@@ -194,7 +206,10 @@ public class PageSpoolSweepTests
             pageBytes: 60
         );
 
-        PageSpoolSweepResult result = env.Store.Sweep(TimeSpan.FromHours(24));
+        PageSpoolSweepResult result = env.Store.Sweep(
+            TimeSpan.FromHours(24),
+            TestContext.Current.CancellationToken
+        );
 
         Assert.Equal(1, result.DeletedCount);
         Assert.Equal(60, result.DeletedBytes);
@@ -215,7 +230,10 @@ public class PageSpoolSweepTests
             SpoolTestEnvironment.Commit(env.Store, attempt, 0, new byte[60])
         );
 
-        PageSpoolSweepResult result = env.Store.Sweep(TimeSpan.FromHours(24));
+        PageSpoolSweepResult result = env.Store.Sweep(
+            TimeSpan.FromHours(24),
+            TestContext.Current.CancellationToken
+        );
 
         Assert.True(result.OverTarget);
         Assert.Equal(0, result.DeletedCount);
@@ -243,7 +261,7 @@ public class PageSpoolSweepTests
         Directory.CreateDirectory(freshLeftover);
         Directory.SetLastWriteTimeUtc(oldLeftover, DateTime.UtcNow.AddHours(-48));
 
-        env.Store.Sweep(TimeSpan.FromHours(24));
+        env.Store.Sweep(TimeSpan.FromHours(24), TestContext.Current.CancellationToken);
 
         Assert.False(Directory.Exists(oldLeftover));
         Assert.True(Directory.Exists(freshLeftover));
@@ -275,7 +293,10 @@ public class PageSpoolSweepTests
             pageBytes: 20
         );
 
-        PageSpoolSweepResult result = env.Store.Sweep(TimeSpan.FromHours(24));
+        PageSpoolSweepResult result = env.Store.Sweep(
+            TimeSpan.FromHours(24),
+            TestContext.Current.CancellationToken
+        );
 
         Assert.Equal(1, result.DeletedCount);
         Assert.Equal(30, result.DeletedBytes);
@@ -301,7 +322,7 @@ public class PageSpoolSweepTests
         );
         string taskDir = Path.GetDirectoryName(stale)!;
 
-        env.Store.Sweep(TimeSpan.FromHours(24));
+        env.Store.Sweep(TimeSpan.FromHours(24), TestContext.Current.CancellationToken);
 
         Assert.False(Directory.Exists(taskDir));
     }
@@ -316,7 +337,10 @@ public class PageSpoolSweepTests
         Assert.Equal(65, env.Store.ApproxTotalBytes);
 
         // The attempt stays open (locked), so a sweep keeps its bytes accounted for.
-        PageSpoolSweepResult result = env.Store.Sweep(TimeSpan.FromHours(24));
+        PageSpoolSweepResult result = env.Store.Sweep(
+            TimeSpan.FromHours(24),
+            TestContext.Current.CancellationToken
+        );
         Assert.Equal(65, result.RemainingBytes);
         Assert.Equal(65, env.Store.ApproxTotalBytes);
     }
@@ -335,7 +359,7 @@ public class PageSpoolSweepTests
         string orphan = Path.Combine(attemptDir, "pages", "page_00000000.cafe.tmp");
         File.WriteAllBytes(orphan, new byte[50]);
 
-        env.Store.Sweep(TimeSpan.FromHours(24));
+        env.Store.Sweep(TimeSpan.FromHours(24), TestContext.Current.CancellationToken);
 
         Assert.False(File.Exists(orphan));
         Assert.True(Directory.Exists(attemptDir));
@@ -358,7 +382,7 @@ public class PageSpoolSweepTests
         DateTime lockTouched = DateTime.UtcNow.AddHours(-1);
         File.SetLastWriteTimeUtc(lockPath, lockTouched);
 
-        env.Store.Sweep(TimeSpan.FromHours(24));
+        env.Store.Sweep(TimeSpan.FromHours(24), TestContext.Current.CancellationToken);
 
         Assert.Equal(sentinel, File.ReadAllBytes(lockPath));
         Assert.Equal(lockTouched, File.GetLastWriteTimeUtc(lockPath));
@@ -584,7 +608,7 @@ public class PageSpoolSweepTests
         DateTime quarantineMtime = Directory.GetLastWriteTimeUtc(quarantineDir);
         Assert.False(File.Exists(quarantineLock));
 
-        env.Store.Sweep(TimeSpan.FromHours(24));
+        env.Store.Sweep(TimeSpan.FromHours(24), TestContext.Current.CancellationToken);
 
         Assert.False(File.Exists(lockPath));
         Assert.Equal(attemptMtime, Directory.GetLastWriteTimeUtc(attemptDir));
@@ -620,7 +644,10 @@ public class PageSpoolSweepTests
 
         try
         {
-            PageSpoolSweepResult result = env.Store.Sweep(TimeSpan.FromHours(24));
+            PageSpoolSweepResult result = env.Store.Sweep(
+                TimeSpan.FromHours(24),
+                TestContext.Current.CancellationToken
+            );
 
             Assert.True(injected);
             // The snapshot saw only zero-byte task-a; the injected 25 bytes must survive. If the
@@ -659,7 +686,10 @@ public class PageSpoolSweepTests
 
         try
         {
-            PageSpoolSweepResult result = env.Store.Sweep(TimeSpan.FromHours(24));
+            PageSpoolSweepResult result = env.Store.Sweep(
+                TimeSpan.FromHours(24),
+                TestContext.Current.CancellationToken
+            );
 
             Assert.NotNull(late);
             Assert.Equal(PageSpoolCommitResult.Committed, lateCommit);
