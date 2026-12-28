@@ -328,7 +328,14 @@ public static class DataMigrator
             target.ChapterSplitProcessingStates
         );
         Add("StripSplitFindings", c => c.StripSplitFindings, target.StripSplitFindings);
+        Add("TaskJobs", c => c.TaskJobs, target.TaskJobs);
         Add("PersistedTasks", c => c.PersistedTasks, target.PersistedTasks);
+        Add("PersistedTaskLocks", c => c.PersistedTaskLocks, target.PersistedTaskLocks);
+        Add(
+            "PersistedTaskDependencies",
+            c => c.PersistedTaskDependencies,
+            target.PersistedTaskDependencies
+        );
         Add("ApiKeys", c => c.ApiKeys, target.ApiKeys);
         Add("DataProtectionKeys", c => c.DataProtectionKeys, target.DataProtectionKeys);
         Add("AspNetRoleClaims", c => c.RoleClaims, target.RoleClaims);
@@ -745,6 +752,7 @@ public static class DataMigrator
         "MergedChapterInfos",
         "PersistedTasks",
         "StripSplitFindings",
+        "TaskJobs",
         "UpscaleModelFiles",
         "UpscalerProfiles",
     };

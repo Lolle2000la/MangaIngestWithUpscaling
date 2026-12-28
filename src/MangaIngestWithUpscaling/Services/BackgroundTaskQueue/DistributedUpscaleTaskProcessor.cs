@@ -5,6 +5,7 @@ using MangaIngestWithUpscaling.Data.Analysis;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.Integrations;
@@ -22,20 +23,57 @@ using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 
-public class DistributedUpscaleTaskProcessor(
-    TaskQueue taskQueue,
-    IServiceScopeFactory scopeFactory,
-    IOptions<UpscalerConfig> upscalerConfig,
-    ILogger<DistributedUpscaleTaskProcessor> logger,
-    ITaskPersistenceService taskPersistenceService
-) : BackgroundService
+public class DistributedUpscaleTaskProcessor : BackgroundService
 {
+    private readonly TaskQueue taskQueue;
+    private readonly IServiceScopeFactory scopeFactory;
+    private readonly IOptions<UpscalerConfig> upscalerConfig;
+    private readonly ILogger<DistributedUpscaleTaskProcessor> logger;
+    private readonly ITaskPersistenceService taskPersistenceService;
+    private readonly UnifiedTaskScheduler? scheduler;
     private readonly Lock _lock = new();
-    private readonly ChannelReader<object> _reader = taskQueue.UpscaleReader;
+    private readonly ChannelReader<object> _reader;
+
+    /// <summary>Legacy 5-argument constructor preserved for unit tests and proxy mocks.</summary>
+    public DistributedUpscaleTaskProcessor(
+        TaskQueue taskQueue,
+        IServiceScopeFactory scopeFactory,
+        IOptions<UpscalerConfig> upscalerConfig,
+        ILogger<DistributedUpscaleTaskProcessor> logger,
+        ITaskPersistenceService taskPersistenceService
+    )
+        : this(
+            taskQueue,
+            scopeFactory,
+            upscalerConfig,
+            logger,
+            taskPersistenceService,
+            scheduler: null
+        ) { }
+
+    [ActivatorUtilitiesConstructor]
+    public DistributedUpscaleTaskProcessor(
+        TaskQueue taskQueue,
+        IServiceScopeFactory scopeFactory,
+        IOptions<UpscalerConfig> upscalerConfig,
+        ILogger<DistributedUpscaleTaskProcessor> logger,
+        ITaskPersistenceService taskPersistenceService,
+        UnifiedTaskScheduler? scheduler
+    )
+    {
+        this.taskQueue = taskQueue;
+        this.scopeFactory = scopeFactory;
+        this.upscalerConfig = upscalerConfig;
+        this.logger = logger;
+        this.taskPersistenceService = taskPersistenceService;
+        this.scheduler = scheduler;
+        _reader = taskQueue.UpscaleReader;
+    }
 
     /// <summary>
     ///     How long a task the apply guard deferred waits before it is re-offered. Re-enqueuing it
@@ -1177,6 +1215,122 @@ public class DistributedUpscaleTaskProcessor(
         }
     }
 
+    public async Task<PersistedTask?> GetTaskForWorkerAsync(
+        string workerId,
+        CancellationToken stoppingToken
+    )
+    {
+        if (scheduler is null)
+        {
+            return await GetTask(stoppingToken);
+        }
+
+        using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
+            stoppingToken,
+            timeoutCts.Token
+        );
+
+        try
+        {
+            while (!linkedCts.IsCancellationRequested)
+            {
+                ClaimedTaskLease? lease = await scheduler.WaitAndClaimForWorkerAsync(
+                    workerId,
+                    linkedCts.Token
+                );
+                if (lease is null)
+                {
+                    return null;
+                }
+
+                PersistedTask task = lease.Task;
+                using (_lock.EnterScope())
+                {
+                    task.LastKeepAlive = DateTime.UtcNow.AddSeconds(5);
+                    runningTasks[task.Id] = task;
+                    awaitingHandoff.Add(task.Id);
+                }
+
+                try
+                {
+                    if (task.Data is RepairUpscaleTask repairTask)
+                    {
+                        using IServiceScope prepScope = scopeFactory.CreateScope();
+                        RepairPreparationOutcome prep = await PrepareRepairTaskForRemote(
+                            repairTask,
+                            task,
+                            prepScope.ServiceProvider,
+                            linkedCts.Token
+                        );
+                        if (prep == RepairPreparationOutcome.Requeued)
+                        {
+                            RemoveFromRunningTasks(task.Id);
+                            await scheduler.FailAsync(
+                                task.Id,
+                                "Repair preparation deferred",
+                                isInfrastructureRecovery: true,
+                                serviceStoppingToken
+                            );
+                            continue;
+                        }
+
+                        if (prep == RepairPreparationOutcome.Terminal)
+                        {
+                            RemoveFromRunningTasks(task.Id);
+                            if (task.Status == PersistedTaskStatus.Completed)
+                            {
+                                await scheduler.CompleteAsync(
+                                    task.Id,
+                                    TaskOutcome.Completed(),
+                                    serviceStoppingToken
+                                );
+                            }
+                            else
+                            {
+                                await scheduler.FailAsync(
+                                    task.Id,
+                                    "Repair preparation failed",
+                                    isInfrastructureRecovery: false,
+                                    serviceStoppingToken
+                                );
+                            }
+
+                            continue;
+                        }
+                    }
+
+                    using (_lock.EnterScope())
+                    {
+                        task.LastKeepAlive = DateTime.UtcNow.AddSeconds(5);
+                        runningTasks[task.Id] = task;
+                        awaitingHandoff.Remove(task.Id);
+                    }
+
+                    _ = StatusChanged?.Invoke(task);
+                    return task;
+                }
+                catch
+                {
+                    RemoveFromRunningTasks(task.Id);
+                    await scheduler.FailAsync(
+                        task.Id,
+                        "Remote worker handoff failed",
+                        isInfrastructureRecovery: true,
+                        CancellationToken.None
+                    );
+                    throw;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            return null;
+        }
+
+        return null;
+    }
+
     public async Task<PersistedTask?> GetTask(CancellationToken stoppingToken)
     {
         var tcs = new TaskCompletionSource<PersistedTask>(
@@ -1228,6 +1382,15 @@ public class DistributedUpscaleTaskProcessor(
             }
 
             currentTask.LastKeepAlive = DateTime.UtcNow;
+        }
+
+        if (
+            scheduler is not null
+            && scheduler.IsTaskRunning(taskId)
+            && !scheduler.Heartbeat(taskId)
+        )
+        {
+            return false;
         }
 
         // Notify listeners (e.g., TaskRegistry/UI) that the task heartbeat was updated, after the
@@ -1282,6 +1445,7 @@ public class DistributedUpscaleTaskProcessor(
             task.LastKeepAlive = DateTime.UtcNow;
         }
 
+        scheduler?.Heartbeat(taskId, total: total, current: current, phase: phase);
         _ = StatusChanged?.Invoke(task);
     }
 
@@ -1382,6 +1546,16 @@ public class DistributedUpscaleTaskProcessor(
 
         if (repairOutcome == RepairCompletionOutcome.Completed)
         {
+            if (scheduler is not null && scheduler.IsTaskRunning(taskId))
+            {
+                await scheduler.CompleteAsync(
+                    taskId,
+                    TaskOutcome.Completed(),
+                    serviceStoppingToken
+                );
+                return;
+            }
+
             int affected = await taskPersistenceService.CompleteTaskAsync(taskId);
             if (affected == 0)
             {
@@ -1943,6 +2117,17 @@ public class DistributedUpscaleTaskProcessor(
                 runningTasks.Remove(taskId);
                 failedTask = task;
             }
+        }
+
+        if (scheduler is not null && scheduler.IsTaskRunning(taskId))
+        {
+            await scheduler.FailAsync(
+                taskId,
+                errorMessage,
+                isInfrastructureRecovery: false,
+                serviceStoppingToken
+            );
+            return;
         }
 
         int affected = await taskPersistenceService.FailTaskAsync(taskId);

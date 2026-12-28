@@ -1,5 +1,6 @@
 ﻿@using MangaIngestWithUpscaling.Data.BackgroundTaskQueue
 @using MangaIngestWithUpscaling.Services.BackgroundTaskQueue
+@using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling
 @using MangaIngestWithUpscaling.Shared.Services.QuietHours
 @using System.Globalization
 @implements IAsyncDisposable
@@ -19,12 +20,32 @@
 
 <MudText Typo="Typo.h4" Class="mb-2">@Loc["Title"]</MudText>
 
-@if (_quietState.IsQuiet)
+@if (_quietState.IsQuiet || _spoolPressure != SpoolPressureLevel.Normal || _workers.Count > 0)
 {
-    <div class="d-flex mb-2" data-testid="quiet-hours-badge">
-        <MudChip T="string" Color="Color.Info" Size="Size.Small" Variant="Variant.Outlined">
-            @QuietHoursBadgeText
-        </MudChip>
+    <div class="d-flex flex-wrap align-center gap-2 mb-3">
+        @if (_quietState.IsQuiet)
+        {
+            <div data-testid="quiet-hours-badge">
+                <MudChip T="string" Color="Color.Info" Size="Size.Small" Variant="Variant.Outlined">
+                    @QuietHoursBadgeText
+                </MudChip>
+            </div>
+        }
+        @if (_spoolPressure != SpoolPressureLevel.Normal)
+        {
+            <MudChip T="string"
+                Color="@(_spoolPressure == SpoolPressureLevel.HighWater ? Color.Warning : Color.Info)"
+                Size="Size.Small" Variant="Variant.Outlined" data-testid="spool-pressure-badge">
+                @(_spoolPressure == SpoolPressureLevel.HighWater ? "Spool: high-water (producers paused)" : "Spool: draining (consumers boosted)")
+            </MudChip>
+        }
+        @foreach (WorkerStatusSnapshot w in _workers)
+        {
+            <MudChip T="string" Size="Size.Small" Variant="Variant.Outlined"
+                Color="@(w.ActiveTasks > 0 ? Color.Success : Color.Default)">
+                @($"{w.DisplayName} ({w.GroupUsedSlots}/{w.GroupCapacity}) [{string.Join(", ", w.Capabilities)}]")
+            </MudChip>
+        }
     </div>
 }
 
@@ -40,6 +61,56 @@
             OnCancel="OnCancelRunningTask" OnCancelPending="OnCancelPendingTask" OnRunNow="OnRunNow" />
     </MudItem>
 </MudGrid>
+
+@if (_activeJobs.Count > 0)
+{
+    <MudPaper Elevation="2" Class="pa-3 mt-4">
+        <MudText Typo="Typo.h6" Class="mb-2">Active Jobs</MudText>
+        <MudSimpleTable Dense="true" Hover="true">
+            <thead>
+                <tr>
+                    <th>Job</th>
+                    <th>Kind</th>
+                    <th>Status</th>
+                    <th>Origin</th>
+                    <th>Steps</th>
+                </tr>
+            </thead>
+            <tbody>
+                @foreach (TaskJob job in _activeJobs)
+                {
+                    <tr>
+                        <td>#@job.Id</td>
+                        <td>@job.Kind</td>
+                        <td>@job.Status</td>
+                        <td>@job.Origin</td>
+                        <td>
+                            @foreach (PersistedTask step in job.Tasks.OrderBy(t => t.Order).ThenBy(t => t.Id))
+                            {
+                                <div class="d-flex flex-wrap align-center gap-1 my-1">
+                                    <MudChip T="string" Size="Size.Small" Variant="Variant.Outlined">@step.TaskType</MudChip>
+                                    <span>@step.Status</span>
+                                    @if (!string.IsNullOrWhiteSpace(step.AssignedWorkerId))
+                                    {
+                                        <MudChip T="string" Size="Size.Small" Color="Color.Info" Variant="Variant.Text">@step.AssignedWorkerId</MudChip>
+                                    }
+                                    @if (!string.IsNullOrWhiteSpace(step.WaitingReason))
+                                    {
+                                        <MudText Typo="Typo.caption" Color="Color.Warning">@step.WaitingReason</MudText>
+                                    }
+                                    @if (!string.IsNullOrWhiteSpace(step.ErrorSummary))
+                                    {
+                                        <MudText Typo="Typo.caption" Color="Color.Error">@step.ErrorSummary</MudText>
+                                    }
+                                </div>
+                            }
+                        </td>
+                    </tr>
+                }
+            </tbody>
+        </MudSimpleTable>
+    </MudPaper>
+}
 
 @code {
     private readonly CancellationTokenSource _quietHoursRefresh = new();
@@ -60,6 +131,9 @@
     // enumerate here while the registry flushes on a background thread.
     private IReadOnlyList<PersistedTask> standardTasks => TaskRegistry.GetStandardSnapshot();
     private IReadOnlyList<PersistedTask> upscaleTasks => TaskRegistry.GetUpscaleSnapshot();
+    private IReadOnlyList<TaskJob> _activeJobs = Array.Empty<TaskJob>();
+    private IReadOnlyList<WorkerStatusSnapshot> _workers = Array.Empty<WorkerStatusSnapshot>();
+    private SpoolPressureLevel _spoolPressure = SpoolPressureLevel.Normal;
 
     protected override Task OnInitializedAsync()
     {
@@ -67,8 +141,23 @@
         // a coarse poll is enough to make it disappear when the schedule ends, and it stops on
         // navigation with the component.
         _quietState = CurrentQuietState();
+        RefreshSchedulerState();
+        TaskRegistry.JobsChanged += OnJobsOrWorkersChanged;
         _quietHoursRefreshTask = RefreshQuietHoursBadgeAsync(_quietHoursRefresh.Token);
         return Task.CompletedTask;
+    }
+
+    private void RefreshSchedulerState()
+    {
+        _activeJobs = TaskRegistry.GetActiveJobsSnapshot();
+        _workers = TaskRegistry.GetWorkersSnapshot();
+        _spoolPressure = TaskRegistry.GetSpoolPressure();
+    }
+
+    private void OnJobsOrWorkersChanged()
+    {
+        RefreshSchedulerState();
+        _ = InvokeAsync(StateHasChanged);
     }
 
     private QuietHoursState CurrentQuietState() => QuietHours.Current;
@@ -100,6 +189,7 @@
 
     public async ValueTask DisposeAsync()
     {
+        TaskRegistry.JobsChanged -= OnJobsOrWorkersChanged;
         await _quietHoursRefresh.CancelAsync();
         if (_quietHoursRefreshTask is not null)
         {

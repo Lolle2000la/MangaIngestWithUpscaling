@@ -43,8 +43,20 @@ public sealed class GrpcTaskClaimSource(UpscalingService.UpscalingServiceClient 
         {
             try
             {
+                var req = new RequestTaskRequest
+                {
+                    Prefetch = true,
+                    WorkerId = Environment.MachineName,
+                    GroupId = $"remote:{Environment.MachineName}",
+                    SlotCount = 1,
+                };
+                req.Capabilities.Add("ml.upscale");
+                req.Capabilities.Add("ml.split-detect");
+                req.Capabilities.Add(
+                    $"detector:v{MangaIngestWithUpscaling.Shared.Services.Analysis.SplitDetectionService.CURRENT_DETECTOR_VERSION}"
+                );
                 return await client.RequestUpscaleTaskWithHintAsync(
-                    new RequestTaskRequest { Prefetch = true },
+                    req,
                     deadline: DateTime.UtcNow.AddSeconds(15),
                     cancellationToken: stoppingToken
                 );

@@ -5,6 +5,7 @@ public enum PersistedTaskStatus
     Pending,
     Processing,
     Completed,
+    Skipped,
     Failed,
     Canceled,
 }

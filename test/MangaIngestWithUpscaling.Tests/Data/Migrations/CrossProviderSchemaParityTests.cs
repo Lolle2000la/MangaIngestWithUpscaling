@@ -66,8 +66,14 @@ public class CrossProviderSchemaParityTests
         "MangaSeries.ModifiedAt: sqlite=text|True, postgres=datetime|False",
         "MergedChapterInfos.CreatedAt: sqlite=text|False, postgres=datetime|False",
         "PersistedTasks.CreatedAt: sqlite=text|False, postgres=datetime|False",
+        "PersistedTasks.LastHeartbeatUtc: sqlite=text|False, postgres=datetime|False",
+        "PersistedTasks.LeaseExpiresAtUtc: sqlite=text|False, postgres=datetime|False",
+        "PersistedTasks.NotBeforeUtc: sqlite=text|False, postgres=datetime|False",
         "PersistedTasks.ProcessedAt: sqlite=text|False, postgres=datetime|False",
+        "PersistedTasks.StartedAt: sqlite=text|False, postgres=datetime|False",
         "StripSplitFindings.CreatedAt: sqlite=text|False, postgres=datetime|False",
+        "TaskJobs.CreatedAt: sqlite=text|False, postgres=datetime|False",
+        "TaskJobs.FinishedAt: sqlite=text|False, postgres=datetime|False",
         "UpscalerProfiles.CreatedAt: sqlite=text|True, postgres=datetime|False",
         "UpscalerProfiles.ModifiedAt: sqlite=text|True, postgres=datetime|False",
         // SQLite stores bool as INTEGER.
@@ -88,8 +94,17 @@ public class CrossProviderSchemaParityTests
         "UpscalerProfiles.Deleted: sqlite=integer|True, postgres=boolean|False",
         // ulong (PerceptualHash) maps to INTEGER on SQLite and numeric(20,0) on PostgreSQL.
         "FilteredImages.PerceptualHash: sqlite=integer|False, postgres=numeric|False",
-        // Added by ALTER TABLE with a default on SQLite only.
-        "PersistedTasks.Order: sqlite=integer|True, postgres=integer|False",
+        // Added by UnifiedTaskScheduler: SQLite's FK table rebuild drops AddColumn defaults
+        // (including the historical PersistedTasks.Order default) while PostgreSQL retains them.
+        "PersistedTasks.Attempt: sqlite=integer|False, postgres=integer|True",
+        "PersistedTasks.IsCancellable: sqlite=integer|False, postgres=boolean|True",
+        "PersistedTasks.Locality: sqlite=text|False, postgres=text|True",
+        "PersistedTasks.Priority: sqlite=integer|False, postgres=integer|True",
+        "PersistedTasks.RequiredCapabilities: sqlite=text|False, postgres=text|True",
+        "PersistedTasks.SlotPolicy: sqlite=text|False, postgres=text|True",
+        "PersistedTasks.SortOrder: sqlite=integer|False, postgres=integer|True",
+        "PersistedTasks.SpoolRole: sqlite=text|False, postgres=text|True",
+        "PersistedTasks.TaskType: sqlite=text|False, postgres=text|True",
     ];
 
     [Fact]

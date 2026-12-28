@@ -1,6 +1,8 @@
 using AutoRegisterInject;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using Microsoft.EntityFrameworkCore;
 
@@ -49,7 +51,8 @@ public class PeriodicIngestWatcher : BackgroundService
             using var scope = _serviceScopeFactory.CreateScope();
             var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
 
-            var ingestProcessor = scope.ServiceProvider.GetRequiredService<IIngestProcessor>();
+            var ingestProcessor = scope.ServiceProvider.GetService<IIngestProcessor>();
+            var scheduler = scope.ServiceProvider.GetService<UnifiedTaskScheduler>();
 
             // IngestPaths are configuration and Library.Equals compares them; without the Include
             // both snapshots would compare two empty collections and an added/removed/edited ingest
@@ -61,7 +64,23 @@ public class PeriodicIngestWatcher : BackgroundService
             {
                 try
                 {
-                    await ingestProcessor.ProcessAsync(library, stoppingToken);
+                    if (scheduler is not null)
+                    {
+                        await scheduler.TryEnqueueDedupAsync(
+                            new ScanIngestTask
+                            {
+                                LibraryId = library.Id,
+                                LibraryName = library.Name,
+                            },
+                            origin: "Periodic",
+                            priorityOverride: UnifiedTaskScheduler.PriorityMaintenance,
+                            cancellationToken: stoppingToken
+                        );
+                    }
+                    else if (ingestProcessor is not null)
+                    {
+                        await ingestProcessor.ProcessAsync(library, stoppingToken);
+                    }
                 }
                 catch (OperationCanceledException)
                 {

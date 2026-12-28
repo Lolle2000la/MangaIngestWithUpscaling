@@ -67,6 +67,15 @@ public sealed class PageSpoolStore
     private long _accountingVersion;
     private int _reconciled;
     private volatile bool _shutDown;
+    private volatile Func<string, bool>? _pinnedKeyPredicate;
+
+    /// <summary>
+    ///     Registers a predicate identifying task/staging keys owned by non-terminal jobs. Pinned
+    ///     attempts are counted toward <c>ActiveBytes</c> and never reclaimed by staleness or
+    ///     soft-limit LRU eviction during <see cref="Sweep" />.
+    /// </summary>
+    public void SetPinnedKeyPredicate(Func<string, bool>? predicate) =>
+        _pinnedKeyPredicate = predicate;
 
     public PageSpoolStore(IOptions<UpscalerConfig> config, ILogger<PageSpoolStore> logger)
     {
@@ -1216,6 +1225,19 @@ public sealed class PageSpoolStore
 
                     totalBytes += inspection.Bytes;
 
+                    // Attempts owned by a non-terminal job (e.g. sitting unlocked between
+                    // UpscalePages and FinalizeUpscale) are pinned so the sweep never evicts them.
+                    string? parentTaskKey = Path.GetFileName(Path.GetDirectoryName(attemptDir));
+                    if (
+                        parentTaskKey is not null
+                        && _pinnedKeyPredicate is { } pinned
+                        && pinned(parentTaskKey)
+                    )
+                    {
+                        activeBytes += inspection.Bytes;
+                        continue;
+                    }
+
                     // An unlocked Active attempt is a crash leftover: treat it as Interrupted so
                     // staleness and LRU eviction can reclaim it.
                     PageSpoolState state = inspection.Sentinels.State;
@@ -2185,6 +2207,9 @@ public sealed class PageSpoolStore
     ///     literal key (which is always <c>k-</c>-prefixed), so two distinct keys can never map to
     ///     the same directory or escape the spool parent.
     /// </summary>
+    /// <summary>Returns the on-disk directory name produced for <paramref name="taskKey" />.</summary>
+    public static string GetSanitizedTaskKey(string taskKey) => SanitizeTaskKey(taskKey);
+
     internal static string SanitizeTaskKey(string taskKey)
     {
         if (string.IsNullOrWhiteSpace(taskKey) || taskKey is "." or "..")

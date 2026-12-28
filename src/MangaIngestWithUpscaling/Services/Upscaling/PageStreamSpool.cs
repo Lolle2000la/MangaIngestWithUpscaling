@@ -280,6 +280,16 @@ public sealed class PageStreamSpool : IPageSpoolStore
     /// <summary>The directory every spool task directory lives under.</summary>
     public string SpoolParent => _store.SpoolParent;
 
+    /// <summary>Approximate total bytes currently stored across all spool attempts.</summary>
+    public long ApproxTotalBytes => _store.ApproxTotalBytes;
+
+    /// <summary>Configured process-wide soft byte limit (0 when disabled).</summary>
+    public long SoftLimitBytes => _store.SoftLimitBytes;
+
+    /// <summary>Registers the predicate identifying job-pinned staging keys.</summary>
+    public void SetPinnedKeyPredicate(Func<string, bool>? predicate) =>
+        _store.SetPinnedKeyPredicate(predicate);
+
     /// <summary>
     ///     The stable spool task key for a task id. The key survives a server restart, which is what
     ///     lets the next process adopt the task's on-disk attempt instead of re-streaming it.

@@ -1,6 +1,7 @@
 ﻿using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.Background;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.Integrations;
@@ -57,20 +58,37 @@ public static class ServiceRegistration
         // migrations, derived from the persisted active DeleteMangaTask rows.
         services.AddHostedService<MangaRenameStartupRecoveryHostedService>();
 
-        services.AddSingleton<TaskQueue>();
-        services.AddSingleton<ITaskQueue>(sp => sp.GetRequiredService<TaskQueue>());
-        services.AddHostedService(sp => sp.GetRequiredService<TaskQueue>());
-        services.AddSingleton<StandardTaskProcessor>();
-        services.AddHostedService(sp => sp.GetRequiredService<StandardTaskProcessor>());
-        services.AddSingleton<UpscaleTaskProcessor>();
-        services.AddHostedService(sp => sp.GetRequiredService<UpscaleTaskProcessor>());
-        services.AddSingleton<DistributedUpscaleTaskProcessor>();
-        services.AddHostedService(sp => sp.GetRequiredService<DistributedUpscaleTaskProcessor>());
         services.AddSingleton<PageSpoolStore>();
         services.AddSingleton<PageStreamSpool>();
         services.AddSingleton<IPageSpoolStore>(sp => sp.GetRequiredService<PageStreamSpool>());
         services.AddSingleton<PageContextCache>();
         services.AddHostedService<PageSpoolSweepService>();
+
+        // Unified task scheduler: capability/locality routing, normalized live entity locks,
+        // weighted processor groups with reserved drain headroom, DAG dependencies, and
+        // job-pinned spool admission control.
+        services.AddSingleton<TaskDefinitionCatalog>();
+        services.AddSingleton<TaskHandlerRegistry>();
+        services.AddSingleton(sp =>
+        {
+            PageStreamSpool spool = sp.GetRequiredService<PageStreamSpool>();
+            var admission = new SpoolAdmissionController(
+                () => spool.ApproxTotalBytes,
+                () => spool.SoftLimitBytes
+            );
+            spool.SetPinnedKeyPredicate(admission.IsTaskKeyPinned);
+            return admission;
+        });
+        services.AddSingleton<UnifiedTaskScheduler>();
+        services.AddHostedService<LocalWorkerHost>();
+        services.AddHostedService<JobCleanupService>();
+
+        services.AddSingleton<TaskQueue>();
+        services.AddSingleton<ITaskQueue>(sp => sp.GetRequiredService<TaskQueue>());
+        services.AddSingleton<StandardTaskProcessor>();
+        services.AddSingleton<UpscaleTaskProcessor>();
+        services.AddSingleton<DistributedUpscaleTaskProcessor>();
+        services.AddHostedService(sp => sp.GetRequiredService<DistributedUpscaleTaskProcessor>());
         services.AddSingleton<PeriodicIngestWatcher>();
         services.AddHostedService(sp => sp.GetRequiredService<PeriodicIngestWatcher>());
         services.AddSingleton<LibraryIngestWatcher>();

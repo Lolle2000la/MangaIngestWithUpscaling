@@ -1,5 +1,10 @@
 using AutoRegisterInject;
+using MangaIngestWithUpscaling.Data;
+using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.LibraryIntegrity;
+using Microsoft.EntityFrameworkCore;
 
 namespace MangaIngestWithUpscaling.Services.Background;
 
@@ -21,12 +26,33 @@ public class PeriodicIntegrityChecker : BackgroundService
                 ILogger<PeriodicIntegrityChecker>
             >();
 
-            // Ensure the library integrity. This will at this point primarily check for missing files.
-            var libraryIntegrityChecker =
-                scope.ServiceProvider.GetRequiredService<ILibraryIntegrityChecker>();
+            var scheduler = scope.ServiceProvider.GetService<UnifiedTaskScheduler>();
             try
             {
-                await libraryIntegrityChecker.CheckIntegrity(stoppingToken);
+                if (scheduler is not null)
+                {
+                    var dbContext =
+                        scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+                    List<Library> libraries = await dbContext
+                        .Libraries.AsNoTracking()
+                        .ToListAsync(stoppingToken);
+                    foreach (Library library in libraries)
+                    {
+                        await scheduler.TryEnqueueDedupAsync(
+                            new LibraryIntegrityCheckTask(library),
+                            origin: "Periodic",
+                            priorityOverride: UnifiedTaskScheduler.PriorityMaintenance,
+                            cancellationToken: stoppingToken
+                        );
+                    }
+                }
+                else
+                {
+                    // Ensure the library integrity. This will at this point primarily check for missing files.
+                    var libraryIntegrityChecker =
+                        scope.ServiceProvider.GetRequiredService<ILibraryIntegrityChecker>();
+                    await libraryIntegrityChecker.CheckIntegrity(stoppingToken);
+                }
             }
             catch (OperationCanceledException)
             {

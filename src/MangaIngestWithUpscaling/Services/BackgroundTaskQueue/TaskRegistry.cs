@@ -5,8 +5,10 @@ using DynamicData;
 using DynamicData.Binding;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 
@@ -30,10 +32,13 @@ public class TaskRegistry : IHostedService, IDisposable
     private readonly TaskQueue _taskQueue;
     private readonly SourceCache<PersistedTask, int> _tasks = new(x => x.Id);
     private readonly UpscaleTaskProcessor _upscaleProcessor;
+    private readonly UnifiedTaskScheduler? _scheduler;
     private readonly ILogger<TaskRegistry>? _logger;
     private readonly PendingTaskChanges _pending = new();
     private readonly CancellationTokenSource _cts = new();
     private readonly List<ResourceSubscription> _subscriptions = [];
+    private readonly Dictionary<int, TaskJob> _activeJobs = new();
+    private volatile IReadOnlyList<TaskJob> _activeJobsSnapshot = Array.Empty<TaskJob>();
 
     // A single immutable holder so readers always observe the standard and upscale snapshots from
     // the same generation. Swapped atomically once per rebuild; never null.
@@ -44,6 +49,7 @@ public class TaskRegistry : IHostedService, IDisposable
     private Task? _flushTask;
     private int _disposed;
 
+    /// <summary>Legacy 6-argument constructor preserved for unit tests and proxy mocks.</summary>
     public TaskRegistry(
         IServiceScopeFactory scopeFactory,
         TaskQueue taskQueue,
@@ -52,6 +58,26 @@ public class TaskRegistry : IHostedService, IDisposable
         DistributedUpscaleTaskProcessor distributedUpscaleProcessor,
         ILogger<TaskRegistry>? logger = null
     )
+        : this(
+            scopeFactory,
+            taskQueue,
+            standardProcessor,
+            upscalerProcessor,
+            distributedUpscaleProcessor,
+            logger,
+            scheduler: null
+        ) { }
+
+    [ActivatorUtilitiesConstructor]
+    public TaskRegistry(
+        IServiceScopeFactory scopeFactory,
+        TaskQueue taskQueue,
+        StandardTaskProcessor standardProcessor,
+        UpscaleTaskProcessor upscalerProcessor,
+        DistributedUpscaleTaskProcessor distributedUpscaleProcessor,
+        ILogger<TaskRegistry>? logger,
+        UnifiedTaskScheduler? scheduler
+    )
     {
         _scopeFactory = scopeFactory;
         _taskQueue = taskQueue;
@@ -59,6 +85,7 @@ public class TaskRegistry : IHostedService, IDisposable
         _upscaleProcessor = upscalerProcessor;
         _distributedUpscaleProcessor = distributedUpscaleProcessor;
         _logger = logger;
+        _scheduler = scheduler;
 
         // Standard view: non-upscale tasks, sorted by status priority, then Order, then CreatedAt
         _tasks
@@ -106,6 +133,9 @@ public class TaskRegistry : IHostedService, IDisposable
     /// </summary>
     public event Action? UpscaleTasksChanged;
 
+    /// <summary>Raised when active jobs or connected worker statuses change.</summary>
+    public event Action? JobsChanged;
+
     /// <summary>
     ///     Returns a consistent, sorted snapshot of the standard tasks. The returned array is
     ///     replaced atomically on each flush, so callers can safely enumerate it from any thread.
@@ -117,6 +147,55 @@ public class TaskRegistry : IHostedService, IDisposable
     ///     replaced atomically on each flush, so callers can safely enumerate it from any thread.
     /// </summary>
     public IReadOnlyList<PersistedTask> GetUpscaleSnapshot() => _snapshots.Upscale;
+
+    /// <summary>Returns the current active (non-terminal) jobs snapshot for the UI.</summary>
+    public IReadOnlyList<TaskJob> GetActiveJobsSnapshot() => _activeJobsSnapshot;
+
+    /// <summary>Returns connected worker snapshots from the unified scheduler.</summary>
+    public IReadOnlyList<WorkerStatusSnapshot> GetWorkersSnapshot() =>
+        _scheduler?.GetWorkersSnapshot() ?? [];
+
+    /// <summary>Returns current spool pressure state from the unified scheduler.</summary>
+    public SpoolPressureLevel GetSpoolPressure() =>
+        _scheduler?.SpoolAdmission.GetPressureLevel() ?? SpoolPressureLevel.Normal;
+
+    /// <summary>
+    ///     Queries terminal jobs directly from the database with paging (no hardcoded 100-item
+    ///     in-memory cap).
+    /// </summary>
+    public async Task<(IReadOnlyList<TaskJob> Items, int TotalCount)> QueryTerminalJobsAsync(
+        int skip,
+        int take,
+        TaskJobStatus? statusFilter = null,
+        CancellationToken cancellationToken = default
+    )
+    {
+        using IServiceScope scope = _scopeFactory.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        IQueryable<TaskJob> query = db
+            .TaskJobs.AsNoTracking()
+            .Where(j =>
+                j.Status == TaskJobStatus.Completed
+                || j.Status == TaskJobStatus.Failed
+                || j.Status == TaskJobStatus.Canceled
+            );
+
+        if (statusFilter.HasValue)
+        {
+            query = query.Where(j => j.Status == statusFilter.Value);
+        }
+
+        int total = await query.CountAsync(cancellationToken).ConfigureAwait(false);
+        List<TaskJob> items = await query
+            .OrderByDescending(j => j.FinishedAt ?? j.CreatedAt)
+            .ThenByDescending(j => j.Id)
+            .Skip(Math.Max(0, skip))
+            .Take(Math.Clamp(take, 1, 200))
+            .Include(j => j.Tasks)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+        return (items, total);
+    }
 
     /// <summary>
     ///     Subscribes to the registry's resource-lock view for <paramref name="keys" />. The
@@ -196,6 +275,13 @@ public class TaskRegistry : IHostedService, IDisposable
         _standardProcessor.StatusChanged -= OnTaskChanged;
         _upscaleProcessor.StatusChanged -= OnTaskChanged;
         _distributedUpscaleProcessor.StatusChanged -= OnTaskChanged;
+        if (_scheduler is not null)
+        {
+            _scheduler.TaskChanged -= OnTaskChanged;
+            _scheduler.TaskRemoved -= OnTaskRemoved;
+            _scheduler.JobChanged -= OnJobChanged;
+            _scheduler.WorkersChanged -= OnWorkersChanged;
+        }
 
         _cts.Cancel();
 
@@ -233,6 +319,13 @@ public class TaskRegistry : IHostedService, IDisposable
         _standardProcessor.StatusChanged += OnTaskChanged;
         _upscaleProcessor.StatusChanged += OnTaskChanged;
         _distributedUpscaleProcessor.StatusChanged += OnTaskChanged;
+        if (_scheduler is not null)
+        {
+            _scheduler.TaskChanged += OnTaskChanged;
+            _scheduler.TaskRemoved += OnTaskRemoved;
+            _scheduler.JobChanged += OnJobChanged;
+            _scheduler.WorkersChanged += OnWorkersChanged;
+        }
 
         // Initial load of all tasks (pending, processing, completed, failed, canceled)
         using IServiceScope scope = _scopeFactory.CreateScope();
@@ -240,6 +333,23 @@ public class TaskRegistry : IHostedService, IDisposable
         List<PersistedTask> all = await db
             .PersistedTasks.AsNoTracking()
             .ToListAsync(cancellationToken);
+
+        List<TaskJob> activeJobs = await db
+            .TaskJobs.AsNoTracking()
+            .Include(j => j.Tasks)
+            .Where(j => j.Status == TaskJobStatus.Pending || j.Status == TaskJobStatus.Processing)
+            .OrderByDescending(j => j.CreatedAt)
+            .ToListAsync(cancellationToken);
+        lock (_registryLock)
+        {
+            _activeJobs.Clear();
+            foreach (TaskJob job in activeJobs)
+            {
+                _activeJobs[job.Id] = job;
+            }
+
+            _activeJobsSnapshot = activeJobs;
+        }
 
         // A row whose $type is unknown (a removed/renamed task type, or a row written by another
         // version) deserializes to a bare BaseTask and will fail when processed. Surface it here so
@@ -276,6 +386,13 @@ public class TaskRegistry : IHostedService, IDisposable
         _standardProcessor.StatusChanged -= OnTaskChanged;
         _upscaleProcessor.StatusChanged -= OnTaskChanged;
         _distributedUpscaleProcessor.StatusChanged -= OnTaskChanged;
+        if (_scheduler is not null)
+        {
+            _scheduler.TaskChanged -= OnTaskChanged;
+            _scheduler.TaskRemoved -= OnTaskRemoved;
+            _scheduler.JobChanged -= OnJobChanged;
+            _scheduler.WorkersChanged -= OnWorkersChanged;
+        }
 
         try
         {
@@ -310,6 +427,32 @@ public class TaskRegistry : IHostedService, IDisposable
         _pending.QueueRemoval(CloneShallow(task));
         return Task.CompletedTask;
     }
+
+    internal Task OnJobChanged(TaskJob job)
+    {
+        lock (_registryLock)
+        {
+            bool active = job.Status is TaskJobStatus.Pending or TaskJobStatus.Processing;
+            if (active)
+            {
+                _activeJobs[job.Id] = job;
+            }
+            else
+            {
+                _activeJobs.Remove(job.Id);
+            }
+
+            _activeJobsSnapshot = _activeJobs
+                .Values.OrderByDescending(j => j.CreatedAt)
+                .ThenByDescending(j => j.Id)
+                .ToArray();
+        }
+
+        JobsChanged?.Invoke();
+        return Task.CompletedTask;
+    }
+
+    internal void OnWorkersChanged() => JobsChanged?.Invoke();
 
     private async Task RunFlushLoopAsync(CancellationToken cancellationToken)
     {
@@ -547,12 +690,33 @@ public class TaskRegistry : IHostedService, IDisposable
         return new PersistedTask
         {
             Id = src.Id,
+            JobId = src.JobId,
+            TaskType = src.TaskType,
             Data = src.Data,
+            Locality = src.Locality,
+            RequiredCapabilities = src.RequiredCapabilities.ToList(),
+            PreferredEngineIdentity = src.PreferredEngineIdentity,
+            SlotPolicy = src.SlotPolicy,
+            SpoolRole = src.SpoolRole,
+            DedupKey = src.DedupKey,
             Status = src.Status,
+            Priority = src.Priority,
+            GroupKey = src.GroupKey,
+            SortOrder = src.SortOrder,
+            NotBeforeUtc = src.NotBeforeUtc,
             CreatedAt = src.CreatedAt,
             RetryCount = src.RetryCount,
+            StartedAt = src.StartedAt,
             ProcessedAt = src.ProcessedAt,
             Order = src.Order,
+            AssignedWorkerId = src.AssignedWorkerId,
+            Attempt = src.Attempt,
+            LastHeartbeatUtc = src.LastHeartbeatUtc,
+            LeaseExpiresAtUtc = src.LeaseExpiresAtUtc,
+            IsCancellable = src.IsCancellable,
+            ErrorSummary = src.ErrorSummary,
+            WaitingReason = src.WaitingReason,
+            IsRemote = src.IsRemote,
             LastKeepAlive = src.LastKeepAlive,
         };
     }

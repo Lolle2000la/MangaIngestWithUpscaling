@@ -9,6 +9,7 @@ using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.Integrations;
@@ -41,7 +42,8 @@ public partial class UpscalingDistributionService(
     IOptions<UpscalerConfig> upscalerConfig,
     IChapterUpscaleMetadataService chapterUpscaleMetadataService,
     IChapterUpscaleSyncService chapterUpscaleSyncService,
-    ILogger<UpscalingDistributionService> logger
+    ILogger<UpscalingDistributionService> logger,
+    UnifiedTaskScheduler? taskScheduler = null
 ) : UpscalingService.UpscalingServiceBase
 {
     private readonly ILogger<UpscalingDistributionService> _logger = logger;
@@ -88,6 +90,23 @@ public partial class UpscalingDistributionService(
             );
         }
 
+        // Register worker metadata & fine-grained capabilities when advertised.
+        if (
+            taskScheduler is not null
+            && request.HasWorkerId
+            && !string.IsNullOrWhiteSpace(request.WorkerId)
+        )
+        {
+            RegisterRemoteWorker(
+                taskScheduler,
+                request.WorkerId,
+                request.HasGroupId ? request.GroupId : null,
+                request.CapabilityTokens,
+                request.HasEngineIdentity ? request.EngineIdentity : null,
+                request.HasSlotCount ? request.SlotCount : 1
+            );
+        }
+
         // The worker's request capabilities are informational (0 is a legacy worker that advertises
         // nothing); the server advertises its own supported set so the worker can use the
         // intersection. Version compatibility above is unchanged.
@@ -130,7 +149,44 @@ public partial class UpscalingDistributionService(
             _logger.LogDebug("RequestUpscaleTaskWithHint called with prefetch=true");
         }
 
-        PersistedTask? task = await taskProcessor.GetTask(context.CancellationToken);
+        if (
+            taskScheduler is not null
+            && request.HasWorkerId
+            && !string.IsNullOrWhiteSpace(request.WorkerId)
+        )
+        {
+            RegisterRemoteWorker(
+                taskScheduler,
+                request.WorkerId,
+                request.HasGroupId ? request.GroupId : null,
+                request.Capabilities,
+                request.HasEngineIdentity ? request.EngineIdentity : null,
+                request.HasSlotCount ? request.SlotCount : 1
+            );
+        }
+
+        PersistedTask? task;
+        if (
+            taskScheduler is not null
+            && request.HasWorkerId
+            && !string.IsNullOrWhiteSpace(request.WorkerId)
+        )
+        {
+            task = await taskProcessor.GetTaskForWorkerAsync(
+                request.WorkerId,
+                context.CancellationToken
+            );
+        }
+        else if (taskScheduler is not null)
+        {
+            string fallbackId = $"remote-legacy-{context.Peer}";
+            RegisterRemoteWorker(taskScheduler, fallbackId, null, [], null, 1);
+            task = await taskProcessor.GetTaskForWorkerAsync(fallbackId, context.CancellationToken);
+        }
+        else
+        {
+            task = await taskProcessor.GetTask(context.CancellationToken);
+        }
         if (task == null)
         {
             context.Status = new Status(StatusCode.NotFound, "No tasks available");
@@ -258,5 +314,43 @@ public partial class UpscalingDistributionService(
     {
         await taskProcessor.TaskFailed(request.TaskId, request.ErrorMessage);
         return new Empty();
+    }
+
+    private static void RegisterRemoteWorker(
+        UnifiedTaskScheduler scheduler,
+        string workerId,
+        string? groupId,
+        IEnumerable<string> advertisedCapabilities,
+        string? engineIdentity,
+        int slotCount
+    )
+    {
+        var caps = new HashSet<string>(
+            advertisedCapabilities.Where(c => !string.IsNullOrWhiteSpace(c)),
+            StringComparer.Ordinal
+        );
+        if (caps.Count == 0)
+        {
+            caps.Add(TaskCapabilities.MlUpscale);
+            caps.Add(TaskCapabilities.MlSplitDetect);
+        }
+
+        int capacity = Math.Max(1, slotCount);
+        scheduler.RegisterWorker(
+            new WorkerRegistration
+            {
+                WorkerId = workerId,
+                GroupId = string.IsNullOrWhiteSpace(groupId) ? $"remote:{workerId}" : groupId,
+                Kind = WorkerKind.Remote,
+                DisplayName = workerId,
+                Capabilities = caps,
+                GroupCapacity = capacity,
+                MaxHeavyInGroup = capacity,
+                ReservedLightSlotsInGroup = 0,
+                ObeysQuietHours = false,
+                EngineIdentity = string.IsNullOrWhiteSpace(engineIdentity) ? null : engineIdentity,
+                LeaseDuration = TimeSpan.FromMinutes(1),
+            }
+        );
     }
 }

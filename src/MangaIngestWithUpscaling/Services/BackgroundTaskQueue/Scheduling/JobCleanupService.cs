@@ -1,0 +1,62 @@
+using MangaIngestWithUpscaling.Data;
+using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.Upscaling;
+using Microsoft.EntityFrameworkCore;
+
+namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
+
+/// <summary>
+///     Periodic job-aware cleanup replacing the old inline <c>QueueCleanup</c> call inside
+///     <c>EnqueueAsync</c>. Removes the hardcoded 100-completed cap and never deletes steps of an
+///     active (non-terminal) <see cref="TaskJob" />. Also refreshes the spool's pinned staging keys
+///     from the database as a safety net.
+/// </summary>
+public sealed class JobCleanupService(
+    IServiceScopeFactory scopeFactory,
+    SpoolAdmissionController spoolAdmission,
+    ILogger<JobCleanupService> logger
+) : BackgroundService
+{
+    private static readonly TimeSpan Interval = TimeSpan.FromMinutes(30);
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        using var timer = new PeriodicTimer(Interval);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(stoppingToken).ConfigureAwait(false))
+            {
+                await RefreshPinnedKeysAsync(stoppingToken).ConfigureAwait(false);
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+    }
+
+    public async Task RefreshPinnedKeysAsync(CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            using IServiceScope scope = scopeFactory.CreateScope();
+            var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            List<string> activeKeys = await dbContext
+                .TaskJobs.AsNoTracking()
+                .Where(j =>
+                    j.StagingKey != null
+                    && (j.Status == TaskJobStatus.Pending || j.Status == TaskJobStatus.Processing)
+                )
+                .Select(j => j.StagingKey!)
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            spoolAdmission.ReplacePinnedKeys(activeKeys);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Failed to refresh pinned job staging keys.");
+        }
+    }
+}

@@ -4,10 +4,12 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 
@@ -87,11 +89,22 @@ public class TaskQueue : ITaskQueue, IHostedService
 
     // Owns the chapter-conflict queries and the process-local chapter gate.
     private readonly ChapterConflictGuard _chapterConflictGuard = new();
+    private readonly UnifiedTaskScheduler? _scheduler;
 
+    /// <summary>Legacy 2-argument constructor preserved for unit tests and proxy mocks.</summary>
     public TaskQueue(IServiceScopeFactory scopeFactory, ILogger<TaskQueue> logger)
+        : this(scopeFactory, logger, scheduler: null) { }
+
+    [ActivatorUtilitiesConstructor]
+    public TaskQueue(
+        IServiceScopeFactory scopeFactory,
+        ILogger<TaskQueue> logger,
+        UnifiedTaskScheduler? scheduler
+    )
     {
         _scopeFactory = scopeFactory;
         _logger = logger;
+        _scheduler = scheduler;
 
         // Use unbounded channels for signals; signals do not carry tasks, but notify consumers to pull from sorted sets.
         _standardChannel = Channel.CreateUnbounded<object>();
@@ -126,6 +139,12 @@ public class TaskQueue : ITaskQueue, IHostedService
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
+        if (_scheduler is not null)
+        {
+            await _scheduler.ReconcileStartupAsync(cancellationToken);
+            return;
+        }
+
         await ReplayPendingOrFailed(cancellationToken);
     }
 
@@ -153,6 +172,12 @@ public class TaskQueue : ITaskQueue, IHostedService
     public async Task EnqueueAsync<T>(T taskData)
         where T : BaseTask
     {
+        if (_scheduler is not null)
+        {
+            await _scheduler.EnqueueAsync(taskData);
+            return;
+        }
+
         // The semaphore serializes order computation and is held across the event invocation below.
         // Subscribers (currently only TaskRegistry, which is synchronous) must NOT call back into
         // this method or block on it, otherwise the queue deadlocks.
@@ -435,6 +460,12 @@ public class TaskQueue : ITaskQueue, IHostedService
         CancellationToken cancellationToken = default
     )
     {
+        if (_scheduler is not null)
+        {
+            await _scheduler.MoveToFrontAsync(task, cancellationToken);
+            return;
+        }
+
         // Compute global minimum order from DB to ensure consistent ordering
         using IServiceScope scope = _scopeFactory.CreateScope();
         var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
@@ -449,6 +480,22 @@ public class TaskQueue : ITaskQueue, IHostedService
 
     public async Task RemoveTaskAsync(PersistedTask task)
     {
+        if (_scheduler is not null)
+        {
+            using IServiceScope policyScope = _scopeFactory.CreateScope();
+            var policyDb = policyScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            PersistedTask? policyRow = await policyDb
+                .PersistedTasks.AsNoTracking()
+                .FirstOrDefaultAsync(t => t.Id == task.Id);
+            if (policyRow is not null && !TaskLockingPolicy.CanRemove(policyRow))
+            {
+                throw new InvalidOperationException(DescribeRemovalRefusal(policyRow));
+            }
+
+            await _scheduler.RemoveTasksAsync([task]);
+            return;
+        }
+
         using var scope = _scopeFactory.CreateScope();
         var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
 
@@ -527,6 +574,12 @@ public class TaskQueue : ITaskQueue, IHostedService
 
     public async Task RemoveTasksAsync(IEnumerable<PersistedTask> tasks)
     {
+        if (_scheduler is not null)
+        {
+            await _scheduler.RemoveTasksAsync(tasks);
+            return;
+        }
+
         List<PersistedTask> list = tasks as List<PersistedTask> ?? tasks.ToList();
         if (list.Count == 0)
             return;
@@ -569,6 +622,11 @@ public class TaskQueue : ITaskQueue, IHostedService
     /// </remarks>
     public async Task<PendingCancelOutcome> TryCancelPendingAsync(int taskId)
     {
+        if (_scheduler is not null)
+        {
+            return await _scheduler.TryCancelPendingAsync(taskId);
+        }
+
         using IServiceScope scope = _scopeFactory.CreateScope();
         var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
 
@@ -650,6 +708,11 @@ public class TaskQueue : ITaskQueue, IHostedService
     /// <inheritdoc />
     public async Task<RunningCancelOutcome> TryCancelRunningAsync(int taskId)
     {
+        if (_scheduler is not null && _scheduler.IsTaskRunning(taskId))
+        {
+            return await _scheduler.TryCancelRunningAsync(taskId);
+        }
+
         using IServiceScope scope = _scopeFactory.CreateScope();
 
         // Fresh row revalidation: the passed id may be stale, and only a row that is still
@@ -1065,6 +1128,12 @@ public class TaskQueue : ITaskQueue, IHostedService
 
     public async Task RetryAsync(PersistedTask task)
     {
+        if (_scheduler is not null)
+        {
+            await _scheduler.RetryAsync(task);
+            return;
+        }
+
         using var scope = _scopeFactory.CreateScope();
         var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
 
