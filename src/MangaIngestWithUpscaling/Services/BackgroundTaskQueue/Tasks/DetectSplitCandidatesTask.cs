@@ -2,6 +2,7 @@ using System.IO.Compression;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.Analysis;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.Analysis;
@@ -160,5 +161,23 @@ public class DetectSplitCandidatesTask : BaseTask, IChapterTask
     {
         var ext = Path.GetExtension(filename);
         return ImageConstants.SupportedImageExtensions.Contains(ext);
+    }
+}
+
+/// <summary>
+///     <see cref="ITaskHandler{TPayload}" /> adapter for <see cref="DetectSplitCandidatesTask" />
+///     so the unified scheduler can execute split detection and expand follow-up steps cleanly.
+/// </summary>
+public sealed class DetectSplitCandidatesHandler(IServiceProvider services)
+    : ITaskHandler<DetectSplitCandidatesTask>
+{
+    public async Task<TaskOutcome> ExecuteAsync(
+        DetectSplitCandidatesTask payload,
+        TaskExecutionScope context,
+        CancellationToken cancellationToken
+    )
+    {
+        await payload.ProcessAsync(services, cancellationToken).ConfigureAwait(false);
+        return TaskOutcome.Completed();
     }
 }

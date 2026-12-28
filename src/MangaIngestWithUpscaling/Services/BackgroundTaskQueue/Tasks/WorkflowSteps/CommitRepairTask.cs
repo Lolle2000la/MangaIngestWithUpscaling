@@ -5,6 +5,7 @@ using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Services.RepairServices;
+using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using Microsoft.EntityFrameworkCore;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
@@ -103,6 +104,12 @@ public sealed class CommitRepairHandler(
             OriginalArchiveIndex index = await OriginalArchiveIndex
                 .LoadForLibraryAsync(dbContext, library, cancellationToken)
                 .ConfigureAwait(false);
+            UpscalerProfile? upscalerProfile = await dbContext
+                .UpscalerProfiles.FirstOrDefaultAsync(
+                    p => p.Id == manifest.UpscalerProfileId,
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
             repairService.MergeRepairResults(
                 repairContext,
                 chapter.UpscaledFullPath,
@@ -114,7 +121,8 @@ public sealed class CommitRepairHandler(
                     OriginalArchiveIndex
                         .LoadForLibraryAsync(dbContext, library, CancellationToken.None)
                         .GetAwaiter()
-                        .GetResult()
+                        .GetResult(),
+                upscalerProfile: upscalerProfile
             );
 
             await metadataChanger

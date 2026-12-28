@@ -1,5 +1,7 @@
 using MangaIngestWithUpscaling.Data;
+using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -71,6 +73,18 @@ public class DeleteMangaTask : BaseTask
                 cancellationToken: CancellationToken.None
             );
         }
+
+        // Cooperatively preempt any cancellable tasks overlapping this manga and hold an exclusive
+        // scheduler lease for the non-cancellable deletion. CancellationToken.None preserves the
+        // non-cancellable contract end to end.
+        UnifiedTaskScheduler? taskScheduler = services.GetService<UnifiedTaskScheduler>();
+        using IDisposable? schedulerLease = taskScheduler is not null
+            ? await taskScheduler.AcquireExclusiveOrPreemptAsync(
+                [TaskLockRequest.Manga(MangaId, TaskLockMode.Exclusive)],
+                $"Deleting manga {MangaId}",
+                cancellationToken: CancellationToken.None
+            )
+            : null;
 
         // Optional collaborators: bare test containers may not register them.
         IDbContextFactory<ApplicationDbContext>? dbContextFactory = services.GetService<

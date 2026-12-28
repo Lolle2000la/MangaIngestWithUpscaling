@@ -1,9 +1,11 @@
 ﻿using System.Data;
 using System.Linq.Expressions;
 using MangaIngestWithUpscaling.Data;
+using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.Integrations;
@@ -29,7 +31,8 @@ public class MangaMerger(
     IChapterChangedNotifier chapterChangedNotifier,
     IDbContextFactory<ApplicationDbContext>? dbContextFactory = null,
     ITaskQueue? taskQueue = null,
-    IDeletionMarkerQuery? deletionMarkers = null
+    IDeletionMarkerQuery? deletionMarkers = null,
+    UnifiedTaskScheduler? taskScheduler = null
 ) : IMangaMerger
 {
     /// <summary>
@@ -193,6 +196,22 @@ public class MangaMerger(
         }
 
         List<Manga> sourceCandidates = mergedInto.ToList();
+
+        // Preempt cancellable tasks overlapping the primary or source mangas when the unified
+        // scheduler is available. Existing DB/filesystem gates remain the authoritative barrier.
+        using IDisposable? schedulerLease = taskScheduler is not null
+            ? await taskScheduler.AcquireExclusiveOrPreemptAsync(
+                sourceCandidates
+                    .Select(m => m.Id)
+                    .Append(primary.Id)
+                    .Distinct()
+                    .Select(id => TaskLockRequest.Manga(id, TaskLockMode.Exclusive))
+                    .ToArray(),
+                $"Merging {sourceCandidates.Count} manga(s) into {primary.Id}",
+                cancellationToken: cancellationToken
+            )
+            : null;
+
         List<Manga> activeSourceMangas = [];
         List<int> missingSourceMangas = [];
         Manga? plannedPrimary = null;

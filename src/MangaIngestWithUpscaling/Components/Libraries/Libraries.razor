@@ -1,6 +1,7 @@
 ﻿@page "/libraries"
 @using MangaIngestWithUpscaling.Data.LibraryManagement
 @using MangaIngestWithUpscaling.Services.BackgroundTaskQueue
+@using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling
 @using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks
 @using MangaIngestWithUpscaling.Services.LibraryIntegrity
 @using MangaIngestWithUpscaling.Shared.Helpers
@@ -13,6 +14,7 @@
 @inject IDialogService DialogService
 @inject ISnackbar Snackbar
 @inject TaskQueue TaskQueue
+@inject IServiceProvider Services
 @inject IStringLocalizer<Libraries> Loc
 @inject IStringLocalizer<SharedResource> SharedLoc
 @inject ILogger<Libraries> Logger
@@ -342,7 +344,21 @@
                     continue;
                 }
 
-                await TaskQueue.EnqueueAsync(new UpscaleTask(chapter));
+                var upscaleTask = new UpscaleTask(chapter);
+                if (Services.GetService<UnifiedTaskScheduler>() is { } scheduler)
+                {
+                    await scheduler.EnqueueUpscaleJobAsync(
+                        upscaleTask.ChapterId,
+                        upscaleTask.UpscalerProfileId,
+                        upscaleTask.UpdateIfProfileNew,
+                        upscaleTask.FriendlyEntryName,
+                        origin: "LibrariesUI"
+                    );
+                }
+                else
+                {
+                    await TaskQueue.EnqueueAsync(upscaleTask);
+                }
             }
         }
     }

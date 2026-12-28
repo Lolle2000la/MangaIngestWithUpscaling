@@ -203,8 +203,34 @@ public sealed class InProcessPageWorkTransport(IPageSpoolStore spool) : IPageWor
         CancellationToken cancellationToken
     )
     {
-        _ = (taskId, pageIndex, taskIdentity, engineIdentity, attemptId, result);
         cancellationToken.ThrowIfCancellationRequested();
+        _ = (pageIndex, engineIdentity, result);
+
+        PageStreamSession? session = spool.TryGetSession(taskId);
+        if (session is null)
+        {
+            return Task.FromResult(
+                new PageUploadOutcome(false, Terminal: false, "Spool session no longer exists.")
+            );
+        }
+
+        if (
+            !string.IsNullOrEmpty(attemptId)
+            && !string.Equals(session.AttemptId, attemptId, StringComparison.Ordinal)
+        )
+        {
+            return Task.FromResult(
+                new PageUploadOutcome(false, Terminal: false, "Stale spool attempt id.")
+            );
+        }
+
+        if (!string.Equals(session.Identity, taskIdentity, StringComparison.Ordinal))
+        {
+            return Task.FromResult(
+                new PageUploadOutcome(false, Terminal: false, "Content identity changed.")
+            );
+        }
+
         return Task.FromResult(new PageUploadOutcome(true, Terminal: false, "Accepted"));
     }
 }

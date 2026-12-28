@@ -145,4 +145,22 @@
   <data name="CancelJob" xml:space="preserve">
     <value>ジョブをキャンセル</value>
   </data>
+  <data name="CancelJob_Requested" xml:space="preserve">
+    <value>ジョブ #{0} のキャンセルを要求しました</value>
+  </data>
+  <data name="Error_CancelJob" xml:space="preserve">
+    <value>ジョブのキャンセルに失敗しました: {0}</value>
+  </data>
+  <data name="Col_Actions" xml:space="preserve">
+    <value>操作</value>
+  </data>
+  <data name="ExpandSteps" xml:space="preserve">
+    <value>ステップを表示</value>
+  </data>
+  <data name="CollapseSteps" xml:space="preserve">
+    <value>ステップを非表示</value>
+  </data>
+  <data name="DependsOn" xml:space="preserve">
+    <value>依存先: {0}</value>
+  </data>
 </root>

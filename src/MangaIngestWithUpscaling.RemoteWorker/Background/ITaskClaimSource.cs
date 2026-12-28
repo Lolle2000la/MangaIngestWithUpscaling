@@ -23,9 +23,14 @@ public interface ITaskClaimSource
 /// without the fallback the claim loop would spin on <c>Unimplemented</c> roughly every 500 ms
 /// without ever claiming a task from such a server.
 /// </summary>
-public sealed class GrpcTaskClaimSource(UpscalingService.UpscalingServiceClient client)
-    : ITaskClaimSource
+public sealed class GrpcTaskClaimSource(
+    UpscalingService.UpscalingServiceClient client,
+    IEngineIdentityProvider? engineIdentityProvider
+) : ITaskClaimSource
 {
+    public GrpcTaskClaimSource(UpscalingService.UpscalingServiceClient client)
+        : this(client, null) { }
+
     /// <summary>
     /// Process-level, not per instance: the claim source is registered transient and the claim loop
     /// resolves it from a new DI scope every iteration, so an instance field reset itself before it
@@ -34,6 +39,9 @@ public sealed class GrpcTaskClaimSource(UpscalingService.UpscalingServiceClient 
     /// thread that resolves a claim source may read it.
     /// </summary>
     private static volatile bool serverLacksHintRpc;
+
+    /// <summary>Resets the process-wide hint-RPC skew latch for isolated unit tests.</summary>
+    internal static void ResetHintRpcLatchForTests() => serverLacksHintRpc = false;
 
     public async Task<UpscaleTaskDelegationResponse> RequestTaskWithHintAsync(
         CancellationToken stoppingToken
@@ -50,6 +58,14 @@ public sealed class GrpcTaskClaimSource(UpscalingService.UpscalingServiceClient 
                     GroupId = $"remote:{Environment.MachineName}",
                     SlotCount = 1,
                 };
+                if (engineIdentityProvider is not null)
+                {
+                    string identity = engineIdentityProvider.Upscaler;
+                    if (!string.IsNullOrWhiteSpace(identity))
+                    {
+                        req.EngineIdentity = identity;
+                    }
+                }
                 req.Capabilities.Add("ml.upscale");
                 req.Capabilities.Add("ml.split-detect");
                 req.Capabilities.Add(

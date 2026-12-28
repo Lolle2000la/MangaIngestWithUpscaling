@@ -11,6 +11,7 @@ using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.Upscaling;
@@ -43,7 +44,8 @@ public partial class UpscalingDistributionService(
     IChapterUpscaleMetadataService chapterUpscaleMetadataService,
     IChapterUpscaleSyncService chapterUpscaleSyncService,
     ILogger<UpscalingDistributionService> logger,
-    UnifiedTaskScheduler? taskScheduler = null
+    UnifiedTaskScheduler? taskScheduler = null,
+    JobStagingStore? jobStagingStore = null
 ) : UpscalingService.UpscalingServiceBase
 {
     private readonly ILogger<UpscalingDistributionService> _logger = logger;
@@ -193,11 +195,15 @@ public partial class UpscalingDistributionService(
             return new UpscaleTaskDelegationResponse { TaskId = -1, UpscalerProfile = null };
         }
 
-        // Handle both UpscaleTask and RepairUpscaleTask
+        // Handle UpscaleTask, UpscalePagesTask, and RepairUpscaleTask
         int upscalerProfileId;
         if (task.Data is UpscaleTask upscaleTask)
         {
             upscalerProfileId = upscaleTask.UpscalerProfileId;
+        }
+        else if (task.Data is UpscalePagesTask upscalePagesTask)
+        {
+            upscalerProfileId = upscalePagesTask.UpscalerProfileId;
         }
         else if (task.Data is RepairUpscaleTask repairTask)
         {
@@ -352,5 +358,6 @@ public partial class UpscalingDistributionService(
                 LeaseDuration = TimeSpan.FromMinutes(1),
             }
         );
+        scheduler.UnregisterStaleWorkers(TimeSpan.FromMinutes(5));
     }
 }

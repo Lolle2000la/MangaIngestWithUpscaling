@@ -159,6 +159,12 @@ public class TaskRegistry : IHostedService, IDisposable
     public SpoolPressureLevel GetSpoolPressure() =>
         _scheduler?.SpoolAdmission.GetPressureLevel() ?? SpoolPressureLevel.Normal;
 
+    /// <summary>Cancels all pending or running cancellable tasks belonging to <paramref name="jobId" />.</summary>
+    public Task CancelJobAsync(int jobId, CancellationToken cancellationToken = default) =>
+        _scheduler is not null
+            ? _scheduler.CancelJobAsync(jobId, cancellationToken)
+            : Task.CompletedTask;
+
     /// <summary>
     ///     Queries terminal jobs directly from the database with paging (no hardcoded 100-item
     ///     in-memory cap).
@@ -192,6 +198,7 @@ public class TaskRegistry : IHostedService, IDisposable
             .Skip(Math.Max(0, skip))
             .Take(Math.Clamp(take, 1, 200))
             .Include(j => j.Tasks)
+                .ThenInclude(t => t.Dependencies)
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
         return (items, total);
@@ -327,16 +334,24 @@ public class TaskRegistry : IHostedService, IDisposable
             _scheduler.WorkersChanged += OnWorkersChanged;
         }
 
-        // Initial load of all tasks (pending, processing, completed, failed, canceled)
+        // Initial load of non-terminal tasks plus standalone legacy (JobId == null) rows for the
+        // legacy task tables; terminal DAG job history (JobId != null) is paged directly from the
+        // database via QueryTerminalJobsAsync.
         using IServiceScope scope = _scopeFactory.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
         List<PersistedTask> all = await db
             .PersistedTasks.AsNoTracking()
+            .Where(t =>
+                t.Status == PersistedTaskStatus.Pending
+                || t.Status == PersistedTaskStatus.Processing
+                || t.JobId == null
+            )
             .ToListAsync(cancellationToken);
 
         List<TaskJob> activeJobs = await db
             .TaskJobs.AsNoTracking()
             .Include(j => j.Tasks)
+                .ThenInclude(t => t.Dependencies)
             .Where(j => j.Status == TaskJobStatus.Pending || j.Status == TaskJobStatus.Processing)
             .OrderByDescending(j => j.CreatedAt)
             .ToListAsync(cancellationToken);

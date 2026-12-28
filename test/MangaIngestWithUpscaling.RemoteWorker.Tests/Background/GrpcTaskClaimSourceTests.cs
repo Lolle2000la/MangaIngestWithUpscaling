@@ -13,8 +13,17 @@ namespace MangaIngestWithUpscaling.RemoteWorker.Tests.Background;
 /// would otherwise re-issue the rejected call roughly every 500 ms forever without ever claiming a
 /// task from such a server.
 /// </summary>
-public class GrpcTaskClaimSourceTests
+[Collection("GrpcHintRpcLatch")]
+public class GrpcTaskClaimSourceTests : IDisposable
 {
+    public GrpcTaskClaimSourceTests() => GrpcTaskClaimSource.ResetHintRpcLatchForTests();
+
+    public void Dispose()
+    {
+        GrpcTaskClaimSource.ResetHintRpcLatchForTests();
+        GC.SuppressFinalize(this);
+    }
+
     [Fact]
     [Trait("Category", "Unit")]
     public async Task UnimplementedHintRpc_FallsBackToTheUnhintedClaim()

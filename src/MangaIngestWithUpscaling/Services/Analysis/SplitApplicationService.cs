@@ -7,6 +7,7 @@ using MangaIngestWithUpscaling.Data.Analysis;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Shared.Constants;
@@ -27,9 +28,12 @@ public class SplitApplicationService(
     ITaskQueue taskQueue,
     IFileSystem fileSystem,
     ILogger<SplitApplicationService> logger,
-    IStringLocalizer<SplitApplicationService> localizer
+    IStringLocalizer<SplitApplicationService> localizer,
+    IServiceProvider? services = null
 ) : ISplitApplicationService
 {
+    private UnifiedTaskScheduler? Scheduler => services?.GetService<UnifiedTaskScheduler>();
+
     public async Task ApplySplitsAsync(
         int chapterId,
         int detectorVersion,
@@ -352,7 +356,21 @@ public class SplitApplicationService(
                         "Enqueuing a repair of the split pages of upscaled chapter {ChapterId}.",
                         chapterId
                     );
-                    await taskQueue.EnqueueAsync(new RepairUpscaleTask(chapter, effectiveProfile));
+                    var repairTask = new RepairUpscaleTask(chapter, effectiveProfile);
+                    if (Scheduler is { } scheduler)
+                    {
+                        await scheduler.EnqueueRepairJobAsync(
+                            repairTask.ChapterId,
+                            repairTask.UpscalerProfileId,
+                            repairTask.FriendlyEntryName,
+                            origin: "SplitApplication",
+                            cancellationToken: cancellationToken
+                        );
+                    }
+                    else
+                    {
+                        await taskQueue.EnqueueAsync(repairTask);
+                    }
                 }
             }
 

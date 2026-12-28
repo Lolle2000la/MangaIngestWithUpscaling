@@ -10,6 +10,7 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.ChapterRecognition;
@@ -53,7 +54,8 @@ public partial class IngestProcessor(
     IChapterProcessingService chapterProcessingService,
     ISplitProcessingCoordinator splitProcessingCoordinator,
     IStringLocalizer<IngestProcessor> localizer,
-    IChapterUpscaleSyncService? upscaleSyncService = null
+    IChapterUpscaleSyncService? upscaleSyncService = null,
+    UnifiedTaskScheduler? taskScheduler = null
 ) : IIngestProcessor
 {
     public async Task ProcessAsync(Library library, CancellationToken cancellationToken)
@@ -1975,8 +1977,25 @@ public partial class IngestProcessor(
         {
             if (!chaptersDeferredForSplit.Contains(chapterTuple.Id))
             {
-                var upscaleTask = new UpscaleTask(chapterTuple);
-                await taskQueue.EnqueueAsync(upscaleTask);
+                if (
+                    taskScheduler is not null
+                    && chapterTuple.Manga.Library.UpscalerProfile is not null
+                )
+                {
+                    await taskScheduler.EnqueueUpscaleJobAsync(
+                        chapterTuple.Id,
+                        chapterTuple.Manga.Library.UpscalerProfile.Id,
+                        updateIfProfileNew: false,
+                        friendlyEntryName: chapterTuple.FileName,
+                        origin: "Ingest",
+                        cancellationToken: cancellationToken
+                    );
+                }
+                else
+                {
+                    var upscaleTask = new UpscaleTask(chapterTuple);
+                    await taskQueue.EnqueueAsync(upscaleTask);
+                }
             }
             else
             {

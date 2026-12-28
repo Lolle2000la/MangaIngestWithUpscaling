@@ -49,18 +49,27 @@
     </div>
 }
 
-<MudGrid>
-    <MudItem lg="6" xs="12">
-        <TaskTable @key="@("standard-tasks")" Upscale="false" Title="@Loc["StandardTasks"]" OnClearCompleted="OnClearCompletedStandardTasks"
-            OnClearFailed="OnClearFailedStandardTasks" OnRetryFailed="OnRetryFailed" OnDelete="OnDelete"
-            OnCancel="OnCancelRunningTask" OnCancelPending="OnCancelPendingTask" OnRunNow="OnRunNow" />
-    </MudItem>
-    <MudItem lg="6" xs="12">
-        <TaskTable @key="@("upscale-tasks")" Upscale="true" Title="@Loc["UpscalingTasks"]" OnClearCompleted="OnClearCompletedUpscaleTasks"
-            OnClearFailed="OnClearFailedUpscaleTasks" OnRetryFailed="OnRetryFailed" OnDelete="OnDelete"
-            OnCancel="OnCancelRunningTask" OnCancelPending="OnCancelPendingTask" OnRunNow="OnRunNow" />
-    </MudItem>
-</MudGrid>
+@if (standardTasks.Count > 0 || upscaleTasks.Count > 0)
+{
+    <MudGrid>
+        @if (standardTasks.Count > 0)
+        {
+            <MudItem lg="@(upscaleTasks.Count > 0 ? 6 : 12)" xs="12">
+                <TaskTable @key="@("standard-tasks")" Upscale="false" Title="@Loc["StandardTasks"]" OnClearCompleted="OnClearCompletedStandardTasks"
+                    OnClearFailed="OnClearFailedStandardTasks" OnRetryFailed="OnRetryFailed" OnDelete="OnDelete"
+                    OnCancel="OnCancelRunningTask" OnCancelPending="OnCancelPendingTask" OnRunNow="OnRunNow" />
+            </MudItem>
+        }
+        @if (upscaleTasks.Count > 0)
+        {
+            <MudItem lg="@(standardTasks.Count > 0 ? 6 : 12)" xs="12">
+                <TaskTable @key="@("upscale-tasks")" Upscale="true" Title="@Loc["UpscalingTasks"]" OnClearCompleted="OnClearCompletedUpscaleTasks"
+                    OnClearFailed="OnClearFailedUpscaleTasks" OnRetryFailed="OnRetryFailed" OnDelete="OnDelete"
+                    OnCancel="OnCancelRunningTask" OnCancelPending="OnCancelPendingTask" OnRunNow="OnRunNow" />
+            </MudItem>
+        }
+    </MudGrid>
+}
 
 @if (_activeJobs.Count > 0)
 {
@@ -69,17 +78,28 @@
         <MudSimpleTable Dense="true" Hover="true">
             <thead>
                 <tr>
+                    <th style="width: 40px;"></th>
                     <th>@Loc["Col_Job"]</th>
                     <th>@Loc["Col_Kind"]</th>
                     <th>@Loc["Col_Status"]</th>
                     <th>@Loc["Col_Origin"]</th>
                     <th>@Loc["Col_Steps"]</th>
+                    <th>@Loc["Col_Actions"]</th>
                 </tr>
             </thead>
             <tbody>
                 @foreach (TaskJob job in _activeJobs)
                 {
+                    bool expanded = _expandedActiveJobIds.Contains(job.Id);
+                    bool canCancel = HasCancellableSteps(job);
                     <tr>
+                        <td>
+                            <MudIconButton Size="Size.Small"
+                                Icon="@(expanded ? Icons.Material.Filled.ExpandLess : Icons.Material.Filled.ExpandMore)"
+                                OnClick="@(() => ToggleActiveJob(job.Id))"
+                                title="@(expanded ? Loc["CollapseSteps"] : Loc["ExpandSteps"])"
+                                data-testid="@($"toggle-active-job-{job.Id}")" />
+                        </td>
                         <td>#@job.Id</td>
                         <td>@job.Kind</td>
                         <td>@job.Status</td>
@@ -105,7 +125,25 @@
                                 </div>
                             }
                         </td>
+                        <td>
+                            @if (canCancel)
+                            {
+                                <MudButton Size="Size.Small" Variant="Variant.Outlined" Color="Color.Error"
+                                    OnClick="@(() => OnCancelJobAsync(job.Id))"
+                                    data-testid="@($"cancel-job-{job.Id}")">
+                                    @Loc["CancelJob"]
+                                </MudButton>
+                            }
+                        </td>
                     </tr>
+                    @if (expanded)
+                    {
+                        <tr>
+                            <td colspan="7" class="pa-2">
+                                @RenderJobSteps(job)
+                            </td>
+                        </tr>
+                    }
                 }
             </tbody>
         </MudSimpleTable>
@@ -127,6 +165,7 @@
             <MudIconButton Icon="@Icons.Material.Filled.Refresh" Size="Size.Small" OnClick="ReloadHistoryAsync" title="@Loc["Refresh"]" />
         </ToolBarContent>
         <HeaderContent>
+            <MudTh style="width: 40px;"></MudTh>
             <MudTh>@Loc["Col_Job"]</MudTh>
             <MudTh>@Loc["Col_Kind"]</MudTh>
             <MudTh>@Loc["Col_Status"]</MudTh>
@@ -135,6 +174,16 @@
             <MudTh>@Loc["Col_Steps"]</MudTh>
         </HeaderContent>
         <RowTemplate>
+            @{
+                bool expanded = _expandedHistoryJobIds.Contains(context.Id);
+            }
+            <MudTd>
+                <MudIconButton Size="Size.Small"
+                    Icon="@(expanded ? Icons.Material.Filled.ExpandLess : Icons.Material.Filled.ExpandMore)"
+                    OnClick="@(() => ToggleHistoryJob(context.Id))"
+                    title="@(expanded ? Loc["CollapseSteps"] : Loc["ExpandSteps"])"
+                    data-testid="@($"toggle-history-job-{context.Id}")" />
+            </MudTd>
             <MudTd>#@context.Id</MudTd>
             <MudTd>@context.Kind</MudTd>
             <MudTd>
@@ -162,6 +211,16 @@
                 }
             </MudTd>
         </RowTemplate>
+        <ChildRowContent>
+            @if (_expandedHistoryJobIds.Contains(context.Id))
+            {
+                <MudTr>
+                    <td colspan="7" class="pa-2">
+                        @RenderJobSteps(context)
+                    </td>
+                </MudTr>
+            }
+        </ChildRowContent>
         <PagerContent>
             <MudTablePager PageSizeOptions="new int[] { 15, 30, 50 }" />
         </PagerContent>
@@ -192,6 +251,94 @@
     private SpoolPressureLevel _spoolPressure = SpoolPressureLevel.Normal;
     private MudTable<TaskJob>? _historyTable;
     private TaskJobStatus? _historyStatusFilter;
+    private readonly HashSet<int> _expandedActiveJobIds = [];
+    private readonly HashSet<int> _expandedHistoryJobIds = [];
+
+    private void ToggleActiveJob(int jobId)
+    {
+        if (!_expandedActiveJobIds.Add(jobId))
+        {
+            _expandedActiveJobIds.Remove(jobId);
+        }
+    }
+
+    private void ToggleHistoryJob(int jobId)
+    {
+        if (!_expandedHistoryJobIds.Add(jobId))
+        {
+            _expandedHistoryJobIds.Remove(jobId);
+        }
+    }
+
+    private static bool HasCancellableSteps(TaskJob job) =>
+        job.Tasks.Any(t =>
+            (t.Status == PersistedTaskStatus.Pending && TaskLockingPolicy.CanCancelPending(t))
+            || (
+                t.Status == PersistedTaskStatus.Processing
+                && t.IsCancellable
+                && TaskLockingPolicy.CanCancelRunning(t)
+            )
+        );
+
+    private static Color GetStepStatusColor(PersistedTaskStatus status) =>
+        status switch
+        {
+            PersistedTaskStatus.Completed => Color.Success,
+            PersistedTaskStatus.Processing => Color.Info,
+            PersistedTaskStatus.Failed => Color.Error,
+            PersistedTaskStatus.Canceled => Color.Warning,
+            _ => Color.Default,
+        };
+
+    private RenderFragment RenderJobSteps(TaskJob job) =>
+        @<div class="d-flex flex-column gap-1" data-testid="@($"job-steps-{job.Id}")">
+            @foreach (PersistedTask step in job.Tasks.OrderBy(t => t.Order).ThenBy(t => t.Id))
+            {
+                <div class="d-flex flex-wrap align-center gap-2 py-1">
+                    <MudText Typo="Typo.caption">#@step.Id</MudText>
+                    <MudChip T="string" Size="Size.Small" Variant="Variant.Outlined">@step.TaskType</MudChip>
+                    <MudChip T="string" Size="Size.Small" Color="@GetStepStatusColor(step.Status)" Variant="Variant.Filled">@step.Status</MudChip>
+                    @foreach (string capability in step.RequiredCapabilities)
+                    {
+                        <MudChip T="string" Size="Size.Small" Color="Color.Secondary" Variant="Variant.Outlined">@capability</MudChip>
+                    }
+                    @if (!string.IsNullOrWhiteSpace(step.AssignedWorkerId))
+                    {
+                        <MudChip T="string" Size="Size.Small" Color="Color.Info" Variant="Variant.Text">@step.AssignedWorkerId</MudChip>
+                    }
+                    @if (step.Dependencies is { Count: > 0 })
+                    {
+                        <MudText Typo="Typo.caption">
+                            @string.Format(Loc["DependsOn"], string.Join(", ", step.Dependencies.Select(d => $"#{d.DependsOnTaskId}")))
+                        </MudText>
+                    }
+                    @if (!string.IsNullOrWhiteSpace(step.WaitingReason))
+                    {
+                        <MudText Typo="Typo.caption" Color="Color.Warning">@step.WaitingReason</MudText>
+                    }
+                    @if (!string.IsNullOrWhiteSpace(step.ErrorSummary))
+                    {
+                        <MudText Typo="Typo.caption" Color="Color.Error">@step.ErrorSummary</MudText>
+                    }
+                </div>
+            }
+        </div>;
+
+    private async Task OnCancelJobAsync(int jobId)
+    {
+        try
+        {
+            await TaskRegistry.CancelJobAsync(jobId);
+            Snackbar.Add(string.Format(Loc["CancelJob_Requested"], jobId), Severity.Info);
+            StateHasChanged();
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to cancel job {JobId}", jobId);
+            Snackbar.Add(string.Format(Loc["Error_CancelJob"], ex.Message), Severity.Error);
+            StateHasChanged();
+        }
+    }
 
     private async Task<TableData<TaskJob>> LoadTerminalJobsAsync(
         TableState state,

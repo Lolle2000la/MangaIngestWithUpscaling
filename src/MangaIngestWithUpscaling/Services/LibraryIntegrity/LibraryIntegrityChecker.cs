@@ -9,6 +9,7 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
@@ -50,7 +51,8 @@ public partial class LibraryIntegrityChecker(
     LibraryArchiveInspector? archiveInspector = null,
     IChapterUpscaleSyncService? upscaleSyncService = null,
     IChapterUpscaleMetadataService? upscaleMetadataService = null,
-    IDeletionMarkerQuery? deletionMarkers = null
+    IDeletionMarkerQuery? deletionMarkers = null,
+    UnifiedTaskScheduler? taskScheduler = null
 ) : ILibraryIntegrityChecker
 {
     // Bound concurrency to avoid overloading disk/CPU and to keep services thread-safe
@@ -328,10 +330,16 @@ public partial class LibraryIntegrityChecker(
             CancellationToken = ct,
         };
 
+        var busyChapterIds = new ConcurrentBag<int>();
         await Parallel.ForEachAsync(chapterIds, parallelOptions, async (chapterId, token) =>
         {
-            chapterSnapshots.TryGetValue(chapterId, out Chapter? chapterSnapshot);
-            bool changed = await ProcessChapterByIdAsync(chapterSnapshot, token, scanCache);
+            bool changed = await ProcessChapterWithLeasingAsync(
+                chapterId,
+                chapterSnapshots,
+                scanCache,
+                busyChapterIds,
+                token
+            );
             if (changed)
             {
                 Interlocked.Exchange(ref anyChange, 1);
@@ -351,6 +359,20 @@ public partial class LibraryIntegrityChecker(
                 );
             }
         });
+
+        if (
+            !busyChapterIds.IsEmpty
+            && await RetryBusyChaptersWithLeasingAsync(
+                busyChapterIds,
+                chapterSnapshots,
+                scanCache,
+                $"library '{library.Name}'",
+                ct
+            )
+        )
+        {
+            Interlocked.Exchange(ref anyChange, 1);
+        }
 
         // Commit deferred missing-chapter removals after all chapters were observed, before the
         // orphan scan, so the commit validates a fresh library-wide view under one epoch/gate.
@@ -498,10 +520,16 @@ public partial class LibraryIntegrityChecker(
             CancellationToken = ct,
         };
 
+        var busyChapterIds = new ConcurrentBag<int>();
         await Parallel.ForEachAsync(chapterIds, parallelOptions, async (chapterId, token) =>
         {
-            chapterSnapshots.TryGetValue(chapterId, out Chapter? chapterSnapshot);
-            bool changed = await ProcessChapterByIdAsync(chapterSnapshot, token, scanCache);
+            bool changed = await ProcessChapterWithLeasingAsync(
+                chapterId,
+                chapterSnapshots,
+                scanCache,
+                busyChapterIds,
+                token
+            );
             if (changed)
             {
                 Interlocked.Exchange(ref anyChange, 1);
@@ -517,6 +545,20 @@ public partial class LibraryIntegrityChecker(
                 )
             );
         });
+
+        if (
+            !busyChapterIds.IsEmpty
+            && await RetryBusyChaptersWithLeasingAsync(
+                busyChapterIds,
+                chapterSnapshots,
+                scanCache,
+                $"manga '{manga.PrimaryTitle}'",
+                ct
+            )
+        )
+        {
+            Interlocked.Exchange(ref anyChange, 1);
+        }
 
         if (library != null)
         {
@@ -548,6 +590,87 @@ public partial class LibraryIntegrityChecker(
             )
         );
         return anyChange == 1;
+    }
+
+    private const int MaxDynamicLeaseRetryAttempts = 3;
+
+    private async Task<bool> ProcessChapterWithLeasingAsync(
+        int chapterId,
+        IReadOnlyDictionary<int, Chapter> chapterSnapshots,
+        LibraryScanCache scanCache,
+        ConcurrentBag<int> busyChapterIds,
+        CancellationToken ct
+    )
+    {
+        TaskExecutionScope? execContext = TaskExecutionContext.Current;
+        if (execContext is not null)
+        {
+            using IDisposable? lease = await execContext.TryAcquireDynamicLeaseAsync(
+                [TaskLockRequest.Chapter(chapterId, TaskLockMode.Exclusive)],
+                ct
+            );
+            if (lease is null)
+            {
+                busyChapterIds.Add(chapterId);
+                return false;
+            }
+
+            chapterSnapshots.TryGetValue(chapterId, out Chapter? leasedSnapshot);
+            return await ProcessChapterByIdAsync(leasedSnapshot, ct, scanCache);
+        }
+
+        chapterSnapshots.TryGetValue(chapterId, out Chapter? chapterSnapshot);
+        return await ProcessChapterByIdAsync(chapterSnapshot, ct, scanCache);
+    }
+
+    private async Task<bool> RetryBusyChaptersWithLeasingAsync(
+        ConcurrentBag<int> busyChapterIds,
+        IReadOnlyDictionary<int, Chapter> chapterSnapshots,
+        LibraryScanCache scanCache,
+        string scopeDescription,
+        CancellationToken ct
+    )
+    {
+        bool anyChange = false;
+        List<int> remaining = busyChapterIds.Distinct().ToList();
+        for (
+            int attempt = 1;
+            attempt <= MaxDynamicLeaseRetryAttempts && remaining.Count > 0;
+            attempt++
+        )
+        {
+            await Task.Delay(TimeSpan.FromMilliseconds(250 * attempt), ct);
+            var nextBusy = new ConcurrentBag<int>();
+            foreach (int chapterId in remaining)
+            {
+                if (
+                    await ProcessChapterWithLeasingAsync(
+                        chapterId,
+                        chapterSnapshots,
+                        scanCache,
+                        nextBusy,
+                        ct
+                    )
+                )
+                {
+                    anyChange = true;
+                }
+            }
+
+            remaining = nextBusy.Distinct().ToList();
+        }
+
+        foreach (int chapterId in remaining)
+        {
+            logger.LogWarning(
+                "Skipping chapter {ChapterId} in {ScopeDescription} because it remained busy after {MaxAttempts} dynamic lease retry attempts.",
+                chapterId,
+                scopeDescription,
+                MaxDynamicLeaseRetryAttempts
+            );
+        }
+
+        return anyChange;
     }
 
     /// <inheritdoc/>
@@ -6428,11 +6551,24 @@ public partial class LibraryIntegrityChecker(
                         // Schedule repair task instead of deleting
                         if (chapter.Manga?.EffectiveUpscalerProfile != null)
                         {
-                            var repairTask = new RepairUpscaleTask(
-                                chapter,
-                                chapter.Manga.EffectiveUpscalerProfile
-                            );
-                            await taskQueue.EnqueueAsync(repairTask);
+                            if (taskScheduler is not null)
+                            {
+                                await taskScheduler.EnqueueRepairJobAsync(
+                                    chapter.Id,
+                                    chapter.Manga.EffectiveUpscalerProfile.Id,
+                                    chapter.FileName,
+                                    origin: "IntegrityCheck",
+                                    cancellationToken: cancellationToken ?? CancellationToken.None
+                                );
+                            }
+                            else
+                            {
+                                var repairTask = new RepairUpscaleTask(
+                                    chapter,
+                                    chapter.Manga.EffectiveUpscalerProfile
+                                );
+                                await taskQueue.EnqueueAsync(repairTask);
+                            }
 
                             logger.LogInformation(
                                 "Scheduled repair task for chapter {chapterFileName} ({chapterId}) of {seriesTitle}",
@@ -6577,11 +6713,24 @@ public partial class LibraryIntegrityChecker(
 
                     if (!hasExistingRepairTask)
                     {
-                        var repairTask = new RepairUpscaleTask(
-                            chapter,
-                            chapter.Manga.EffectiveUpscalerProfile
-                        );
-                        await taskQueue.EnqueueAsync(repairTask);
+                        if (taskScheduler is not null)
+                        {
+                            await taskScheduler.EnqueueRepairJobAsync(
+                                chapter.Id,
+                                chapter.Manga.EffectiveUpscalerProfile.Id,
+                                chapter.FileName,
+                                origin: "IntegrityCheck",
+                                cancellationToken: cancellationToken ?? CancellationToken.None
+                            );
+                        }
+                        else
+                        {
+                            var repairTask = new RepairUpscaleTask(
+                                chapter,
+                                chapter.Manga.EffectiveUpscalerProfile
+                            );
+                            await taskQueue.EnqueueAsync(repairTask);
+                        }
 
                         logger.LogInformation(
                             "Scheduled repair task for damaged chapter {chapterFileName} ({chapterId}) of {seriesTitle}",

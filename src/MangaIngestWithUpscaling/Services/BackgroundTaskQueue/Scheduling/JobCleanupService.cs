@@ -14,10 +14,12 @@ namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 public sealed class JobCleanupService(
     IServiceScopeFactory scopeFactory,
     SpoolAdmissionController spoolAdmission,
-    ILogger<JobCleanupService> logger
+    ILogger<JobCleanupService> logger,
+    JobStagingStore? stagingStore = null
 ) : BackgroundService
 {
     private static readonly TimeSpan Interval = TimeSpan.FromMinutes(30);
+    private static readonly TimeSpan OrphanStagingMinAge = TimeSpan.FromHours(1);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -49,6 +51,22 @@ public sealed class JobCleanupService(
                 .ConfigureAwait(false);
 
             spoolAdmission.ReplacePinnedKeys(activeKeys);
+
+            if (stagingStore is not null)
+            {
+                HashSet<string> activeKeySet = new(activeKeys, StringComparer.Ordinal);
+                int deleted = stagingStore.DeleteOrphanedStagingDirectories(
+                    activeKeySet,
+                    OrphanStagingMinAge
+                );
+                if (deleted > 0)
+                {
+                    logger.LogInformation(
+                        "Deleted {Count} orphaned job staging director(y/ies).",
+                        deleted
+                    );
+                }
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {

@@ -3,6 +3,7 @@ using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
@@ -391,7 +392,8 @@ internal static class ChapterMergePostCommitRecoveryCore
         ITaskQueue taskQueue,
         Chapter chapter,
         UpscalerProfile profile,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        UnifiedTaskScheduler? scheduler = null
     )
     {
         List<PersistedTask> existing = await PersistedTaskQueries
@@ -410,7 +412,20 @@ internal static class ChapterMergePostCommitRecoveryCore
             return false;
         }
 
-        await taskQueue.EnqueueAsync(new UpscaleTask(chapter, profile));
+        if (scheduler is not null)
+        {
+            await scheduler.EnqueueUpscaleJobAsync(
+                chapter.Id,
+                profile.Id,
+                origin: "ChapterMergeRecovery",
+                cancellationToken: cancellationToken
+            );
+        }
+        else
+        {
+            await taskQueue.EnqueueAsync(new UpscaleTask(chapter, profile));
+        }
+
         return true;
     }
 }

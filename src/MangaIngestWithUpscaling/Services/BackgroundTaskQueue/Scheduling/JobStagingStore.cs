@@ -52,11 +52,83 @@ public sealed class JobStagingStore(PageSpoolStore spoolStore, ILogger<JobStagin
         AllowTrailingCommas = true,
     };
 
+    public string StagingRoot => Path.Combine(spoolStore.SpoolParent, "staging");
+
     public string GetStagingDirectory(string stagingKey)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(stagingKey);
         string safeKey = PageSpoolStore.GetSanitizedTaskKey(stagingKey);
-        return Path.Combine(spoolStore.SpoolParent, "staging", safeKey);
+        return Path.Combine(StagingRoot, safeKey);
+    }
+
+    public IReadOnlyList<string> EnumerateStagingDirectories()
+    {
+        string root = StagingRoot;
+        if (!Directory.Exists(root))
+        {
+            return [];
+        }
+
+        return [.. Directory.EnumerateDirectories(root)];
+    }
+
+    /// <summary>
+    ///     Deletes staging directories whose directory name does not match any raw or sanitized key
+    ///     in <paramref name="activeKeys" /> and whose last-write time is older than
+    ///     <paramref name="minAge" />.
+    /// </summary>
+    public int DeleteOrphanedStagingDirectories(IReadOnlySet<string> activeKeys, TimeSpan minAge)
+    {
+        string root = StagingRoot;
+        if (!Directory.Exists(root))
+        {
+            return 0;
+        }
+
+        HashSet<string> allowedNames = new(StringComparer.Ordinal);
+        foreach (string key in activeKeys)
+        {
+            if (string.IsNullOrWhiteSpace(key))
+            {
+                continue;
+            }
+
+            allowedNames.Add(key);
+            allowedNames.Add(PageSpoolStore.GetSanitizedTaskKey(key));
+        }
+
+        DateTime cutoffUtc = DateTime.UtcNow - minAge;
+        int deleted = 0;
+
+        foreach (string dir in EnumerateStagingDirectories())
+        {
+            string dirName = Path.GetFileName(dir);
+            if (allowedNames.Contains(dirName))
+            {
+                continue;
+            }
+
+            try
+            {
+                if (Directory.GetLastWriteTimeUtc(dir) > cutoffUtc)
+                {
+                    continue;
+                }
+
+                Directory.Delete(dir, recursive: true);
+                deleted++;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning(
+                    ex,
+                    "Failed to delete orphaned job staging directory {Directory}; leaving for next cleanup pass.",
+                    dir
+                );
+            }
+        }
+
+        return deleted;
     }
 
     public async Task WriteRepairManifestAsync(

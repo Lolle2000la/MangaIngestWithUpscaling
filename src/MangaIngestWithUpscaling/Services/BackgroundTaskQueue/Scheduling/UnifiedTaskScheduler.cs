@@ -221,6 +221,59 @@ public sealed class UnifiedTaskScheduler : IDisposable
         }
     }
 
+    /// <summary>
+    ///     Unregisters remote workers that have not checked in within <paramref name="maxIdle" />
+    ///     and do not hold any active task lease. Local workers are never removed.
+    /// </summary>
+    public int UnregisterStaleWorkers(TimeSpan maxIdle)
+    {
+        DateTime cutoff = DateTime.UtcNow - maxIdle;
+        int removedCount = 0;
+
+        lock (_stateLock)
+        {
+            var busyWorkerIds = _activeLeases
+                .Values.Select(l => l.Worker.WorkerId)
+                .ToHashSet(StringComparer.Ordinal);
+
+            var staleIds = _workers
+                .Where(kvp =>
+                    kvp.Value.Reg.Kind == WorkerKind.Remote
+                    && kvp.Value.RegisteredAtUtc < cutoff
+                    && !busyWorkerIds.Contains(kvp.Key)
+                )
+                .Select(kvp => kvp.Key)
+                .ToList();
+
+            foreach (string id in staleIds)
+            {
+                if (_workers.Remove(id))
+                {
+                    removedCount++;
+                }
+            }
+
+            if (removedCount > 0)
+            {
+                var remainingGroups = _workers.Values.Select(w => w.Reg.GroupId).ToHashSet();
+                foreach (string groupId in _groups.Keys.ToList())
+                {
+                    if (!remainingGroups.Contains(groupId))
+                    {
+                        _groups.Remove(groupId);
+                    }
+                }
+            }
+        }
+
+        if (removedCount > 0)
+        {
+            WorkersChanged?.Invoke();
+        }
+
+        return removedCount;
+    }
+
     public IReadOnlyList<WorkerStatusSnapshot> GetWorkersSnapshot()
     {
         lock (_stateLock)
@@ -1592,6 +1645,9 @@ public sealed class UnifiedTaskScheduler : IDisposable
                 )
                 .ConfigureAwait(false);
         }
+
+        // Remove remote workers that have gone idle without holding any active lease.
+        UnregisterStaleWorkers(TimeSpan.FromMinutes(5));
     }
 
     public async Task ReconcileStartupAsync(CancellationToken cancellationToken = default)
@@ -1958,6 +2014,8 @@ public sealed class UnifiedTaskScheduler : IDisposable
 
             dbContext.TaskJobs.Remove(job);
             await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            job.Status = TaskJobStatus.Canceled;
+            await NotifyJobChangedAsync(job).ConfigureAwait(false);
             return;
         }
 

@@ -3,6 +3,7 @@ using AutoRegisterInject;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.Analysis;
@@ -18,9 +19,12 @@ public class SplitProcessingService(
     ILogger<SplitProcessingService> logger,
     ITaskQueue taskQueue,
     IFileSystem fileSystem,
-    ISplitProcessingStateManager stateManager
+    ISplitProcessingStateManager stateManager,
+    IServiceProvider? services = null
 ) : ISplitProcessingService
 {
+    private UnifiedTaskScheduler? Scheduler => services?.GetService<UnifiedTaskScheduler>();
+
     public async Task ProcessDetectionResultAsync(
         int chapterId,
         SplitDetectionResult result,
@@ -201,11 +205,40 @@ public class SplitProcessingService(
                     )
                 )
                 {
-                    await taskQueue.EnqueueAsync(new RepairUpscaleTask(chapter));
+                    var repairTask = new RepairUpscaleTask(chapter);
+                    if (Scheduler is { } scheduler)
+                    {
+                        await scheduler.EnqueueRepairJobAsync(
+                            repairTask.ChapterId,
+                            repairTask.UpscalerProfileId,
+                            repairTask.FriendlyEntryName,
+                            origin: "SplitDetection",
+                            cancellationToken: cancellationToken
+                        );
+                    }
+                    else
+                    {
+                        await taskQueue.EnqueueAsync(repairTask);
+                    }
                 }
                 else
                 {
-                    await taskQueue.EnqueueAsync(new UpscaleTask(chapter));
+                    var upscaleTask = new UpscaleTask(chapter);
+                    if (Scheduler is { } scheduler)
+                    {
+                        await scheduler.EnqueueUpscaleJobAsync(
+                            upscaleTask.ChapterId,
+                            upscaleTask.UpscalerProfileId,
+                            upscaleTask.UpdateIfProfileNew,
+                            upscaleTask.FriendlyEntryName,
+                            origin: "SplitDetection",
+                            cancellationToken: cancellationToken
+                        );
+                    }
+                    else
+                    {
+                        await taskQueue.EnqueueAsync(upscaleTask);
+                    }
                 }
             }
         }
@@ -236,11 +269,40 @@ public class SplitProcessingService(
                     )
                 )
                 {
-                    await taskQueue.EnqueueAsync(new RepairUpscaleTask(chapter));
+                    var repairTask = new RepairUpscaleTask(chapter);
+                    if (Scheduler is { } scheduler)
+                    {
+                        await scheduler.EnqueueRepairJobAsync(
+                            repairTask.ChapterId,
+                            repairTask.UpscalerProfileId,
+                            repairTask.FriendlyEntryName,
+                            origin: "SplitDetection",
+                            cancellationToken: cancellationToken
+                        );
+                    }
+                    else
+                    {
+                        await taskQueue.EnqueueAsync(repairTask);
+                    }
                 }
                 else
                 {
-                    await taskQueue.EnqueueAsync(new UpscaleTask(chapter));
+                    var upscaleTask = new UpscaleTask(chapter);
+                    if (Scheduler is { } scheduler)
+                    {
+                        await scheduler.EnqueueUpscaleJobAsync(
+                            upscaleTask.ChapterId,
+                            upscaleTask.UpscalerProfileId,
+                            upscaleTask.UpdateIfProfileNew,
+                            upscaleTask.FriendlyEntryName,
+                            origin: "SplitDetection",
+                            cancellationToken: cancellationToken
+                        );
+                    }
+                    else
+                    {
+                        await taskQueue.EnqueueAsync(upscaleTask);
+                    }
                 }
             }
         }
@@ -253,7 +315,16 @@ public class SplitProcessingService(
             .Chapters.Include(c => c.Manga)
             .FirstOrDefaultAsync(c => c.Id == chapterId);
 
-        if (chapter != null)
+        if (Scheduler is { } scheduler)
+        {
+            await scheduler.EnqueueSplitPipelineAsync(
+                chapterId,
+                SplitDetectionService.CURRENT_DETECTOR_VERSION,
+                autoApply: false,
+                origin: "SplitDetection"
+            );
+        }
+        else if (chapter != null)
         {
             await taskQueue.EnqueueAsync(
                 new DetectSplitCandidatesTask(

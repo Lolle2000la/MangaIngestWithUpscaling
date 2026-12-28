@@ -2,6 +2,7 @@
 using MangaIngestWithUpscaling.Services.Background;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
@@ -78,6 +79,7 @@ public static class ServiceRegistration
             registry.Register<UpscalePagesTask, UpscalePagesHandler>();
             registry.Register<CommitRepairTask, CommitRepairHandler>();
             registry.Register<FinalizeUpscaleTask, FinalizeUpscaleHandler>();
+            registry.Register<DetectSplitCandidatesTask, DetectSplitCandidatesHandler>();
             return registry;
         });
         services.AddSingleton(sp =>

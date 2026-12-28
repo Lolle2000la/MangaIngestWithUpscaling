@@ -6,6 +6,7 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.Upscaling;
@@ -37,7 +38,8 @@ public class ChapterMergeCoordinator(
     IChapterMergePostCommitRecoveryService? postCommitRecoveryService = null,
     IUpscalerJsonHandlingService? upscalerJsonHandlingService = null,
     IChapterUpscaleSyncService? chapterUpscaleSyncService = null,
-    IChapterUpscaleMetadataService? pageMetadataService = null
+    IChapterUpscaleMetadataService? pageMetadataService = null,
+    IServiceProvider? services = null
 ) : IChapterMergeCoordinator
 {
     private static readonly AsyncLocal<Action<ChapterMergePlan>?> BeforeJournaledWriteHookForTest =
@@ -3218,7 +3220,21 @@ public class ChapterMergeCoordinator(
 
         // Queue a new upscale task for the updated merged chapter
         var upscaleTask = new UpscaleTask(existingMergedChapter);
-        await taskQueue.EnqueueAsync(upscaleTask);
+        if (services?.GetService<UnifiedTaskScheduler>() is { } scheduler)
+        {
+            await scheduler.EnqueueUpscaleJobAsync(
+                upscaleTask.ChapterId,
+                upscaleTask.UpscalerProfileId,
+                upscaleTask.UpdateIfProfileNew,
+                upscaleTask.FriendlyEntryName,
+                origin: "ChapterMerge",
+                cancellationToken: cancellationToken
+            );
+        }
+        else
+        {
+            await taskQueue.EnqueueAsync(upscaleTask);
+        }
 
         logger.LogInformation(
             "Queued new upscale task for existing merged chapter {FileName} (Chapter ID: {ChapterId}) after adding new parts",

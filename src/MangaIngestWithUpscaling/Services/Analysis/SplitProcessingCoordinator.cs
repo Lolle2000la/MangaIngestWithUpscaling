@@ -4,6 +4,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.Analysis;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Shared.Constants;
@@ -22,9 +23,12 @@ public class SplitProcessingCoordinator(
     IChapterChangedNotifier chapterChangedNotifier,
     IFileSystem fileSystem,
     ILogger<SplitProcessingCoordinator> logger,
-    ISplitProcessingStateManager stateManager
+    ISplitProcessingStateManager stateManager,
+    IServiceProvider? services = null
 ) : ISplitProcessingCoordinator
 {
+    private UnifiedTaskScheduler? Scheduler => services?.GetService<UnifiedTaskScheduler>();
+
     public async Task<bool> ShouldProcessAsync(
         int chapterId,
         StripDetectionMode mode,
@@ -286,7 +290,17 @@ public class SplitProcessingCoordinator(
             .Chapters.Include(c => c.Manga)
             .FirstOrDefaultAsync(c => c.Id == chapterId, cancellationToken);
 
-        if (chapter != null)
+        if (Scheduler is { } scheduler)
+        {
+            await scheduler.EnqueueSplitPipelineAsync(
+                chapterId,
+                SplitDetectionService.CURRENT_DETECTOR_VERSION,
+                autoApply: false,
+                origin: "SplitDetection",
+                cancellationToken: cancellationToken
+            );
+        }
+        else if (chapter != null)
         {
             await taskQueue.EnqueueAsync(
                 new DetectSplitCandidatesTask(
@@ -346,7 +360,17 @@ public class SplitProcessingCoordinator(
                 continue;
             }
 
-            if (chapters.TryGetValue(id, out var chapter))
+            if (Scheduler is { } scheduler)
+            {
+                await scheduler.EnqueueSplitPipelineAsync(
+                    id,
+                    SplitDetectionService.CURRENT_DETECTOR_VERSION,
+                    autoApply: false,
+                    origin: "SplitDetection",
+                    cancellationToken: cancellationToken
+                );
+            }
+            else if (chapters.TryGetValue(id, out var chapter))
             {
                 await taskQueue.EnqueueAsync(
                     new DetectSplitCandidatesTask(
@@ -541,11 +565,40 @@ public class SplitProcessingCoordinator(
                 )
             )
             {
-                await taskQueue.EnqueueAsync(new RepairUpscaleTask(chapter));
+                var repairTask = new RepairUpscaleTask(chapter);
+                if (Scheduler is { } scheduler)
+                {
+                    await scheduler.EnqueueRepairJobAsync(
+                        repairTask.ChapterId,
+                        repairTask.UpscalerProfileId,
+                        repairTask.FriendlyEntryName,
+                        origin: "SplitsApplied",
+                        cancellationToken: cancellationToken
+                    );
+                }
+                else
+                {
+                    await taskQueue.EnqueueAsync(repairTask);
+                }
             }
             else
             {
-                await taskQueue.EnqueueAsync(new UpscaleTask(chapter));
+                var upscaleTask = new UpscaleTask(chapter);
+                if (Scheduler is { } scheduler)
+                {
+                    await scheduler.EnqueueUpscaleJobAsync(
+                        upscaleTask.ChapterId,
+                        upscaleTask.UpscalerProfileId,
+                        upscaleTask.UpdateIfProfileNew,
+                        upscaleTask.FriendlyEntryName,
+                        origin: "SplitsApplied",
+                        cancellationToken: cancellationToken
+                    );
+                }
+                else
+                {
+                    await taskQueue.EnqueueAsync(upscaleTask);
+                }
             }
         }
     }
