@@ -113,6 +113,7 @@
     [Parameter, EditorRequired] public required Library Library { get; set; }
     private CancellationTokenSource? lastPreviewGeneration;
     private readonly object _generationSync = new();
+    private readonly SemaphoreSlim _dbQueryGate = new(1, 1);
     private volatile bool _disposed;
     private int _activeGenerations;
     private TaskCompletionSource? _generationsCompleted;
@@ -467,9 +468,25 @@
             foreach (var series in seriesSnapshots)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                await foreach (var chapter in dbContext.Chapters.Include(c => c.Manga).ThenInclude(m => m.Library)
-                    .Where(c => c.MangaId == series.Id)
-                    .AsAsyncEnumerable().WithCancellation(cancellationToken))
+                // Serialize and materialize the EF query so overlapping preview generations cannot
+                // hold an open reader on a shared ApplicationDbContext across metadata I/O.
+                List<Chapter> chapters;
+                await _dbQueryGate.WaitAsync(cancellationToken);
+                try
+                {
+                    chapters = await dbContext
+                        .Chapters.AsNoTracking()
+                        .Include(c => c.Manga)
+                        .ThenInclude(m => m.Library)
+                        .Where(c => c.MangaId == series.Id)
+                        .ToListAsync(cancellationToken);
+                }
+                finally
+                {
+                    _dbQueryGate.Release();
+                }
+
+                foreach (var chapter in chapters)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     var meta = await metadataHandlingService.GetSeriesAndTitleFromComicInfoAsync(chapter.NotUpscaledFullPath);

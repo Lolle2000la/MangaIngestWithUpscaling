@@ -45,7 +45,7 @@ public sealed class UpscalePagesHandlerTests : IDisposable
     }
 
     [Fact]
-    public async Task ExecuteAsync_NonRepairWithStagingKey_InvokesUpscaleExecutorAndWritesStage()
+    public async Task ExecuteAsync_NonRepairWithStagingKey_InvokesInferenceToStageAndWritesStage()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         var payload = new UpscalePagesTask(
@@ -62,17 +62,36 @@ public sealed class UpscalePagesHandlerTests : IDisposable
             assignedWorkerId: "local",
             stagingKey: "stage-42"
         );
+        var expectedStage = new DurableUpscaleStage(
+            ChapterId: 42,
+            UpscalerProfileId: 7,
+            UpdateIfProfileNew: true,
+            StagedArchivePath: "/tmp/staged-42.cbz",
+            SourceFingerprint: "abc123",
+            EngineIdentity: null,
+            CreatedAtUtc: DateTime.UtcNow
+        );
+        _upscaleExecutor
+            .ExecuteInferenceToStageAsync(
+                new LocalChapterUpscaleRequest(42, 7, true, "Chapter 42"),
+                payload.Progress,
+                ct
+            )
+            .Returns(expectedStage);
 
         TaskOutcome outcome = await _handler.ExecuteAsync(payload, scope, ct);
 
         Assert.IsType<TaskOutcome.CompletedOutcome>(outcome);
         await _upscaleExecutor
             .Received(1)
-            .ExecuteAsync(
+            .ExecuteInferenceToStageAsync(
                 new LocalChapterUpscaleRequest(42, 7, true, "Chapter 42"),
                 payload.Progress,
                 ct
             );
+        await _upscaleExecutor
+            .DidNotReceive()
+            .ExecuteAsync(Arg.Any<LocalChapterUpscaleRequest>(), Arg.Any<ProgressInfo?>(), ct);
         await _repairExecutor
             .DidNotReceive()
             .ExecuteAsync(Arg.Any<LocalChapterRepairRequest>(), Arg.Any<ProgressInfo?>(), ct);
@@ -82,6 +101,42 @@ public sealed class UpscalePagesHandlerTests : IDisposable
         Assert.Equal(42, stage.ChapterId);
         Assert.Equal(7, stage.UpscalerProfileId);
         Assert.True(stage.UpdateIfProfileNew);
+        Assert.Equal("/tmp/staged-42.cbz", stage.StagedArchivePath);
+    }
+
+    [Fact]
+    public async Task ExecuteAsync_NonRepairWithStagingKeyAndNullStage_WritesNullStagedArchivePath()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var payload = new UpscalePagesTask(
+            chapterId: 43,
+            upscalerProfileId: 7,
+            isRepair: false,
+            updateIfProfileNew: false,
+            friendlyEntryName: "Chapter 43"
+        );
+        var scope = new TaskExecutionScope(
+            taskId: 1,
+            jobId: 2,
+            attempt: 1,
+            assignedWorkerId: "local",
+            stagingKey: "stage-43"
+        );
+        _upscaleExecutor
+            .ExecuteInferenceToStageAsync(
+                new LocalChapterUpscaleRequest(43, 7, false, "Chapter 43"),
+                payload.Progress,
+                ct
+            )
+            .Returns((DurableUpscaleStage?)null);
+
+        TaskOutcome outcome = await _handler.ExecuteAsync(payload, scope, ct);
+
+        Assert.IsType<TaskOutcome.CompletedOutcome>(outcome);
+        DurableUpscaleStage? stage = await _stagingStore.TryReadUpscaleStageAsync("stage-43", ct);
+        Assert.NotNull(stage);
+        Assert.Equal(43, stage.ChapterId);
+        Assert.Null(stage.StagedArchivePath);
     }
 
     [Fact]
@@ -111,6 +166,13 @@ public sealed class UpscalePagesHandlerTests : IDisposable
             .ExecuteAsync(
                 new LocalChapterUpscaleRequest(11, 3, false, "Chapter 11"),
                 payload.Progress,
+                ct
+            );
+        await _upscaleExecutor
+            .DidNotReceive()
+            .ExecuteInferenceToStageAsync(
+                Arg.Any<LocalChapterUpscaleRequest>(),
+                Arg.Any<ProgressInfo?>(),
                 ct
             );
         await _repairExecutor
@@ -147,8 +209,105 @@ public sealed class UpscalePagesHandlerTests : IDisposable
         await _upscaleExecutor
             .DidNotReceive()
             .ExecuteAsync(Arg.Any<LocalChapterUpscaleRequest>(), Arg.Any<ProgressInfo?>(), ct);
+        await _upscaleExecutor
+            .DidNotReceive()
+            .ExecuteInferenceToStageAsync(
+                Arg.Any<LocalChapterUpscaleRequest>(),
+                Arg.Any<ProgressInfo?>(),
+                ct
+            );
 
         DurableUpscaleStage? stage = await _stagingStore.TryReadUpscaleStageAsync("stage-99", ct);
         Assert.Null(stage);
+    }
+
+    [Fact]
+    public async Task FinalizeUpscaleHandler_WithStagedArchive_PublishesAndDeletesStaging()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var finalizeHandler = new FinalizeUpscaleHandler(_upscaleExecutor, _stagingStore);
+        var stage = new DurableUpscaleStage(
+            ChapterId: 42,
+            UpscalerProfileId: 7,
+            UpdateIfProfileNew: true,
+            StagedArchivePath: "/tmp/staged-42.cbz",
+            SourceFingerprint: "abc123",
+            EngineIdentity: null,
+            CreatedAtUtc: DateTime.UtcNow
+        );
+        await _stagingStore.WriteUpscaleStageAsync("fin-42", stage, ct);
+        var scope = new TaskExecutionScope(1, 2, 1, "local", "fin-42");
+
+        TaskOutcome outcome = await finalizeHandler.ExecuteAsync(
+            new FinalizeUpscaleTask(42, 7, "Chapter 42"),
+            scope,
+            ct
+        );
+
+        Assert.IsType<TaskOutcome.CompletedOutcome>(outcome);
+        await _upscaleExecutor
+            .Received(1)
+            .PublishStagedOutputAsync(
+                Arg.Is<DurableUpscaleStage>(s => s.StagedArchivePath == "/tmp/staged-42.cbz"),
+                ct
+            );
+        Assert.False(Directory.Exists(_stagingStore.GetStagingDirectory("fin-42")));
+    }
+
+    [Fact]
+    public async Task FinalizeUpscaleHandler_WithNullStagedArchive_SkipsPublishAndDeletesStaging()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var finalizeHandler = new FinalizeUpscaleHandler(_upscaleExecutor, _stagingStore);
+        var stage = new DurableUpscaleStage(
+            ChapterId: 43,
+            UpscalerProfileId: 7,
+            UpdateIfProfileNew: false,
+            StagedArchivePath: null,
+            SourceFingerprint: null,
+            EngineIdentity: null,
+            CreatedAtUtc: DateTime.UtcNow
+        );
+        await _stagingStore.WriteUpscaleStageAsync("fin-43", stage, ct);
+        var scope = new TaskExecutionScope(1, 2, 1, "local", "fin-43");
+
+        TaskOutcome outcome = await finalizeHandler.ExecuteAsync(
+            new FinalizeUpscaleTask(43, 7, "Chapter 43"),
+            scope,
+            ct
+        );
+
+        Assert.IsType<TaskOutcome.CompletedOutcome>(outcome);
+        await _upscaleExecutor
+            .DidNotReceive()
+            .PublishStagedOutputAsync(Arg.Any<DurableUpscaleStage>(), ct);
+        Assert.False(Directory.Exists(_stagingStore.GetStagingDirectory("fin-43")));
+    }
+
+    [Fact]
+    public async Task FinalizeUpscaleHandler_WhenPublishThrows_PreservesStagingForRetry()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var finalizeHandler = new FinalizeUpscaleHandler(_upscaleExecutor, _stagingStore);
+        var stage = new DurableUpscaleStage(
+            ChapterId: 44,
+            UpscalerProfileId: 7,
+            UpdateIfProfileNew: false,
+            StagedArchivePath: "/tmp/staged-44.cbz",
+            SourceFingerprint: "def456",
+            EngineIdentity: null,
+            CreatedAtUtc: DateTime.UtcNow
+        );
+        await _stagingStore.WriteUpscaleStageAsync("fin-44", stage, ct);
+        _upscaleExecutor
+            .PublishStagedOutputAsync(Arg.Any<DurableUpscaleStage>(), ct)
+            .Returns(Task.FromException(new IOException("publish failed")));
+        var scope = new TaskExecutionScope(1, 2, 1, "local", "fin-44");
+
+        await Assert.ThrowsAsync<IOException>(() =>
+            finalizeHandler.ExecuteAsync(new FinalizeUpscaleTask(44, 7, "Chapter 44"), scope, ct)
+        );
+
+        Assert.True(Directory.Exists(_stagingStore.GetStagingDirectory("fin-44")));
     }
 }

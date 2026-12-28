@@ -74,7 +74,7 @@ public class TaskQueueRemovalConcurrencyTests : IAsyncDisposable
         CancellationToken ct = TestContext.Current.CancellationToken;
         int id = await SeedTaskAsync();
 
-        // Simulate a concurrent remover (another call or QueueCleanup) deleting the row after the
+        // Simulate a concurrent remover (another call or JobCleanupService) deleting the row after the
         // policy read but before the conditional delete runs: the delete affects zero rows, the
         // row is gone, so the removal must succeed and still announce.
         _interceptor.Enabled = true;

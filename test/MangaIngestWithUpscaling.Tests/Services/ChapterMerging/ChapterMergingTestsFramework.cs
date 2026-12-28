@@ -2770,7 +2770,7 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
         var taskQueue = Substitute.For<ITaskQueue>();
         var taskManagerLogger = Substitute.For<ILogger<ChapterMergeUpscaleTaskManager>>();
 
-        // Build minimal services to satisfy UpscaleTaskProcessor constructor
+        // Build minimal services to satisfy UnifiedTaskScheduler / TestSchedulerFactory
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSingleton(context);
@@ -2865,7 +2865,7 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
 
         var taskQueue = Substitute.For<ITaskQueue>();
 
-        // Build minimal services to satisfy UpscaleTaskProcessor constructor
+        // Build minimal services to satisfy UnifiedTaskScheduler / TestSchedulerFactory
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddSingleton(context);

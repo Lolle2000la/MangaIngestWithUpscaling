@@ -1,4 +1,5 @@
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
+using MangaIngestWithUpscaling.Services.Upscaling;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 
@@ -27,8 +28,10 @@ public sealed class FinalizeUpscaleTask : BaseTask, IChapterTask
         ChapterId > 0 ? [TaskResourceKey.Chapter(ChapterId)] : [];
 }
 
-public sealed class FinalizeUpscaleHandler(JobStagingStore stagingStore)
-    : ITaskHandler<FinalizeUpscaleTask>
+public sealed class FinalizeUpscaleHandler(
+    ILocalChapterUpscaleExecutor upscaleExecutor,
+    JobStagingStore stagingStore
+) : ITaskHandler<FinalizeUpscaleTask>
 {
     public async Task<TaskOutcome> ExecuteAsync(
         FinalizeUpscaleTask payload,
@@ -41,9 +44,16 @@ public sealed class FinalizeUpscaleHandler(JobStagingStore stagingStore)
             return TaskOutcome.Skipped("No staging key attached to finalize step.");
         }
 
-        _ = await stagingStore
+        DurableUpscaleStage? stage = await stagingStore
             .TryReadUpscaleStageAsync(context.StagingKey, cancellationToken)
             .ConfigureAwait(false);
+        if (stage is not null && !string.IsNullOrWhiteSpace(stage.StagedArchivePath))
+        {
+            await upscaleExecutor
+                .PublishStagedOutputAsync(stage, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
         stagingStore.DeleteStaging(context.StagingKey);
         return TaskOutcome.Completed();
     }

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
@@ -34,7 +35,14 @@ public sealed record DurableUpscaleStage(
     string? StagedArchivePath,
     string? SourceFingerprint,
     string? EngineIdentity,
-    DateTime CreatedAtUtc
+    DateTime CreatedAtUtc,
+    int? OriginalLibraryId = null,
+    int? PlannedMangaId = null,
+    string? PlannedRelativePath = null,
+    string? PlannedFileName = null,
+    string? OldTargetPath = null,
+    IReadOnlyList<PageUpscaleMetadata>? RenderedPages = null,
+    IReadOnlyList<string>? RunPrivateArtifacts = null
 );
 
 /// <summary>

@@ -322,8 +322,8 @@ public class SplitApplicationService(
             librarySession = null;
 
             // 2. An already-upscaled chapter is repaired by a RepairUpscaleTask, never upscaled here.
-            // This apply runs on the standard task processor, concurrently with the ML loop
-            // (UpscaleTaskProcessor) that owns the engine; upscaling the split pages inline would be a
+            // This apply runs on the standard task processor, concurrently with the ML worker
+            // (`UnifiedTaskScheduler` / `LocalWorkerHost`) that owns the engine; upscaling the split pages inline would be a
             // second copy of the repair algorithm racing that loop for the same engine. The repair
             // instead diffs the page names: it upscales exactly the pages the split renamed (from this
             // now-committed original), drops the renamed-away page and reuses every other page.

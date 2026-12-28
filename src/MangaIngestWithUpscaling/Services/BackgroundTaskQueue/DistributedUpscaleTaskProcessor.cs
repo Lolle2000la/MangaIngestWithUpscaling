@@ -907,7 +907,7 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
             // stays on disk for the sweep rather than being deleted inline.
             DropPageSpool(taskId, PageSpoolState.Abandoned, logger);
 
-            // A failed remote repair must also drop its RemoteRepairState and prepared CBZ/temp
+            // A failed remote repair must also drop its job staging (`JobStagingStore`) and prepared CBZ/temp
             // files; otherwise they linger on disk until the next process restart.
             CleanupRepairFiles(taskId, logger);
         }

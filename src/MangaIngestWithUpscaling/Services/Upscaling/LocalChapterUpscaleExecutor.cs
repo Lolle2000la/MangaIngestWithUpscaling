@@ -43,12 +43,253 @@ public interface ILocalChapterUpscaleExecutor
         LocalChapterUpscaleRequest request,
         CancellationToken cancellationToken
     );
+
+    /// <summary>
+    ///     Runs preflight and ML inference into a durable staged archive without acquiring the
+    ///     post-compute publish gate. Returns <c>null</c> when the chapter is already upscaled or
+    ///     skipped due to already-applied splits.
+    /// </summary>
+    Task<DurableUpscaleStage?> ExecuteInferenceToStageAsync(
+        LocalChapterUpscaleRequest request,
+        ProgressInfo? progress,
+        CancellationToken cancellationToken
+    );
+
+    /// <summary>
+    ///     Publishes a staged archive produced by <see cref="ExecuteInferenceToStageAsync" />
+    ///     under the mutation gate, deletion-marker check, and per-page metadata persistence,
+    ///     then cleans up the run's private staging artifacts.
+    /// </summary>
+    Task PublishStagedOutputAsync(DurableUpscaleStage stage, CancellationToken cancellationToken);
 }
 
 public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
     : ILocalChapterUpscaleExecutor
 {
     public async Task ExecuteAsync(
+        LocalChapterUpscaleRequest request,
+        ProgressInfo? progress,
+        CancellationToken cancellationToken
+    )
+    {
+        StagedInferenceResult? result = await RunInferenceCoreAsync(
+            request,
+            progress,
+            cancellationToken
+        );
+        if (result is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await PublishAndReconcileUpscaledOutputAsync(
+                services,
+                result.DeletionMarkers,
+                result.DbContext,
+                result.MetadataHandling,
+                result.FileSystem,
+                result.Logger,
+                result.Chapter,
+                result.UpscalerProfile,
+                result.OriginalLibrary,
+                result.ProtectedOriginals,
+                result.UpscaleTargetPath,
+                result.RunStagingPath,
+                result.RunPrivateArtifacts,
+                result.RenderedPages,
+                request.UpdateIfProfileNew,
+                cancellationToken
+            );
+        }
+        finally
+        {
+            foreach (string artifactPath in result.RunPrivateArtifacts)
+            {
+                DeleteRunPrivateArtifact(artifactPath, result.Logger);
+            }
+        }
+    }
+
+    public async Task<DurableUpscaleStage?> ExecuteInferenceToStageAsync(
+        LocalChapterUpscaleRequest request,
+        ProgressInfo? progress,
+        CancellationToken cancellationToken
+    )
+    {
+        StagedInferenceResult? result = await RunInferenceCoreAsync(
+            request,
+            progress,
+            cancellationToken
+        );
+        if (result is null)
+        {
+            return null;
+        }
+
+        return new DurableUpscaleStage(
+            ChapterId: result.Chapter.Id,
+            UpscalerProfileId: result.UpscalerProfile.Id,
+            UpdateIfProfileNew: request.UpdateIfProfileNew,
+            StagedArchivePath: result.RunStagingPath,
+            SourceFingerprint: result.SourceFingerprint,
+            EngineIdentity: null,
+            CreatedAtUtc: DateTime.UtcNow,
+            OriginalLibraryId: result.OriginalLibrary.Id,
+            PlannedMangaId: result.Chapter.MangaId,
+            PlannedRelativePath: result.Chapter.RelativePath,
+            PlannedFileName: result.Chapter.FileName,
+            OldTargetPath: result.UpscaleTargetPath,
+            RenderedPages: result.RenderedPages,
+            RunPrivateArtifacts: [result.RunStagingPath]
+        );
+    }
+
+    public async Task PublishStagedOutputAsync(
+        DurableUpscaleStage stage,
+        CancellationToken cancellationToken
+    )
+    {
+        if (string.IsNullOrWhiteSpace(stage.StagedArchivePath))
+        {
+            return;
+        }
+
+        var logger = services.GetRequiredService<ILogger<UpscaleTask>>();
+        var runPrivateArtifacts = new List<string>();
+        if (stage.RunPrivateArtifacts is not null)
+        {
+            runPrivateArtifacts.AddRange(stage.RunPrivateArtifacts);
+        }
+
+        if (!runPrivateArtifacts.Contains(stage.StagedArchivePath, StringComparer.Ordinal))
+        {
+            runPrivateArtifacts.Add(stage.StagedArchivePath);
+        }
+
+        bool cleanupStagedArtifacts = false;
+        try
+        {
+            if (!File.Exists(stage.StagedArchivePath))
+            {
+                throw new FileNotFoundException(
+                    $"Staged upscale archive for chapter {stage.ChapterId} was not found at '{stage.StagedArchivePath}'.",
+                    stage.StagedArchivePath
+                );
+            }
+
+            var dbContext = services.GetRequiredService<ApplicationDbContext>();
+            var metadataHandling = services.GetRequiredService<IMetadataHandlingService>();
+            var fileSystem = services.GetService<IFileSystem>() ?? new GenericFileSystem();
+            IDeletionMarkerQuery deletionMarkers =
+                services.GetRequiredService<IDeletionMarkerQuery>();
+
+            Chapter? chapter = await dbContext
+                .Chapters.Include(c => c.Manga)
+                    .ThenInclude(m => m.Library)
+                        .ThenInclude(l => l.UpscalerProfile)
+                .Include(c => c.UpscalerProfile)
+                .FirstOrDefaultAsync(c => c.Id == stage.ChapterId, cancellationToken);
+
+            if (chapter is null)
+            {
+                logger.LogWarning(
+                    "Skipping publish of staged upscale archive for chapter {ChapterId}: chapter row no longer exists.",
+                    stage.ChapterId
+                );
+                cleanupStagedArtifacts = true;
+                return;
+            }
+
+            UpscalerProfile? upscalerProfile = await dbContext.UpscalerProfiles.FirstOrDefaultAsync(
+                p => p.Id == stage.UpscalerProfileId,
+                cancellationToken
+            );
+            if (upscalerProfile is null)
+            {
+                throw new InvalidOperationException(
+                    $"Upscaler profile {stage.UpscalerProfileId} not found while publishing staged archive for chapter {stage.ChapterId}."
+                );
+            }
+
+            Library? originalLibrary = stage.OriginalLibraryId.HasValue
+                ? await dbContext.Libraries.FirstOrDefaultAsync(
+                    l => l.Id == stage.OriginalLibraryId.Value,
+                    cancellationToken
+                )
+                : null;
+            originalLibrary ??= chapter.Manga?.Library;
+            if (originalLibrary is null)
+            {
+                throw new InvalidOperationException(
+                    $"Library not found while publishing staged archive for chapter {stage.ChapterId}."
+                );
+            }
+
+            OriginalArchiveIndex protectedOriginals =
+                await OriginalArchiveIndex.LoadForLibraryAsync(
+                    dbContext,
+                    originalLibrary,
+                    cancellationToken
+                );
+
+            await PublishAndReconcileUpscaledOutputCoreAsync(
+                services,
+                deletionMarkers,
+                dbContext,
+                metadataHandling,
+                fileSystem,
+                logger,
+                chapter,
+                upscalerProfile,
+                originalLibrary,
+                protectedOriginals,
+                stage.OldTargetPath ?? chapter.UpscaledFullPath ?? string.Empty,
+                stage.StagedArchivePath,
+                runPrivateArtifacts,
+                stage.RenderedPages,
+                stage.UpdateIfProfileNew,
+                stage.PlannedMangaId ?? chapter.MangaId,
+                stage.PlannedRelativePath ?? chapter.RelativePath,
+                stage.PlannedFileName ?? chapter.FileName,
+                cancellationToken
+            );
+            cleanupStagedArtifacts = true;
+        }
+        finally
+        {
+            // Keep run-private staged artifacts intact if publish throws so FinalizeUpscaleHandler
+            // can retry without re-running GPU inference; clean them once publish completes or
+            // when the chapter row is gone.
+            if (cleanupStagedArtifacts)
+            {
+                foreach (string artifactPath in runPrivateArtifacts)
+                {
+                    DeleteRunPrivateArtifact(artifactPath, logger);
+                }
+            }
+        }
+    }
+
+    private sealed record StagedInferenceResult(
+        IDeletionMarkerQuery DeletionMarkers,
+        ApplicationDbContext DbContext,
+        IMetadataHandlingService MetadataHandling,
+        IFileSystem FileSystem,
+        ILogger<UpscaleTask> Logger,
+        Chapter Chapter,
+        UpscalerProfile UpscalerProfile,
+        Library OriginalLibrary,
+        OriginalArchiveIndex ProtectedOriginals,
+        string UpscaleTargetPath,
+        string RunStagingPath,
+        List<string> RunPrivateArtifacts,
+        IReadOnlyList<PageUpscaleMetadata>? RenderedPages,
+        string? SourceFingerprint
+    );
+
+    private async Task<StagedInferenceResult?> RunInferenceCoreAsync(
         LocalChapterUpscaleRequest request,
         ProgressInfo? progress,
         CancellationToken cancellationToken
@@ -259,7 +500,7 @@ public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
                     chapter.Manga.PrimaryTitle,
                     upscalerProfile.Name
                 );
-                return;
+                return null;
             }
         }
 
@@ -287,7 +528,7 @@ public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
                     "Skipping upscale for {Chapter} as splits were just applied and files match.",
                     chapter.FileName
                 );
-                return;
+                return null;
             }
         }
 
@@ -389,6 +630,7 @@ public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
         var runPrivateArtifacts = new List<string> { runStagingPath, sourceSnapshotPath };
 
         var upscaler = services.GetRequiredService<IUpscaler>();
+        bool inferenceSucceeded = false;
         try
         {
             string upscalerInputPath = currentStoragePath;
@@ -656,8 +898,8 @@ public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
                 throw;
             }
 
-            await PublishAndReconcileUpscaledOutputAsync(
-                services,
+            inferenceSucceeded = true;
+            return new StagedInferenceResult(
                 deletionMarkers,
                 dbContext,
                 metadataHandling,
@@ -671,17 +913,26 @@ public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
                 runStagingPath,
                 runPrivateArtifacts,
                 renderedPages,
-                request.UpdateIfProfileNew,
-                cancellationToken
+                spoolContext?.SourceFingerprint
             );
         }
         finally
         {
             // Run-owned private artifacts are not library mutations: remove only this run's exact
             // staging/snapshot files (at the original and any relocated library root), never the
-            // destination or a durable staged/backup artifact.
+            // destination or a durable staged/backup artifact. When inference succeeded, hand
+            // runStagingPath off to the caller (ExecuteAsync or FinalizeUpscaleHandler) so the
+            // publish step owns its cleanup.
             foreach (string artifactPath in runPrivateArtifacts)
             {
+                if (
+                    inferenceSucceeded
+                    && string.Equals(artifactPath, runStagingPath, StringComparison.Ordinal)
+                )
+                {
+                    continue;
+                }
+
                 DeleteRunPrivateArtifact(artifactPath, logger);
             }
         }
@@ -909,7 +1160,7 @@ public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
     ///     original index is reloaded fresh under the held gate. If the library roots change while
     ///     waiting for the gate, the transaction is retried against the current roots (bounded).
     /// </summary>
-    private async Task PublishAndReconcileUpscaledOutputAsync(
+    private Task PublishAndReconcileUpscaledOutputAsync(
         IServiceProvider services,
         IDeletionMarkerQuery deletionMarkers,
         ApplicationDbContext dbContext,
@@ -926,6 +1177,49 @@ public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
         IReadOnlyList<PageUpscaleMetadata>? renderedPages,
         bool updateIfProfileNew,
         CancellationToken cancellationToken
+    ) =>
+        PublishAndReconcileUpscaledOutputCoreAsync(
+            services,
+            deletionMarkers,
+            dbContext,
+            metadataHandling,
+            fileSystem,
+            logger,
+            chapter,
+            upscalerProfile,
+            originalLibrary,
+            protectedOriginals,
+            oldTargetPath,
+            runStagingPath,
+            runPrivateArtifacts,
+            renderedPages,
+            updateIfProfileNew,
+            chapter.MangaId,
+            chapter.RelativePath,
+            chapter.FileName,
+            cancellationToken
+        );
+
+    private async Task PublishAndReconcileUpscaledOutputCoreAsync(
+        IServiceProvider services,
+        IDeletionMarkerQuery deletionMarkers,
+        ApplicationDbContext dbContext,
+        IMetadataHandlingService metadataHandling,
+        IFileSystem fileSystem,
+        ILogger logger,
+        Chapter chapter,
+        UpscalerProfile upscalerProfile,
+        Library originalLibrary,
+        OriginalArchiveIndex protectedOriginals,
+        string oldTargetPath,
+        string runStagingPath,
+        List<string> runPrivateArtifacts,
+        IReadOnlyList<PageUpscaleMetadata>? renderedPages,
+        bool updateIfProfileNew,
+        int plannedMangaId,
+        string plannedRelativePath,
+        string plannedFileName,
+        CancellationToken cancellationToken
     )
     {
         const int maxAttempts = 4;
@@ -933,9 +1227,6 @@ public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
         // The identity this run's output was computed for: the publish guard below compares the
         // fresh row against these so a rename/merge re-resolves the destination while a deletion
         // (marker or absent row) discards the output instead of publishing it.
-        int plannedMangaId = chapter.MangaId;
-        string plannedRelativePath = chapter.RelativePath;
-        string plannedFileName = chapter.FileName;
         for (int attempt = 0; attempt < maxAttempts; attempt++)
         {
             cancellationToken.ThrowIfCancellationRequested();

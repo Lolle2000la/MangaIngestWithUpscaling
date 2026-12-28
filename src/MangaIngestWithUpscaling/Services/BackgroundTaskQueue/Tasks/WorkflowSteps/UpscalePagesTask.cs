@@ -68,35 +68,39 @@ public sealed class UpscalePagesHandler(
             return TaskOutcome.Completed();
         }
 
-        await upscaleExecutor
-            .ExecuteAsync(
-                new LocalChapterUpscaleRequest(
-                    payload.ChapterId,
-                    payload.UpscalerProfileId,
-                    payload.UpdateIfProfileNew,
-                    payload.FriendlyEntryName
-                ),
-                payload.Progress,
-                cancellationToken
-            )
-            .ConfigureAwait(false);
+        var request = new LocalChapterUpscaleRequest(
+            payload.ChapterId,
+            payload.UpscalerProfileId,
+            payload.UpdateIfProfileNew,
+            payload.FriendlyEntryName
+        );
 
         if (!string.IsNullOrWhiteSpace(context.StagingKey))
         {
+            DurableUpscaleStage? stage = await upscaleExecutor
+                .ExecuteInferenceToStageAsync(request, payload.Progress, cancellationToken)
+                .ConfigureAwait(false);
             await stagingStore
                 .WriteUpscaleStageAsync(
                     context.StagingKey,
-                    new DurableUpscaleStage(
-                        ChapterId: payload.ChapterId,
-                        UpscalerProfileId: payload.UpscalerProfileId,
-                        UpdateIfProfileNew: payload.UpdateIfProfileNew,
-                        StagedArchivePath: null,
-                        SourceFingerprint: null,
-                        EngineIdentity: null,
-                        CreatedAtUtc: DateTime.UtcNow
-                    ),
+                    stage
+                        ?? new DurableUpscaleStage(
+                            ChapterId: payload.ChapterId,
+                            UpscalerProfileId: payload.UpscalerProfileId,
+                            UpdateIfProfileNew: payload.UpdateIfProfileNew,
+                            StagedArchivePath: null,
+                            SourceFingerprint: null,
+                            EngineIdentity: null,
+                            CreatedAtUtc: DateTime.UtcNow
+                        ),
                     cancellationToken
                 )
+                .ConfigureAwait(false);
+        }
+        else
+        {
+            await upscaleExecutor
+                .ExecuteAsync(request, payload.Progress, cancellationToken)
                 .ConfigureAwait(false);
         }
 

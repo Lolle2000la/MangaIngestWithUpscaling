@@ -30,7 +30,7 @@ namespace MangaIngestWithUpscaling.Tests.Api.Upscaling;
 
 /// <summary>
 /// Regression tests for the claim RPC. A task is transitioned to Processing by
-/// <see cref="DistributedUpscaleTaskProcessor.GetTask" /> before the service can validate that it is
+/// <see cref="DistributedUpscaleTaskProcessor.GetTaskForWorkerAsync" /> before the service can validate that it is
 /// actually delegatable, so a validation failure must dispose of the claimed task instead of leaving
 /// it for the dead-task reaper to requeue forever.
 /// </summary>

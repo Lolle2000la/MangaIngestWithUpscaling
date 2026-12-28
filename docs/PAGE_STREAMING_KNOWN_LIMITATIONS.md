@@ -222,7 +222,7 @@ The page-streaming design itself is described in [REMOTE_WORKER.md](REMOTE_WORKE
   every page and detection upload. A stale/conflicting attempt id is rejected non-terminally
   (`Retry`, request a new manifest); duplicate uploads that are byte-identical are idempotent. The
   capability handshake is additive on `CheckConnection` (`UpscalingCapabilities`: `DurableSpool`,
-  `AttemptBoundUploads`, `SessionMetrics`, `PageUpscaleMetadata`) with the protocol version still 3
+  `AttemptBoundUploads`, `SessionMetrics`, `PageUpscaleMetadata`) with the protocol version at 4 (`RequestUpscaleTask` was retired in favor of `RequestUpscaleTaskWithHint`)
   and range-overlap compatibility: an old server (0 capabilities) with a new worker keeps the legacy
   empty attempt id and sequential streaming; a new server accepts an empty attempt id from an old
   worker and keeps the legacy path.
@@ -362,7 +362,7 @@ process-local, matching the repair state beside it and the supported single-repl
 - Decompose `PageStreamClient` (fetch stream / upload queue / progress reporter / work directory) and
   `PageStreamSpool` (session registry / page writer / zip assembler / sweeper).
 - A single `TaskQueue.TryBeginChapterTaskAsync(task, onDefer)` owning gate + conflict check + claim
-  (the conflict rule itself is now single-sourced in `ChapterConflictGuard`).
+  (the conflict rule itself is now handled by `UnifiedTaskScheduler` / hierarchical entity locks).
 - A real engine-fingerprint seam (`IEngineFingerprint`/`IRuntimeInfo`) instead of the static
   `EngineIdentity`; the engine constant and backend are now hashed, but the seam would make them injectable and testable.
 

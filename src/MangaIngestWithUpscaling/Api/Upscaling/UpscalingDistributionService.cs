@@ -202,7 +202,7 @@ public partial class UpscalingDistributionService(
     }
 
     /// <summary>
-    ///     Fails a task that <see cref="DistributedUpscaleTaskProcessor.GetTask" /> already claimed but
+    ///     Fails a task that <see cref="DistributedUpscaleTaskProcessor.GetTaskForWorkerAsync" /> already claimed but
     ///     that cannot be delegated to a worker. The claim transitioned the row to Processing with no
     ///     worker heartbeat, so answering "no task" (<c>TaskId = -1</c>) without failing it would let
     ///     the dead-task reaper requeue it forever without ever consuming its retry budget: the task

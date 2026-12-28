@@ -4,6 +4,7 @@ using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
+using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
@@ -11,6 +12,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
+using NSubstitute;
 
 namespace MangaIngestWithUpscaling.Tests.Services.BackgroundTaskQueue;
 
@@ -396,6 +398,7 @@ public class UnifiedTaskWorkflowTests
     public async Task TaskHandlerRegistry_InvokesDiHandler_AndExpandsDag()
     {
         var services = new ServiceCollection();
+        services.AddSingleton(Substitute.For<ILocalChapterUpscaleExecutor>());
         services.AddSingleton(
             new JobStagingStore(
                 new PageSpoolStore(

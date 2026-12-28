@@ -41,7 +41,9 @@ public sealed class TaskDefinitionCatalog
             return def;
         }
 
-        return FallbackDefinition.Instance;
+        throw new InvalidOperationException(
+            $"No task definition is registered for task payload type '{payload.GetType().FullName}'. Register an ITaskDefinition in TaskDefinitionCatalog."
+        );
     }
 
     public ITaskDefinition? TryGetByTaskType(string taskType) =>
@@ -68,41 +70,6 @@ public sealed class TaskDefinitionCatalog
         Register(new UpscalePagesTaskDefinition());
         Register(new CommitRepairTaskDefinition());
         Register(new FinalizeUpscaleTaskDefinition());
-    }
-
-    private sealed class FallbackDefinition : ITaskDefinition
-    {
-        public static readonly FallbackDefinition Instance = new();
-        public Type PayloadType => typeof(BaseTask);
-        public string TaskType => nameof(BaseTask);
-        public TaskLocality Locality => TaskLocality.LocalOnly;
-        public TaskSlotPolicy SlotPolicy => TaskSlotPolicy.Light;
-        public SpoolRole SpoolRole => SpoolRole.None;
-        public bool DefaultIsCancellablePending => true;
-        public bool DefaultIsCancellableRunning => true;
-        public int DefaultMaxRetries => 0;
-
-        public IReadOnlyCollection<string> GetRequiredCapabilities(BaseTask payload) =>
-            [TaskCapabilities.LocalIo];
-
-        public IReadOnlyCollection<TaskLockRequest> GetLocks(BaseTask payload) =>
-            payload
-                .GetResourceKeys()
-                .Where(k => k.Id > 0)
-                .Select(k => new TaskLockRequest(ToScopeKind(k.Kind), k.Id, TaskLockMode.Exclusive))
-                .ToList();
-
-        public string? GetDedupKey(BaseTask payload) => null;
-
-        public string? GetGroupKey(BaseTask payload) => null;
-
-        internal static TaskLockScopeKind ToScopeKind(TaskResourceKind kind) =>
-            kind switch
-            {
-                TaskResourceKind.Library => TaskLockScopeKind.Library,
-                TaskResourceKind.Manga => TaskLockScopeKind.Manga,
-                _ => TaskLockScopeKind.Chapter,
-            };
     }
 
     private sealed class UpscaleTaskDefinition : ITaskDefinition<UpscaleTask>
