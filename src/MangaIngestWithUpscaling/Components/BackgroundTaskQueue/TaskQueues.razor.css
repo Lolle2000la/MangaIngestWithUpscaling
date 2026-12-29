@@ -390,22 +390,28 @@ button.tq-kpi-card {
 
 /* Active Job Cards */
 .tq-job-list {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 400px), 1fr));
+    gap: 10px;
+    align-items: start;
 }
 
 .tq-job-card {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
     padding-inline: 12px;
-    padding-block: 7px;
+    padding-block: 10px;
     border-radius: 8px;
     border: 1px solid var(--mud-palette-lines-default);
     border-inline-start-width: 4px;
     background: var(--mud-palette-surface);
     color: var(--mud-palette-text-primary);
+    min-inline-size: 0;
+}
+
+.tq-job-card-expanded {
+    grid-column: 1 / -1;
 }
 
 .tq-job-card-selected {
@@ -447,7 +453,7 @@ button.tq-kpi-card {
     align-items: center;
     gap: 6px;
     min-inline-size: 0;
-    flex: 1 1 320px;
+    flex: 1 1 240px;
 }
 
 ::deep .tq-job-checkbox {

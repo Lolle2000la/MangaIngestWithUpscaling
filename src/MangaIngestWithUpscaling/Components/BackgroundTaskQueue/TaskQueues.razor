@@ -638,7 +638,7 @@
     }
 
     private RenderFragment RenderActiveJobCard(TaskJob job) =>
-        @<article class="@($"tq-job-card tq-job-card-{job.Status.ToString().ToLowerInvariant()} {(_selectedJobIds.Contains(job.Id) ? "tq-job-card-selected" : string.Empty)}")"
+        @<article class="@($"tq-job-card tq-job-card-{job.Status.ToString().ToLowerInvariant()} {(_selectedJobIds.Contains(job.Id) ? "tq-job-card-selected" : string.Empty)} {(_expandedActiveJobIds.Contains(job.Id) ? "tq-job-card-expanded" : string.Empty)}")"
                   data-testid="@($"active-job-card-{job.Id}")">
             @{
                 bool expanded = _expandedActiveJobIds.Contains(job.Id);
