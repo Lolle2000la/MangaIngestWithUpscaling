@@ -191,7 +191,7 @@ public class NetVipsPerceptualHash
     )
     {
         int stride = Vector<double>.Count;
-        var vectors = new Vector<double>[valuesRaw.Length / stride];
+        Span<Vector<double>> vectors = stackalloc Vector<double>[valuesRaw.Length / stride];
         for (int i = 0; i < valuesRaw.Length; i += stride)
         {
             vectors[i / stride] = new Vector<double>(valuesRaw.Slice(i, stride));

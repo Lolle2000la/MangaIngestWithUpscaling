@@ -3929,21 +3929,6 @@ public partial class LibraryIntegrityChecker(
             return IntegrityCheckResult.Invalid;
         }
 
-        // Best-effort one-time ChapterPage hash indexing for healthy original archives; skips
-        // opening the CBZ when all existing rows already have both PerceptualHash and ContentHash.
-        if (pageIndexingService is not null)
-        {
-            string verifiedOriginalPath = ChapterArchivePath.In(
-                chapter,
-                library.NotUpscaledLibraryPath
-            );
-            await pageIndexingService.IndexChapterIfMissingHashesAsync(
-                chapter.Id,
-                verifiedOriginalPath,
-                ct
-            );
-        }
-
         if (originalOutcome == OriginalFileOutcome.Missing)
         {
             // Defensive re-check: an unresolvable directory entry (dangling/looping symlink or
@@ -3994,6 +3979,21 @@ public partial class LibraryIntegrityChecker(
             }
 
             return IntegrityCheckResult.Missing;
+        }
+
+        // Best-effort one-time ChapterPage hash indexing for verified original archives; skips
+        // opening the CBZ when all existing rows already have both PerceptualHash and ContentHash.
+        if (pageIndexingService is not null)
+        {
+            string verifiedOriginalPath = ChapterArchivePath.In(
+                chapter,
+                library.NotUpscaledLibraryPath
+            );
+            await pageIndexingService.IndexChapterIfMissingHashesAsync(
+                chapter.Id,
+                verifiedOriginalPath,
+                ct
+            );
         }
 
         // One open answers both the extension preflight and the metadata read for a readable

@@ -1428,9 +1428,7 @@ public class ImageFilterService : IImageFilterService
 
     public string CalculateContentHash(byte[] imageBytes)
     {
-        using var md5 = MD5.Create();
-        var hash = md5.ComputeHash(imageBytes);
-        return Convert.ToHexString(hash).ToLowerInvariant();
+        return Convert.ToHexStringLower(MD5.HashData(imageBytes));
     }
 
     /// <summary>

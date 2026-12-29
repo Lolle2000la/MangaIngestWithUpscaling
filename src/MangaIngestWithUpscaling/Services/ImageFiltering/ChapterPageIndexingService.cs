@@ -121,12 +121,22 @@ public sealed class ChapterPageIndexingService(
                     .OrderBy(e => e.FullName, StringComparer.OrdinalIgnoreCase)
                     .ToList();
 
+                using var ms = new MemoryStream();
                 for (int i = 0; i < imageEntries.Count; i++)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     ZipArchiveEntry entry = imageEntries[i];
+                    ms.SetLength(0);
+                    if (
+                        entry.Length > 0
+                        && entry.Length <= int.MaxValue
+                        && ms.Capacity < entry.Length
+                    )
+                    {
+                        ms.Capacity = (int)entry.Length;
+                    }
+
                     using Stream stream = entry.Open();
-                    using var ms = new MemoryStream();
                     await stream.CopyToAsync(ms, cancellationToken);
                     byte[] bytes = ms.ToArray();
                     ulong pHash = imageFilterService.CalculatePerceptualHash(bytes);
@@ -179,10 +189,15 @@ public sealed class ChapterPageIndexingService(
             var stats = await ctx
                 .ChapterPages.AsNoTracking()
                 .Where(p => p.ChapterId == chapterId)
-                .Select(p => new { HasBoth = p.PerceptualHash.HasValue && p.ContentHash != null })
-                .ToListAsync(cancellationToken);
+                .GroupBy(_ => 1)
+                .Select(g => new
+                {
+                    Total = g.Count(),
+                    Missing = g.Count(p => !p.PerceptualHash.HasValue || p.ContentHash == null),
+                })
+                .FirstOrDefaultAsync(cancellationToken);
 
-            return stats.Count > 0 && stats.All(s => s.HasBoth);
+            return stats is { Total: > 0, Missing: 0 };
         }
 
         if (dbContextFactory is not null)
