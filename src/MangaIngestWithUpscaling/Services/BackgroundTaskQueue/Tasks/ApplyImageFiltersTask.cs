@@ -244,7 +244,8 @@ public class ApplyImageFiltersTask : BaseTask
                             )
                             || chapterPages.Count == 0
                             || chapterPages.Any(p =>
-                                !p.PerceptualHash.HasValue || p.ContentHash is null
+                                (!p.PerceptualHash.HasValue || p.ContentHash is null)
+                                && !p.ErrorKind.HasValue
                             )
                         )
                         {
@@ -264,11 +265,13 @@ public class ApplyImageFiltersTask : BaseTask
 
                             if (matchedPageIds.Count == 0)
                             {
+                                int brokenPageCount = chapterPages.Count(p => p.ErrorKind.HasValue);
                                 logger.LogDebug(
-                                    "Skipping chapter {ChapterFile} (ID {ChapterId}): all {PageCount} indexed pages had no filter match",
+                                    "Skipping chapter {ChapterFile} (ID {ChapterId}): all {PageCount} indexed pages had no filter match ({BrokenCount} skipped due to recorded page errors)",
                                     chapter.FileName,
                                     chapter.Id,
-                                    chapterPages.Count
+                                    chapterPages.Count,
+                                    brokenPageCount
                                 );
                             }
                             else if (File.Exists(originalPath))
@@ -301,19 +304,50 @@ public class ApplyImageFiltersTask : BaseTask
                                     );
                                 }
 
-                                if (
-                                    result.ErrorMessages.Count == 0
-                                    && result.FilteredCount >= matchedPageIds.Count
-                                    && matchedPageIds.Count > 0
-                                )
+                                bool onlyDecodeErrors =
+                                    result.ErrorMessages.Count == result.DecodeErrorMessages.Count;
+                                if (onlyDecodeErrors && result.FilteredCount > 0)
                                 {
-                                    await DeleteChapterPagesAsync(
-                                        dbContextFactory,
-                                        dbContext,
-                                        sharedContextLoaderGate,
-                                        matchedPageIds,
-                                        token
-                                    );
+                                    List<int> pageIdsToDelete;
+                                    if (
+                                        result.ErrorMessages.Count == 0
+                                        && result.FilteredCount >= matchedPageIds.Count
+                                    )
+                                    {
+                                        pageIdsToDelete = matchedPageIds;
+                                    }
+                                    else
+                                    {
+                                        // A sibling broken page failed to decode while healthy
+                                        // matched entries were still removed from the CBZ; drop
+                                        // only the rows whose normalized entry names were removed.
+                                        var removedNames = new HashSet<string>(
+                                            result.FilteredImageNames.Select(n =>
+                                                n.Replace('\\', '/')
+                                            ),
+                                            StringComparer.Ordinal
+                                        );
+                                        pageIdsToDelete = chapterPages
+                                            .Where(p =>
+                                                p.EntryName is not null
+                                                && removedNames.Contains(
+                                                    p.EntryName.Replace('\\', '/')
+                                                )
+                                            )
+                                            .Select(p => p.Id)
+                                            .ToList();
+                                    }
+
+                                    if (pageIdsToDelete.Count > 0)
+                                    {
+                                        await DeleteChapterPagesAsync(
+                                            dbContextFactory,
+                                            dbContext,
+                                            sharedContextLoaderGate,
+                                            pageIdsToDelete,
+                                            token
+                                        );
+                                    }
                                 }
 
                                 Interlocked.Add(ref filteredImages, result.FilteredCount);
@@ -424,7 +458,8 @@ public class ApplyImageFiltersTask : BaseTask
         int ChapterId,
         string? EntryName,
         ulong? PerceptualHash,
-        string? ContentHash
+        string? ContentHash,
+        ChapterPageErrorKind? ErrorKind = null
     );
 
     private static async Task<
@@ -443,7 +478,8 @@ public class ApplyImageFiltersTask : BaseTask
                 p.ChapterId,
                 p.EntryName,
                 p.PerceptualHash,
-                p.ContentHash
+                p.ContentHash,
+                p.ErrorKind
             ))
             .ToListAsync(cancellationToken);
 

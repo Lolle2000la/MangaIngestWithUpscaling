@@ -14,6 +14,13 @@ public class ImageFilterResult
     public List<string> ErrorMessages { get; set; } = [];
 
     /// <summary>
+    /// Subset of <see cref="ErrorMessages" /> caused by per-entry decode failures during filter
+    /// scanning (as opposed to archive-open or removal failures). When all errors are decode-only,
+    /// entries in <see cref="FilteredImageNames" /> were still removed cleanly from disk.
+    /// </summary>
+    public List<string> DecodeErrorMessages { get; set; } = [];
+
+    /// <summary>
     /// Number of images matched by each <see cref="FilteredImage" /> during this call, keyed by
     /// reference identity (the filter instances passed to the service). The service never mutates
     /// the shared filter entities; the caller is responsible for persisting these occurrence-count

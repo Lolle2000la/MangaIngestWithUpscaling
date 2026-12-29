@@ -595,6 +595,13 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                     b.Property<string>("EntryName")
                         .HasColumnType("text");
 
+                    b.Property<int?>("ErrorKind")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("ErrorMessage")
+                        .HasMaxLength(512)
+                        .HasColumnType("character varying(512)");
+
                     b.Property<long?>("FileSizeBytes")
                         .HasColumnType("bigint");
 
@@ -617,6 +624,9 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                         .HasColumnType("integer");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("ErrorKind")
+                        .HasFilter("\"ErrorKind\" IS NOT NULL");
 
                     b.HasIndex("PerceptualHash");
 

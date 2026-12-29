@@ -426,6 +426,10 @@ public class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options
         {
             entity.HasIndex(e => new { e.ChapterId, e.PageIndex }).IsUnique();
             entity.HasIndex(e => e.PerceptualHash);
+            // Filtered index covers only broken entries so listing them stays fast as the table
+            // grows into the hundreds of thousands of pages.
+            entity.HasIndex(e => e.ErrorKind).HasFilter("\"ErrorKind\" IS NOT NULL");
+            entity.Property(e => e.ErrorMessage).HasMaxLength(512);
 
             entity
                 .HasOne(e => e.Chapter)
