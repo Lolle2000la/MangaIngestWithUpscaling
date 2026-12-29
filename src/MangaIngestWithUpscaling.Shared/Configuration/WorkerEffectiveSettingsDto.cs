@@ -63,4 +63,47 @@ public sealed class WorkerEffectiveSettingsDto
         byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(json));
         return Convert.ToHexString(hash)[..16];
     }
+
+    /// <summary>
+    /// Captures the deployment baseline values of the 8 runtime-overridable tuning properties from
+    /// <paramref name="source"/> so clearing a server override back to <see langword="null"/> can
+    /// restore the host's original env/appsettings default.
+    /// </summary>
+    public static WorkerEffectiveSettingsDto CaptureTuningBaseline(UpscalerConfig source)
+    {
+        ArgumentNullException.ThrowIfNull(source);
+        return new WorkerEffectiveSettingsDto
+        {
+            PageLookahead = source.PageLookahead,
+            PageGrouping = source.PageGrouping,
+            TileSize = source.TileSize,
+            VramUtilizationFraction = source.VramUtilizationFraction,
+            UseFp16 = source.UseFp16,
+            MaxCachedSessions = source.MaxCachedSessions,
+            AvifEncoder = source.AvifEncoder,
+            AvifGpuChroma = source.AvifGpuChroma,
+        };
+    }
+
+    /// <summary>
+    /// Applies non-null tuning overrides from this DTO onto <paramref name="target"/>, falling back
+    /// to <paramref name="baseline"/> for any property left <see langword="null"/>.
+    /// </summary>
+    public void ApplyTuningTo(UpscalerConfig target, WorkerEffectiveSettingsDto baseline)
+    {
+        ArgumentNullException.ThrowIfNull(target);
+        ArgumentNullException.ThrowIfNull(baseline);
+
+        target.PageLookahead = PageLookahead ?? baseline.PageLookahead ?? target.PageLookahead;
+        target.PageGrouping = PageGrouping ?? baseline.PageGrouping ?? target.PageGrouping;
+        target.TileSize = TileSize ?? baseline.TileSize ?? target.TileSize;
+        target.VramUtilizationFraction = VramUtilizationFraction
+            ?? baseline.VramUtilizationFraction;
+        target.UseFp16 = UseFp16 ?? baseline.UseFp16;
+        target.MaxCachedSessions = MaxCachedSessions
+            ?? baseline.MaxCachedSessions
+            ?? target.MaxCachedSessions;
+        target.AvifEncoder = AvifEncoder ?? baseline.AvifEncoder ?? target.AvifEncoder;
+        target.AvifGpuChroma = AvifGpuChroma ?? baseline.AvifGpuChroma ?? target.AvifGpuChroma;
+    }
 }

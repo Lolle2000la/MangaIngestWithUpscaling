@@ -2,6 +2,7 @@ using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Services.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.QuietHours;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using Microsoft.Extensions.Options;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
@@ -37,6 +38,7 @@ public sealed class LocalWorkerHost(
     public const string LocalGpuWorkerId = "local-gpu-0";
 
     private readonly List<WorkerRegistration> _registeredWorkers = [];
+    private WorkerEffectiveSettingsDto? _localGpuTuningBaseline;
     private CancellationTokenSource? _activeGpuDrainCts;
     private readonly object _drainLock = new();
 
@@ -90,20 +92,31 @@ public sealed class LocalWorkerHost(
 
         if (!upscalerConfig.Value.RemoteOnly)
         {
+            _localGpuTuningBaseline ??= WorkerEffectiveSettingsDto.CaptureTuningBaseline(
+                upscalerConfig.Value
+            );
+            var gpuCapabilities = new HashSet<string>(StringComparer.Ordinal)
+            {
+                TaskCapabilities.MlUpscale,
+                TaskCapabilities.MlSplitDetect,
+                TaskCapabilities.DetectorVersion(SplitDetectionService.CURRENT_DETECTOR_VERSION),
+            };
+            foreach (
+                ModelArchitecture arch in ModelArchitecturePreference.Resolve(
+                    upscalerConfig.Value.PreferredModelArchitectures
+                )
+            )
+            {
+                gpuCapabilities.Add(TaskCapabilities.ModelArchitecture(arch.ToString()));
+            }
+
             var gpuWorker = new WorkerRegistration
             {
                 WorkerId = LocalGpuWorkerId,
                 GroupId = LocalGpuGroupId,
                 Kind = WorkerKind.Local,
                 DisplayName = "Local GPU",
-                Capabilities = new HashSet<string>(StringComparer.Ordinal)
-                {
-                    TaskCapabilities.MlUpscale,
-                    TaskCapabilities.MlSplitDetect,
-                    TaskCapabilities.DetectorVersion(
-                        SplitDetectionService.CURRENT_DETECTOR_VERSION
-                    ),
-                },
+                Capabilities = gpuCapabilities,
                 GroupCapacity = 1,
                 MaxHeavyInGroup = 1,
                 ReservedLightSlotsInGroup = 0,
@@ -249,6 +262,12 @@ public sealed class LocalWorkerHost(
             manualJobsBypassQuietHours: ws?.ManualJobsBypassQuietHours ?? false,
             quietHoursOverride: workerSettings.GetQuietHoursOverride(LocalGpuWorkerId)
         );
+        if (_localGpuTuningBaseline is not null)
+        {
+            workerSettings
+                .BuildEffectiveSettings(LocalGpuWorkerId)
+                .ApplyTuningTo(upscalerConfig.Value, _localGpuTuningBaseline);
+        }
     }
 
     private async Task ExecuteLeaseAsync(ClaimedTaskLease lease, CancellationToken stoppingToken)

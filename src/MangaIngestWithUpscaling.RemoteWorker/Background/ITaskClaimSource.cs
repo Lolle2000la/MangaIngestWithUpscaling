@@ -1,5 +1,7 @@
 using MangaIngestWithUpscaling.Api.Upscaling;
 using MangaIngestWithUpscaling.RemoteWorker.Configuration;
+using MangaIngestWithUpscaling.Shared.Configuration;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using Microsoft.Extensions.Options;
 
 namespace MangaIngestWithUpscaling.RemoteWorker.Background;
@@ -24,11 +26,12 @@ public interface ITaskClaimSource
 public sealed class GrpcTaskClaimSource(
     UpscalingService.UpscalingServiceClient client,
     IEngineIdentityProvider? engineIdentityProvider,
-    IOptions<WorkerConfig>? workerConfig = null
+    IOptions<WorkerConfig>? workerConfig = null,
+    IOptions<UpscalerConfig>? upscalerConfig = null
 ) : ITaskClaimSource
 {
     public GrpcTaskClaimSource(UpscalingService.UpscalingServiceClient client)
-        : this(client, null, null) { }
+        : this(client, null, null, null) { }
 
     public async Task<UpscaleTaskDelegationResponse> RequestTaskWithHintAsync(
         CancellationToken stoppingToken
@@ -57,6 +60,14 @@ public sealed class GrpcTaskClaimSource(
         req.Capabilities.Add(
             $"detector:v{MangaIngestWithUpscaling.Shared.Services.Analysis.SplitDetectionService.CURRENT_DETECTOR_VERSION}"
         );
+        foreach (
+            ModelArchitecture arch in ModelArchitecturePreference.Resolve(
+                upscalerConfig?.Value.PreferredModelArchitectures
+            )
+        )
+        {
+            req.Capabilities.Add($"model:{arch.ToString().ToLowerInvariant()}");
+        }
         return await client.RequestUpscaleTaskWithHintAsync(
             req,
             deadline: DateTime.UtcNow.AddSeconds(15),

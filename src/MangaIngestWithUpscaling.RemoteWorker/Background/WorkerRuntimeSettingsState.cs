@@ -11,10 +11,19 @@ public sealed class WorkerRuntimeSettingsState
 {
     private readonly object _lock = new();
     private readonly TimeProvider _timeProvider;
+    private readonly UpscalerConfig? _upscalerConfig;
+    private readonly WorkerEffectiveSettingsDto? _tuningBaseline;
 
-    public WorkerRuntimeSettingsState(TimeProvider? timeProvider = null)
+    public WorkerRuntimeSettingsState(
+        TimeProvider? timeProvider = null,
+        IOptions<UpscalerConfig>? upscalerConfig = null
+    )
     {
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _upscalerConfig = upscalerConfig?.Value;
+        _tuningBaseline = _upscalerConfig is not null
+            ? WorkerEffectiveSettingsDto.CaptureTuningBaseline(_upscalerConfig)
+            : null;
     }
 
     public WorkerEffectiveSettingsDto? Current { get; private set; }
@@ -50,6 +59,11 @@ public sealed class WorkerRuntimeSettingsState
             Current = dto;
             CurrentHash = hash;
             IsPauseRequested = dto?.IsPaused ?? false;
+            if (_upscalerConfig is not null && _tuningBaseline is not null)
+            {
+                (dto ?? _tuningBaseline).ApplyTuningTo(_upscalerConfig, _tuningBaseline);
+            }
+
             handler = SettingsChanged;
         }
 
