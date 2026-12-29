@@ -3,9 +3,7 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ImageFiltering;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Logging;
 using NSubstitute;
 using ChapterPage = MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage;
 
@@ -14,57 +12,56 @@ namespace MangaIngestWithUpscaling.Tests.Services.BackgroundTaskQueue.Tasks;
 public class ApplyImageFiltersTaskPerceptualHashFastPathTests
 {
     [Fact]
-    public void ShouldSkipChapterByPerceptualHash_ReturnsTrueOnlyWhenAllPagesHashedAndNoneMatch()
+    public void FindMatchedPageIds_MatchesExactContentHashAndPerceptualHash()
     {
         IImageFilterService filterService = Substitute.For<IImageFilterService>();
         filterService.CalculateImageSimilarity(0x1111UL, 0x9999UL).Returns(50.0);
-        filterService.CalculateImageSimilarity(0x2222UL, 0x9999UL).Returns(60.0);
         filterService
             .CalculateImageSimilarity(0x9999UL, 0x9999UL)
             .Returns(ImageFilterService.MinSimilarityPercentage);
 
-        var nonMatchingAllHashed = new[]
+        var filters = new[]
         {
-            new ApplyImageFiltersTask.ChapterPageHashProjection(1, 10, "001.jpg", 0x1111UL),
-            new ApplyImageFiltersTask.ChapterPageHashProjection(2, 10, "002.jpg", 0x2222UL),
+            new FilteredImage
+            {
+                Library = new Library { Name = "L", NotUpscaledLibraryPath = "/orig" },
+                OriginalFileName = "ad.png",
+                ContentHash = "abc123",
+                PerceptualHash = 0x9999UL,
+            },
         };
-        Assert.True(
-            ApplyImageFiltersTask.ShouldSkipChapterByPerceptualHash(
-                nonMatchingAllHashed,
-                [0x9999UL],
-                filterService
-            )
-        );
 
-        var partiallyHashed = new[]
+        var pages = new[]
         {
-            new ApplyImageFiltersTask.ChapterPageHashProjection(1, 10, "001.jpg", 0x1111UL),
-            new ApplyImageFiltersTask.ChapterPageHashProjection(2, 10, "002.jpg", null),
+            new ApplyImageFiltersTask.ChapterPageHashProjection(
+                1,
+                10,
+                "001.jpg",
+                0x1111UL,
+                "other"
+            ),
+            new ApplyImageFiltersTask.ChapterPageHashProjection(
+                2,
+                10,
+                "002.jpg",
+                0x1111UL,
+                "abc123"
+            ),
+            new ApplyImageFiltersTask.ChapterPageHashProjection(
+                3,
+                10,
+                "003.jpg",
+                0x9999UL,
+                "other2"
+            ),
         };
-        Assert.False(
-            ApplyImageFiltersTask.ShouldSkipChapterByPerceptualHash(
-                partiallyHashed,
-                [0x9999UL],
-                filterService
-            )
-        );
 
-        var matchingPage = new[]
-        {
-            new ApplyImageFiltersTask.ChapterPageHashProjection(1, 10, "001.jpg", 0x1111UL),
-            new ApplyImageFiltersTask.ChapterPageHashProjection(2, 10, "002.jpg", 0x9999UL),
-        };
-        Assert.False(
-            ApplyImageFiltersTask.ShouldSkipChapterByPerceptualHash(
-                matchingPage,
-                [0x9999UL],
-                filterService
-            )
-        );
+        List<int> matched = ApplyImageFiltersTask.FindMatchedPageIds(pages, filters, filterService);
+        Assert.Equal([2, 3], matched);
     }
 
     [Fact]
-    public async Task ProcessAsync_SkipsOpeningCbz_WhenAllPagesAreHashedAndNoFilterMatches()
+    public async Task ProcessAsync_SkipsUnhashedAndNonMatchingChapters_WithoutOpeningCbz()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         await using TestDatabaseHelper.TestDbContext testDb = TestDatabaseHelper.CreateDatabase();
@@ -72,10 +69,10 @@ public class ApplyImageFiltersTaskPerceptualHashFastPathTests
 
         var library = new Library
         {
-            Name = "FastPathLib",
+            Name = "DbOnlyLib",
             NotUpscaledLibraryPath = Path.Combine(
                 Path.GetTempPath(),
-                "miwu-fastpath-" + Guid.NewGuid().ToString("N")
+                "miwu-dbonly-" + Guid.NewGuid().ToString("N")
             ),
         };
         var filter = new FilteredImage
@@ -88,30 +85,38 @@ public class ApplyImageFiltersTaskPerceptualHashFastPathTests
         library.FilteredImages.Add(filter);
         db.Libraries.Add(library);
 
-        var manga = new Manga { PrimaryTitle = "FastPathManga", Library = library };
-        var chapter = new Chapter
+        var manga = new Manga { PrimaryTitle = "DbOnlyManga", Library = library };
+        var indexedNonMatching = new Chapter
         {
             Manga = manga,
             FileName = "ch1.cbz",
-            RelativePath = "FastPathManga/ch1.cbz",
+            RelativePath = "DbOnlyManga/ch1.cbz",
         };
-        db.Chapters.Add(chapter);
+        var unhashedChapter = new Chapter
+        {
+            Manga = manga,
+            FileName = "ch2.cbz",
+            RelativePath = "DbOnlyManga/ch2.cbz",
+        };
+        db.Chapters.AddRange(indexedNonMatching, unhashedChapter);
         await db.SaveChangesAsync(ct);
 
         db.ChapterPages.AddRange(
             new ChapterPage
             {
-                ChapterId = chapter.Id,
+                ChapterId = indexedNonMatching.Id,
                 PageIndex = 0,
                 EntryName = "001.jpg",
                 PerceptualHash = 0x0000_0000_0000_0001UL,
+                ContentHash = "1111",
             },
             new ChapterPage
             {
-                ChapterId = chapter.Id,
+                ChapterId = indexedNonMatching.Id,
                 PageIndex = 1,
                 EntryName = "002.jpg",
                 PerceptualHash = 0x0000_0000_0000_0002UL,
+                ContentHash = "2222",
             }
         );
         await db.SaveChangesAsync(ct);
@@ -137,6 +142,6 @@ public class ApplyImageFiltersTaskPerceptualHashFastPathTests
                 Arg.Any<ImageFilterLibraryMutationScope>(),
                 Arg.Any<CancellationToken>()
             );
-        Assert.Equal(1, task.Progress.Current);
+        Assert.Equal(2, task.Progress.Current);
     }
 }

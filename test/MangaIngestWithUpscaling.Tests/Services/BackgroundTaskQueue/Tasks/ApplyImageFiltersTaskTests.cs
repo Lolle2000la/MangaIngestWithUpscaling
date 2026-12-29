@@ -86,9 +86,14 @@ public class ApplyImageFiltersTaskTests : IAsyncDisposable
                     Name = "Library",
                     NotUpscaledLibraryPath = libraryRoot,
                 };
-                library.FilteredImages.Add(
-                    new FilteredImage { Library = library, OriginalFileName = "blocked.png" }
-                );
+                var filter = new FilteredImage
+                {
+                    Library = library,
+                    OriginalFileName = "blocked.png",
+                    ContentHash = "blocked-hash",
+                    PerceptualHash = 0xCAFEUL,
+                };
+                library.FilteredImages.Add(filter);
                 var manga = new Manga { PrimaryTitle = "Series", Library = library };
                 var chapter = new Chapter
                 {
@@ -99,6 +104,17 @@ public class ApplyImageFiltersTaskTests : IAsyncDisposable
                 manga.Chapters.Add(chapter);
                 library.MangaSeries.Add(manga);
                 db.Libraries.Add(library);
+                await db.SaveChangesAsync(ct);
+                db.ChapterPages.Add(
+                    new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                    {
+                        ChapterId = chapter.Id,
+                        PageIndex = 0,
+                        EntryName = "blocked.png",
+                        ContentHash = filter.ContentHash,
+                        PerceptualHash = filter.PerceptualHash,
+                    }
+                );
                 await db.SaveChangesAsync(ct);
                 libraryId = library.Id;
                 chapterId = chapter.Id;

@@ -3133,6 +3133,20 @@ public partial class LibraryIntegrityChecker
                     );
                 }
 
+                // Best-effort ChapterPage hash indexing for the newly adopted original archive.
+                if (pageIndexingService is not null)
+                {
+                    string adoptedOriginalPath = ChapterArchivePath.In(
+                        chapter,
+                        library.NotUpscaledLibraryPath
+                    );
+                    await pageIndexingService.IndexChapterAsync(
+                        chapter.Id,
+                        adoptedOriginalPath,
+                        cancellationToken
+                    );
+                }
+
                 await PublishChapterOriginalIndexUpdateAsync(
                     context,
                     library,

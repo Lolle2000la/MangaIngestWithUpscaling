@@ -53,7 +53,8 @@ public partial class IngestProcessor(
     ISplitProcessingCoordinator splitProcessingCoordinator,
     IStringLocalizer<IngestProcessor> localizer,
     UnifiedTaskScheduler taskScheduler,
-    IChapterUpscaleSyncService? upscaleSyncService = null
+    IChapterUpscaleSyncService? upscaleSyncService = null,
+    IChapterPageIndexingService? pageIndexingService = null
 ) : IIngestProcessor
 {
     public async Task ProcessAsync(Library library, CancellationToken cancellationToken)
@@ -1921,6 +1922,28 @@ public partial class IngestProcessor(
                         pendingChapter.FileName,
                         saveToken
                     );
+                }
+
+                if (pageIndexingService is not null)
+                {
+                    foreach (
+                        var entry in dbContext
+                            .ChangeTracker.Entries<Chapter>()
+                            .Where(e => e.Entity.Id > 0)
+                            .Select(e => e.Entity)
+                            .ToList()
+                    )
+                    {
+                        string originalPath = entry.NotUpscaledFullPath;
+                        if (!string.IsNullOrWhiteSpace(originalPath) && File.Exists(originalPath))
+                        {
+                            await pageIndexingService.IndexChapterAsync(
+                                entry.Id,
+                                originalPath,
+                                saveToken
+                            );
+                        }
+                    }
                 }
             }
 
