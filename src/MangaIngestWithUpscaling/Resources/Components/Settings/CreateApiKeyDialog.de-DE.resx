@@ -109,4 +109,31 @@
   <data name="Validation_FutureDate" xml:space="preserve">
     <value>Wählen Sie ein zukünftiges Ablaufdatum.</value>
   </data>
+  <data name="RotateSourceLabel" xml:space="preserve">
+    <value>Alten Schlüssel „{0}“ rotieren</value>
+  </data>
+  <data name="RotateMode_SetExpiry" xml:space="preserve">
+    <value>Übergangs-Ablaufdatum für alten Schlüssel setzen oder ändern</value>
+  </data>
+  <data name="RotateMode_RevokeNow" xml:space="preserve">
+    <value>Alten Schlüssel sofort widerrufen</value>
+  </data>
+  <data name="SourceGraceLabel" xml:space="preserve">
+    <value>Alter Schlüssel läuft ab in</value>
+  </data>
+  <data name="Grace_24Hours" xml:space="preserve">
+    <value>24 Stunden</value>
+  </data>
+  <data name="Grace_7Days" xml:space="preserve">
+    <value>7 Tagen</value>
+  </data>
+  <data name="Grace_30Days" xml:space="preserve">
+    <value>30 Tagen</value>
+  </data>
+  <data name="SourceCurrentExpiry" xml:space="preserve">
+    <value>Aktuelles Ablaufdatum: {0}</value>
+  </data>
+  <data name="CreateAndRotate" xml:space="preserve">
+    <value>Erstellen &amp; rotieren</value>
+  </data>
 </root>

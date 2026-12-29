@@ -412,4 +412,118 @@ public class ApiKeyServiceAndSecurityTests
         Assert.Equal(expected, ReturnUrlValidator.IsSafeLocalReturnUrl(input));
         Assert.Equal(expected ? input : "/", ReturnUrlValidator.NormalizeOrDefault(input));
     }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RotateAsync_SupportsCloneOnly_GraceExpiry_AndImmediateRevoke()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var context = CreateInMemoryDbContext(Guid.NewGuid().ToString());
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var clock = new FixedTimeProvider(new DateTimeOffset(2026, 6, 1, 12, 0, 0, TimeSpan.Zero));
+        var invalidator = new ApiKeyCacheInvalidator(cache);
+        var tracker = new ApiKeyLastUsedTracker(
+            Substitute.For<IServiceScopeFactory>(),
+            Substitute.For<ILogger<ApiKeyLastUsedTracker>>()
+        );
+        var service = new ApiKeyService(context, invalidator, tracker, clock);
+
+        CreateApiKeyResult source = await service.CreateAsync(
+            "GPU Worker",
+            "Main worker",
+            [ApiKeyScopes.WorkerUpscale],
+            expiresAtUtc: null,
+            createdByUserId: null,
+            ct
+        );
+
+        long genBefore = invalidator.GetGeneration(source.ApiKey.KeyHash!);
+
+        // 1. Clone only leaves source active and unexpiring.
+        CreateApiKeyResult cloned = await service.RotateAsync(
+            source.ApiKey.Id,
+            "GPU Worker Clone",
+            "Cloned key",
+            [ApiKeyScopes.WorkerUpscale],
+            expiresAtUtc: null,
+            ApiKeyRotationMode.None,
+            sourceExpiresAtUtc: null,
+            createdByUserId: null,
+            ct
+        );
+        Assert.NotEqual(source.ApiKey.Id, cloned.ApiKey.Id);
+        Assert.Null((await context.ApiKeys.FindAsync([source.ApiKey.Id], ct))!.ExpiresAtUtc);
+        Assert.Equal(genBefore, invalidator.GetGeneration(source.ApiKey.KeyHash!));
+
+        // 2. Grace-period expiry sets/updates ExpiresAtUtc on source and invalidates cache.
+        DateTime grace24h = clock.GetUtcNow().UtcDateTime.AddHours(24);
+        await service.RotateAsync(
+            source.ApiKey.Id,
+            "GPU Worker Rolled",
+            "With grace",
+            [ApiKeyScopes.WorkerUpscale],
+            expiresAtUtc: null,
+            ApiKeyRotationMode.SetSourceExpiry,
+            sourceExpiresAtUtc: grace24h,
+            createdByUserId: null,
+            ct
+        );
+        ApiKey updatedSource = (await context.ApiKeys.FindAsync([source.ApiKey.Id], ct))!;
+        Assert.Equal(grace24h, updatedSource.ExpiresAtUtc);
+        Assert.Null(updatedSource.RevokedAtUtc);
+        Assert.True(invalidator.GetGeneration(source.ApiKey.KeyHash!) > genBefore);
+
+        // 3. Past grace expiry is rejected without creating a new key.
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            service.RotateAsync(
+                source.ApiKey.Id,
+                "Should Fail",
+                null,
+                [ApiKeyScopes.WorkerUpscale],
+                null,
+                ApiKeyRotationMode.SetSourceExpiry,
+                sourceExpiresAtUtc: clock.GetUtcNow().UtcDateTime.AddMinutes(-5),
+                createdByUserId: null,
+                ct
+            )
+        );
+
+        // 4. Immediate revoke revokes source and bumps cache generation.
+        long genBeforeRevoke = invalidator.GetGeneration(source.ApiKey.KeyHash!);
+        await service.RotateAsync(
+            source.ApiKey.Id,
+            "GPU Worker Final",
+            null,
+            [ApiKeyScopes.WorkerUpscale],
+            expiresAtUtc: null,
+            ApiKeyRotationMode.RevokeImmediately,
+            sourceExpiresAtUtc: null,
+            createdByUserId: null,
+            ct
+        );
+        ApiKey revokedSource = (await context.ApiKeys.FindAsync([source.ApiKey.Id], ct))!;
+        Assert.NotNull(revokedSource.RevokedAtUtc);
+        Assert.False(revokedSource.IsActive);
+        Assert.True(invalidator.GetGeneration(source.ApiKey.KeyHash!) > genBeforeRevoke);
+
+        // 5. Rotating an already-revoked key fails.
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.RotateAsync(
+                source.ApiKey.Id,
+                "Should Fail 2",
+                null,
+                [ApiKeyScopes.WorkerUpscale],
+                null,
+                ApiKeyRotationMode.RevokeImmediately,
+                null,
+                null,
+                ct
+            )
+        );
+    }
+
+    private sealed class FixedTimeProvider(DateTimeOffset utcNow) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => utcNow;
+    }
 }

@@ -154,4 +154,16 @@
   <data name="Snackbar_Deleted" xml:space="preserve">
     <value>API key deleted.</value>
   </data>
+  <data name="Action_Rotate" xml:space="preserve">
+    <value>Clone / Rotate</value>
+  </data>
+  <data name="RotateDialogTitle" xml:space="preserve">
+    <value>Clone / Rotate API Key</value>
+  </data>
+  <data name="Snackbar_RotatedRevoked" xml:space="preserve">
+    <value>Created replacement key and revoked '{0}'.</value>
+  </data>
+  <data name="Snackbar_RotatedExpiry" xml:space="preserve">
+    <value>Created replacement key and scheduled '{0}' to expire.</value>
+  </data>
 </root>

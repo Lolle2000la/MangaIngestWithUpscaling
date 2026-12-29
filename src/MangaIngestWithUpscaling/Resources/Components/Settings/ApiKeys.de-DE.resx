@@ -154,4 +154,16 @@
   <data name="Snackbar_Deleted" xml:space="preserve">
     <value>API-Schlüssel gelöscht.</value>
   </data>
+  <data name="Action_Rotate" xml:space="preserve">
+    <value>Klonen / Rotieren</value>
+  </data>
+  <data name="RotateDialogTitle" xml:space="preserve">
+    <value>API-Schlüssel klonen / rotieren</value>
+  </data>
+  <data name="Snackbar_RotatedRevoked" xml:space="preserve">
+    <value>Ersatzschlüssel erstellt und „{0}“ widerrufen.</value>
+  </data>
+  <data name="Snackbar_RotatedExpiry" xml:space="preserve">
+    <value>Ersatzschlüssel erstellt und Ablaufdatum für „{0}“ gesetzt.</value>
+  </data>
 </root>

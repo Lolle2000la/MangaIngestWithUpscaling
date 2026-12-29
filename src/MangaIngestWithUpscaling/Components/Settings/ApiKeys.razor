@@ -109,6 +109,13 @@
             </MudTooltip>
             @if (context.RevokedAtUtc is null && context.IsActive)
             {
+                <MudTooltip Text="@Loc["Action_Rotate"]">
+                    <MudIconButton Icon="@Icons.Material.Filled.Autorenew"
+                                   Size="Size.Small"
+                                   Color="Color.Primary"
+                                   aria-label="@Loc["Action_Rotate"]"
+                                   OnClick="@(() => OpenRotateDialogAsync(context))" />
+                </MudTooltip>
                 <MudTooltip Text="@Loc["Action_Revoke"]">
                     <MudIconButton Icon="@Icons.Material.Filled.Block"
                                    Size="Size.Small"
@@ -214,6 +221,72 @@
             );
         }
         catch (ArgumentException ex)
+        {
+            Snackbar.Add(ex.Message, Severity.Error);
+        }
+    }
+
+    private async Task OpenRotateDialogAsync(ApiKey sourceKey)
+    {
+        var parameters = new DialogParameters<CreateApiKeyDialog>
+        {
+            { x => x.SourceKey, sourceKey },
+        };
+        var options = new DialogOptions
+        {
+            MaxWidth = MaxWidth.Small,
+            FullWidth = true,
+            CloseButton = true,
+        };
+        IDialogReference dialog = await DialogService.ShowAsync<CreateApiKeyDialog>(
+            Loc["RotateDialogTitle"],
+            parameters,
+            options
+        );
+        DialogResult? result = await dialog.Result;
+
+        if (result is null || result.Canceled || result.Data is not CreateApiKeyDialog.CreateApiKeyInput input)
+        {
+            return;
+        }
+
+        try
+        {
+            CreateApiKeyResult created = await ApiKeyService.RotateAsync(
+                sourceKey.Id,
+                input.Name,
+                input.Description,
+                input.Scopes,
+                input.ExpiresAtUtc,
+                input.RotationMode,
+                input.SourceExpiresAtUtc,
+                _currentUserId
+            );
+
+            await LoadKeysAsync();
+
+            switch (input.RotationMode)
+            {
+                case ApiKeyRotationMode.RevokeImmediately:
+                    Snackbar.Add(string.Format(Loc["Snackbar_RotatedRevoked"], sourceKey.Name), Severity.Warning);
+                    break;
+                case ApiKeyRotationMode.SetSourceExpiry:
+                    Snackbar.Add(string.Format(Loc["Snackbar_RotatedExpiry"], sourceKey.Name), Severity.Info);
+                    break;
+            }
+
+            var revealParams = new DialogParameters<RevealApiKeyDialog>
+            {
+                { x => x.KeyName, created.ApiKey.Name },
+                { x => x.PlaintextKey, created.PlaintextKey },
+            };
+            await DialogService.ShowAsync<RevealApiKeyDialog>(
+                Loc["RevealDialogTitle"],
+                revealParams,
+                NonDismissibleDialogOptions.Create() with { MaxWidth = MaxWidth.Small, FullWidth = true }
+            );
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
         {
             Snackbar.Add(ex.Message, Severity.Error);
         }

@@ -44,6 +44,110 @@ public sealed class ApiKeyService(
         CancellationToken cancellationToken = default
     )
     {
+        (ApiKey apiKey, string plaintext) = BuildValidatedApiKey(
+            name,
+            description,
+            scopes,
+            expiresAtUtc,
+            createdByUserId
+        );
+
+        context.ApiKeys.Add(apiKey);
+        await context.SaveChangesAsync(cancellationToken);
+
+        return new CreateApiKeyResult(apiKey, plaintext);
+    }
+
+    public async Task<CreateApiKeyResult> RotateAsync(
+        int sourceKeyId,
+        string name,
+        string? description,
+        IEnumerable<string> scopes,
+        DateTime? expiresAtUtc,
+        ApiKeyRotationMode rotationMode,
+        DateTime? sourceExpiresAtUtc,
+        string? createdByUserId,
+        CancellationToken cancellationToken = default
+    )
+    {
+        (ApiKey newKey, string plaintext) = BuildValidatedApiKey(
+            name,
+            description,
+            scopes,
+            expiresAtUtc,
+            createdByUserId
+        );
+
+        DateTime now = _timeProvider.GetUtcNow().UtcDateTime;
+        DateTime? normalizedSourceExpiry = null;
+        if (rotationMode == ApiKeyRotationMode.SetSourceExpiry)
+        {
+            normalizedSourceExpiry = NormalizeUtc(sourceExpiresAtUtc);
+            if (!normalizedSourceExpiry.HasValue || normalizedSourceExpiry.Value <= now)
+            {
+                throw new ArgumentException(
+                    "Old key expiration date must be in the future.",
+                    nameof(sourceExpiresAtUtc)
+                );
+            }
+        }
+
+        ApiKey? sourceKey = await context.ApiKeys.FirstOrDefaultAsync(
+            k => k.Id == sourceKeyId,
+            cancellationToken
+        );
+        if (sourceKey is null)
+        {
+            throw new InvalidOperationException($"Source API key {sourceKeyId} was not found.");
+        }
+
+        if (
+            rotationMode != ApiKeyRotationMode.None
+            && (sourceKey.RevokedAtUtc is not null || !sourceKey.IsActive)
+        )
+        {
+            throw new InvalidOperationException("Cannot rotate an already revoked API key.");
+        }
+
+        context.ApiKeys.Add(newKey);
+
+        switch (rotationMode)
+        {
+            case ApiKeyRotationMode.RevokeImmediately:
+                sourceKey.RevokedAtUtc = now;
+                sourceKey.IsActive = false;
+                break;
+            case ApiKeyRotationMode.SetSourceExpiry:
+                sourceKey.ExpiresAtUtc = normalizedSourceExpiry;
+                break;
+            case ApiKeyRotationMode.None:
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(rotationMode), rotationMode, null);
+        }
+
+        await context.SaveChangesAsync(cancellationToken);
+
+        if (rotationMode != ApiKeyRotationMode.None)
+        {
+            cacheInvalidator.Invalidate(sourceKey.KeyHash);
+            if (rotationMode == ApiKeyRotationMode.RevokeImmediately)
+            {
+                lastUsedTracker.Remove(sourceKey.Id);
+            }
+        }
+
+        return new CreateApiKeyResult(newKey, plaintext);
+    }
+
+    private (ApiKey ApiKey, string Plaintext) BuildValidatedApiKey(
+        string name,
+        string? description,
+        IEnumerable<string> scopes,
+        DateTime? expiresAtUtc,
+        string? createdByUserId
+    )
+    {
         string trimmedName = (name ?? string.Empty).Trim();
         if (trimmedName.Length == 0)
         {
@@ -108,10 +212,7 @@ public sealed class ApiKeyService(
             IsActive = true,
         };
 
-        context.ApiKeys.Add(apiKey);
-        await context.SaveChangesAsync(cancellationToken);
-
-        return new CreateApiKeyResult(apiKey, plaintext);
+        return (apiKey, plaintext);
     }
 
     public async Task<List<ApiKey>> ListAsync(CancellationToken cancellationToken = default)
