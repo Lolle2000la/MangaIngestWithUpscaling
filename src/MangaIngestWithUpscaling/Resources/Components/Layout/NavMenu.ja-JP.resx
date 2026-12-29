@@ -76,6 +76,9 @@
   <data name="Logs" xml:space="preserve">
     <value>ログ</value>
   </data>
+  <data name="BrokenPages" xml:space="preserve">
+    <value>破損ページ</value>
+  </data>
   <data name="Logout" xml:space="preserve">
     <value>ログアウト</value>
   </data>

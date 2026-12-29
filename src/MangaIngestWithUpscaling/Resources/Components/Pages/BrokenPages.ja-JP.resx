@@ -1,0 +1,163 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <xsd:schema id="root" xmlns="" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:msdata="urn:schemas-microsoft-com:xml-msdata">
+    <xsd:import namespace="http://www.w3.org/XML/1998/namespace" />
+    <xsd:element name="root" msdata:IsDataSet="true">
+      <xsd:complexType>
+        <xsd:choice maxOccurs="unbounded">
+          <xsd:element name="metadata">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" />
+              </xsd:sequence>
+              <xsd:attribute name="name" use="required" type="xsd:string" />
+              <xsd:attribute name="type" type="xsd:string" />
+              <xsd:attribute name="mimetype" type="xsd:string" />
+              <xsd:attribute ref="xml:space" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="assembly">
+            <xsd:complexType>
+              <xsd:attribute name="alias" type="xsd:string" />
+              <xsd:attribute name="name" type="xsd:string" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="data">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" msdata:Ordinal="1" />
+                <xsd:element name="comment" type="xsd:string" minOccurs="0" msdata:Ordinal="2" />
+              </xsd:sequence>
+              <xsd:attribute name="name" type="xsd:string" use="required" msdata:Ordinal="1" />
+              <xsd:attribute name="type" type="xsd:string" msdata:Ordinal="3" />
+              <xsd:attribute name="mimetype" type="xsd:string" msdata:Ordinal="4" />
+              <xsd:attribute ref="xml:space" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="resheader">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" msdata:Ordinal="1" />
+              </xsd:sequence>
+              <xsd:attribute name="name" type="xsd:string" use="required" />
+            </xsd:complexType>
+          </xsd:element>
+        </xsd:choice>
+      </xsd:complexType>
+    </xsd:element>
+  </xsd:schema>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>2.0</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <data name="PageTitle" xml:space="preserve">
+    <value>破損ページ</value>
+  </data>
+  <data name="Header" xml:space="preserve">
+    <value>破損ページ</value>
+  </data>
+  <data name="Subtitle" xml:space="preserve">
+    <value>ページインデックス作成時に検出された空（0バイト）または読み取れない画像を含むチャプターです。</value>
+  </data>
+  <data name="Refresh" xml:space="preserve">
+    <value>更新</value>
+  </data>
+  <data name="ReindexAllShown" xml:space="preserve">
+    <value>表示中を再インデックス</value>
+  </data>
+  <data name="Reindex" xml:space="preserve">
+    <value>再インデックス</value>
+  </data>
+  <data name="Cancel" xml:space="preserve">
+    <value>キャンセル</value>
+  </data>
+  <data name="ReindexingProgress" xml:space="preserve">
+    <value>チャプターを再インデックス中: {0} / {1}</value>
+  </data>
+  <data name="Stat_Chapters" xml:space="preserve">
+    <value>対象チャプター</value>
+  </data>
+  <data name="Stat_Pages" xml:space="preserve">
+    <value>破損ページ</value>
+  </data>
+  <data name="Stat_EmptyFiles" xml:space="preserve">
+    <value>空ファイル (0 B)</value>
+  </data>
+  <data name="Stat_UnreadableImages" xml:space="preserve">
+    <value>読み取れない画像</value>
+  </data>
+  <data name="Filter_Search" xml:space="preserve">
+    <value>検索</value>
+  </data>
+  <data name="Filter_SearchPlaceholder" xml:space="preserve">
+    <value>マンガ・チャプター・エントリ・エラー…</value>
+  </data>
+  <data name="Filter_Library" xml:space="preserve">
+    <value>ライブラリ</value>
+  </data>
+  <data name="Filter_ErrorKind" xml:space="preserve">
+    <value>問題の種類</value>
+  </data>
+  <data name="ErrorKind_EmptyFile" xml:space="preserve">
+    <value>空ファイル (0 B)</value>
+  </data>
+  <data name="ErrorKind_UnreadableImage" xml:space="preserve">
+    <value>読み取れない画像</value>
+  </data>
+  <data name="Empty_Title" xml:space="preserve">
+    <value>破損ページは記録されていません</value>
+  </data>
+  <data name="Empty_Description" xml:space="preserve">
+    <value>空または読み取れない画像は、取り込み・採用・整合性チェック時に自動で記録されます。</value>
+  </data>
+  <data name="Empty_Filtered" xml:space="preserve">
+    <value>現在のフィルターに一致する破損ページはありません。</value>
+  </data>
+  <data name="BrokenCountChip" xml:space="preserve">
+    <value>{0} 件の破損</value>
+  </data>
+  <data name="OriginalMissing" xml:space="preserve">
+    <value>原本ファイルなし</value>
+  </data>
+  <data name="Col_Page" xml:space="preserve">
+    <value>ページ</value>
+  </data>
+  <data name="Col_EntryName" xml:space="preserve">
+    <value>エントリ</value>
+  </data>
+  <data name="Col_Size" xml:space="preserve">
+    <value>サイズ</value>
+  </data>
+  <data name="Col_Issue" xml:space="preserve">
+    <value>問題</value>
+  </data>
+  <data name="Col_Detail" xml:space="preserve">
+    <value>詳細</value>
+  </data>
+  <data name="LoadFailed" xml:space="preserve">
+    <value>破損ページの読み込みに失敗しました。</value>
+  </data>
+  <data name="ReindexDone" xml:space="preserve">
+    <value>{0} を再インデックスしました。</value>
+  </data>
+  <data name="ReindexFailed" xml:space="preserve">
+    <value>{0} の再インデックスに失敗しました。</value>
+  </data>
+  <data name="ReindexAllDone" xml:space="preserve">
+    <value>{0} 件のチャプターを再インデックスしました。</value>
+  </data>
+  <data name="ReindexAllCancelled" xml:space="preserve">
+    <value>一括再インデックスをキャンセルしました。</value>
+  </data>
+  <data name="ReindexAllFailed" xml:space="preserve">
+    <value>破損チャプターの再インデックス中にエラーが発生しました。</value>
+  </data>
+</root>

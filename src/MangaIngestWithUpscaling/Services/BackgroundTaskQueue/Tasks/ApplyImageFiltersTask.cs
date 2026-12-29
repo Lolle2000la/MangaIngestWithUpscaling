@@ -244,7 +244,8 @@ public class ApplyImageFiltersTask : BaseTask
                             )
                             || chapterPages.Count == 0
                             || chapterPages.Any(p =>
-                                !p.PerceptualHash.HasValue || p.ContentHash is null
+                                (!p.PerceptualHash.HasValue || p.ContentHash is null)
+                                && !p.ErrorKind.HasValue
                             )
                         )
                         {
@@ -424,7 +425,8 @@ public class ApplyImageFiltersTask : BaseTask
         int ChapterId,
         string? EntryName,
         ulong? PerceptualHash,
-        string? ContentHash
+        string? ContentHash,
+        ChapterPageErrorKind? ErrorKind = null
     );
 
     private static async Task<
@@ -443,7 +445,8 @@ public class ApplyImageFiltersTask : BaseTask
                 p.ChapterId,
                 p.EntryName,
                 p.PerceptualHash,
-                p.ContentHash
+                p.ContentHash,
+                p.ErrorKind
             ))
             .ToListAsync(cancellationToken);
 

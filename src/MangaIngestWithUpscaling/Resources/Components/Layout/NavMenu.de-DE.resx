@@ -76,6 +76,9 @@
   <data name="Logs" xml:space="preserve">
     <value>Protokolle</value>
   </data>
+  <data name="BrokenPages" xml:space="preserve">
+    <value>Defekte Seiten</value>
+  </data>
   <data name="Logout" xml:space="preserve">
     <value>Abmelden</value>
   </data>

@@ -76,6 +76,9 @@
   <data name="Logs" xml:space="preserve">
     <value>Logs</value>
   </data>
+  <data name="BrokenPages" xml:space="preserve">
+    <value>Broken Pages</value>
+  </data>
   <data name="Logout" xml:space="preserve">
     <value>Logout</value>
   </data>

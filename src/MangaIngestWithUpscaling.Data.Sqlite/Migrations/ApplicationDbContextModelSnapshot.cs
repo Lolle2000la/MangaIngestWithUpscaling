@@ -574,6 +574,13 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                     b.Property<string>("EntryName")
                         .HasColumnType("TEXT");
 
+                    b.Property<int?>("ErrorKind")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("ErrorMessage")
+                        .HasMaxLength(512)
+                        .HasColumnType("TEXT");
+
                     b.Property<long?>("FileSizeBytes")
                         .HasColumnType("INTEGER");
 
@@ -596,6 +603,9 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                         .HasColumnType("INTEGER");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("ErrorKind")
+                        .HasFilter("\"ErrorKind\" IS NOT NULL");
 
                     b.HasIndex("PerceptualHash");
 

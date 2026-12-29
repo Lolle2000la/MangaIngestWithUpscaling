@@ -1,6 +1,6 @@
 using System.IO.Compression;
 using MangaIngestWithUpscaling.Data;
-using MangaIngestWithUpscaling.Services.ImageFiltering;
+using MangaIngestWithUpscaling.Data.LibraryManagement;
 using Microsoft.EntityFrameworkCore;
 using ChapterPage = MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage;
 
@@ -103,15 +103,7 @@ public sealed class ChapterPageIndexingService(
         string? currentEntryName = null;
         try
         {
-            var computed =
-                new List<(
-                    int PageIndex,
-                    string EntryName,
-                    ulong PerceptualHash,
-                    string ContentHash,
-                    long FileSizeBytes,
-                    string? Format
-                )>();
+            var computed = new List<ComputedChapterPage>();
 
             using (ZipArchive archive = ZipFile.OpenRead(originalCbzPath))
             {
@@ -128,6 +120,7 @@ public sealed class ChapterPageIndexingService(
                     cancellationToken.ThrowIfCancellationRequested();
                     ZipArchiveEntry entry = imageEntries[i];
                     currentEntryName = entry.FullName;
+                    string normalizedEntryName = entry.FullName.Replace('\\', '/');
                     ms.SetLength(0);
                     if (
                         entry.Length > 0
@@ -141,19 +134,79 @@ public sealed class ChapterPageIndexingService(
                     using Stream stream = entry.Open();
                     await stream.CopyToAsync(ms, cancellationToken);
                     byte[] bytes = ms.ToArray();
-                    ulong pHash = imageFilterService.CalculatePerceptualHash(bytes);
-                    string contentHash = imageFilterService.CalculateContentHash(bytes);
                     string ext = Path.GetExtension(entry.FullName)
                         .TrimStart('.')
                         .ToLowerInvariant();
+                    string? format = string.IsNullOrEmpty(ext) ? null : ext;
+
+                    if (bytes.Length == 0)
+                    {
+                        logger.LogWarning(
+                            "Recorded empty (0-byte) page in chapter {ChapterId} ({ArchivePath}) at entry {EntryName}",
+                            chapterId,
+                            originalCbzPath,
+                            normalizedEntryName
+                        );
+                        computed.Add(
+                            new ComputedChapterPage(
+                                i,
+                                normalizedEntryName,
+                                null,
+                                null,
+                                0,
+                                format,
+                                ChapterPageErrorKind.EmptyFile,
+                                null
+                            )
+                        );
+                        continue;
+                    }
+
+                    ulong pHash;
+                    string contentHash;
+                    try
+                    {
+                        pHash = imageFilterService.CalculatePerceptualHash(bytes);
+                        contentHash = imageFilterService.CalculateContentHash(bytes);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogWarning(
+                            ex,
+                            "Recorded unreadable page in chapter {ChapterId} ({ArchivePath}) at entry {EntryName}",
+                            chapterId,
+                            originalCbzPath,
+                            normalizedEntryName
+                        );
+                        computed.Add(
+                            new ComputedChapterPage(
+                                i,
+                                normalizedEntryName,
+                                null,
+                                null,
+                                bytes.Length,
+                                format,
+                                ChapterPageErrorKind.UnreadableImage,
+                                TruncateErrorMessage(ex.Message)
+                            )
+                        );
+                        continue;
+                    }
+
                     computed.Add(
-                        (
+                        new ComputedChapterPage(
                             i,
-                            entry.FullName.Replace('\\', '/'),
+                            normalizedEntryName,
                             pHash,
                             contentHash,
-                            entry.Length,
-                            string.IsNullOrEmpty(ext) ? null : ext
+                            bytes.Length,
+                            format,
+                            null,
+                            null
                         )
                     );
                 }
@@ -202,7 +255,8 @@ public sealed class ChapterPageIndexingService(
                 .AnyAsync(
                     p =>
                         p.ChapterId == chapterId
-                        && (!p.PerceptualHash.HasValue || p.ContentHash == null),
+                        && (!p.PerceptualHash.HasValue || p.ContentHash == null)
+                        && !p.ErrorKind.HasValue,
                     cancellationToken
                 );
             return !hasMissing;
@@ -226,14 +280,7 @@ public sealed class ChapterPageIndexingService(
 
     private async Task UpsertPagesAsync(
         int chapterId,
-        IReadOnlyList<(
-            int PageIndex,
-            string EntryName,
-            ulong PerceptualHash,
-            string ContentHash,
-            long FileSizeBytes,
-            string? Format
-        )> computed,
+        IReadOnlyList<ComputedChapterPage> computed,
         CancellationToken cancellationToken
     )
     {
@@ -243,7 +290,7 @@ public sealed class ChapterPageIndexingService(
                 .ChapterPages.Where(p => p.ChapterId == chapterId)
                 .ToDictionaryAsync(p => p.PageIndex, cancellationToken);
 
-            foreach (var item in computed)
+            foreach (ComputedChapterPage item in computed)
             {
                 if (!existingByIndex.TryGetValue(item.PageIndex, out ChapterPage? page))
                 {
@@ -257,6 +304,8 @@ public sealed class ChapterPageIndexingService(
                             ContentHash = item.ContentHash,
                             FileSizeBytes = item.FileSizeBytes,
                             Format = item.Format,
+                            ErrorKind = item.ErrorKind,
+                            ErrorMessage = item.ErrorMessage,
                         }
                     );
                 }
@@ -267,6 +316,8 @@ public sealed class ChapterPageIndexingService(
                     page.ContentHash = item.ContentHash;
                     page.FileSizeBytes = item.FileSizeBytes;
                     page.Format = item.Format;
+                    page.ErrorKind = item.ErrorKind;
+                    page.ErrorMessage = item.ErrorMessage;
                 }
             }
 
@@ -295,6 +346,30 @@ public sealed class ChapterPageIndexingService(
             await SaveAsync(fallbackDbContext);
         }
     }
+
+    private const int MaxErrorMessageLength = 512;
+
+    private static string? TruncateErrorMessage(string? message)
+    {
+        if (string.IsNullOrWhiteSpace(message))
+        {
+            return null;
+        }
+
+        string trimmed = message.Trim();
+        return trimmed.Length <= MaxErrorMessageLength ? trimmed : trimmed[..MaxErrorMessageLength];
+    }
+
+    private sealed record ComputedChapterPage(
+        int PageIndex,
+        string EntryName,
+        ulong? PerceptualHash,
+        string? ContentHash,
+        long FileSizeBytes,
+        string? Format,
+        ChapterPageErrorKind? ErrorKind,
+        string? ErrorMessage
+    );
 
     /// <summary>True when the archive entry has a supported image extension.</summary>
     internal static bool IsSupportedImageExtension(string entryName)

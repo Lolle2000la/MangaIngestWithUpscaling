@@ -947,11 +947,15 @@ public partial class LibraryIntegrityChecker
 
         if (group.UpscaledChapter != null && group.OriginalChapter == null)
         {
-            logger.LogWarning(
-                "Found upscaled orphan file '{FileName}' without matching original file. Skipping until original is found.",
-                group.UpscaledChapter.FileName
+            return await HandleUpscaledOnlyOrphanAsync(
+                context,
+                library,
+                group,
+                associatedManga,
+                scanCache,
+                journalIndex,
+                cancellationToken
             );
-            return false;
         }
 
         if (group.OriginalChapter == null)
@@ -3196,6 +3200,130 @@ public partial class LibraryIntegrityChecker
             );
             return OrphanChapterCreationOutcome.DbMutationUncertain;
         }
+    }
+
+    private async Task<bool> HandleUpscaledOnlyOrphanAsync(
+        ApplicationDbContext context,
+        Library library,
+        ChapterGroup group,
+        Manga? associatedManga,
+        LibraryScanCache? scanCache,
+        OrphanJournalIndex? journalIndex,
+        CancellationToken cancellationToken
+    )
+    {
+        FoundChapter upscaled = group.UpscaledChapter!;
+        string seriesTitle = associatedManga?.PrimaryTitle
+            ?? (
+                string.IsNullOrWhiteSpace(upscaled.Metadata.Series)
+                    ? "(unknown)"
+                    : upscaled.Metadata.Series
+            );
+
+        // Upscaled files discovered inside NotUpscaledLibraryPath set group.SourcePath. Never
+        // auto-delete those as orphans: they may be the only copy or misclassified as upscaled.
+        if (group.SourcePath is not null)
+        {
+            logger.LogWarning(
+                "Found upscaled orphan file '{FileName}' at '{RelativePath}' (canonical '{CanonicalPath}', full path '{FullPath}', series '{SeriesTitle}', library '{LibraryName}') inside the not-upscaled library root without a matching original file or chapter row. Leaving it untouched.",
+                upscaled.FileName,
+                upscaled.RelativePath,
+                group.CanonicalRelativePath,
+                group.SourcePath,
+                seriesTitle,
+                library.Name
+            );
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(library.UpscaledLibraryPath))
+        {
+            logger.LogWarning(
+                "Found upscaled orphan file '{FileName}' at '{RelativePath}' (canonical '{CanonicalPath}', series '{SeriesTitle}', library '{LibraryName}') without a matching original file, but the upscaled library root is not configured. Leaving it untouched.",
+                upscaled.FileName,
+                upscaled.RelativePath,
+                group.CanonicalRelativePath,
+                seriesTitle,
+                library.Name
+            );
+            return false;
+        }
+
+        string upscaledPath = Path.Combine(library.UpscaledLibraryPath, upscaled.RelativePath);
+        if (
+            !ArchiveFileSafety.IsStrictlyUnderDirectoryBothWays(
+                upscaledPath,
+                library.UpscaledLibraryPath
+            )
+        )
+        {
+            logger.LogWarning(
+                "Found upscaled orphan file '{FileName}' at '{RelativePath}' (canonical '{CanonicalPath}', full path '{FullPath}', series '{SeriesTitle}', library '{LibraryName}') without a matching original file, but it does not resolve strictly inside the upscaled library root. Leaving it untouched.",
+                upscaled.FileName,
+                upscaled.RelativePath,
+                group.CanonicalRelativePath,
+                upscaledPath,
+                seriesTitle,
+                library.Name
+            );
+            return false;
+        }
+
+        string[] candidatePaths =
+        [
+            upscaledPath,
+            Path.Combine(library.UpscaledLibraryPath, group.CanonicalRelativePath),
+        ];
+        if (journalIndex?.MatchesCandidatePaths(candidatePaths) == true)
+        {
+            logger.LogWarning(
+                "Found upscaled orphan file '{FileName}' at '{RelativePath}' (canonical '{CanonicalPath}', full path '{FullPath}', series '{SeriesTitle}', library '{LibraryName}') without a matching original file, but it matches a pending merge/revert journal. Leaving it untouched.",
+                upscaled.FileName,
+                upscaled.RelativePath,
+                group.CanonicalRelativePath,
+                upscaledPath,
+                seriesTitle,
+                library.Name
+            );
+            return false;
+        }
+
+        bool deleted = await TryDeleteArchiveGuardedAsync(
+            upscaledPath,
+            library.UpscaledLibraryPath,
+            context,
+            library,
+            scanCache,
+            ownerChapterId: 0,
+            operationTargetsOwnOriginal: false,
+            operation: "upscaled orphan cleanup",
+            cancellationToken
+        );
+
+        if (deleted)
+        {
+            logger.LogInformation(
+                "Deleted upscaled orphan file '{FileName}' at '{RelativePath}' (canonical '{CanonicalPath}', full path '{FullPath}', series '{SeriesTitle}', library '{LibraryName}') because no matching original file or chapter row exists.",
+                upscaled.FileName,
+                upscaled.RelativePath,
+                group.CanonicalRelativePath,
+                upscaledPath,
+                seriesTitle,
+                library.Name
+            );
+            return true;
+        }
+
+        logger.LogWarning(
+            "Found upscaled orphan file '{FileName}' at '{RelativePath}' (canonical '{CanonicalPath}', full path '{FullPath}', series '{SeriesTitle}', library '{LibraryName}') without a matching original file, and guarded cleanup refused or failed to delete it. Leaving it untouched.",
+            upscaled.FileName,
+            upscaled.RelativePath,
+            group.CanonicalRelativePath,
+            upscaledPath,
+            seriesTitle,
+            library.Name
+        );
+        return false;
     }
 
     private enum OrphanChapterCreationOutcome
