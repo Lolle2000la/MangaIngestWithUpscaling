@@ -613,4 +613,31 @@
   <data name="Worker_PrefetchReadyTooltip" xml:space="preserve">
     <value>Up to {0} cross-chapter prefetch slot(s) can be buffered ahead while executing.</value>
   </data>
+  <data name="Group_JobCount" xml:space="preserve">
+    <value>×{0}</value>
+  </data>
+  <data name="Group_MoreChapters" xml:space="preserve">
+    <value>+{0} more</value>
+  </data>
+  <data name="Group_MoreNotes" xml:space="preserve">
+    <value>(+{0} more)</value>
+  </data>
+  <data name="ExpandGroup" xml:space="preserve">
+    <value>Show chapters</value>
+  </data>
+  <data name="CollapseGroup" xml:space="preserve">
+    <value>Hide chapters</value>
+  </data>
+  <data name="Action_RunNextInGroup" xml:space="preserve">
+    <value>Run next job in group</value>
+  </data>
+  <data name="Action_RunAllInGroup" xml:space="preserve">
+    <value>Run all {0} jobs in group</value>
+  </data>
+  <data name="Action_RetryAll" xml:space="preserve">
+    <value>Retry all</value>
+  </data>
+  <data name="Action_CancelAll" xml:space="preserve">
+    <value>Cancel all</value>
+  </data>
 </root>

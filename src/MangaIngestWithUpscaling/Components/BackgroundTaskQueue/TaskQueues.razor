@@ -2,6 +2,7 @@
 @using MangaIngestWithUpscaling.Data.BackgroundTaskQueue
 @using MangaIngestWithUpscaling.Services.BackgroundTaskQueue
 @using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling
+@using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers
 @using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks
 @using MangaIngestWithUpscaling.Shared.Services.QuietHours
 @using Microsoft.EntityFrameworkCore
@@ -477,9 +478,16 @@
                                         <span class="tq-job-section-count tq-tabular">@(pendingJobs.Count + pendingOrphans.Count)</span>
                                     </header>
                                     <div class="tq-job-list">
-                                        @foreach (TaskJob job in pendingJobs)
+                                        @foreach (JobGroup group in GroupAdjacentJobs(pendingJobs))
                                         {
-                                            @RenderActiveJobCard(job)
+                                            if (group.Jobs.Count == 1)
+                                            {
+                                                @RenderActiveJobCard(group.Jobs[0])
+                                            }
+                                            else
+                                            {
+                                                @RenderJobGroupCard(group)
+                                            }
                                         }
                                         @foreach (PersistedTask orphan in pendingOrphans)
                                         {
@@ -498,9 +506,16 @@
                                         <span class="tq-job-section-count tq-tabular">@(failedJobs.Count + failedOrphans.Count)</span>
                                     </header>
                                     <div class="tq-job-list">
-                                        @foreach (TaskJob job in failedJobs)
+                                        @foreach (JobGroup group in GroupAdjacentJobs(failedJobs))
                                         {
-                                            @RenderActiveJobCard(job)
+                                            if (group.Jobs.Count == 1)
+                                            {
+                                                @RenderActiveJobCard(group.Jobs[0])
+                                            }
+                                            else
+                                            {
+                                                @RenderJobGroupCard(group)
+                                            }
                                         }
                                         @foreach (PersistedTask orphan in failedOrphans)
                                         {
@@ -715,6 +730,7 @@
     private string _kindFilter = "All";
     private string _statusFilter = "All";
     private readonly HashSet<int> _expandedActiveJobIds = [];
+    private readonly HashSet<int> _expandedGroupKeys = [];
     private readonly HashSet<int> _expandedHistoryJobIds = [];
     private readonly HashSet<int> _selectedJobIds = [];
     private Dictionary<int, (int MangaId, string Title)> _mangaByChapterId = new();
@@ -734,6 +750,14 @@
         if (!_expandedActiveJobIds.Add(jobId))
         {
             _expandedActiveJobIds.Remove(jobId);
+        }
+    }
+
+    private void ToggleJobGroup(int firstJobId)
+    {
+        if (!_expandedGroupKeys.Add(firstJobId))
+        {
+            _expandedGroupKeys.Remove(firstJobId);
         }
     }
 
@@ -763,6 +787,7 @@
                 PersistedTask? firstPending = orderedSteps.FirstOrDefault(t => t.Status == PersistedTaskStatus.Pending);
                 PersistedTask? firstFailed = orderedSteps.FirstOrDefault(t => t.Status is PersistedTaskStatus.Failed or PersistedTaskStatus.Canceled);
                 (int MangaId, string Title)? jobManga = ResolveJobManga(job);
+                ChapterSubject? chapterSubject = ResolveChapterSubject(job);
                 List<TaskJob> mangaJobs = jobManga is { } m ? GetActiveJobsForManga(m.MangaId) : [];
                 List<string> warnings = orderedSteps
                     .Where(t => !string.IsNullOrWhiteSpace(t.WaitingReason))
@@ -800,7 +825,15 @@
             </header>
 
             <div class="tq-job-title">
-                @if (rep?.Data is not null)
+                @if (chapterSubject is { } ch)
+                {
+                    <span class="tq-job-manga-title">@ch.MangaTitle</span>
+                    @if (!string.IsNullOrWhiteSpace(ch.ChapterFileName))
+                    {
+                        <span class="tq-job-chapter-subtitle">@ch.ChapterFileName</span>
+                    }
+                }
+                else if (rep?.Data is not null)
                 {
                     <TaskTitle Task="@rep.Data" />
                 }
@@ -965,6 +998,284 @@
                         </div>
                     }
                     @RenderJobSteps(job)
+                </div>
+            }
+        </article>;
+
+    private RenderFragment RenderJobGroupCard(JobGroup group) =>
+        @<article class="@GetJobGroupCardCssClass(group)"
+                  data-testid="@($"active-job-group-{group.FirstJobId}")">
+            @{
+                bool expanded = _expandedGroupKeys.Contains(group.FirstJobId);
+                bool allSelected = group.Jobs.All(j => _selectedJobIds.Contains(j.Id));
+                bool someSelected = !allSelected && group.Jobs.Any(j => _selectedJobIds.Contains(j.Id));
+                TaskJobStatus groupStatus = GetGroupStatus(group.Jobs);
+                List<string> chapterLabels = group.Jobs.Select(GetJobChapterLabel).ToList();
+                string chapterPreview = string.Join(", ", chapterLabels.Take(2));
+                int extraChapters = chapterLabels.Count - 2;
+                DateTime oldestCreatedAt = group.Jobs.Min(j => j.CreatedAt);
+                List<string> warnings = group.Jobs
+                    .SelectMany(j => j.Tasks)
+                    .Where(t => !string.IsNullOrWhiteSpace(t.WaitingReason))
+                    .Select(t => t.WaitingReason!)
+                    .Distinct(StringComparer.Ordinal)
+                    .ToList();
+                List<string> errors = group.Jobs
+                    .SelectMany(j => j.Tasks)
+                    .Where(t => !string.IsNullOrWhiteSpace(t.ErrorSummary))
+                    .Select(t => t.ErrorSummary!)
+                    .Distinct(StringComparer.Ordinal)
+                    .ToList();
+                PersistedTask? firstPending = group.Jobs
+                    .SelectMany(j => j.Tasks.OrderBy(t => t.Order).ThenBy(t => t.Id))
+                    .FirstOrDefault(t => t.Status == PersistedTaskStatus.Pending);
+                bool hasFailedSteps = group.Jobs.Any(j =>
+                    j.Tasks.Any(t => t.Status is PersistedTaskStatus.Failed or PersistedTaskStatus.Canceled)
+                );
+                bool canCancelAny = group.Jobs.Any(HasCancellableSteps);
+                List<TaskJob> mangaJobs = GetActiveJobsForManga(group.MangaId);
+            }
+
+            <header class="tq-job-card-head">
+                <div class="tq-job-card-identity">
+                    <MudCheckBox T="bool?"
+                                 Value="@(allSelected ? true : someSelected ? (bool?)null : false)"
+                                 ValueChanged="@(v => ToggleGroupSelection(group.Jobs, v == true))"
+                                 TriState="false"
+                                 Color="Color.Primary"
+                                 Dense="true"
+                                 Size="Size.Small"
+                                 Class="tq-job-checkbox"
+                                 data-testid="@($"select-job-group-{group.FirstJobId}")" />
+                    <MudIcon Icon="@GetJobStatusIcon(groupStatus)"
+                             Color="@GetJobStatusColor(groupStatus)"
+                             Size="Size.Small"
+                             Class="tq-job-status-icon" />
+                    <span class="tq-group-count-badge tq-tabular" data-testid="@($"job-group-count-{group.FirstJobId}")">
+                        @string.Format(Loc["Group_JobCount"], group.Jobs.Count)
+                    </span>
+                    <span class="tq-kind-pill" title="@LocalizeJobKind(group.Kind)">@LocalizeJobKind(group.Kind)</span>
+                </div>
+
+                <span class="@($"tq-job-status-pill tq-job-status-pill-{groupStatus.ToString().ToLowerInvariant()}")">
+                    @LocalizeJobStatus(groupStatus)
+                </span>
+            </header>
+
+            <div class="tq-job-title">
+                <span class="tq-job-manga-title">@group.MangaTitle</span>
+                <span class="tq-job-chapter-summary" data-testid="@($"job-group-summary-{group.FirstJobId}")">
+                    <span>@chapterPreview</span>
+                    @if (extraChapters > 0)
+                    {
+                        <span class="tq-job-chapter-more"> @string.Format(Loc["Group_MoreChapters"], extraChapters)</span>
+                    }
+                </span>
+            </div>
+
+            @if (warnings.Count > 0 || errors.Count > 0)
+            {
+                <div class="tq-job-card-body">
+                    @if (warnings.Count > 0)
+                    {
+                        <div class="tq-callout tq-callout-warning">
+                            <MudIcon Icon="@Icons.Material.Filled.HourglassEmpty" Size="Size.Small" />
+                            <span>
+                                @warnings[0]
+                                @if (warnings.Count > 1)
+                                {
+                                    <span class="tq-callout-more"> @string.Format(Loc["Group_MoreNotes"], warnings.Count - 1)</span>
+                                }
+                            </span>
+                        </div>
+                    }
+
+                    @if (errors.Count > 0)
+                    {
+                        <div class="tq-callout tq-callout-error">
+                            <MudIcon Icon="@Icons.Material.Filled.ErrorOutline" Size="Size.Small" />
+                            <span>
+                                @errors[0]
+                                @if (errors.Count > 1)
+                                {
+                                    <span class="tq-callout-more"> @string.Format(Loc["Group_MoreNotes"], errors.Count - 1)</span>
+                                }
+                            </span>
+                        </div>
+                    }
+                </div>
+            }
+
+            <footer class="tq-job-card-footer">
+                <div class="tq-job-footer-left">
+                    <MudTooltip Text="@(expanded ? Loc["CollapseGroup"] : Loc["ExpandGroup"])">
+                        <MudIconButton Size="Size.Small"
+                                       Icon="@(expanded ? Icons.Material.Filled.ExpandLess : Icons.Material.Filled.ExpandMore)"
+                                       OnClick="@(() => ToggleJobGroup(group.FirstJobId))"
+                                       aria-expanded="@(expanded ? "true" : "false")"
+                                       aria-label="@(expanded ? Loc["CollapseGroup"] : Loc["ExpandGroup"])"
+                                       Class="tq-expand-btn"
+                                       data-testid="@($"toggle-job-group-{group.FirstJobId}")" />
+                    </MudTooltip>
+                    <span class="tq-job-time tq-tabular">
+                        <LocalTime Value="@oldestCreatedAt" />
+                    </span>
+                </div>
+
+                <div class="tq-job-action-group">
+                    @if (firstPending is not null)
+                    {
+                        <MudButtonGroup Size="Size.Small"
+                                        Variant="Variant.Outlined"
+                                        Color="Color.Primary"
+                                        Class="tq-split-run">
+                            <MudButton Size="Size.Small"
+                                       StartIcon="@Icons.Material.Filled.PlayArrow"
+                                       OnClick="@(() => OnPromoteGroupJobsAsync(group.Jobs, group.MangaTitle))"
+                                       data-testid="@($"run-now-group-{group.FirstJobId}")">
+                                @Loc["Action_RunNow"]
+                            </MudButton>
+                            <MudMenu Icon="@Icons.Material.Filled.ArrowDropDown"
+                                     Size="Size.Small"
+                                     Dense="true"
+                                     Color="Color.Primary"
+                                     AnchorOrigin="Origin.BottomRight"
+                                     TransformOrigin="Origin.TopRight"
+                                     AriaLabel="@Loc["Action_RunNowMenu"]"
+                                     data-testid="@($"run-now-group-menu-{group.FirstJobId}")">
+                                <MudMenuItem Icon="@Icons.Material.Filled.PlayArrow"
+                                             OnClick="@(() => OnRunNow(firstPending))">
+                                    @Loc["Action_RunNextInGroup"]
+                                </MudMenuItem>
+                                <MudMenuItem Icon="@Icons.Material.Filled.FastForward"
+                                             OnClick="@(() => OnPromoteGroupJobsAsync(group.Jobs, group.MangaTitle))">
+                                    @string.Format(Loc["Action_RunAllInGroup"], group.Jobs.Count)
+                                </MudMenuItem>
+                                @if (mangaJobs.Count > 0)
+                                {
+                                    <MudMenuItem Icon="@Icons.Material.Filled.VerticalAlignTop"
+                                                 OnClick="@(() => OnPromoteMangaJobsAsync(group.MangaId, group.MangaTitle))"
+                                                 data-testid="@($"promote-manga-group-{group.FirstJobId}")">
+                                        @string.Format(Loc["Action_MoveMangaToTop"], mangaJobs.Count, group.MangaTitle)
+                                    </MudMenuItem>
+                                    <MudMenuItem Icon="@Icons.Material.Filled.Checklist"
+                                                 OnClick="@(() => SelectMangaJobs(group.MangaId))">
+                                        @string.Format(Loc["Action_SelectMangaJobs"], mangaJobs.Count, group.MangaTitle)
+                                    </MudMenuItem>
+                                }
+                            </MudMenu>
+                        </MudButtonGroup>
+                    }
+                    @if (hasFailedSteps)
+                    {
+                        <MudTooltip Text="@Loc["Action_RetryAll"]">
+                            <MudIconButton Size="Size.Small"
+                                           Icon="@Icons.Material.Filled.Refresh"
+                                           Color="Color.Warning"
+                                           aria-label="@Loc["Action_RetryAll"]"
+                                           OnClick="@(() => OnRetryGroupJobsAsync(group.Jobs))"
+                                           data-testid="@($"retry-group-{group.FirstJobId}")" />
+                        </MudTooltip>
+                    }
+                    @if (canCancelAny)
+                    {
+                        <MudTooltip Text="@Loc["Action_CancelAll"]">
+                            <MudIconButton Size="Size.Small"
+                                           Icon="@Icons.Material.Outlined.Cancel"
+                                           Color="Color.Error"
+                                           aria-label="@Loc["Action_CancelAll"]"
+                                           Class="tq-cancel-btn"
+                                           OnClick="@(() => OnCancelGroupJobsAsync(group.Jobs))"
+                                           data-testid="@($"cancel-group-{group.FirstJobId}")" />
+                        </MudTooltip>
+                    }
+                </div>
+            </footer>
+
+            @if (expanded)
+            {
+                <div class="tq-job-drawer" data-testid="@($"group-jobs-{group.FirstJobId}")">
+                    <div class="tq-group-items">
+                        @foreach (TaskJob item in group.Jobs)
+                        {
+                            List<PersistedTask> itemSteps = item.Tasks.OrderBy(t => t.Order).ThenBy(t => t.Id).ToList();
+                            PersistedTask? itemFirstPending = itemSteps.FirstOrDefault(t => t.Status == PersistedTaskStatus.Pending);
+                            PersistedTask? itemFirstFailed = itemSteps.FirstOrDefault(t => t.Status is PersistedTaskStatus.Failed or PersistedTaskStatus.Canceled);
+                            bool itemCanCancel = HasCancellableSteps(item);
+                            string? itemWarning = itemSteps.Select(s => s.WaitingReason).FirstOrDefault(w => !string.IsNullOrWhiteSpace(w));
+                            string? itemError = itemSteps.Select(s => s.ErrorSummary).FirstOrDefault(e => !string.IsNullOrWhiteSpace(e));
+
+                            <div class="@($"tq-group-item-row tq-group-item-row-{item.Status.ToString().ToLowerInvariant()}")"
+                                 data-testid="@($"group-item-{item.Id}")">
+                                <div class="tq-group-item-content">
+                                    <div class="tq-group-item-main">
+                                        <span class="tq-job-id tq-tabular">#@item.Id</span>
+                                        <span class="tq-group-item-chapter">@GetJobChapterLabel(item)</span>
+                                        <div class="tq-group-item-steps">
+                                            @foreach (PersistedTask step in itemSteps)
+                                            {
+                                                <div class="@($"tq-step-chip tq-step-chip-{step.Status.ToString().ToLowerInvariant()}")">
+                                                    <MudIcon Icon="@GetStepStatusIcon(step.Status)" Size="Size.Small" Class="tq-step-icon" />
+                                                    <span class="tq-step-type">@LocalizeTaskType(step.TaskType)</span>
+                                                    @if (!string.IsNullOrWhiteSpace(step.AssignedWorkerId))
+                                                    {
+                                                        <span class="tq-step-worker">@step.AssignedWorkerId</span>
+                                                    }
+                                                </div>
+                                            }
+                                        </div>
+                                        <span class="@($"tq-job-status-pill tq-job-status-pill-{item.Status.ToString().ToLowerInvariant()}")">
+                                            @LocalizeJobStatus(item.Status)
+                                        </span>
+                                    </div>
+                                    @if (!string.IsNullOrWhiteSpace(itemWarning))
+                                    {
+                                        <div class="tq-group-item-note tq-group-item-note-warning">@itemWarning</div>
+                                    }
+                                    @if (!string.IsNullOrWhiteSpace(itemError))
+                                    {
+                                        <div class="tq-group-item-note tq-group-item-note-error">@itemError</div>
+                                    }
+                                </div>
+                                <div class="tq-group-item-actions">
+                                    @if (itemFirstPending is not null)
+                                    {
+                                        <MudTooltip Text="@Loc["Action_RunNow"]">
+                                            <MudIconButton Size="Size.Small"
+                                                           Icon="@Icons.Material.Filled.PlayArrow"
+                                                           Color="Color.Primary"
+                                                           aria-label="@Loc["Action_RunNow"]"
+                                                           OnClick="@(() => OnRunNow(itemFirstPending))"
+                                                           data-testid="@($"run-now-job-{item.Id}")" />
+                                        </MudTooltip>
+                                    }
+                                    @if (itemFirstFailed is not null)
+                                    {
+                                        <MudTooltip Text="@Loc["Action_Retry"]">
+                                            <MudIconButton Size="Size.Small"
+                                                           Icon="@Icons.Material.Filled.Refresh"
+                                                           Color="Color.Warning"
+                                                           aria-label="@Loc["Action_Retry"]"
+                                                           OnClick="@(() => OnRetryFailed(itemFirstFailed))"
+                                                           data-testid="@($"retry-job-{item.Id}")" />
+                                        </MudTooltip>
+                                    }
+                                    @if (itemCanCancel)
+                                    {
+                                        <MudTooltip Text="@Loc["CancelJob"]">
+                                            <MudIconButton Size="Size.Small"
+                                                           Icon="@Icons.Material.Outlined.Cancel"
+                                                           Color="Color.Error"
+                                                           aria-label="@Loc["CancelJob"]"
+                                                           Class="tq-cancel-btn"
+                                                           OnClick="@(() => OnCancelJobAsync(item.Id))"
+                                                           data-testid="@($"cancel-job-{item.Id}")" />
+                                        </MudTooltip>
+                                    }
+                                </div>
+                            </div>
+                        }
+                    </div>
                 </div>
             }
         </article>;
@@ -1431,6 +1742,8 @@
 
         HashSet<int> activeJobIdSet = _activeJobs.Select(j => j.Id).ToHashSet();
         _selectedJobIds.IntersectWith(activeJobIdSet);
+        _expandedActiveJobIds.IntersectWith(activeJobIdSet);
+        _expandedGroupKeys.IntersectWith(activeJobIdSet);
     }
 
     protected override async Task OnInitializedAsync()
@@ -1927,6 +2240,21 @@
         }
     }
 
+    private void ToggleGroupSelection(IReadOnlyList<TaskJob> jobs, bool isSelected)
+    {
+        foreach (TaskJob job in jobs)
+        {
+            if (isSelected)
+            {
+                _selectedJobIds.Add(job.Id);
+            }
+            else
+            {
+                _selectedJobIds.Remove(job.Id);
+            }
+        }
+    }
+
     private void ToggleSelectAllVisible(List<TaskJob> visibleJobs, bool selectAll)
     {
         if (selectAll)
@@ -2066,6 +2394,241 @@
         }
     }
 
+    private async Task OnPromoteGroupJobsAsync(IReadOnlyList<TaskJob> jobs, string mangaTitle)
+    {
+        List<int> pendingIds = jobs
+            .SelectMany(j => j.Tasks)
+            .Where(t => t.Status == PersistedTaskStatus.Pending)
+            .Select(t => t.Id)
+            .Distinct()
+            .ToList();
+        if (pendingIds.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            int promoted = await TaskQueue.PromoteTasksAsync(pendingIds);
+            Snackbar.Add(string.Format(Loc["Snackbar_PromotedJobs"], promoted), Severity.Success);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to promote group jobs for manga ({Title}).", mangaTitle);
+            Snackbar.Add(string.Format(Loc["Error_RunNow"], ex.Message), Severity.Error);
+        }
+    }
+
+    private async Task OnRetryGroupJobsAsync(IReadOnlyList<TaskJob> jobs)
+    {
+        List<PersistedTask> failedSteps = jobs
+            .SelectMany(j => j.Tasks)
+            .Where(t => t.Status is PersistedTaskStatus.Failed or PersistedTaskStatus.Canceled)
+            .ToList();
+        int retried = 0;
+        foreach (PersistedTask step in failedSteps)
+        {
+            try
+            {
+                await OnRetryFailed(step);
+                retried++;
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError(ex, "Failed to retry task {TaskId}.", step.Id);
+            }
+        }
+
+        if (retried > 0)
+        {
+            Snackbar.Add(string.Format(Loc["Snackbar_RetriedJobs"], retried), Severity.Info);
+        }
+    }
+
+    private async Task OnCancelGroupJobsAsync(IReadOnlyList<TaskJob> jobs)
+    {
+        List<int> jobIds = jobs
+            .Where(HasCancellableSteps)
+            .Select(j => j.Id)
+            .ToList();
+        int canceled = 0;
+        foreach (int jobId in jobIds)
+        {
+            try
+            {
+                await TaskRegistry.CancelJobAsync(jobId);
+                canceled++;
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError(ex, "Failed to cancel job {JobId}.", jobId);
+            }
+        }
+
+        if (canceled > 0)
+        {
+            Snackbar.Add(string.Format(Loc["Snackbar_CanceledJobs"], canceled), Severity.Info);
+        }
+    }
+
+    private readonly record struct ChapterSubject(int MangaId, string MangaTitle, string ChapterFileName);
+
+    private sealed record JobGroup(
+        int FirstJobId,
+        int MangaId,
+        string MangaTitle,
+        string Kind,
+        IReadOnlyList<TaskJob> Jobs
+    );
+
+    private ChapterSubject? ResolveChapterSubject(TaskJob job)
+    {
+        PersistedTask? rep = GetRepresentativeStep(job);
+        if (
+            rep?.Data is IChapterTask chapterTask
+            && rep.Data is not RenameUpscaledChaptersSeriesTask
+            && chapterTask.ChapterId > 0
+            && _activeTitleLookup is not null
+            && _activeTitleLookup.TryGetChapter(chapterTask.ChapterId, out ChapterTitleInfo? info)
+            && info is not null
+            && !string.IsNullOrWhiteSpace(info.MangaTitle)
+        )
+        {
+            return new ChapterSubject(info.MangaId, info.MangaTitle, info.FileName);
+        }
+
+        return null;
+    }
+
+    private string GetJobChapterLabel(TaskJob job)
+    {
+        ChapterSubject? subject = ResolveChapterSubject(job);
+        if (subject is { } ch && !string.IsNullOrWhiteSpace(ch.ChapterFileName))
+        {
+            return ch.ChapterFileName;
+        }
+
+        PersistedTask? rep = GetRepresentativeStep(job);
+        if (rep?.Data is IChapterTask ct && ct.ChapterId > 0)
+        {
+            if (
+                _activeTitleLookup is not null
+                && _activeTitleLookup.TryGetChapter(ct.ChapterId, out ChapterTitleInfo? info)
+                && !string.IsNullOrWhiteSpace(info?.FileName)
+            )
+            {
+                return info.FileName;
+            }
+
+            return $"#{ct.ChapterId}";
+        }
+
+        return $"#{job.Id}";
+    }
+
+    private static TaskJobStatus GetGroupStatus(IReadOnlyList<TaskJob> jobs)
+    {
+        if (jobs.Any(j => j.Status == TaskJobStatus.Processing || j.Tasks.Any(t => t.Status == PersistedTaskStatus.Processing)))
+        {
+            return TaskJobStatus.Processing;
+        }
+
+        if (jobs.Any(j => j.Status == TaskJobStatus.Failed || j.Tasks.Any(t => t.Status == PersistedTaskStatus.Failed)))
+        {
+            return TaskJobStatus.Failed;
+        }
+
+        if (jobs.Any(j => j.Status == TaskJobStatus.Canceled || j.Tasks.Any(t => t.Status == PersistedTaskStatus.Canceled)))
+        {
+            return TaskJobStatus.Canceled;
+        }
+
+        if (jobs.Any(j => j.Status == TaskJobStatus.Pending))
+        {
+            return TaskJobStatus.Pending;
+        }
+
+        return jobs[0].Status;
+    }
+
+    private string GetJobGroupCardCssClass(JobGroup group)
+    {
+        TaskJobStatus groupStatus = GetGroupStatus(group.Jobs);
+        bool allSelected = group.Jobs.All(j => _selectedJobIds.Contains(j.Id));
+        bool someSelected = !allSelected && group.Jobs.Any(j => _selectedJobIds.Contains(j.Id));
+        bool expanded = _expandedGroupKeys.Contains(group.FirstJobId);
+        return $"tq-job-card tq-job-group-card tq-job-card-{groupStatus.ToString().ToLowerInvariant()} {(allSelected || someSelected ? "tq-job-card-selected" : string.Empty)} {(expanded ? "tq-job-card-expanded" : string.Empty)}";
+    }
+
+    private List<JobGroup> GroupAdjacentJobs(IReadOnlyList<TaskJob> orderedJobs)
+    {
+        var groups = new List<JobGroup>();
+        List<TaskJob>? currentJobs = null;
+        int currentMangaId = 0;
+        string currentMangaTitle = string.Empty;
+        string currentKind = string.Empty;
+
+        foreach (TaskJob job in orderedJobs)
+        {
+            (int MangaId, string Title)? manga = ResolveJobManga(job);
+            if (
+                manga is { MangaId: > 0 } m
+                && currentJobs is not null
+                && currentMangaId == m.MangaId
+                && string.Equals(currentKind, job.Kind, StringComparison.Ordinal)
+            )
+            {
+                currentJobs.Add(job);
+                continue;
+            }
+
+            if (currentJobs is not null)
+            {
+                groups.Add(
+                    new JobGroup(
+                        currentJobs[0].Id,
+                        currentMangaId,
+                        currentMangaTitle,
+                        currentKind,
+                        currentJobs
+                    )
+                );
+            }
+
+            if (manga is { MangaId: > 0 } nextManga)
+            {
+                currentJobs = [job];
+                currentMangaId = nextManga.MangaId;
+                currentMangaTitle = nextManga.Title;
+                currentKind = job.Kind;
+            }
+            else
+            {
+                // Jobs without a resolved manga stay ungrouped in their exact queue position.
+                groups.Add(new JobGroup(job.Id, 0, string.Empty, job.Kind, [job]));
+                currentJobs = null;
+                currentMangaId = 0;
+                currentMangaTitle = string.Empty;
+                currentKind = string.Empty;
+            }
+        }
+
+        if (currentJobs is not null)
+        {
+            groups.Add(
+                new JobGroup(
+                    currentJobs[0].Id,
+                    currentMangaId,
+                    currentMangaTitle,
+                    currentKind,
+                    currentJobs
+                )
+            );
+        }
+
+        return groups;
+    }
+
     private List<TaskJob> GetActiveJobsForManga(int mangaId) =>
         _activeJobs
             .Where(j => ResolveJobManga(j) is { } m && m.MangaId == mangaId)
@@ -2105,6 +2668,15 @@
                         return cm;
                     }
                 }
+            }
+
+            if (
+                task.Data is IChapterTask chapterTask
+                && chapterTask.ChapterId > 0
+                && _mangaByChapterId.TryGetValue(chapterTask.ChapterId, out var chapterManga)
+            )
+            {
+                return chapterManga;
             }
         }
 
@@ -2155,6 +2727,15 @@
                         {
                             mangaIds.Add(key.Id);
                         }
+                    }
+
+                    if (
+                        task.Data is IChapterTask chapterTask
+                        && chapterTask.ChapterId > 0
+                        && !_mangaByChapterId.ContainsKey(chapterTask.ChapterId)
+                    )
+                    {
+                        chapterIds.Add(chapterTask.ChapterId);
                     }
                 }
             }

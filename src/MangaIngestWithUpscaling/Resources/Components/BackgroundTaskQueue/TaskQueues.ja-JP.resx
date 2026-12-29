@@ -613,4 +613,31 @@
   <data name="Worker_PrefetchReadyTooltip" xml:space="preserve">
     <value>実行中に次章の先読みスロットを最大 {0} 件までバッファできます。</value>
   </data>
+  <data name="Group_JobCount" xml:space="preserve">
+    <value>×{0}</value>
+  </data>
+  <data name="Group_MoreChapters" xml:space="preserve">
+    <value>他 {0} 件</value>
+  </data>
+  <data name="Group_MoreNotes" xml:space="preserve">
+    <value>(他 {0} 件)</value>
+  </data>
+  <data name="ExpandGroup" xml:space="preserve">
+    <value>チャプターを表示</value>
+  </data>
+  <data name="CollapseGroup" xml:space="preserve">
+    <value>チャプターを非表示</value>
+  </data>
+  <data name="Action_RunNextInGroup" xml:space="preserve">
+    <value>グループの次のジョブを実行</value>
+  </data>
+  <data name="Action_RunAllInGroup" xml:space="preserve">
+    <value>グループ内の {0} 件をすべて実行</value>
+  </data>
+  <data name="Action_RetryAll" xml:space="preserve">
+    <value>すべて再試行</value>
+  </data>
+  <data name="Action_CancelAll" xml:space="preserve">
+    <value>すべてキャンセル</value>
+  </data>
 </root>
