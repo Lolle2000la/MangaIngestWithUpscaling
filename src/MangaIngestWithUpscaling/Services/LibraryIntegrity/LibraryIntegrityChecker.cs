@@ -262,7 +262,7 @@ public partial class LibraryIntegrityChecker(
         Library library,
         IProgress<IntegrityProgress> progress,
         IntegrityCheckCheckpoint? checkpoint,
-        Func<IntegrityCheckCheckpoint, CancellationToken, Task>? onCheckpoint,
+        Func<IntegrityCheckCheckpoint, CancellationToken, Task<bool>>? onCheckpoint,
         CancellationToken? cancellationToken = null
     )
     {
@@ -404,12 +404,14 @@ public partial class LibraryIntegrityChecker(
             );
             int completedSinceLastCheckpoint = 0;
             int? lastPersistedChapterId = initialLastCompletedChapterId;
+            bool lastPersistedChaptersPhaseCompleted = false;
             bool chaptersPhaseCompleted = false;
             using var checkpointSaveLock = new SemaphoreSlim(1, 1);
 
             async Task PersistCheckpointAsync(
-                IntegrityCheckCheckpoint next,
-                CancellationToken persistCt
+                bool phaseCompleted,
+                CancellationToken persistCt,
+                bool resetIntervalCounter = false
             )
             {
                 if (onCheckpoint is null)
@@ -420,16 +422,51 @@ public partial class LibraryIntegrityChecker(
                 await checkpointSaveLock.WaitAsync(persistCt);
                 try
                 {
-                    if (
-                        !next.ChaptersPhaseCompleted
-                        && next.LastCompletedChapterId == lastPersistedChapterId
-                    )
+                    if (resetIntervalCounter)
+                    {
+                        if (
+                            Volatile.Read(ref completedSinceLastCheckpoint)
+                            < CheckpointChapterInterval
+                        )
+                        {
+                            return;
+                        }
+
+                        Interlocked.Exchange(ref completedSinceLastCheckpoint, 0);
+                    }
+
+                    // Re-read the live contiguous low-water mark inside the lock so concurrent
+                    // callers can never persist a stale or regressed chapter ID.
+                    int? currentLowWaterMark = checkpointTracker.LowWaterMarkChapterId;
+                    bool chapterIdAdvanced =
+                        currentLowWaterMark.HasValue
+                        && (
+                            !lastPersistedChapterId.HasValue
+                            || currentLowWaterMark.Value > lastPersistedChapterId.Value
+                        );
+                    bool phaseTransitioned = phaseCompleted && !lastPersistedChaptersPhaseCompleted;
+
+                    if (!chapterIdAdvanced && !phaseTransitioned)
                     {
                         return;
                     }
 
-                    await onCheckpoint(next, persistCt);
-                    lastPersistedChapterId = next.LastCompletedChapterId;
+                    int? nextChapterId = chapterIdAdvanced
+                        ? currentLowWaterMark
+                        : lastPersistedChapterId;
+                    bool nextPhaseCompleted = phaseCompleted || lastPersistedChaptersPhaseCompleted;
+                    var nextCheckpoint = new IntegrityCheckCheckpoint(
+                        nextChapterId,
+                        nextPhaseCompleted
+                    );
+
+                    // Advance the in-memory persisted watermark only after durable confirmation so
+                    // transient write failures are retried on the next interval or exit flush.
+                    if (await onCheckpoint(nextCheckpoint, persistCt))
+                    {
+                        lastPersistedChapterId = nextChapterId;
+                        lastPersistedChaptersPhaseCompleted = nextPhaseCompleted;
+                    }
                 }
                 finally
                 {
@@ -479,13 +516,10 @@ public partial class LibraryIntegrityChecker(
                             >= CheckpointChapterInterval
                     )
                     {
-                        Interlocked.Exchange(ref completedSinceLastCheckpoint, 0);
                         await PersistCheckpointAsync(
-                            new IntegrityCheckCheckpoint(
-                                checkpointTracker.LowWaterMarkChapterId,
-                                ChaptersPhaseCompleted: false
-                            ),
-                            token
+                            phaseCompleted: false,
+                            token,
+                            resetIntervalCounter: true
                         );
                     }
                 });
@@ -513,19 +547,15 @@ public partial class LibraryIntegrityChecker(
                     Interlocked.Exchange(ref anyChange, 1);
                 }
 
-                chaptersPhaseCompleted = true;
+                // Only mark the chapter phase complete when every remaining chapter finished;
+                // permanently busy chapters must not be skipped on a resumed run.
+                chaptersPhaseCompleted = checkpointTracker.IsComplete;
             }
             finally
             {
                 // Flush progress on normal chapter-phase exit, cancellation, or error using
                 // CancellationToken.None so shutdown/Ctrl+C still persists the low-water mark.
-                await PersistCheckpointAsync(
-                    new IntegrityCheckCheckpoint(
-                        checkpointTracker.LowWaterMarkChapterId,
-                        chaptersPhaseCompleted
-                    ),
-                    CancellationToken.None
-                );
+                await PersistCheckpointAsync(chaptersPhaseCompleted, CancellationToken.None);
             }
         }
 

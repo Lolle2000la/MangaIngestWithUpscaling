@@ -198,7 +198,7 @@ public class ResumableIntegrityCheckTests : IAsyncDisposable
                         checkpoints.Add(cp);
                     }
 
-                    return Task.CompletedTask;
+                    return Task.FromResult(true);
                 },
                 ct
             );
@@ -260,7 +260,7 @@ public class ResumableIntegrityCheckTests : IAsyncDisposable
                         checkpoints.Add(cp);
                     }
 
-                    return Task.CompletedTask;
+                    return Task.FromResult(true);
                 },
                 ct
             );
@@ -317,7 +317,7 @@ public class ResumableIntegrityCheckTests : IAsyncDisposable
                 onCheckpoint: (_, _) =>
                 {
                     checkpointCalled = true;
-                    return Task.CompletedTask;
+                    return Task.FromResult(true);
                 },
                 ct
             );
@@ -332,10 +332,10 @@ public class ResumableIntegrityCheckTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task CheckIntegrity_PeriodicCheckpoint_FiresDuringChapterLoop()
+    public async Task CheckIntegrity_PeriodicCheckpoint_FiresDuringChapterLoopAndIsMonotonic()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        (Library library, List<int> chapterIds) = await SeedLibraryWithChaptersAsync(30, ct);
+        (Library library, List<int> chapterIds) = await SeedLibraryWithChaptersAsync(55, ct);
 
         await using ApplicationDbContext ctx = _db.CreateContext();
         LibraryIntegrityChecker checker = CreateChecker(ctx);
@@ -352,7 +352,7 @@ public class ResumableIntegrityCheckTests : IAsyncDisposable
                     checkpoints.Add(cp);
                 }
 
-                return Task.CompletedTask;
+                return Task.FromResult(true);
             },
             ct
         );
@@ -360,25 +360,77 @@ public class ResumableIntegrityCheckTests : IAsyncDisposable
         Assert.Contains(checkpoints, cp =>
             !cp.ChaptersPhaseCompleted && cp.LastCompletedChapterId.HasValue
         );
+
+        int? previousChapterId = null;
+        foreach (IntegrityCheckCheckpoint cp in checkpoints)
+        {
+            if (cp.LastCompletedChapterId.HasValue)
+            {
+                Assert.True(
+                    !previousChapterId.HasValue
+                        || cp.LastCompletedChapterId.Value >= previousChapterId.Value,
+                    $"Checkpoint regressed from {previousChapterId} to {cp.LastCompletedChapterId}."
+                );
+                previousChapterId = cp.LastCompletedChapterId;
+            }
+        }
+
         Assert.Equal(chapterIds[^1], checkpoints[^1].LastCompletedChapterId);
         Assert.True(checkpoints[^1].ChaptersPhaseCompleted);
     }
 
     [Fact]
     [Trait("Category", "Integration")]
-    public async Task CheckIntegrity_CancellationMidRun_FlushesContiguousLowWaterMarkWithNoneToken()
+    public async Task CheckIntegrity_CheckpointPersistenceFailure_RetriesOnExitFlush()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        (Library library, List<int> chapterIds) = await SeedLibraryWithChaptersAsync(6, ct);
+        (Library library, List<int> chapterIds) = await SeedLibraryWithChaptersAsync(30, ct);
 
         await using ApplicationDbContext ctx = _db.CreateContext();
         LibraryIntegrityChecker checker = CreateChecker(ctx);
 
-        using var runCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var checkpoints =
-            new List<(IntegrityCheckCheckpoint Checkpoint, bool TokenCanBeCanceled)>();
-        int cancelAfterId = chapterIds[3];
+        var attempts = new List<(IntegrityCheckCheckpoint Checkpoint, bool Persisted)>();
+        bool failNext = true;
 
+        await checker.CheckIntegrity(
+            library,
+            new SynchronousProgress<IntegrityProgress>(_ => { }),
+            checkpoint: null,
+            onCheckpoint: (cp, _) =>
+            {
+                bool succeed = !failNext;
+                failNext = false;
+                lock (attempts)
+                {
+                    attempts.Add((cp, succeed));
+                }
+
+                return Task.FromResult(succeed);
+            },
+            ct
+        );
+
+        // First periodic save returned false; exit flush retried and durably persisted completion.
+        Assert.True(attempts.Count >= 2);
+        Assert.False(attempts[0].Persisted);
+        Assert.False(attempts[0].Checkpoint.ChaptersPhaseCompleted);
+        Assert.True(attempts[^1].Persisted);
+        Assert.Equal(chapterIds[^1], attempts[^1].Checkpoint.LastCompletedChapterId);
+        Assert.True(attempts[^1].Checkpoint.ChaptersPhaseCompleted);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_PermanentlyBusyChapter_DoesNotMarkChaptersPhaseCompleted()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, List<int> chapterIds) = await SeedLibraryWithChaptersAsync(4, ct);
+        int permanentlyBusyId = chapterIds[1];
+
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        LibraryIntegrityChecker checker = CreateChecker(ctx);
+
+        var checkpoints = new List<IntegrityCheckCheckpoint>();
         using (
             TaskExecutionContext.Begin(
                 new TaskExecutionScope(taskId: 1, tryAcquireLease: (scopes, _) =>
@@ -387,10 +439,134 @@ public class ResumableIntegrityCheckTests : IAsyncDisposable
                     {
                         if (
                             req.ScopeKind == TaskLockScopeKind.Chapter
-                            && req.ScopeId == cancelAfterId
+                            && req.ScopeId == permanentlyBusyId
+                        )
+                        {
+                            return Task.FromResult<IDisposable?>(null);
+                        }
+                    }
+
+                    return Task.FromResult<IDisposable?>(NoOpDisposable.Instance);
+                })
+            )
+        )
+        {
+            await checker.CheckIntegrity(
+                library,
+                new SynchronousProgress<IntegrityProgress>(_ => { }),
+                checkpoint: null,
+                onCheckpoint: (cp, _) =>
+                {
+                    lock (checkpoints)
+                    {
+                        checkpoints.Add(cp);
+                    }
+
+                    return Task.FromResult(true);
+                },
+                ct
+            );
+        }
+
+        IntegrityCheckCheckpoint finalCheckpoint = Assert.Single(checkpoints);
+        Assert.Equal(chapterIds[0], finalCheckpoint.LastCompletedChapterId);
+        Assert.False(finalCheckpoint.ChaptersPhaseCompleted);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_EmptyLibraryAndDeletedBeforeResume_MarksPhaseCompleted()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library emptyLibrary, _) = await SeedLibraryWithChaptersAsync(0, ct);
+
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        LibraryIntegrityChecker checker = CreateChecker(ctx);
+
+        var freshCheckpoints = new List<IntegrityCheckCheckpoint>();
+        await checker.CheckIntegrity(
+            emptyLibrary,
+            new SynchronousProgress<IntegrityProgress>(_ => { }),
+            checkpoint: null,
+            onCheckpoint: (cp, _) =>
+            {
+                freshCheckpoints.Add(cp);
+                return Task.FromResult(true);
+            },
+            ct
+        );
+        IntegrityCheckCheckpoint emptyFinal = Assert.Single(freshCheckpoints);
+        Assert.Null(emptyFinal.LastCompletedChapterId);
+        Assert.True(emptyFinal.ChaptersPhaseCompleted);
+
+        var resumedCheckpoints = new List<IntegrityCheckCheckpoint>();
+        await checker.CheckIntegrity(
+            emptyLibrary,
+            new SynchronousProgress<IntegrityProgress>(_ => { }),
+            checkpoint: new IntegrityCheckCheckpoint(
+                LastCompletedChapterId: 999,
+                ChaptersPhaseCompleted: false
+            ),
+            onCheckpoint: (cp, _) =>
+            {
+                resumedCheckpoints.Add(cp);
+                return Task.FromResult(true);
+            },
+            ct
+        );
+        IntegrityCheckCheckpoint resumedFinal = Assert.Single(resumedCheckpoints);
+        Assert.Equal(999, resumedFinal.LastCompletedChapterId);
+        Assert.True(resumedFinal.ChaptersPhaseCompleted);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_CancellationMidRun_FlushesNonNullLowWaterMarkWithNoneToken()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, List<int> chapterIds) = await SeedLibraryWithChaptersAsync(8, ct);
+
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        LibraryIntegrityChecker checker = CreateChecker(ctx);
+
+        using var runCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var checkpoints =
+            new List<(IntegrityCheckCheckpoint Checkpoint, bool TokenCanBeCanceled)>();
+        int firstChapterId = chapterIds[0];
+        int firstChapterDisposed = 0;
+        int canceledOnChapterId = 0;
+
+        using (
+            TaskExecutionContext.Begin(
+                new TaskExecutionScope(taskId: 1, tryAcquireLease: (scopes, _) =>
+                {
+                    foreach (TaskLockRequest req in scopes)
+                    {
+                        if (req.ScopeKind != TaskLockScopeKind.Chapter)
+                        {
+                            continue;
+                        }
+
+                        if (req.ScopeId == firstChapterId)
+                        {
+                            return Task.FromResult<IDisposable?>(
+                                new CallbackDisposable(() =>
+                                    Interlocked.Exchange(ref firstChapterDisposed, 1)
+                                )
+                            );
+                        }
+
+                        // Cancel only after chapter[0] has already finished (lease disposed) and
+                        // while chapter[>=1] is being leased so the low-water mark must be non-null.
+                        if (
+                            Volatile.Read(ref firstChapterDisposed) == 1
+                            && req.ScopeId > firstChapterId
+                            && Interlocked.CompareExchange(ref canceledOnChapterId, req.ScopeId, 0)
+                                == 0
                         )
                         {
                             runCts.Cancel();
+                            return Task.FromCanceled<IDisposable?>(runCts.Token);
                         }
                     }
 
@@ -411,23 +587,135 @@ public class ResumableIntegrityCheckTests : IAsyncDisposable
                             checkpoints.Add((cp, persistCt.CanBeCanceled));
                         }
 
-                        return Task.CompletedTask;
+                        return Task.FromResult(true);
                     },
                     runCts.Token
                 )
             );
         }
 
-        // At least one checkpoint must have been flushed on cancellation using CancellationToken.None
-        // and without prematurely marking the chapter phase completed or skipping chapterIds[3].
+        Assert.True(canceledOnChapterId > 0);
         Assert.NotEmpty(checkpoints);
         (IntegrityCheckCheckpoint finalCheckpoint, bool finalCanBeCanceled) = checkpoints[^1];
         Assert.False(finalCanBeCanceled);
         Assert.False(finalCheckpoint.ChaptersPhaseCompleted);
-        Assert.True(
-            finalCheckpoint.LastCompletedChapterId is null
-                || finalCheckpoint.LastCompletedChapterId < cancelAfterId
+        Assert.NotNull(finalCheckpoint.LastCompletedChapterId);
+        Assert.True(finalCheckpoint.LastCompletedChapterId >= firstChapterId);
+        Assert.True(finalCheckpoint.LastCompletedChapterId < canceledOnChapterId);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_ChaptersPhaseCompleted_OrphanScanThrows_DoesNotCallCheckpoint()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, List<int> chapterIds) = await SeedLibraryWithChaptersAsync(2, ct);
+
+        await using ApplicationDbContext ctx = _db.CreateContext();
+        LibraryIntegrityChecker checker = CreateChecker(ctx);
+        bool checkpointCalled = false;
+
+        // Pass an already-canceled token so orphan scan aborts after entering the resumed phase.
+        using var canceledCts = new CancellationTokenSource();
+        await canceledCts.CancelAsync();
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            checker.CheckIntegrity(
+                library,
+                new SynchronousProgress<IntegrityProgress>(_ => { }),
+                checkpoint: new IntegrityCheckCheckpoint(
+                    LastCompletedChapterId: chapterIds[^1],
+                    ChaptersPhaseCompleted: true
+                ),
+                onCheckpoint: (_, _) =>
+                {
+                    checkpointCalled = true;
+                    return Task.FromResult(true);
+                },
+                canceledCts.Token
+            )
         );
+
+        Assert.False(checkpointCalled);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task LibraryIntegrityCheckTask_PersistenceReturnsZeroRows_ReturnsFalseAndDoesNotAdvance()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, List<int> chapterIds) = await SeedLibraryWithChaptersAsync(2, ct);
+
+        // Insert a task row that is already terminal (Completed) so guarded UpdateTaskDataAsync returns 0.
+        int taskId;
+        await using (ApplicationDbContext seedCtx = _db.CreateContext())
+        {
+            var row = new PersistedTask
+            {
+                TaskType = nameof(LibraryIntegrityCheckTask),
+                Data = new LibraryIntegrityCheckTask(library)
+                {
+                    LastCompletedChapterId = chapterIds[0],
+                    ChaptersPhaseCompleted = false,
+                },
+                Status = PersistedTaskStatus.Completed,
+            };
+            seedCtx.PersistedTasks.Add(row);
+            await seedCtx.SaveChangesAsync(ct);
+            taskId = row.Id;
+        }
+
+        var persistence = new TaskPersistenceService(new DbContextScopeFactory(_factory));
+        bool? callbackResult = null;
+
+        var fakeChecker = Substitute.For<ILibraryIntegrityChecker>();
+        fakeChecker
+            .CheckIntegrity(
+                Arg.Any<Library>(),
+                Arg.Any<IProgress<IntegrityProgress>>(),
+                Arg.Any<IntegrityCheckCheckpoint?>(),
+                Arg.Any<Func<IntegrityCheckCheckpoint, CancellationToken, Task<bool>>?>(),
+                Arg.Any<CancellationToken?>()
+            )
+            .Returns(
+                async Task<bool> (ci) =>
+                {
+                    var onCheckpoint = ci.ArgAt<Func<
+                        IntegrityCheckCheckpoint,
+                        CancellationToken,
+                        Task<bool>
+                    >?>(3);
+                    Assert.NotNull(onCheckpoint);
+                    callbackResult = await onCheckpoint(
+                        new IntegrityCheckCheckpoint(chapterIds[1], ChaptersPhaseCompleted: true),
+                        CancellationToken.None
+                    );
+                    return false;
+                }
+            );
+
+        var services = new ServiceCollection();
+        services.AddScoped(_ => _factory.CreateDbContext());
+        services.AddSingleton(fakeChecker);
+        services.AddSingleton<ITaskPersistenceService>(persistence);
+        services.AddSingleton(Substitute.For<IStringLocalizer<LibraryIntegrityCheckTask>>());
+        services.AddLogging();
+        await using ServiceProvider provider = services.BuildServiceProvider();
+
+        var task = new LibraryIntegrityCheckTask(library)
+        {
+            LastCompletedChapterId = chapterIds[0],
+            ChaptersPhaseCompleted = false,
+        };
+
+        using (TaskExecutionContext.Begin(taskId))
+        {
+            await task.ProcessAsync(provider, ct);
+        }
+
+        Assert.False(callbackResult);
+        Assert.Equal(chapterIds[0], task.LastCompletedChapterId);
+        Assert.False(task.ChaptersPhaseCompleted);
     }
 
     [Fact]
@@ -471,7 +759,7 @@ public class ResumableIntegrityCheckTests : IAsyncDisposable
                 Arg.Any<Library>(),
                 Arg.Any<IProgress<IntegrityProgress>>(),
                 Arg.Any<IntegrityCheckCheckpoint?>(),
-                Arg.Any<Func<IntegrityCheckCheckpoint, CancellationToken, Task>?>(),
+                Arg.Any<Func<IntegrityCheckCheckpoint, CancellationToken, Task<bool>>?>(),
                 Arg.Any<CancellationToken?>()
             )
             .Returns(
@@ -481,12 +769,17 @@ public class ResumableIntegrityCheckTests : IAsyncDisposable
                     var onCheckpoint = ci.ArgAt<Func<
                         IntegrityCheckCheckpoint,
                         CancellationToken,
-                        Task
+                        Task<bool>
                     >?>(3);
                     Assert.NotNull(onCheckpoint);
-                    await onCheckpoint(
-                        new IntegrityCheckCheckpoint(chapterIds[1], ChaptersPhaseCompleted: false),
-                        CancellationToken.None
+                    Assert.True(
+                        await onCheckpoint(
+                            new IntegrityCheckCheckpoint(
+                                chapterIds[1],
+                                ChaptersPhaseCompleted: false
+                            ),
+                            CancellationToken.None
+                        )
                     );
                     throw new OperationCanceledException("simulated shutdown");
                 }
@@ -635,6 +928,11 @@ public class ResumableIntegrityCheckTests : IAsyncDisposable
         public static readonly NoOpDisposable Instance = new();
 
         public void Dispose() { }
+    }
+
+    private sealed class CallbackDisposable(Action onDispose) : IDisposable
+    {
+        public void Dispose() => onDispose();
     }
 
     private sealed class DbContextScopeFactory(IDbContextFactory<ApplicationDbContext> dbFactory)

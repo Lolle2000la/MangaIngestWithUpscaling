@@ -36,14 +36,16 @@ public interface ILibraryIntegrityChecker
     /// </param>
     /// <param name="onCheckpoint">
     ///     Optional callback invoked periodically and when exiting the chapter phase to persist
-    ///     the latest contiguous checkpoint.
+    ///     the latest contiguous checkpoint. Returns <c>true</c> only when the checkpoint was
+    ///     durably persisted; returning <c>false</c> leaves the prior persisted watermark intact
+    ///     so subsequent intervals or the final exit flush retry it.
     /// </param>
     /// <param name="cancellationToken"></param>
     Task<bool> CheckIntegrity(
         Library library,
         IProgress<IntegrityProgress> progress,
         IntegrityCheckCheckpoint? checkpoint,
-        Func<IntegrityCheckCheckpoint, CancellationToken, Task>? onCheckpoint,
+        Func<IntegrityCheckCheckpoint, CancellationToken, Task<bool>>? onCheckpoint,
         CancellationToken? cancellationToken = null
     );
 

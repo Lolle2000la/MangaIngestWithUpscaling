@@ -74,7 +74,7 @@ public class LibraryIntegrityCheckTask : BaseTask
             ChaptersPhaseCompleted
         );
 
-        async Task PersistCheckpointAsync(
+        async Task<bool> PersistCheckpointAsync(
             IntegrityCheckCheckpoint checkpoint,
             CancellationToken persistCt
         )
@@ -83,7 +83,7 @@ public class LibraryIntegrityCheckTask : BaseTask
             {
                 LastCompletedChapterId = checkpoint.LastCompletedChapterId;
                 ChaptersPhaseCompleted = checkpoint.ChaptersPhaseCompleted;
-                return;
+                return true;
             }
 
             try
@@ -110,7 +110,10 @@ public class LibraryIntegrityCheckTask : BaseTask
                 {
                     LastCompletedChapterId = checkpoint.LastCompletedChapterId;
                     ChaptersPhaseCompleted = checkpoint.ChaptersPhaseCompleted;
+                    return true;
                 }
+
+                return false;
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
@@ -120,6 +123,7 @@ public class LibraryIntegrityCheckTask : BaseTask
                     LibraryId,
                     taskId
                 );
+                return false;
             }
         }
 
