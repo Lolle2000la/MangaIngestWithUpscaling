@@ -743,14 +743,6 @@
                     </div>
                 }
 
-                <div class="tq-job-meta-line">
-                    <span class="tq-job-origin">@LocalizeOrigin(job.Origin)</span>
-                    <span class="tq-meta-sep" aria-hidden="true">·</span>
-                    <span class="tq-job-time tq-tabular">
-                        <LocalTime Value="@job.CreatedAt" />
-                    </span>
-                </div>
-
                 @foreach (string warn in warnings)
                 {
                     <div class="tq-callout tq-callout-warning">
@@ -769,15 +761,20 @@
             </div>
 
             <footer class="tq-job-card-footer">
-                <MudTooltip Text="@(expanded ? Loc["CollapseSteps"] : Loc["ExpandSteps"])">
-                    <MudIconButton Size="Size.Small"
-                                   Icon="@(expanded ? Icons.Material.Filled.ExpandLess : Icons.Material.Filled.ExpandMore)"
-                                   OnClick="@(() => ToggleActiveJob(job.Id))"
-                                   aria-expanded="@expanded"
-                                   aria-label="@(expanded ? Loc["CollapseSteps"] : Loc["ExpandSteps"])"
-                                   Class="tq-expand-btn"
-                                   data-testid="@($"toggle-active-job-{job.Id}")" />
-                </MudTooltip>
+                <div class="tq-job-footer-left">
+                    <MudTooltip Text="@(expanded ? Loc["CollapseSteps"] : Loc["ExpandSteps"])">
+                        <MudIconButton Size="Size.Small"
+                                       Icon="@(expanded ? Icons.Material.Filled.ExpandLess : Icons.Material.Filled.ExpandMore)"
+                                       OnClick="@(() => ToggleActiveJob(job.Id))"
+                                       aria-expanded="@expanded"
+                                       aria-label="@(expanded ? Loc["CollapseSteps"] : Loc["ExpandSteps"])"
+                                       Class="tq-expand-btn"
+                                       data-testid="@($"toggle-active-job-{job.Id}")" />
+                    </MudTooltip>
+                    <span class="tq-job-time tq-tabular">
+                        <LocalTime Value="@job.CreatedAt" />
+                    </span>
+                </div>
 
                 <div class="tq-job-action-group">
                     @if (firstPending is not null)
@@ -847,6 +844,12 @@
             @if (expanded)
             {
                 <div class="tq-job-drawer">
+                    @if (!string.IsNullOrWhiteSpace(job.Origin))
+                    {
+                        <div class="tq-job-drawer-meta">
+                            <span class="tq-mini-chip">@LocalizeOrigin(job.Origin)</span>
+                        </div>
+                    }
                     @RenderJobSteps(job)
                 </div>
             }

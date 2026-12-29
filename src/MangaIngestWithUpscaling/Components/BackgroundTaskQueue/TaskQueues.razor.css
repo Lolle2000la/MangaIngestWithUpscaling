@@ -738,6 +738,29 @@ button.tq-kpi-card {
     gap: 8px;
 }
 
+.tq-job-footer-left {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    min-inline-size: 0;
+}
+
+.tq-job-footer-left .tq-job-time {
+    font-size: 0.6875rem;
+    color: var(--mud-palette-text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.tq-job-drawer-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-block-end: 6px;
+}
+
 ::deep .tq-expand-btn {
     padding: 4px;
     color: var(--mud-palette-text-secondary);
