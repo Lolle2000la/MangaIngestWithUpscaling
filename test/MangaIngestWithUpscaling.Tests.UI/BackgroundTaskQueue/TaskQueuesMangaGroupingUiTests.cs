@@ -45,6 +45,10 @@ public class TaskQueuesMangaGroupingUiTests : BunitContext
             ["Action_Retry"] = "Retry",
             ["Action_RetryAll"] = "Retry all",
             ["Action_CancelAll"] = "Cancel all",
+            ["Group_SelectAll"] = "Select all {0} jobs in group",
+            ["Snackbar_RetriedJobs"] = "Queued retry for {0} step(s).",
+            ["Error_RetryGroup"] = "Failed to retry {0} step(s): {1}",
+            ["Error_CancelGroup"] = "Failed to cancel {0} job(s): {1}",
             ["CancelJob"] = "Cancel job",
             ["JobStatus_Pending"] = "Pending",
             ["JobStatus_Processing"] = "Processing",
@@ -101,7 +105,9 @@ public class TaskQueuesMangaGroupingUiTests : BunitContext
 
     private async Task<TestFixture> CreateFixtureAsync(
         Action<ApplicationDbContext> seed,
-        CancellationToken ct
+        CancellationToken ct,
+        ISnackbar? snackbar = null,
+        ITaskLockService? taskLockService = null
     )
     {
         JSInterop.Mode = JSRuntimeMode.Loose;
@@ -130,6 +136,10 @@ public class TaskQueuesMangaGroupingUiTests : BunitContext
         ITaskDescriberFactory describerFactory = CreateDescriberFactory();
 
         Services.AddMudServices();
+        if (snackbar is not null)
+        {
+            Services.AddSingleton(snackbar);
+        }
         Services.AddSingleton<TimeProvider>(TimeProvider.System);
         Services.AddSingleton(Substitute.For<IQuietHoursGate>());
         Services.AddSingleton<IStringLocalizer<TaskQueues>>(new GroupingTestLocalizer());
@@ -145,7 +155,8 @@ public class TaskQueuesMangaGroupingUiTests : BunitContext
             new TaskDefinitionCatalog(),
             new TaskHandlerRegistry(),
             spoolAdmission,
-            Microsoft.Extensions.Logging.Abstractions.NullLogger<UnifiedTaskScheduler>.Instance
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<UnifiedTaskScheduler>.Instance,
+            taskLockService: taskLockService
         );
         var queue = new TaskQueue(
             scopeFactory,
@@ -655,6 +666,210 @@ public class TaskQueuesMangaGroupingUiTests : BunitContext
                 "Vol 1.cbz, Vol 2.cbz",
                 cut.Find($"[data-testid='job-group-summary-{j1.Id}']").TextContent
             );
+        });
+    }
+
+    [Fact]
+    public async Task HeadJobLeavingExpandedGroup_KeepsRemainingGroupExpanded_AndPrunesWhenShrunkToOne()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        await using TestFixture fixture = await CreateFixtureAsync(
+            db =>
+                SeedMangaAndChapters(
+                    db,
+                    (
+                        10,
+                        "Planetes",
+                        [(101, "Ch 1.cbz"), (102, "Ch 2.cbz"), (103, "Ch 3.cbz"), (104, "Ch 4.cbz")]
+                    )
+                ),
+            ct
+        );
+
+        TaskJob j1 = await fixture.Scheduler.EnqueueUpscaleJobAsync(101, 1, cancellationToken: ct);
+        TaskJob j2 = await fixture.Scheduler.EnqueueUpscaleJobAsync(102, 1, cancellationToken: ct);
+        TaskJob j3 = await fixture.Scheduler.EnqueueUpscaleJobAsync(103, 1, cancellationToken: ct);
+
+        Render<MudPopoverProvider>();
+        IRenderedComponent<TaskQueues> cut = Render<TaskQueues>();
+
+        cut.WaitForAssertion(() =>
+        {
+            Assert.NotNull(cut.Find($"[data-testid='toggle-job-group-{j1.Id}']"));
+        });
+
+        await cut.InvokeAsync(() => cut.Find($"[data-testid='toggle-job-group-{j1.Id}']").Click());
+        cut.WaitForAssertion(() =>
+        {
+            Assert.NotNull(cut.Find($"[data-testid='group-jobs-{j1.Id}']"));
+        });
+
+        // Removing the head job shifts FirstJobId from j1 to j2, yet the group stays expanded.
+        await cut.InvokeAsync(() => cut.Find($"[data-testid='cancel-job-{j1.Id}']").Click());
+        cut.WaitForAssertion(() =>
+        {
+            Assert.Equal(
+                "true",
+                cut.Find($"[data-testid='toggle-job-group-{j2.Id}']").GetAttribute("aria-expanded")
+            );
+            IElement drawer = cut.Find($"[data-testid='group-jobs-{j2.Id}']");
+            Assert.NotNull(drawer.QuerySelector($"[data-testid='group-item-{j2.Id}']"));
+            Assert.NotNull(drawer.QuerySelector($"[data-testid='group-item-{j3.Id}']"));
+        });
+
+        // Shrinking to a single job prunes the expanded state so a later re-group starts collapsed.
+        await cut.InvokeAsync(() => cut.Find($"[data-testid='cancel-job-{j2.Id}']").Click());
+        cut.WaitForAssertion(() =>
+        {
+            Assert.Empty(cut.FindAll($"[data-testid='active-job-group-{j3.Id}']"));
+            Assert.NotNull(cut.Find($"[data-testid='active-job-card-{j3.Id}']"));
+        });
+
+        await fixture.Scheduler.EnqueueUpscaleJobAsync(104, 1, cancellationToken: ct);
+        cut.WaitForAssertion(() =>
+        {
+            Assert.Equal(
+                "false",
+                cut.Find($"[data-testid='toggle-job-group-{j3.Id}']").GetAttribute("aria-expanded")
+            );
+            Assert.Empty(cut.FindAll($"[data-testid='group-jobs-{j3.Id}']"));
+        });
+    }
+
+    [Fact]
+    public async Task GroupCheckbox_SupportsUncheckedIndeterminateCheckedUnchecked()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        await using TestFixture fixture = await CreateFixtureAsync(
+            db => SeedMangaAndChapters(db, (10, "Pluto", [(101, "Ch 1.cbz"), (102, "Ch 2.cbz")])),
+            ct
+        );
+
+        TaskJob j1 = await fixture.Scheduler.EnqueueUpscaleJobAsync(101, 1, cancellationToken: ct);
+
+        Render<MudPopoverProvider>();
+        IRenderedComponent<TaskQueues> cut = Render<TaskQueues>();
+
+        cut.WaitForAssertion(() =>
+        {
+            Assert.NotNull(cut.Find($"[data-testid='select-job-{j1.Id}']"));
+        });
+
+        // Select the single job before a second adjacent job forms a group -> indeterminate state.
+        await cut.InvokeAsync(() => cut.Find($"[data-testid='select-job-{j1.Id}']").Change(true));
+        cut.WaitForAssertion(() =>
+        {
+            Assert.Contains("1 selected", cut.Find("[data-testid='bulk-action-bar']").TextContent);
+        });
+
+        await fixture.Scheduler.EnqueueUpscaleJobAsync(102, 1, cancellationToken: ct);
+
+        cut.WaitForAssertion(() =>
+        {
+            IElement groupCheck = cut.Find($"[data-testid='select-job-group-{j1.Id}']");
+            IElement input = groupCheck.TagName.Equals("INPUT", StringComparison.OrdinalIgnoreCase)
+                ? groupCheck
+                : groupCheck.QuerySelector("input")!;
+            Assert.Equal("mixed", input.GetAttribute("aria-checked"));
+            Assert.Contains("1 selected", cut.Find("[data-testid='bulk-action-bar']").TextContent);
+        });
+
+        // Indeterminate -> Checked (selects both jobs in the group).
+        await cut.InvokeAsync(() =>
+            cut.Find($"[data-testid='select-job-group-{j1.Id}']").Change(true)
+        );
+        cut.WaitForAssertion(() =>
+        {
+            IElement groupCheck = cut.Find($"[data-testid='select-job-group-{j1.Id}']");
+            IElement input = groupCheck.TagName.Equals("INPUT", StringComparison.OrdinalIgnoreCase)
+                ? groupCheck
+                : groupCheck.QuerySelector("input")!;
+            Assert.Equal("true", input.GetAttribute("aria-checked"));
+            Assert.Contains("2 selected", cut.Find("[data-testid='bulk-action-bar']").TextContent);
+        });
+
+        // Checked -> Unchecked (deselects both jobs in the group).
+        await cut.InvokeAsync(() =>
+            cut.Find($"[data-testid='select-job-group-{j1.Id}']").Change(false)
+        );
+        cut.WaitForAssertion(() =>
+        {
+            IElement groupCheck = cut.Find($"[data-testid='select-job-group-{j1.Id}']");
+            IElement input = groupCheck.TagName.Equals("INPUT", StringComparison.OrdinalIgnoreCase)
+                ? groupCheck
+                : groupCheck.QuerySelector("input")!;
+            Assert.Equal("false", input.GetAttribute("aria-checked"));
+            Assert.Empty(cut.FindAll("[data-testid='bulk-action-bar']"));
+        });
+    }
+
+    [Fact]
+    public async Task GroupRetryAll_WhenOneStepThrows_ShowsErrorAndReportsOnlySucceededCount()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        ISnackbar snackbar = Substitute.For<ISnackbar>();
+        ITaskLockService taskLockService = Substitute.For<ITaskLockService>();
+        bool failOnRetry = false;
+        taskLockService
+            .EnsureCanEnqueueAsync(Arg.Any<BaseTask>(), Arg.Any<CancellationToken>())
+            .Returns(ci =>
+            {
+                if (failOnRetry && ci[0] is IChapterTask ch && ch.ChapterId == 102)
+                {
+                    return Task.FromException(new TimeoutException("retry failed"));
+                }
+
+                return Task.CompletedTask;
+            });
+
+        await using TestFixture fixture = await CreateFixtureAsync(
+            db =>
+                SeedMangaAndChapters(
+                    db,
+                    (10, "Dorohedoro", [(101, "Ch 1.cbz"), (102, "Ch 2.cbz")])
+                ),
+            ct,
+            snackbar: snackbar,
+            taskLockService: taskLockService
+        );
+
+        TaskJob j1 = await fixture.Scheduler.EnqueueUpscaleJobAsync(101, 1, cancellationToken: ct);
+        TaskJob j2 = await fixture.Scheduler.EnqueueUpscaleJobAsync(102, 1, cancellationToken: ct);
+        await SetJobAndFirstStepStatusAsync(
+            fixture,
+            j1.Id,
+            TaskJobStatus.Pending,
+            PersistedTaskStatus.Failed,
+            workerId: null,
+            ct
+        );
+        await SetJobAndFirstStepStatusAsync(
+            fixture,
+            j2.Id,
+            TaskJobStatus.Pending,
+            PersistedTaskStatus.Failed,
+            workerId: null,
+            ct
+        );
+        await fixture.Registry.StopAsync(ct);
+        await fixture.Registry.StartAsync(ct);
+
+        Render<MudPopoverProvider>();
+        IRenderedComponent<TaskQueues> cut = Render<TaskQueues>();
+
+        cut.WaitForAssertion(() =>
+        {
+            Assert.NotNull(cut.Find($"[data-testid='retry-group-{j1.Id}']"));
+        });
+
+        failOnRetry = true;
+        await cut.InvokeAsync(() => cut.Find($"[data-testid='retry-group-{j1.Id}']").Click());
+
+        cut.WaitForAssertion(() =>
+        {
+            snackbar.Received(1).Add("Queued retry for 1 step(s).", Severity.Info);
+            snackbar.Received(1).Add("Failed to retry 1 step(s): retry failed", Severity.Error);
+            snackbar.DidNotReceive().Add("Queued retry for 2 step(s).", Arg.Any<Severity>());
         });
     }
 }

@@ -640,4 +640,13 @@
   <data name="Action_CancelAll" xml:space="preserve">
     <value>Cancel all</value>
   </data>
+  <data name="Group_SelectAll" xml:space="preserve">
+    <value>Select all {0} jobs in group</value>
+  </data>
+  <data name="Error_RetryGroup" xml:space="preserve">
+    <value>Failed to retry {0} step(s): {1}</value>
+  </data>
+  <data name="Error_CancelGroup" xml:space="preserve">
+    <value>Failed to cancel {0} job(s): {1}</value>
+  </data>
 </root>

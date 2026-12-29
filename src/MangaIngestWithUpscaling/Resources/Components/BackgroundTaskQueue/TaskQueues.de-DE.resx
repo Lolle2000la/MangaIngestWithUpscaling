@@ -640,4 +640,13 @@
   <data name="Action_CancelAll" xml:space="preserve">
     <value>Alle abbrechen</value>
   </data>
+  <data name="Group_SelectAll" xml:space="preserve">
+    <value>Alle {0} Aufträge in Gruppe auswählen</value>
+  </data>
+  <data name="Error_RetryGroup" xml:space="preserve">
+    <value>Wiederholung für {0} Schritt(e) fehlgeschlagen: {1}</value>
+  </data>
+  <data name="Error_CancelGroup" xml:space="preserve">
+    <value>Abbruch für {0} Auftrag/Aufträge fehlgeschlagen: {1}</value>
+  </data>
 </root>

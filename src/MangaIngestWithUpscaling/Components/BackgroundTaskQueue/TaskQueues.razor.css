@@ -647,6 +647,7 @@ button.tq-kpi-card {
     min-inline-size: 0;
 }
 
+.tq-job-title-text,
 .tq-job-manga-title {
     display: -webkit-box;
     -webkit-line-clamp: 2;
@@ -659,8 +660,7 @@ button.tq-kpi-card {
     color: var(--mud-palette-text-primary);
 }
 
-.tq-job-chapter-subtitle,
-.tq-job-chapter-summary {
+.tq-job-chapter-subtitle {
     font-size: 0.75rem;
     font-weight: 400;
     line-height: 1.35;
@@ -670,7 +670,27 @@ button.tq-kpi-card {
     white-space: nowrap;
 }
 
+.tq-job-chapter-summary {
+    display: flex;
+    align-items: baseline;
+    gap: 4px;
+    min-inline-size: 0;
+    font-size: 0.75rem;
+    font-weight: 400;
+    line-height: 1.35;
+    color: var(--mud-palette-text-secondary);
+}
+
+.tq-job-chapter-preview {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-inline-size: 0;
+}
+
 .tq-job-chapter-more {
+    flex-shrink: 0;
+    white-space: nowrap;
     font-weight: 600;
     color: var(--mud-palette-primary);
 }
@@ -736,6 +756,7 @@ button.tq-kpi-card {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    min-inline-size: 0;
     max-inline-size: 100%;
 }
 
@@ -761,7 +782,9 @@ button.tq-kpi-card {
 }
 
 .tq-group-item-note-warning {
-    color: var(--mud-palette-warning);
+    padding-inline-start: 6px;
+    border-inline-start: 2px solid var(--mud-palette-warning);
+    color: var(--mud-palette-text-primary);
 }
 
 .tq-group-item-note-error {

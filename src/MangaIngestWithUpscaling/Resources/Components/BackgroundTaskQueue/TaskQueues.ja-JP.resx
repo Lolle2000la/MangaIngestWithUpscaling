@@ -640,4 +640,13 @@
   <data name="Action_CancelAll" xml:space="preserve">
     <value>すべてキャンセル</value>
   </data>
+  <data name="Group_SelectAll" xml:space="preserve">
+    <value>グループ内の {0} 件をすべて選択</value>
+  </data>
+  <data name="Error_RetryGroup" xml:space="preserve">
+    <value>{0} 件のステップの再試行に失敗しました: {1}</value>
+  </data>
+  <data name="Error_CancelGroup" xml:space="preserve">
+    <value>{0} 件のジョブのキャンセルに失敗しました: {1}</value>
+  </data>
 </root>
