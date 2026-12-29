@@ -3,6 +3,8 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
+using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
 using NSubstitute;
@@ -50,6 +52,7 @@ public class TaskDescriberTests : IDisposable
                     "Title_DetectSplitCandidatesTask" => "Detecting Splits for Chapter {0}",
                     "Title_ApplySplitsTask_Resolved" => "Applying splits for {0} of {1}",
                     "Title_ApplySplitsTask" => "Applying Splits for Chapter {0}",
+                    "Title_UpscaleTask" => "Upscaling {0} of {1} with {2}",
                     "Title_RenameMangaTask" => "Renaming {0} to {1}",
                     "Title_RenameMangaTask_To" => "Rename manga to {0}",
                     _ => key,
@@ -139,22 +142,89 @@ public class TaskDescriberTests : IDisposable
     }
 
     [Fact]
-    public async Task WorkflowStepTaskDescriber_UsesChapterTitleCache_WithoutHittingDbWhenWarm()
+    public async Task TaskTitleBatchLoader_ResolvesMultipleDescribers_WithSingleDbContext()
     {
-        var cache = new ChapterTitleCache();
-        cache.Set(chapterId: 42, fileName: "第４話.cbz", mangaTitle: "Cached Manga");
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Chapter chapter1 = await SeedChapterAsync("Alpha Manga", "第１話.cbz");
+        Chapter chapter2 = await SeedChapterAsync("Beta Manga", "第２話.cbz");
+        await using ApplicationDbContext seedDb = await _dbFactory.CreateDbContextAsync(ct);
+        var profile = new UpscalerProfile
+        {
+            Name = "Fast2x",
+            UpscalerMethod = UpscalerMethod.MangaJaNai,
+            ScalingFactor = ScaleFactor.TwoX,
+            CompressionFormat = CompressionFormat.Avif,
+            Quality = 80,
+        };
+        seedDb.UpscalerProfiles.Add(profile);
+        await seedDb.SaveChangesAsync(ct);
 
-        IDbContextFactory<ApplicationDbContext> factory = Substitute.For<
+        int createCount = 0;
+        IDbContextFactory<ApplicationDbContext> countingFactory = Substitute.For<
             IDbContextFactory<ApplicationDbContext>
         >();
-        var describer = new WorkflowStepTaskDescriber(_localizer, factory, cache);
+        countingFactory
+            .CreateDbContextAsync(Arg.Any<CancellationToken>())
+            .Returns(ci =>
+            {
+                Interlocked.Increment(ref createCount);
+                return _dbFactory.CreateDbContextAsync(ci.Arg<CancellationToken>());
+            });
 
-        string title = await describer.GetTitleAsync(
-            new FinalizeUpscaleTask(chapterId: 42, upscalerProfileId: 1, "fallback.cbz")
+        var workflowDescriber = new WorkflowStepTaskDescriber(_localizer, countingFactory);
+        var upscaleDescriber = new UpscaleTaskDescriber(_localizer, countingFactory);
+        var splitDescriber = new DetectSplitCandidatesTaskDescriber(_localizer, countingFactory);
+        var renameDescriber = new RenameMangaTaskDescriber(_localizer, countingFactory);
+
+        ITaskDescriberFactory describerFactory = Substitute.For<ITaskDescriberFactory>();
+        describerFactory
+            .GetDescriber(Arg.Any<BaseTask>())
+            .Returns(ci =>
+                ci.Arg<BaseTask>() switch
+                {
+                    FinalizeUpscaleTask => workflowDescriber,
+                    UpscaleTask => upscaleDescriber,
+                    DetectSplitCandidatesTask => splitDescriber,
+                    RenameMangaTask => renameDescriber,
+                    _ => workflowDescriber,
+                }
+            );
+
+        var t1 = new FinalizeUpscaleTask(chapter1.Id, profile.Id, "fallback1.cbz");
+        var t2 = new UpscaleTask(chapter2, profile);
+        var t3 = new DetectSplitCandidatesTask(chapter1.Id, detectorVersion: 1);
+        var t4 = new RenameMangaTask(
+            chapter1.MangaId,
+            "New Name",
+            addOldTitleToOtherTitles: true,
+            "reason",
+            originalTitle: null
         );
+        var tMissing = new FinalizeUpscaleTask(chapterId: 99999, profile.Id, "Missing.cbz");
 
-        Assert.Equal("Finalize upscale: 第４話.cbz of Cached Manga", title);
-        await factory.DidNotReceive().CreateDbContextAsync(Arg.Any<CancellationToken>());
+        var loader = new TaskTitleBatchLoader(describerFactory, countingFactory);
+        TaskTitleLookupData data = await loader.LoadAsync([t1, t2, t3, t4, tMissing], ct);
+
+        Assert.Equal(1, createCount);
+        Assert.Equal(
+            "Finalize upscale: 第１話.cbz of Alpha Manga",
+            workflowDescriber.TryFormatTitle(t1, data)
+        );
+        Assert.Equal(
+            "Upscaling 第２話.cbz of Beta Manga with Fast2x",
+            upscaleDescriber.TryFormatTitle(t2, data)
+        );
+        Assert.Equal(
+            "Detecting splits for 第１話.cbz of Alpha Manga",
+            splitDescriber.TryFormatTitle(t3, data)
+        );
+        Assert.Equal("Renaming Alpha Manga to New Name", renameDescriber.TryFormatTitle(t4, data));
+        // Queried-and-missing chapter still formats synchronously without a second DB query.
+        Assert.Equal(
+            "Finalize upscale: Missing.cbz",
+            workflowDescriber.TryFormatTitle(tMissing, data)
+        );
+        Assert.Equal(1, createCount);
     }
 
     [Fact]

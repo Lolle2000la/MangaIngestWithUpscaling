@@ -7,7 +7,10 @@
 @code {
     [Parameter] public BaseTask Task { get; set; } = null!;
 
+    [CascadingParameter] public TaskTitleLookupData? TitleLookup { get; set; }
+
     private BaseTask? _resolvedTask;
+    private TaskTitleLookupData? _resolvedLookup;
     private string _title = string.Empty;
 
     protected override async Task OnParametersSetAsync()
@@ -15,12 +18,33 @@
         if (Task == null) return;
 
         // Progress/heartbeat updates reuse the same BaseTask instance, so Blazor re-invokes this
-        // method on every render. Only resolve the title when the instance actually changes, since
-        // describers such as UpscaleTaskDescriber hit the database.
-        if (ReferenceEquals(_resolvedTask, Task)) return;
+        // method on every render. Only resolve the title when the task or batched lookup changes.
+        if (ReferenceEquals(_resolvedTask, Task) && ReferenceEquals(_resolvedLookup, TitleLookup))
+            return;
 
         var describer = DescriberFactory.GetDescriber(Task);
+        if (TitleLookup is not null)
+        {
+            string? formatted = describer.TryFormatTitle(Task, TitleLookup);
+            if (formatted is not null)
+            {
+                _title = formatted;
+                _resolvedTask = Task;
+                _resolvedLookup = TitleLookup;
+                return;
+            }
+        }
+
+        // Avoid repeating an async fallback lookup when only an unrelated lookup batch refreshed
+        // and we already resolved this exact task instance.
+        if (ReferenceEquals(_resolvedTask, Task))
+        {
+            _resolvedLookup = TitleLookup;
+            return;
+        }
+
         _title = await describer.GetTitleAsync(Task);
         _resolvedTask = Task;
+        _resolvedLookup = TitleLookup;
     }
 }

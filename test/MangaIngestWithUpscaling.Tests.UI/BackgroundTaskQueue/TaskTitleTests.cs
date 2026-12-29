@@ -35,4 +35,27 @@ public class TaskTitleTests : BunitContext
         cut.Render(parameters => parameters.Add(p => p.Task, other));
         await describer.Received(1).GetTitleAsync(other);
     }
+
+    [Fact]
+    public async Task UsesCascadingLookup_WithoutCallingGetTitleAsync()
+    {
+        var describer = Substitute.For<ITaskDescriber<BaseTask>>();
+        describer
+            .TryFormatTitle(Arg.Any<BaseTask>(), Arg.Any<TaskTitleLookupData>())
+            .Returns("Batched title");
+
+        var factory = Substitute.For<ITaskDescriberFactory>();
+        factory.GetDescriber(Arg.Any<BaseTask>()).Returns(describer);
+        Services.AddSingleton(factory);
+
+        var lookup = TaskTitleLookupData.Empty;
+        var task = new LoggingTask { Message = "hello" };
+
+        var cut = Render<TaskTitle>(parameters =>
+            parameters.Add(p => p.Task, task).AddCascadingValue(lookup)
+        );
+        cut.WaitForAssertion(() => Assert.Contains("Batched title", cut.Markup));
+
+        await describer.DidNotReceive().GetTitleAsync(Arg.Any<BaseTask>());
+    }
 }
