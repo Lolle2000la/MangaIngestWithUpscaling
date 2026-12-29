@@ -488,19 +488,25 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         Assert.Equal(new byte[] { 6, 5, 4 }, ReadEntry(zip, "002.webp"));
         Assert.Equal("<ComicInfo/>"u8.ToArray(), ReadEntry(zip, "ComicInfo.xml"));
 
-        // The finalized attempt is sealed Published and its directory is kept for the sweep, not
-        // deleted inline.
+        // The finalized attempt is sealed Published and deleted immediately in the background.
         PageStreamSpool spool = _app.Services.GetRequiredService<PageStreamSpool>();
         string taskSpoolDirectory = Path.Combine(
             spool.SpoolParent,
             PageSpoolStore.SanitizeTaskKey(PageStreamSpool.TaskKey(_taskId))
         );
-        string attemptDirectory = Assert.Single(
-            Directory.GetDirectories(taskSpoolDirectory, "attempt-*")
-        );
-        Assert.Equal(
-            PageSpoolState.Published.ToString(),
-            File.ReadAllText(Path.Combine(attemptDirectory, "STATE")).Trim()
+        DateTime deadline = DateTime.UtcNow.AddSeconds(5);
+        while (
+            Directory.Exists(taskSpoolDirectory)
+            && Directory.GetDirectories(taskSpoolDirectory, "attempt-*").Length > 0
+            && DateTime.UtcNow < deadline
+        )
+        {
+            await Task.Delay(25, TestContext.Current.CancellationToken);
+        }
+
+        Assert.True(
+            !Directory.Exists(taskSpoolDirectory)
+                || Directory.GetDirectories(taskSpoolDirectory, "attempt-*").Length == 0
         );
 
         await using ApplicationDbContext context = await _database.CreateContextAsync(
