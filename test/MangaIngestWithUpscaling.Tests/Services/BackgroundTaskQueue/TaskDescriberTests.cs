@@ -50,6 +50,8 @@ public class TaskDescriberTests : IDisposable
                     "Title_DetectSplitCandidatesTask" => "Detecting Splits for Chapter {0}",
                     "Title_ApplySplitsTask_Resolved" => "Applying splits for {0} of {1}",
                     "Title_ApplySplitsTask" => "Applying Splits for Chapter {0}",
+                    "Title_RenameMangaTask" => "Renaming {0} to {1}",
+                    "Title_RenameMangaTask_To" => "Rename manga to {0}",
                     _ => key,
                 };
                 return new LocalizedString(key, string.Format(template, args));
@@ -152,6 +154,29 @@ public class TaskDescriberTests : IDisposable
         Assert.Equal(
             "Applying splits for 第２話.cbz of Another Manga",
             await applyDescriber.GetTitleAsync(new ApplySplitsTask(chapter.Id, detectorVersion: 1))
+        );
+    }
+
+    [Fact]
+    public async Task RenameMangaTaskDescriber_DoesNotDuplicateTitleAfterCompletion()
+    {
+        Chapter chapter = await SeedChapterAsync("New Name", "1.cbz");
+        var describer = new RenameMangaTaskDescriber(_localizer, _dbFactory);
+
+        // Captured OriginalTitle keeps showing old -> new even after the rename committed.
+        Assert.Equal(
+            "Renaming Old Name to New Name",
+            await describer.GetTitleAsync(
+                new RenameMangaTask(chapter.MangaId, "New Name", true, "op-1", "Old Name")
+            )
+        );
+
+        // Legacy row without OriginalTitle falls back to single target title instead of "New Name to New Name".
+        Assert.Equal(
+            "Rename manga to New Name",
+            await describer.GetTitleAsync(
+                new RenameMangaTask(chapter.MangaId, "New Name", true, "op-2")
+            )
         );
     }
 }

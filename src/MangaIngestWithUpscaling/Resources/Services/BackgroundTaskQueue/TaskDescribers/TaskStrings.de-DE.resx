@@ -36,6 +36,9 @@
     <data name="Title_RenameMangaTask" xml:space="preserve">
         <value>Benenne {0} in {1} um</value>
     </data>
+    <data name="Title_RenameMangaTask_To" xml:space="preserve">
+        <value>Manga in {0} umbenennen</value>
+    </data>
     <data name="Title_DeleteMangaTask" xml:space="preserve">
         <value>Lösche {0}</value>
     </data>

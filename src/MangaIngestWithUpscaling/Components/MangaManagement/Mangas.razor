@@ -1451,7 +1451,7 @@
                         Snackbar.Add(Loc["Rename_Cancelled"], Severity.Warning);
                         break;
                     default:
-                        await EnqueueRenameTaskAsync(manga.Id, draftTitle);
+                        await EnqueueRenameTaskAsync(manga.Id, manga.PrimaryTitle, draftTitle);
                         break;
                 }
             }
@@ -1583,7 +1583,7 @@
         }
     }
 
-    private async Task EnqueueRenameTaskAsync(int mangaId, string newTitle)
+    private async Task EnqueueRenameTaskAsync(int mangaId, string originalTitle, string newTitle)
     {
         try
         {
@@ -1592,7 +1592,8 @@
                     mangaId,
                     newTitle,
                     addOldTitleToOtherTitles: true,
-                    Guid.NewGuid().ToString()
+                    Guid.NewGuid().ToString(),
+                    originalTitle
                 )
             );
             Snackbar.Add(string.Format(Loc["Rename_Queued"], newTitle), Severity.Info);

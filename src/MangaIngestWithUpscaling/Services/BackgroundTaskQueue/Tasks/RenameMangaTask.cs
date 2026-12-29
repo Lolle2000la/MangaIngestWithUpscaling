@@ -19,18 +19,26 @@ public class RenameMangaTask : BaseTask
         int mangaId,
         string targetTitle,
         bool addOldTitleToOtherTitles,
-        string operationId
+        string operationId,
+        string? originalTitle = null
     )
     {
         MangaId = mangaId;
         TargetTitle = targetTitle;
         AddOldTitleToOtherTitles = addOldTitleToOtherTitles;
         OperationId = operationId;
+        OriginalTitle = originalTitle;
     }
 
     public int MangaId { get; set; }
 
     public string TargetTitle { get; set; } = string.Empty;
+
+    /// <summary>
+    ///     Title snapshot captured when queued so task history keeps showing the original name
+    ///     after the rename completes. Nullable for rows persisted before this field existed.
+    /// </summary>
+    public string? OriginalTitle { get; set; }
 
     public bool AddOldTitleToOtherTitles { get; set; }
 

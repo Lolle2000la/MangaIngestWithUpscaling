@@ -36,6 +36,9 @@
     <data name="Title_RenameMangaTask" xml:space="preserve">
         <value>{0} を {1} に名前変更中</value>
     </data>
+    <data name="Title_RenameMangaTask_To" xml:space="preserve">
+        <value>マンガを {0} に名前変更</value>
+    </data>
     <data name="Title_DeleteMangaTask" xml:space="preserve">
         <value>{0} を削除中</value>
     </data>

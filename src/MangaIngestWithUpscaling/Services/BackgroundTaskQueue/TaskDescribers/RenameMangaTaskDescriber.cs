@@ -16,13 +16,23 @@ public class RenameMangaTaskDescriber(
     {
         if (task is RenameMangaTask t)
         {
-            using var db = await dbFactory.CreateDbContextAsync();
-            var manga = await db.MangaSeries.FindAsync(t.MangaId);
-            return localizer[
-                "Title_RenameMangaTask",
-                manga?.PrimaryTitle ?? "Unknown Manga",
-                t.TargetTitle
-            ].Value;
+            string? originalTitle = t.OriginalTitle;
+            if (string.IsNullOrWhiteSpace(originalTitle))
+            {
+                using var db = await dbFactory.CreateDbContextAsync();
+                var manga = await db.MangaSeries.FindAsync(t.MangaId);
+                originalTitle = manga?.PrimaryTitle;
+            }
+
+            if (
+                string.IsNullOrWhiteSpace(originalTitle)
+                || string.Equals(originalTitle, t.TargetTitle, StringComparison.Ordinal)
+            )
+            {
+                return localizer["Title_RenameMangaTask_To", t.TargetTitle].Value;
+            }
+
+            return localizer["Title_RenameMangaTask", originalTitle, t.TargetTitle].Value;
         }
         return string.Empty;
     }
