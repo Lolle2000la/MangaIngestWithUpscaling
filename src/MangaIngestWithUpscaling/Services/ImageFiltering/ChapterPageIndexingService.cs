@@ -239,12 +239,22 @@ public sealed class ChapterPageIndexingService(
                 }
                 else
                 {
-                    page.EntryName ??= item.EntryName;
+                    page.EntryName = item.EntryName;
                     page.PerceptualHash = item.PerceptualHash;
                     page.ContentHash = item.ContentHash;
-                    page.FileSizeBytes ??= item.FileSizeBytes;
-                    page.Format ??= item.Format;
+                    page.FileSizeBytes = item.FileSizeBytes;
+                    page.Format = item.Format;
                 }
+            }
+
+            // Drop stale trailing pages when the archive shrank (e.g. removed ad or replaced CBZ).
+            foreach (
+                ChapterPage stale in existingByIndex.Values.Where(p =>
+                    p.PageIndex >= computed.Count
+                )
+            )
+            {
+                ctx.ChapterPages.Remove(stale);
             }
 
             await ctx.SaveChangesAsync(cancellationToken);

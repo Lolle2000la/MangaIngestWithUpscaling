@@ -301,7 +301,11 @@ public class ApplyImageFiltersTask : BaseTask
                                     );
                                 }
 
-                                if (result.FilteredCount > 0)
+                                if (
+                                    result.ErrorMessages.Count == 0
+                                    && result.FilteredCount >= matchedPageIds.Count
+                                    && matchedPageIds.Count > 0
+                                )
                                 {
                                     await DeleteChapterPagesAsync(
                                         dbContextFactory,
