@@ -497,9 +497,8 @@ public class ApiKeyServiceAndSecurityTests
                 ct
             )
         );
-        Assert.DoesNotContain(
-            context.ChangeTracker.Entries<ApiKey>(),
-            e => e.State == EntityState.Added
+        Assert.DoesNotContain(context.ChangeTracker.Entries<ApiKey>(), e =>
+            e.State == EntityState.Added
         );
         await Assert.ThrowsAsync<ArgumentException>(() =>
             service.RotateAsync(
