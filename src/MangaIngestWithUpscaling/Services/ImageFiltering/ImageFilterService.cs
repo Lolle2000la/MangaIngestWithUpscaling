@@ -179,9 +179,9 @@ public class ImageFilterService : IImageFilterService
                             entry.FullName,
                             originalCbzPath
                         );
-                        result.ErrorMessages.Add(
-                            $"Error processing {entry.FullName}: {ex.Message}"
-                        );
+                        string errorMessage = $"Error processing {entry.FullName}: {ex.Message}";
+                        result.ErrorMessages.Add(errorMessage);
+                        result.DecodeErrorMessages.Add(errorMessage);
                     }
                 }
             }

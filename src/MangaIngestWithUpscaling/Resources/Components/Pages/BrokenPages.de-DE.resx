@@ -148,11 +148,17 @@
   <data name="ReindexDone" xml:space="preserve">
     <value>{0} neu indiziert.</value>
   </data>
+  <data name="ReindexStillBroken" xml:space="preserve">
+    <value>{0} neu indiziert; {1} defekte Seite(n) verbleiben.</value>
+  </data>
   <data name="ReindexFailed" xml:space="preserve">
     <value>{0} konnte nicht neu indiziert werden.</value>
   </data>
   <data name="ReindexAllDone" xml:space="preserve">
     <value>{0} Kapitel neu indiziert.</value>
+  </data>
+  <data name="ReindexAllPartial" xml:space="preserve">
+    <value>{0} Kapitel neu indiziert: {1} weiterhin defekt, {2} fehlgeschlagen.</value>
   </data>
   <data name="ReindexAllCancelled" xml:space="preserve">
     <value>Neuindizierung abgebrochen.</value>

@@ -48,7 +48,7 @@ public class ChapterPage
     /// <summary>Decoded height of the original page in pixels, when known.</summary>
     public int? Height { get; set; }
 
-    /// <summary>Compressed byte size of the original page entry, when known.</summary>
+    /// <summary>Uncompressed byte size of the original page entry, when known.</summary>
     public long? FileSizeBytes { get; set; }
 
     /// <summary>Normalized lowercase extension or format token (e.g. <c>png</c>, <c>jpg</c>).</summary>

@@ -229,4 +229,106 @@ public class ChapterPageIndexingServiceTests
             }
         }
     }
+
+    [Fact]
+    public async Task IndexChapterWithResultAsync_CorruptOnly_TruncatesError_AndShrinkingToZeroClearsRows()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabaseHelper.TestDbContext testDb = TestDatabaseHelper.CreateDatabase();
+        ApplicationDbContext db = testDb.Context;
+
+        var library = new Library
+        {
+            Name = "CorruptLib",
+            NotUpscaledLibraryPath = Path.Combine(
+                Path.GetTempPath(),
+                "miwu-corrupt-" + Guid.NewGuid().ToString("N")
+            ),
+        };
+        var manga = new Manga { PrimaryTitle = "CorruptManga", Library = library };
+        var chapter = new Chapter
+        {
+            Manga = manga,
+            FileName = "ch1.cbz",
+            RelativePath = "CorruptManga/ch1.cbz",
+        };
+        db.Chapters.Add(chapter);
+        await db.SaveChangesAsync(ct);
+
+        string tempDir = Path.Combine(
+            Path.GetTempPath(),
+            "miwu-corrupt-cbz-" + Guid.NewGuid().ToString("N")
+        );
+        Directory.CreateDirectory(tempDir);
+        string cbzPath = Path.Combine(tempDir, "ch1.cbz");
+        try
+        {
+            using (ZipArchive archive = ZipFile.Open(cbzPath, ZipArchiveMode.Create))
+            {
+                using Stream s1 = archive.CreateEntry("0001.jpg").Open();
+                await s1.WriteAsync(new byte[] { 1, 2, 3 }, ct);
+            }
+
+            IImageFilterService filterService = Substitute.For<IImageFilterService>();
+            filterService
+                .CalculatePerceptualHash(Arg.Any<byte[]>())
+                .Returns(_ => throw new InvalidDataException(new string('x', 700)));
+
+            var service = new ChapterPageIndexingService(
+                filterService,
+                NullLogger<ChapterPageIndexingService>.Instance,
+                fallbackDbContext: db
+            );
+
+            ChapterPageIndexResult first = await service.IndexChapterWithResultAsync(
+                chapter.Id,
+                cbzPath,
+                ct
+            );
+            Assert.True(first.Succeeded);
+            Assert.Equal(1, first.TotalPages);
+            Assert.Equal(1, first.BrokenPages);
+
+            ChapterPage stored = await db
+                .ChapterPages.AsNoTracking()
+                .SingleAsync(p => p.ChapterId == chapter.Id, ct);
+            Assert.Equal(ChapterPageErrorKind.UnreadableImage, stored.ErrorKind);
+            Assert.Equal(512, stored.ErrorMessage?.Length);
+
+            // Re-calling IndexChapterIfMissingHashesAsync must skip reopening the CBZ.
+            filterService.ClearReceivedCalls();
+            await service.IndexChapterIfMissingHashesAsync(chapter.Id, cbzPath, ct);
+            filterService.DidNotReceive().CalculatePerceptualHash(Arg.Any<byte[]>());
+
+            // Replacing with a 0-image archive drops stale broken rows.
+            File.Delete(cbzPath);
+            using (ZipArchive emptyArchive = ZipFile.Open(cbzPath, ZipArchiveMode.Create))
+            {
+                using Stream s = emptyArchive.CreateEntry("ComicInfo.xml").Open();
+                await s.WriteAsync("<ComicInfo />"u8.ToArray(), ct);
+            }
+
+            ChapterPageIndexResult cleared = await service.IndexChapterWithResultAsync(
+                chapter.Id,
+                cbzPath,
+                ct
+            );
+            Assert.True(cleared.Succeeded);
+            Assert.Equal(0, cleared.TotalPages);
+            Assert.Equal(0, cleared.BrokenPages);
+            Assert.Empty(
+                await db
+                    .ChapterPages.AsNoTracking()
+                    .Where(p => p.ChapterId == chapter.Id)
+                    .ToListAsync(ct)
+            );
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
 }

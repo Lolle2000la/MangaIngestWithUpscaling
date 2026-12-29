@@ -2042,6 +2042,338 @@ public class LibraryIntegrityCheckerTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_OrphanedUpscaledFile_WhenOriginalScanThrows_PreservesFile()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using ApplicationDbContext ctx = _db.CreateContext();
+
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        string upscaledTemp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var lib = new Library
+            {
+                Name = "TestLib",
+                NotUpscaledLibraryPath = temp,
+                UpscaledLibraryPath = upscaledTemp,
+                IngestPaths = [new LibraryIngestPath { Path = temp }],
+            };
+            ctx.Libraries.Add(lib);
+            ctx.MangaSeries.Add(new Manga { PrimaryTitle = "Test Series", Library = lib });
+            await ctx.SaveChangesAsync(ct);
+
+            string relPath = Path.Join("Test Series", "Chapter 001.cbz");
+            string upscaledFullPath = Path.Combine(upscaledTemp, relPath);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledFullPath)!);
+            await File.WriteAllTextAsync(upscaledFullPath, "upscaled", ct);
+
+            _chapterRecognition
+                .FindAllChaptersAt(temp, null, Arg.Any<CancellationToken>())
+                .Returns(_ => throw new IOException("transient mount failure"));
+            _chapterRecognition
+                .FindAllChaptersAt(upscaledTemp, null, Arg.Any<CancellationToken>())
+                .Returns(
+                    new[]
+                    {
+                        new FoundChapter(
+                            "Chapter 001.cbz",
+                            relPath,
+                            ChapterStorageType.Cbz,
+                            new ExtractedMetadata("Test Series", "Chapter 001", "001")
+                        ),
+                    }.ToAsyncEnumerable()
+                );
+
+            var checker = CreateChecker(ctx);
+            bool changed = await checker.CheckForOrphanedFiles(
+                lib,
+                new Progress<IntegrityProgress>(_ => { }),
+                baseProgressCount: 0,
+                cancellationToken: ct
+            );
+
+            Assert.False(changed);
+            Assert.True(File.Exists(upscaledFullPath));
+        }
+        finally
+        {
+            Directory.Delete(temp, true);
+            Directory.Delete(upscaledTemp, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_OrphanedUpscaledFile_WhenOriginalExistsOnDiskUnrecognized_PreservesFile()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using ApplicationDbContext ctx = _db.CreateContext();
+
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        string upscaledTemp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var lib = new Library
+            {
+                Name = "TestLib",
+                NotUpscaledLibraryPath = temp,
+                UpscaledLibraryPath = upscaledTemp,
+                IngestPaths = [new LibraryIngestPath { Path = temp }],
+            };
+            ctx.Libraries.Add(lib);
+            ctx.MangaSeries.Add(new Manga { PrimaryTitle = "Test Series", Library = lib });
+            await ctx.SaveChangesAsync(ct);
+
+            string relPath = Path.Join("Test Series", "Chapter 001.cbz");
+            string upscaledFullPath = Path.Combine(upscaledTemp, relPath);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledFullPath)!);
+            await File.WriteAllTextAsync(upscaledFullPath, "upscaled", ct);
+
+            // Original exists on disk with uppercase extension (.CBZ) so recognition missed it.
+            string originalOnDisk = Path.Combine(temp, "Test Series", "Chapter 001.CBZ");
+            Directory.CreateDirectory(Path.GetDirectoryName(originalOnDisk)!);
+            await File.WriteAllTextAsync(originalOnDisk, "original", ct);
+
+            _chapterRecognition
+                .FindAllChaptersAt(temp, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            _chapterRecognition
+                .FindAllChaptersAt(upscaledTemp, null, Arg.Any<CancellationToken>())
+                .Returns(
+                    new[]
+                    {
+                        new FoundChapter(
+                            "Chapter 001.cbz",
+                            relPath,
+                            ChapterStorageType.Cbz,
+                            new ExtractedMetadata("Test Series", "Chapter 001", "001")
+                        ),
+                    }.ToAsyncEnumerable()
+                );
+
+            var checker = CreateChecker(ctx);
+            bool changed = await checker.CheckForOrphanedFiles(
+                lib,
+                new Progress<IntegrityProgress>(_ => { }),
+                baseProgressCount: 0,
+                cancellationToken: ct
+            );
+
+            Assert.False(changed);
+            Assert.True(File.Exists(upscaledFullPath));
+            Assert.True(File.Exists(originalOnDisk));
+        }
+        finally
+        {
+            Directory.Delete(temp, true);
+            Directory.Delete(upscaledTemp, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_OrphanedUpscaledFile_WhenChapterRowHasDriftedCasing_PreservesFile()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using ApplicationDbContext ctx = _db.CreateContext();
+
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        string upscaledTemp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var lib = new Library
+            {
+                Name = "TestLib",
+                NotUpscaledLibraryPath = temp,
+                UpscaledLibraryPath = upscaledTemp,
+                IngestPaths = [new LibraryIngestPath { Path = temp }],
+            };
+            var manga = new Manga { PrimaryTitle = "Test Series", Library = lib };
+            ctx.Libraries.Add(lib);
+            ctx.MangaSeries.Add(manga);
+            ctx.Chapters.Add(
+                new Chapter
+                {
+                    Manga = manga,
+                    FileName = "chapter 001.cbz",
+                    RelativePath = Path.Join("Test Series", "chapter 001.cbz"),
+                    IsUpscaled = true,
+                }
+            );
+            await ctx.SaveChangesAsync(ct);
+
+            string relPath = Path.Join("Test Series", "Chapter 001.cbz");
+            string upscaledFullPath = Path.Combine(upscaledTemp, relPath);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledFullPath)!);
+            await File.WriteAllTextAsync(upscaledFullPath, "upscaled", ct);
+
+            _chapterRecognition
+                .FindAllChaptersAt(temp, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            _chapterRecognition
+                .FindAllChaptersAt(upscaledTemp, null, Arg.Any<CancellationToken>())
+                .Returns(
+                    new[]
+                    {
+                        new FoundChapter(
+                            "Chapter 001.cbz",
+                            relPath,
+                            ChapterStorageType.Cbz,
+                            new ExtractedMetadata("Test Series", "Chapter 001", "001")
+                        ),
+                    }.ToAsyncEnumerable()
+                );
+
+            var checker = CreateChecker(ctx);
+            bool changed = await checker.CheckForOrphanedFiles(
+                lib,
+                new Progress<IntegrityProgress>(_ => { }),
+                baseProgressCount: 0,
+                cancellationToken: ct
+            );
+
+            Assert.False(changed);
+            Assert.True(File.Exists(upscaledFullPath));
+        }
+        finally
+        {
+            Directory.Delete(temp, true);
+            Directory.Delete(upscaledTemp, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_OrphanedUpscaledFile_WhenScopedToTargetManga_PreservesFile()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using ApplicationDbContext ctx = _db.CreateContext();
+
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        string upscaledTemp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var lib = new Library
+            {
+                Name = "TestLib",
+                NotUpscaledLibraryPath = temp,
+                UpscaledLibraryPath = upscaledTemp,
+                IngestPaths = [new LibraryIngestPath { Path = temp }],
+            };
+            var manga = new Manga { PrimaryTitle = "Test Series", Library = lib };
+            ctx.Libraries.Add(lib);
+            ctx.MangaSeries.Add(manga);
+            await ctx.SaveChangesAsync(ct);
+
+            string relPath = Path.Join("Test Series", "Chapter 001.cbz");
+            string upscaledFullPath = Path.Combine(upscaledTemp, relPath);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledFullPath)!);
+            await File.WriteAllTextAsync(upscaledFullPath, "upscaled", ct);
+
+            _chapterRecognition
+                .FindAllChaptersAt(temp, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            _chapterRecognition
+                .FindAllChaptersAt(upscaledTemp, null, Arg.Any<CancellationToken>())
+                .Returns(
+                    new[]
+                    {
+                        new FoundChapter(
+                            "Chapter 001.cbz",
+                            relPath,
+                            ChapterStorageType.Cbz,
+                            new ExtractedMetadata("Test Series", "Chapter 001", "001")
+                        ),
+                    }.ToAsyncEnumerable()
+                );
+
+            var checker = CreateChecker(ctx);
+            await checker.CheckForOrphanedFiles(
+                lib,
+                new Progress<IntegrityProgress>(_ => { }),
+                baseProgressCount: 0,
+                cancellationToken: ct,
+                targetManga: manga
+            );
+
+            Assert.True(File.Exists(upscaledFullPath));
+        }
+        finally
+        {
+            Directory.Delete(temp, true);
+            Directory.Delete(upscaledTemp, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CheckIntegrity_OrphanedUpscaledFile_WhenSiblingPartFilesExist_PreservesMergeOutput()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using ApplicationDbContext ctx = _db.CreateContext();
+
+        string temp = Directory.CreateTempSubdirectory().FullName;
+        string upscaledTemp = Directory.CreateTempSubdirectory().FullName;
+        try
+        {
+            var lib = new Library
+            {
+                Name = "TestLib",
+                NotUpscaledLibraryPath = temp,
+                UpscaledLibraryPath = upscaledTemp,
+                IngestPaths = [new LibraryIngestPath { Path = temp }],
+            };
+            ctx.Libraries.Add(lib);
+            ctx.MangaSeries.Add(new Manga { PrimaryTitle = "Test Series", Library = lib });
+            await ctx.SaveChangesAsync(ct);
+
+            string relPath = Path.Join("Test Series", "Chapter 5.cbz");
+            string upscaledFullPath = Path.Combine(upscaledTemp, relPath);
+            Directory.CreateDirectory(Path.GetDirectoryName(upscaledFullPath)!);
+            await File.WriteAllTextAsync(upscaledFullPath, "merged upscaled", ct);
+            await File.WriteAllTextAsync(
+                Path.Combine(upscaledTemp, "Test Series", "Chapter 5.1.cbz"),
+                "part1",
+                ct
+            );
+
+            _chapterRecognition
+                .FindAllChaptersAt(temp, null, Arg.Any<CancellationToken>())
+                .Returns(AsyncEnumerable.Empty<FoundChapter>());
+            _chapterRecognition
+                .FindAllChaptersAt(upscaledTemp, null, Arg.Any<CancellationToken>())
+                .Returns(
+                    new[]
+                    {
+                        new FoundChapter(
+                            "Chapter 5.cbz",
+                            relPath,
+                            ChapterStorageType.Cbz,
+                            new ExtractedMetadata("Test Series", "Chapter 5", "5")
+                        ),
+                    }.ToAsyncEnumerable()
+                );
+
+            var checker = CreateChecker(ctx);
+            bool changed = await checker.CheckForOrphanedFiles(
+                lib,
+                new Progress<IntegrityProgress>(_ => { }),
+                baseProgressCount: 0,
+                cancellationToken: ct
+            );
+
+            Assert.False(changed);
+            Assert.True(File.Exists(upscaledFullPath));
+        }
+        finally
+        {
+            Directory.Delete(temp, true);
+            Directory.Delete(upscaledTemp, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
     public async Task CheckIntegrity_OrphanedUpscaledFileInUpscaledFolder_DetectedByPath()
     {
         using ApplicationDbContext ctx = _db.CreateContext();

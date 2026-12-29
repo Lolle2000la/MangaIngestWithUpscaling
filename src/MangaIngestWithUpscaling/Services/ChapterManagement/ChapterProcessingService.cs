@@ -573,12 +573,14 @@ public partial class ChapterProcessingService(
     /// <returns>The canonical path</returns>
     public static string GetCanonicalPath(string relativePath)
     {
-        return IsUpscaledChapterRegex().Replace(relativePath, "");
+        return IsUpscaledChapterRegex()
+            .Replace(relativePath, "")
+            .TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
     }
 
     /// <summary>
     /// Regular expression to detect upscaled chapters (matches _upscaled folder in path).
     /// </summary>
-    [GeneratedRegex(@"(?:^|[\\/])_upscaled(?=[\\/])")]
+    [GeneratedRegex(@"(?:^|[\\/])_upscaled(?=[\\/])", RegexOptions.IgnoreCase)]
     private static partial Regex IsUpscaledChapterRegex();
 }

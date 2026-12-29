@@ -2654,7 +2654,8 @@ public partial class LibraryIntegrityChecker(
         int ownerChapterId,
         bool operationTargetsOwnOriginal,
         string operation,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        Func<CancellationToken, Task<string?>>? preDeleteRefusalCheckAsync = null
     )
     {
         if (!await EnsureRootAllowsMutationAsync(library, operation, scanCache, cancellationToken))
@@ -2687,7 +2688,8 @@ public partial class LibraryIntegrityChecker(
                 ownerChapterId,
                 operationTargetsOwnOriginal,
                 operation,
-                cancellationToken
+                cancellationToken,
+                preDeleteRefusalCheckAsync
             );
         }
         finally
@@ -2705,7 +2707,8 @@ public partial class LibraryIntegrityChecker(
         int ownerChapterId,
         bool operationTargetsOwnOriginal,
         string operation,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        Func<CancellationToken, Task<string?>>? preDeleteRefusalCheckAsync = null
     )
     {
         OriginalArchiveIndex? currentIndex = epoch.CurrentIndex;
@@ -2750,6 +2753,21 @@ public partial class LibraryIntegrityChecker(
                 path
             );
             return false;
+        }
+
+        if (preDeleteRefusalCheckAsync is not null)
+        {
+            string? refusalReason = await preDeleteRefusalCheckAsync(cancellationToken);
+            if (refusalReason is not null)
+            {
+                logger.LogWarning(
+                    "Preserving archive during {Operation}: {Reason}. Path: '{Path}'.",
+                    operation,
+                    refusalReason,
+                    path
+                );
+                return false;
+            }
         }
 
         ArchiveDecision decision;
@@ -4220,6 +4238,14 @@ public partial class LibraryIntegrityChecker(
                         chapter.Manga.PrimaryTitle
                     );
                     extensionsFixed = true;
+                    if (pageIndexingService is not null)
+                    {
+                        await pageIndexingService.IndexChapterAsync(
+                            chapter.Id,
+                            chapter.NotUpscaledFullPath,
+                            ct
+                        );
+                    }
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)

@@ -7,6 +7,17 @@ using ChapterPage = MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage;
 namespace MangaIngestWithUpscaling.Services.ImageFiltering;
 
 /// <summary>
+/// Summary returned by <see cref="IChapterPageIndexingService.IndexChapterWithResultAsync" /> so
+/// interactive callers can report whether indexing succeeded and whether broken pages remain.
+/// </summary>
+public sealed record ChapterPageIndexResult(
+    bool Succeeded,
+    int TotalPages,
+    int BrokenPages,
+    string? ErrorMessage = null
+);
+
+/// <summary>
 /// Indexes original chapter CBZ entries into <see cref="ChapterPage" /> rows with both
 /// <see cref="ChapterPage.PerceptualHash" /> and <see cref="ChapterPage.ContentHash" /> so
 /// downstream tasks such as <see cref="BackgroundTaskQueue.Tasks.ApplyImageFiltersTask" /> can
@@ -24,6 +35,20 @@ public interface IChapterPageIndexingService
         string originalCbzPath,
         CancellationToken cancellationToken = default
     );
+
+    /// <summary>
+    /// Same as <see cref="IndexChapterAsync" />, returning a structured result indicating whether
+    /// the archive was opened and saved plus how many broken pages remain.
+    /// </summary>
+    async Task<ChapterPageIndexResult> IndexChapterWithResultAsync(
+        int chapterId,
+        string originalCbzPath,
+        CancellationToken cancellationToken = default
+    )
+    {
+        await IndexChapterAsync(chapterId, originalCbzPath, cancellationToken);
+        return new ChapterPageIndexResult(true, 0, 0);
+    }
 
     /// <summary>
     /// Checks whether all existing <see cref="ChapterPage" /> rows for
@@ -91,19 +116,32 @@ public sealed class ChapterPageIndexingService(
         CancellationToken cancellationToken = default
     )
     {
-        if (
-            chapterId <= 0
-            || string.IsNullOrWhiteSpace(originalCbzPath)
-            || !File.Exists(originalCbzPath)
-        )
+        await IndexChapterWithResultAsync(chapterId, originalCbzPath, cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public async Task<ChapterPageIndexResult> IndexChapterWithResultAsync(
+        int chapterId,
+        string originalCbzPath,
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (chapterId <= 0 || string.IsNullOrWhiteSpace(originalCbzPath))
         {
-            return;
+            return new ChapterPageIndexResult(false, 0, 0, "Invalid chapter or archive path.");
         }
 
+        if (!File.Exists(originalCbzPath))
+        {
+            return new ChapterPageIndexResult(false, 0, 0, "Original archive file not found.");
+        }
+
+        const int MaxPreallocBytes = 64 * 1024 * 1024;
         string? currentEntryName = null;
         try
         {
             var computed = new List<ComputedChapterPage>();
+            int brokenCount = 0;
 
             using (ZipArchive archive = ZipFile.OpenRead(originalCbzPath))
             {
@@ -121,51 +159,53 @@ public sealed class ChapterPageIndexingService(
                     ZipArchiveEntry entry = imageEntries[i];
                     currentEntryName = entry.FullName;
                     string normalizedEntryName = entry.FullName.Replace('\\', '/');
-                    ms.SetLength(0);
-                    if (
-                        entry.Length > 0
-                        && entry.Length <= int.MaxValue
-                        && ms.Capacity < entry.Length
-                    )
-                    {
-                        ms.Capacity = (int)entry.Length;
-                    }
-
-                    using Stream stream = entry.Open();
-                    await stream.CopyToAsync(ms, cancellationToken);
-                    byte[] bytes = ms.ToArray();
                     string ext = Path.GetExtension(entry.FullName)
                         .TrimStart('.')
                         .ToLowerInvariant();
                     string? format = string.IsNullOrEmpty(ext) ? null : ext;
 
-                    if (bytes.Length == 0)
-                    {
-                        logger.LogWarning(
-                            "Recorded empty (0-byte) page in chapter {ChapterId} ({ArchivePath}) at entry {EntryName}",
-                            chapterId,
-                            originalCbzPath,
-                            normalizedEntryName
-                        );
-                        computed.Add(
-                            new ComputedChapterPage(
-                                i,
-                                normalizedEntryName,
-                                null,
-                                null,
-                                0,
-                                format,
-                                ChapterPageErrorKind.EmptyFile,
-                                null
-                            )
-                        );
-                        continue;
-                    }
-
+                    ms.SetLength(0);
+                    byte[] bytes;
                     ulong pHash;
                     string contentHash;
                     try
                     {
+                        if (
+                            entry.Length > 0
+                            && ms.Capacity < Math.Min(entry.Length, MaxPreallocBytes)
+                        )
+                        {
+                            ms.Capacity = (int)Math.Min(entry.Length, MaxPreallocBytes);
+                        }
+
+                        using Stream stream = entry.Open();
+                        await stream.CopyToAsync(ms, cancellationToken);
+                        bytes = ms.ToArray();
+
+                        if (bytes.Length == 0)
+                        {
+                            logger.LogWarning(
+                                "Recorded empty (0-byte) page in chapter {ChapterId} ({ArchivePath}) at entry {EntryName}",
+                                chapterId,
+                                originalCbzPath,
+                                normalizedEntryName
+                            );
+                            brokenCount++;
+                            computed.Add(
+                                new ComputedChapterPage(
+                                    i,
+                                    normalizedEntryName,
+                                    null,
+                                    null,
+                                    0,
+                                    format,
+                                    ChapterPageErrorKind.EmptyFile,
+                                    null
+                                )
+                            );
+                            continue;
+                        }
+
                         pHash = imageFilterService.CalculatePerceptualHash(bytes);
                         contentHash = imageFilterService.CalculateContentHash(bytes);
                     }
@@ -182,13 +222,14 @@ public sealed class ChapterPageIndexingService(
                             originalCbzPath,
                             normalizedEntryName
                         );
+                        brokenCount++;
                         computed.Add(
                             new ComputedChapterPage(
                                 i,
                                 normalizedEntryName,
                                 null,
                                 null,
-                                bytes.Length,
+                                ms.Length,
                                 format,
                                 ChapterPageErrorKind.UnreadableImage,
                                 TruncateErrorMessage(ex.Message)
@@ -212,12 +253,8 @@ public sealed class ChapterPageIndexingService(
                 }
             }
 
-            if (computed.Count == 0)
-            {
-                return;
-            }
-
             await UpsertPagesAsync(chapterId, computed, cancellationToken);
+            return new ChapterPageIndexResult(true, computed.Count, brokenCount);
         }
         catch (OperationCanceledException)
         {
@@ -232,6 +269,7 @@ public sealed class ChapterPageIndexingService(
                 originalCbzPath,
                 currentEntryName ?? "(archive)"
             );
+            return new ChapterPageIndexResult(false, 0, 0, TruncateErrorMessage(ex.Message));
         }
     }
 

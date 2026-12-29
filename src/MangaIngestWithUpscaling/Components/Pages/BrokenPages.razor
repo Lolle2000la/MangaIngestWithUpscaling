@@ -15,6 +15,20 @@
 
 <PageTitle>@Loc["PageTitle"]</PageTitle>
 
+@{
+    List<BrokenChapterGroup> filteredChapters = FilteredChapters;
+    int totalPages = Math.Max(1, (int)Math.Ceiling(filteredChapters.Count / (double)ChaptersPerPage));
+    if (_currentPage > totalPages)
+    {
+        _currentPage = totalPages;
+    }
+
+    List<BrokenChapterGroup> pagedChapters = filteredChapters
+        .Skip((_currentPage - 1) * ChaptersPerPage)
+        .Take(ChaptersPerPage)
+        .ToList();
+}
+
 <div class="d-flex flex-wrap align-center justify-space-between gap-2 mb-4">
     <div>
         <MudText Typo="Typo.h4">@Loc["Header"]</MudText>
@@ -31,7 +45,7 @@
         <MudButton Variant="Variant.Filled"
                    Color="Color.Primary"
                    StartIcon="@Icons.Material.Filled.Sync"
-                   Disabled="@(_loading || _reindexingAll || _reindexingChapterId.HasValue || FilteredChapters.Count == 0)"
+                   Disabled="@(_loading || _reindexingAll || _reindexingChapterId.HasValue || filteredChapters.Count == 0)"
                    OnClick="ReindexAllFilteredAsync">
             @Loc["ReindexAllShown"]
         </MudButton>
@@ -80,19 +94,22 @@
 
 <MudPaper Class="pa-3 mb-4" Elevation="1">
     <div class="d-flex flex-wrap align-center gap-3">
-        <MudTextField @bind-Value="_searchText"
+        <MudTextField T="string"
+                      Value="@_searchText"
+                      ValueChanged="OnSearchChanged"
                       Label="@Loc["Filter_Search"]"
                       Placeholder="@Loc["Filter_SearchPlaceholder"]"
                       Variant="Variant.Outlined"
                       Margin="Margin.Dense"
                       Clearable="true"
-                      Immediate="true"
+                      DebounceInterval="200"
                       Adornment="Adornment.Start"
                       AdornmentIcon="@Icons.Material.Filled.Search"
                       Style="min-width: 240px; flex: 1 1 260px;" />
 
         <MudSelect T="int?"
-                   @bind-Value="_selectedLibraryId"
+                   Value="@_selectedLibraryId"
+                   ValueChanged="OnLibraryChanged"
                    Label="@Loc["Filter_Library"]"
                    Variant="Variant.Outlined"
                    Margin="Margin.Dense"
@@ -105,7 +122,8 @@
         </MudSelect>
 
         <MudSelect T="ChapterPageErrorKind?"
-                   @bind-Value="_selectedErrorKind"
+                   Value="@_selectedErrorKind"
+                   ValueChanged="OnErrorKindChanged"
                    Label="@Loc["Filter_ErrorKind"]"
                    Variant="Variant.Outlined"
                    Margin="Margin.Dense"
@@ -130,7 +148,7 @@ else if (_chapters.Count == 0)
         <MudText Typo="Typo.body2">@Loc["Empty_Description"]</MudText>
     </MudAlert>
 }
-else if (FilteredChapters.Count == 0)
+else if (filteredChapters.Count == 0)
 {
     <MudAlert Severity="Severity.Info" Variant="Variant.Outlined">
         @Loc["Empty_Filtered"]
@@ -139,7 +157,7 @@ else if (FilteredChapters.Count == 0)
 else
 {
     <div class="d-flex flex-column gap-3">
-        @foreach (BrokenChapterGroup chapter in FilteredChapters)
+        @foreach (BrokenChapterGroup chapter in pagedChapters)
         {
             bool isReindexingThis = _reindexingChapterId == chapter.ChapterId;
             <MudPaper Class="pa-3" Elevation="1" @key="chapter.ChapterId">
@@ -194,7 +212,7 @@ else
                     <tbody>
                         @foreach (BrokenPageRow page in chapter.Pages)
                         {
-                            <tr>
+                            <tr @key="page.PageId">
                                 <td>@(page.PageIndex + 1)</td>
                                 <td style="font-family: monospace; word-break: break-all;">@(page.EntryName ?? "—")</td>
                                 <td>@FormatBytes(page.FileSizeBytes)</td>
@@ -214,9 +232,20 @@ else
             </MudPaper>
         }
     </div>
+
+    @if (totalPages > 1)
+    {
+        <div class="d-flex justify-center mt-4">
+            <MudPagination Count="@totalPages" @bind-Selected="_currentPage" />
+        </div>
+    }
 }
 
 @code {
+    private const int ChaptersPerPage = 25;
+
+    private readonly CancellationTokenSource _lifetimeCts = new();
+    private bool _disposed;
     private bool _loading = true;
     private bool _reindexingAll;
     private int? _reindexingChapterId;
@@ -227,14 +256,19 @@ else
     private string? _searchText;
     private int? _selectedLibraryId;
     private ChapterPageErrorKind? _selectedErrorKind;
+    private int _currentPage = 1;
 
     private List<LibraryOption> _libraries = [];
     private List<BrokenChapterGroup> _chapters = [];
+    private List<BrokenChapterGroup>? _cachedFilteredChapters;
     private int _totalBrokenPages;
     private int _emptyFileCount;
     private int _unreadableCount;
 
     private List<BrokenChapterGroup> FilteredChapters =>
+        _cachedFilteredChapters ??= BuildFilteredChapters();
+
+    private List<BrokenChapterGroup> BuildFilteredChapters() =>
         _chapters
             .Select(chapter =>
             {
@@ -258,6 +292,27 @@ else
             .Select(c => c!)
             .ToList();
 
+    private void OnSearchChanged(string? value)
+    {
+        _searchText = value;
+        _cachedFilteredChapters = null;
+        _currentPage = 1;
+    }
+
+    private void OnLibraryChanged(int? value)
+    {
+        _selectedLibraryId = value;
+        _cachedFilteredChapters = null;
+        _currentPage = 1;
+    }
+
+    private void OnErrorKindChanged(ChapterPageErrorKind? value)
+    {
+        _selectedErrorKind = value;
+        _cachedFilteredChapters = null;
+        _currentPage = 1;
+    }
+
     protected override async Task OnInitializedAsync()
     {
         await LoadAsync();
@@ -265,10 +320,16 @@ else
 
     private async Task LoadAsync()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
+        CancellationToken ct = _lifetimeCts.Token;
         _loading = true;
         try
         {
-            await using ApplicationDbContext db = await DbContextFactory.CreateDbContextAsync();
+            await using ApplicationDbContext db = await DbContextFactory.CreateDbContextAsync(ct);
             var rawRows = await db
                 .ChapterPages.AsNoTracking()
                 .Where(p => p.ErrorKind != null)
@@ -289,19 +350,9 @@ else
                     LibraryName = p.Chapter.Manga.Library.Name,
                     NotUpscaledRoot = p.Chapter.Manga.Library.NotUpscaledLibraryPath,
                 })
-                .ToListAsync();
+                .ToListAsync(ct);
 
-            _totalBrokenPages = rawRows.Count;
-            _emptyFileCount = rawRows.Count(r => r.ErrorKind == ChapterPageErrorKind.EmptyFile);
-            _unreadableCount = rawRows.Count(r => r.ErrorKind == ChapterPageErrorKind.UnreadableImage);
-
-            _libraries = rawRows
-                .Select(r => new LibraryOption(r.LibraryId, r.LibraryName))
-                .Distinct()
-                .OrderBy(l => l.Name, StringComparer.OrdinalIgnoreCase)
-                .ToList();
-
-            _chapters = rawRows
+            var grouped = rawRows
                 .GroupBy(r => r.ChapterId)
                 .Select(group =>
                 {
@@ -309,7 +360,7 @@ else
                     string fullPath = string.IsNullOrWhiteSpace(first.NotUpscaledRoot)
                         ? first.ChapterRelativePath
                         : ChapterArchivePath.In(first.NotUpscaledRoot, first.ChapterRelativePath);
-                    bool exists = !string.IsNullOrWhiteSpace(first.NotUpscaledRoot) && File.Exists(fullPath);
+                    bool hasRoot = !string.IsNullOrWhiteSpace(first.NotUpscaledRoot);
 
                     return new BrokenChapterGroup(
                         ChapterId: first.ChapterId,
@@ -320,7 +371,7 @@ else
                         LibraryId: first.LibraryId,
                         LibraryName: first.LibraryName,
                         OriginalFullPath: fullPath,
-                        OriginalFileExists: exists,
+                        OriginalFileExists: hasRoot,
                         Pages: group
                             .OrderBy(r => r.PageIndex)
                             .Select(r => new BrokenPageRow(
@@ -338,11 +389,59 @@ else
                 .ThenBy(c => c.MangaTitle, StringComparer.OrdinalIgnoreCase)
                 .ThenBy(c => c.ChapterFileName, StringComparer.OrdinalIgnoreCase)
                 .ToList();
+
+            // Check filesystem existence off the circuit thread so slow/offline shares don't stall UI.
+            List<bool> existsFlags = await Task.Run(
+                () =>
+                {
+                    var flags = new List<bool>(grouped.Count);
+                    foreach (BrokenChapterGroup chapter in grouped)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        flags.Add(
+                            chapter.OriginalFileExists && File.Exists(chapter.OriginalFullPath)
+                        );
+                    }
+
+                    return flags;
+                },
+                ct
+            );
+
+            for (int i = 0; i < grouped.Count; i++)
+            {
+                grouped[i] = grouped[i] with { OriginalFileExists = existsFlags[i] };
+            }
+
+            if (_disposed)
+            {
+                return;
+            }
+
+            _totalBrokenPages = rawRows.Count;
+            _emptyFileCount = rawRows.Count(r => r.ErrorKind == ChapterPageErrorKind.EmptyFile);
+            _unreadableCount = rawRows.Count(r => r.ErrorKind == ChapterPageErrorKind.UnreadableImage);
+
+            _libraries = rawRows
+                .Select(r => new LibraryOption(r.LibraryId, r.LibraryName))
+                .Distinct()
+                .OrderBy(l => l.Name, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            _chapters = grouped;
+            _cachedFilteredChapters = null;
+        }
+        catch (OperationCanceledException) when (_disposed || ct.IsCancellationRequested)
+        {
+            // Component disposed while loading.
         }
         catch (Exception ex)
         {
             Logger.LogError(ex, "Failed to load broken pages");
-            Snackbar.Add(Loc["LoadFailed"], Severity.Error);
+            if (!_disposed)
+            {
+                Snackbar.Add(Loc["LoadFailed"], Severity.Error);
+            }
         }
         finally
         {
@@ -368,17 +467,71 @@ else
 
     private async Task ReindexChapterAsync(BrokenChapterGroup chapter)
     {
+        if (_disposed)
+        {
+            return;
+        }
+
+        CancellationToken ct = _lifetimeCts.Token;
         _reindexingChapterId = chapter.ChapterId;
         try
         {
-            await PageIndexingService.IndexChapterAsync(chapter.ChapterId, chapter.OriginalFullPath);
+            ChapterPageIndexResult result = await PageIndexingService.IndexChapterWithResultAsync(
+                chapter.ChapterId,
+                chapter.OriginalFullPath,
+                ct
+            );
+            if (_disposed)
+            {
+                return;
+            }
+
             await LoadAsync();
-            Snackbar.Add(string.Format(Loc["ReindexDone"], chapter.ChapterFileName), Severity.Success);
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (!result.Succeeded)
+            {
+                Snackbar.Add(
+                    string.Format(Loc["ReindexFailed"], chapter.ChapterFileName),
+                    Severity.Error
+                );
+            }
+            else if (result.BrokenPages > 0)
+            {
+                Snackbar.Add(
+                    string.Format(
+                        Loc["ReindexStillBroken"],
+                        chapter.ChapterFileName,
+                        result.BrokenPages
+                    ),
+                    Severity.Warning
+                );
+            }
+            else
+            {
+                Snackbar.Add(
+                    string.Format(Loc["ReindexDone"], chapter.ChapterFileName),
+                    Severity.Success
+                );
+            }
+        }
+        catch (OperationCanceledException) when (_disposed || ct.IsCancellationRequested)
+        {
+            // Component disposed during re-index.
         }
         catch (Exception ex)
         {
             Logger.LogError(ex, "Failed to re-index chapter {ChapterId}", chapter.ChapterId);
-            Snackbar.Add(string.Format(Loc["ReindexFailed"], chapter.ChapterFileName), Severity.Error);
+            if (!_disposed)
+            {
+                Snackbar.Add(
+                    string.Format(Loc["ReindexFailed"], chapter.ChapterFileName),
+                    Severity.Error
+                );
+            }
         }
         finally
         {
@@ -388,6 +541,11 @@ else
 
     private async Task ReindexAllFilteredAsync()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         List<BrokenChapterGroup> targets = FilteredChapters
             .Where(c => c.OriginalFileExists)
             .ToList();
@@ -396,47 +554,110 @@ else
             return;
         }
 
-        _reindexCts?.Dispose();
-        _reindexCts = new CancellationTokenSource();
-        CancellationToken ct = _reindexCts.Token;
+        using var localCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
+        _reindexCts = localCts;
+        CancellationToken ct = localCts.Token;
 
         _reindexingAll = true;
         _reindexDone = 0;
         _reindexTotal = targets.Count;
+        int failedCount = 0;
+        int stillBrokenCount = 0;
         try
         {
             foreach (BrokenChapterGroup chapter in targets)
             {
                 ct.ThrowIfCancellationRequested();
-                await PageIndexingService.IndexChapterAsync(chapter.ChapterId, chapter.OriginalFullPath, ct);
+                ChapterPageIndexResult result =
+                    await PageIndexingService.IndexChapterWithResultAsync(
+                        chapter.ChapterId,
+                        chapter.OriginalFullPath,
+                        ct
+                    );
+                if (!result.Succeeded)
+                {
+                    failedCount++;
+                }
+                else if (result.BrokenPages > 0)
+                {
+                    stillBrokenCount++;
+                }
+
                 _reindexDone++;
-                StateHasChanged();
+                if (!_disposed)
+                {
+                    StateHasChanged();
+                }
+            }
+
+            if (_disposed)
+            {
+                return;
             }
 
             await LoadAsync();
-            Snackbar.Add(string.Format(Loc["ReindexAllDone"], _reindexDone), Severity.Success);
+            if (_disposed)
+            {
+                return;
+            }
+
+            if (failedCount > 0 || stillBrokenCount > 0)
+            {
+                Snackbar.Add(
+                    string.Format(
+                        Loc["ReindexAllPartial"],
+                        _reindexDone,
+                        stillBrokenCount,
+                        failedCount
+                    ),
+                    failedCount > 0 ? Severity.Error : Severity.Warning
+                );
+            }
+            else
+            {
+                Snackbar.Add(string.Format(Loc["ReindexAllDone"], _reindexDone), Severity.Success);
+            }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (!_disposed)
         {
             await LoadAsync();
-            Snackbar.Add(Loc["ReindexAllCancelled"], Severity.Info);
+            if (!_disposed)
+            {
+                Snackbar.Add(Loc["ReindexAllCancelled"], Severity.Info);
+            }
+        }
+        catch (OperationCanceledException) when (_disposed)
+        {
+            // Navigated away while bulk re-indexing.
         }
         catch (Exception ex)
         {
             Logger.LogError(ex, "Failed while re-indexing broken chapters");
-            Snackbar.Add(Loc["ReindexAllFailed"], Severity.Error);
+            if (!_disposed)
+            {
+                Snackbar.Add(Loc["ReindexAllFailed"], Severity.Error);
+            }
         }
         finally
         {
             _reindexingAll = false;
-            _reindexCts?.Dispose();
-            _reindexCts = null;
+            if (ReferenceEquals(_reindexCts, localCts))
+            {
+                _reindexCts = null;
+            }
         }
     }
 
     private void CancelReindexAll()
     {
-        _reindexCts?.Cancel();
+        try
+        {
+            _reindexCts?.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+            // Already finished and disposed.
+        }
     }
 
     private string GetErrorLabel(ChapterPageErrorKind kind) =>
@@ -478,8 +699,9 @@ else
 
     public void Dispose()
     {
-        _reindexCts?.Cancel();
-        _reindexCts?.Dispose();
+        _disposed = true;
+        _lifetimeCts.Cancel();
+        _lifetimeCts.Dispose();
     }
 
     private sealed record LibraryOption(int Id, string Name);
