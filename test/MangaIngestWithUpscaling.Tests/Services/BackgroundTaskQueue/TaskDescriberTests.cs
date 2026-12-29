@@ -139,6 +139,25 @@ public class TaskDescriberTests : IDisposable
     }
 
     [Fact]
+    public async Task WorkflowStepTaskDescriber_UsesChapterTitleCache_WithoutHittingDbWhenWarm()
+    {
+        var cache = new ChapterTitleCache();
+        cache.Set(chapterId: 42, fileName: "第４話.cbz", mangaTitle: "Cached Manga");
+
+        IDbContextFactory<ApplicationDbContext> factory = Substitute.For<
+            IDbContextFactory<ApplicationDbContext>
+        >();
+        var describer = new WorkflowStepTaskDescriber(_localizer, factory, cache);
+
+        string title = await describer.GetTitleAsync(
+            new FinalizeUpscaleTask(chapterId: 42, upscalerProfileId: 1, "fallback.cbz")
+        );
+
+        Assert.Equal("Finalize upscale: 第４話.cbz of Cached Manga", title);
+        await factory.DidNotReceive().CreateDbContextAsync(Arg.Any<CancellationToken>());
+    }
+
+    [Fact]
     public async Task SplitTaskDescribers_IncludeMangaTitleAndFileName()
     {
         Chapter chapter = await SeedChapterAsync("Another Manga", "第２話.cbz");

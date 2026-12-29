@@ -1921,14 +1921,16 @@
 
             if (chapterIds.Count > 0)
             {
+                var titleCache = ServiceProvider.GetService<MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers.ChapterTitleCache>();
                 var rows = await db.Chapters.AsNoTracking()
                     .Where(c => chapterIds.Contains(c.Id))
-                    .Select(c => new { c.Id, c.MangaId, MangaTitle = c.Manga.PrimaryTitle })
+                    .Select(c => new { c.Id, c.FileName, c.MangaId, MangaTitle = c.Manga.PrimaryTitle })
                     .ToListAsync();
                 foreach (var r in rows)
                 {
                     _mangaByChapterId[r.Id] = (r.MangaId, r.MangaTitle);
                     _mangaTitlesById[r.MangaId] = r.MangaTitle;
+                    titleCache?.Set(r.Id, r.FileName, r.MangaTitle);
                 }
             }
 

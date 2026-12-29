@@ -9,7 +9,8 @@ namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers;
 [RegisterScoped(typeof(WorkflowStepTaskDescriber))]
 public sealed class WorkflowStepTaskDescriber(
     IStringLocalizer<TaskStrings> localizer,
-    IDbContextFactory<ApplicationDbContext> dbFactory
+    IDbContextFactory<ApplicationDbContext> dbFactory,
+    ChapterTitleCache? titleCache = null
 ) : ITaskDescriber<Tasks.BaseTask>
 {
     public async Task<string> GetTitleAsync(Tasks.BaseTask task)
@@ -65,12 +66,21 @@ public sealed class WorkflowStepTaskDescriber(
 
     private async Task<string?> ResolveChapterLabelAsync(int chapterId)
     {
-        await using var db = await dbFactory.CreateDbContextAsync();
-        var chapter = await db
-            .Chapters.AsNoTracking()
-            .Where(c => c.Id == chapterId)
-            .Select(c => new { c.FileName, MangaTitle = c.Manga.PrimaryTitle })
-            .FirstOrDefaultAsync();
+        ChapterTitleEntry? chapter;
+        if (titleCache is not null)
+        {
+            chapter = await titleCache.GetOrLoadAsync(chapterId, dbFactory);
+        }
+        else
+        {
+            await using var db = await dbFactory.CreateDbContextAsync();
+            var row = await db
+                .Chapters.AsNoTracking()
+                .Where(c => c.Id == chapterId)
+                .Select(c => new { c.FileName, MangaTitle = c.Manga.PrimaryTitle })
+                .FirstOrDefaultAsync();
+            chapter = row is null ? null : new ChapterTitleEntry(row.FileName, row.MangaTitle);
+        }
 
         if (chapter is null)
         {
