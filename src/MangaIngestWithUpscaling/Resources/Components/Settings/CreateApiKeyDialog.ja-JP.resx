@@ -109,4 +109,31 @@
   <data name="Validation_FutureDate" xml:space="preserve">
     <value>未来の日付を選択してください。</value>
   </data>
+  <data name="RotateSourceLabel" xml:space="preserve">
+    <value>元のキー「{0}」をローテーション</value>
+  </data>
+  <data name="RotateMode_SetExpiry" xml:space="preserve">
+    <value>元のキーに猶予期間の有効期限を設定・変更</value>
+  </data>
+  <data name="RotateMode_RevokeNow" xml:space="preserve">
+    <value>元のキーを即座に失効</value>
+  </data>
+  <data name="SourceGraceLabel" xml:space="preserve">
+    <value>元のキーの有効期限</value>
+  </data>
+  <data name="Grace_24Hours" xml:space="preserve">
+    <value>24時間後</value>
+  </data>
+  <data name="Grace_7Days" xml:space="preserve">
+    <value>7日後</value>
+  </data>
+  <data name="Grace_30Days" xml:space="preserve">
+    <value>30日後</value>
+  </data>
+  <data name="SourceCurrentExpiry" xml:space="preserve">
+    <value>現在の有効期限: {0}</value>
+  </data>
+  <data name="CreateAndRotate" xml:space="preserve">
+    <value>作成してローテーション</value>
+  </data>
 </root>

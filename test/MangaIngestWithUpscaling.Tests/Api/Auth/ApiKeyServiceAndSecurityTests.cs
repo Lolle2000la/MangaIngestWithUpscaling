@@ -412,4 +412,211 @@ public class ApiKeyServiceAndSecurityTests
         Assert.Equal(expected, ReturnUrlValidator.IsSafeLocalReturnUrl(input));
         Assert.Equal(expected ? input : "/", ReturnUrlValidator.NormalizeOrDefault(input));
     }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RotateAsync_SupportsCloneOnly_GraceExpiry_AndImmediateRevoke()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using var context = CreateInMemoryDbContext(Guid.NewGuid().ToString());
+        using var cache = new MemoryCache(new MemoryCacheOptions());
+        var clock = new FixedTimeProvider(new DateTimeOffset(2026, 6, 1, 12, 0, 0, TimeSpan.Zero));
+        var invalidator = new ApiKeyCacheInvalidator(cache);
+        var tracker = new ApiKeyLastUsedTracker(
+            Substitute.For<IServiceScopeFactory>(),
+            Substitute.For<ILogger<ApiKeyLastUsedTracker>>()
+        );
+        var service = new ApiKeyService(context, invalidator, tracker, clock);
+
+        CreateApiKeyResult source = await service.CreateAsync(
+            "GPU Worker",
+            "Main worker",
+            [ApiKeyScopes.WorkerUpscale],
+            expiresAtUtc: null,
+            createdByUserId: null,
+            ct
+        );
+
+        long genBefore = invalidator.GetGeneration(source.ApiKey.KeyHash!);
+        string cacheKey = $"ApiKeyAuth_{source.ApiKey.KeyHash}";
+        cache.Set(cacheKey, "cached-ticket");
+
+        // 1. Clone only leaves source active, unexpiring, and cached.
+        CreateApiKeyResult cloned = await service.RotateAsync(
+            source.ApiKey.Id,
+            "GPU Worker Clone",
+            "Cloned key",
+            [ApiKeyScopes.WorkerUpscale],
+            expiresAtUtc: null,
+            ApiKeyRotationMode.None,
+            sourceExpiresAtUtc: null,
+            createdByUserId: null,
+            ct
+        );
+        Assert.NotEqual(source.ApiKey.Id, cloned.ApiKey.Id);
+        Assert.NotEqual(source.ApiKey.KeyHash, cloned.ApiKey.KeyHash);
+        Assert.NotEqual(source.PlaintextKey, cloned.PlaintextKey);
+        Assert.Equal("GPU Worker Clone", cloned.ApiKey.Name);
+        Assert.Equal("Cloned key", cloned.ApiKey.Description);
+        Assert.Equal(ApiKeyScopes.WorkerUpscale, cloned.ApiKey.Scopes);
+        Assert.Null((await context.ApiKeys.FindAsync([source.ApiKey.Id], ct))!.ExpiresAtUtc);
+        Assert.Equal(genBefore, invalidator.GetGeneration(source.ApiKey.KeyHash!));
+        Assert.True(cache.TryGetValue(cacheKey, out _));
+
+        // 2. Grace-period expiry sets/updates ExpiresAtUtc on source and evicts cache.
+        DateTime grace24h = clock.GetUtcNow().UtcDateTime.AddHours(24);
+        await service.RotateAsync(
+            source.ApiKey.Id,
+            "GPU Worker Rolled",
+            "With grace",
+            [ApiKeyScopes.WorkerUpscale],
+            expiresAtUtc: null,
+            ApiKeyRotationMode.SetSourceExpiry,
+            sourceExpiresAtUtc: grace24h,
+            createdByUserId: null,
+            ct
+        );
+        ApiKey updatedSource = (await context.ApiKeys.FindAsync([source.ApiKey.Id], ct))!;
+        Assert.Equal(grace24h, updatedSource.ExpiresAtUtc);
+        Assert.Null(updatedSource.RevokedAtUtc);
+        Assert.True(invalidator.GetGeneration(source.ApiKey.KeyHash!) > genBefore);
+        Assert.False(cache.TryGetValue(cacheKey, out _));
+
+        // 3. Invalid enum / null / equal / past grace expiry are rejected without persisting or staging.
+        int countBeforeFailures = await context.ApiKeys.CountAsync(ct);
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+            service.RotateAsync(
+                source.ApiKey.Id,
+                "Invalid Mode",
+                null,
+                [ApiKeyScopes.WorkerUpscale],
+                null,
+                (ApiKeyRotationMode)99,
+                null,
+                null,
+                ct
+            )
+        );
+        Assert.DoesNotContain(context.ChangeTracker.Entries<ApiKey>(), e =>
+            e.State == EntityState.Added
+        );
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            service.RotateAsync(
+                source.ApiKey.Id,
+                "Should Fail Null",
+                null,
+                [ApiKeyScopes.WorkerUpscale],
+                null,
+                ApiKeyRotationMode.SetSourceExpiry,
+                sourceExpiresAtUtc: null,
+                createdByUserId: null,
+                ct
+            )
+        );
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            service.RotateAsync(
+                source.ApiKey.Id,
+                "Should Fail Now",
+                null,
+                [ApiKeyScopes.WorkerUpscale],
+                null,
+                ApiKeyRotationMode.SetSourceExpiry,
+                sourceExpiresAtUtc: clock.GetUtcNow().UtcDateTime,
+                createdByUserId: null,
+                ct
+            )
+        );
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            service.RotateAsync(
+                source.ApiKey.Id,
+                "Should Fail Past",
+                null,
+                [ApiKeyScopes.WorkerUpscale],
+                null,
+                ApiKeyRotationMode.SetSourceExpiry,
+                sourceExpiresAtUtc: clock.GetUtcNow().UtcDateTime.AddMinutes(-5),
+                createdByUserId: null,
+                ct
+            )
+        );
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.RotateAsync(
+                999999,
+                "Missing Source",
+                null,
+                [ApiKeyScopes.WorkerUpscale],
+                null,
+                ApiKeyRotationMode.None,
+                null,
+                null,
+                ct
+            )
+        );
+        Assert.Equal(countBeforeFailures, await context.ApiKeys.CountAsync(ct));
+
+        // 4. Expired source key cannot be resurrected via SetSourceExpiry.
+        CreateApiKeyResult expSoon = await service.CreateAsync(
+            "Expiring Key",
+            null,
+            [ApiKeyScopes.WorkerUpscale],
+            expiresAtUtc: clock.GetUtcNow().UtcDateTime.AddMinutes(1),
+            createdByUserId: null,
+            ct
+        );
+        expSoon.ApiKey.ExpiresAtUtc = clock.GetUtcNow().UtcDateTime.AddMinutes(-1);
+        await context.SaveChangesAsync(ct);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.RotateAsync(
+                expSoon.ApiKey.Id,
+                "No Resurrect",
+                null,
+                [ApiKeyScopes.WorkerUpscale],
+                null,
+                ApiKeyRotationMode.SetSourceExpiry,
+                sourceExpiresAtUtc: clock.GetUtcNow().UtcDateTime.AddHours(24),
+                createdByUserId: null,
+                ct
+            )
+        );
+
+        // 5. Immediate revoke revokes source, bumps cache generation, and evicts cache.
+        cache.Set(cacheKey, "cached-ticket-2");
+        long genBeforeRevoke = invalidator.GetGeneration(source.ApiKey.KeyHash!);
+        await service.RotateAsync(
+            source.ApiKey.Id,
+            "GPU Worker Final",
+            null,
+            [ApiKeyScopes.WorkerUpscale],
+            expiresAtUtc: null,
+            ApiKeyRotationMode.RevokeImmediately,
+            sourceExpiresAtUtc: null,
+            createdByUserId: null,
+            ct
+        );
+        ApiKey revokedSource = (await context.ApiKeys.FindAsync([source.ApiKey.Id], ct))!;
+        Assert.NotNull(revokedSource.RevokedAtUtc);
+        Assert.False(revokedSource.IsActive);
+        Assert.True(invalidator.GetGeneration(source.ApiKey.KeyHash!) > genBeforeRevoke);
+        Assert.False(cache.TryGetValue(cacheKey, out _));
+
+        // 6. Rotating an already-revoked key fails.
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.RotateAsync(
+                source.ApiKey.Id,
+                "Should Fail 2",
+                null,
+                [ApiKeyScopes.WorkerUpscale],
+                null,
+                ApiKeyRotationMode.RevokeImmediately,
+                null,
+                null,
+                ct
+            )
+        );
+    }
+
+    private sealed class FixedTimeProvider(DateTimeOffset utcNow) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => utcNow;
+    }
 }

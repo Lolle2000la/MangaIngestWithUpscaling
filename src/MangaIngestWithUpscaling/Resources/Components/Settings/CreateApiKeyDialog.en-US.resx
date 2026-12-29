@@ -109,4 +109,31 @@
   <data name="Validation_FutureDate" xml:space="preserve">
     <value>Choose a future expiration date.</value>
   </data>
+  <data name="RotateSourceLabel" xml:space="preserve">
+    <value>Rotate old key "{0}"</value>
+  </data>
+  <data name="RotateMode_SetExpiry" xml:space="preserve">
+    <value>Apply or update grace-period expiration on old key</value>
+  </data>
+  <data name="RotateMode_RevokeNow" xml:space="preserve">
+    <value>Revoke old key immediately</value>
+  </data>
+  <data name="SourceGraceLabel" xml:space="preserve">
+    <value>Old key expires in</value>
+  </data>
+  <data name="Grace_24Hours" xml:space="preserve">
+    <value>24 hours</value>
+  </data>
+  <data name="Grace_7Days" xml:space="preserve">
+    <value>7 days</value>
+  </data>
+  <data name="Grace_30Days" xml:space="preserve">
+    <value>30 days</value>
+  </data>
+  <data name="SourceCurrentExpiry" xml:space="preserve">
+    <value>Current expiration: {0}</value>
+  </data>
+  <data name="CreateAndRotate" xml:space="preserve">
+    <value>Create &amp; Rotate</value>
+  </data>
 </root>

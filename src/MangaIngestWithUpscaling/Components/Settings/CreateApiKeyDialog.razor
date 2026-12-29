@@ -1,3 +1,5 @@
+@using MangaIngestWithUpscaling.Data
+@using MangaIngestWithUpscaling.Services.Auth
 @using MangaIngestWithUpscaling.Shared.Auth
 @using Microsoft.Extensions.Localization
 @inject IStringLocalizer<CreateApiKeyDialog> Loc
@@ -61,15 +63,81 @@
             {
                 <MudDatePicker @bind-Date="_customDate"
                                Label="@Loc["CustomDateLabel"]"
-                               MinDate="@DateTime.UtcNow.Date.AddDays(1)"
+                               MinDate="@DateTime.UtcNow.Date"
                                Variant="Variant.Outlined"
                                Margin="Margin.Dense" />
+            }
+
+            @if (SourceKey is not null)
+            {
+                <MudDivider Class="my-1" />
+
+                <MudCheckBox T="bool"
+                             @bind-Value="_rotateSourceKey"
+                             Color="Color.Warning"
+                             Dense="true"
+                             data-testid="rotate-source-checkbox">
+                    @string.Format(Loc["RotateSourceLabel"], SourceKey.Name)
+                </MudCheckBox>
+
+                @if (_rotateSourceKey)
+                {
+                    <div class="pl-6">
+                        <MudRadioGroup T="ApiKeyRotationMode"
+                                       @bind-Value="_rotationMode"
+                                       Class="d-flex flex-column gap-1">
+                            <MudRadio Value="ApiKeyRotationMode.SetSourceExpiry"
+                                      Color="Color.Primary"
+                                      Dense="true"
+                                      Disabled="@_sourceIsExpired">
+                                @Loc["RotateMode_SetExpiry"]
+                            </MudRadio>
+                            <MudRadio Value="ApiKeyRotationMode.RevokeImmediately" Color="Color.Warning" Dense="true">
+                                @Loc["RotateMode_RevokeNow"]
+                            </MudRadio>
+                        </MudRadioGroup>
+
+                        @if (_rotationMode == ApiKeyRotationMode.SetSourceExpiry)
+                        {
+                            <MudSelect T="GracePreset"
+                                       @bind-Value="_gracePreset"
+                                       Label="@Loc["SourceGraceLabel"]"
+                                       Variant="Variant.Outlined"
+                                       Margin="Margin.Dense"
+                                       Class="mt-2">
+                                <MudSelectItem Value="GracePreset.Hours24">@Loc["Grace_24Hours"]</MudSelectItem>
+                                <MudSelectItem Value="GracePreset.Days7">@Loc["Grace_7Days"]</MudSelectItem>
+                                <MudSelectItem Value="GracePreset.Days30">@Loc["Grace_30Days"]</MudSelectItem>
+                                <MudSelectItem Value="GracePreset.Custom">@Loc["Expire_Custom"]</MudSelectItem>
+                            </MudSelect>
+
+                            @if (_gracePreset == GracePreset.Custom)
+                            {
+                                <MudDatePicker @bind-Date="_sourceCustomDate"
+                                               Label="@Loc["CustomDateLabel"]"
+                                               MinDate="@DateTime.UtcNow.Date.AddDays(1)"
+                                               Variant="Variant.Outlined"
+                                               Margin="Margin.Dense"
+                                               Class="mt-2" />
+                            }
+
+                            @if (SourceKey.ExpiresAtUtc is DateTime currentExpiry)
+                            {
+                                <MudText Typo="Typo.caption" Color="Color.Secondary" Class="mt-1">
+                                    @string.Format(Loc["SourceCurrentExpiry"], currentExpiry.ToString("yyyy-MM-dd HH:mm 'UTC'", System.Globalization.CultureInfo.InvariantCulture))
+                                </MudText>
+                            }
+                        }
+                    </div>
+                }
             }
         </MudStack>
     </DialogContent>
     <DialogActions>
         <MudButton OnClick="Cancel">@Loc["Cancel"]</MudButton>
-        <MudButton Color="Color.Primary" Variant="Variant.Filled" OnClick="Submit">@Loc["Create"]</MudButton>
+        <MudButton Color="Color.Primary" Variant="Variant.Filled" OnClick="Submit">
+            @(SourceKey is not null && _rotateSourceKey ? Loc["CreateAndRotate"] : Loc["Create"])
+        </MudButton>
     </DialogActions>
 </MudDialog>
 
@@ -78,7 +146,9 @@
         string Name,
         string? Description,
         IReadOnlyList<string> Scopes,
-        DateTime? ExpiresAtUtc
+        DateTime? ExpiresAtUtc,
+        ApiKeyRotationMode RotationMode = ApiKeyRotationMode.None,
+        DateTime? SourceExpiresAtUtc = null
     );
 
     private enum ExpirationPreset
@@ -90,15 +160,72 @@
         Custom,
     }
 
+    private enum GracePreset
+    {
+        Hours24,
+        Days7,
+        Days30,
+        Custom,
+    }
+
     [CascadingParameter]
     private IMudDialogInstance MudDialog { get; set; } = default!;
+
+    [Parameter]
+    public ApiKey? SourceKey { get; set; }
 
     private string _name = string.Empty;
     private string? _description;
     private readonly HashSet<string> _selectedScopes = new([ApiKeyScopes.WorkerUpscale], StringComparer.Ordinal);
     private ExpirationPreset _expirationPreset = ExpirationPreset.Never;
     private DateTime? _customDate = DateTime.UtcNow.Date.AddDays(30);
+    private bool _rotateSourceKey;
+    private bool _sourceIsExpired;
+    private ApiKeyRotationMode _rotationMode = ApiKeyRotationMode.SetSourceExpiry;
+    private GracePreset _gracePreset = GracePreset.Hours24;
+    private DateTime? _sourceCustomDate = DateTime.UtcNow.Date.AddDays(2);
     private string? _validationError;
+
+    protected override void OnInitialized()
+    {
+        if (SourceKey is null)
+        {
+            return;
+        }
+
+        _name = SourceKey.Name;
+        _description = SourceKey.Description;
+        _selectedScopes.Clear();
+        foreach (string scope in ApiKeyScopes.ParseScopes(SourceKey.Scopes))
+        {
+            _selectedScopes.Add(scope);
+        }
+
+        if (_selectedScopes.Count == 0)
+        {
+            _selectedScopes.Add(ApiKeyScopes.WorkerUpscale);
+        }
+
+        DateTime now = DateTime.UtcNow;
+        if (SourceKey.ExpiresAtUtc is DateTime srcExpiry)
+        {
+            if (srcExpiry > now)
+            {
+                _expirationPreset = ExpirationPreset.Custom;
+                _customDate = srcExpiry.Date;
+            }
+            else
+            {
+                _sourceIsExpired = true;
+            }
+        }
+
+        // Never default an already-expired key to SetSourceExpiry (would silently resurrect it).
+        _rotateSourceKey = !_sourceIsExpired;
+        _rotationMode = _sourceIsExpired
+            ? ApiKeyRotationMode.RevokeImmediately
+            : ApiKeyRotationMode.SetSourceExpiry;
+    }
 
     private void ToggleScope(string scope, bool isChecked)
     {
@@ -148,13 +275,38 @@
             return;
         }
 
+        ApiKeyRotationMode rotationMode = SourceKey is not null && _rotateSourceKey
+            ? _rotationMode
+            : ApiKeyRotationMode.None;
+        DateTime? sourceExpiresAtUtc = null;
+        if (rotationMode == ApiKeyRotationMode.SetSourceExpiry)
+        {
+            sourceExpiresAtUtc = _gracePreset switch
+            {
+                GracePreset.Hours24 => DateTime.UtcNow.AddHours(24),
+                GracePreset.Days7 => DateTime.UtcNow.AddDays(7),
+                GracePreset.Days30 => DateTime.UtcNow.AddDays(30),
+                GracePreset.Custom when _sourceCustomDate.HasValue =>
+                    DateTime.SpecifyKind(_sourceCustomDate.Value.Date.AddDays(1).AddSeconds(-1), DateTimeKind.Utc),
+                _ => null,
+            };
+
+            if (!sourceExpiresAtUtc.HasValue || sourceExpiresAtUtc.Value <= DateTime.UtcNow)
+            {
+                _validationError = Loc["Validation_FutureDate"];
+                return;
+            }
+        }
+
         MudDialog.Close(
             DialogResult.Ok(
                 new CreateApiKeyInput(
                     trimmedName,
                     string.IsNullOrWhiteSpace(_description) ? null : _description.Trim(),
                     _selectedScopes.ToArray(),
-                    expiresAtUtc
+                    expiresAtUtc,
+                    rotationMode,
+                    sourceExpiresAtUtc
                 )
             )
         );
