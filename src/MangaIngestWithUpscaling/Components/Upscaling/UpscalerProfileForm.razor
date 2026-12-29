@@ -39,6 +39,53 @@
             <MudNumericField Label="@Loc["Quality"]" @bind-Value="@Profile.Quality" @bind-Value:after="OnInputChanged"
                 Min="1" Max="100" Step="1" Required="true" HelperText="@Loc["QualityHelper"]" />
         </MudItem>
+        <MudItem xs="12">
+            <MudExpansionPanels>
+                <MudExpansionPanel Text="@Loc["PreprocessingOverridesTitle"]">
+                    <MudGrid Spacing="4">
+                        <MudItem xs="12">
+                            <MudText Typo="Typo.caption" Color="Color.Secondary">
+                                @Loc["PreprocessingOverridesHelper"]
+                            </MudText>
+                        </MudItem>
+                        <MudItem xs="12" sm="6">
+                            <MudNumericField T="int?" Label="@Loc["MaxDimensionBeforeUpscaling"]"
+                                @bind-Value="@Profile.MaxDimensionBeforeUpscaling"
+                                @bind-Value:after="OnInputChanged" Min="0" Clearable="true"
+                                HelperText="@Loc["MaxDimensionBeforeUpscalingHelper"]" />
+                        </MudItem>
+                        <MudItem xs="12" sm="6">
+                            <MudSelect T="bool?" Label="@Loc["EnableSmartDownscale"]"
+                                @bind-Value="@Profile.EnableSmartDownscale"
+                                @bind-Value:after="OnInputChanged"
+                                HelperText="@Loc["EnableSmartDownscaleHelper"]">
+                                <MudSelectItem T="bool?" Value="@((bool?)null)">@Loc["OptionDefault"]</MudSelectItem>
+                                <MudSelectItem T="bool?" Value="@((bool?)true)">@Loc["OptionEnabled"]</MudSelectItem>
+                                <MudSelectItem T="bool?" Value="@((bool?)false)">@Loc["OptionDisabled"]</MudSelectItem>
+                            </MudSelect>
+                        </MudItem>
+                        <MudItem xs="12" sm="4">
+                            <MudNumericField T="double?" Label="@Loc["SmartDownscaleThreshold"]"
+                                @bind-Value="@Profile.SmartDownscaleThreshold"
+                                @bind-Value:after="OnInputChanged" Min="0.01" Step="0.5" Clearable="true"
+                                HelperText="@Loc["SmartDownscaleThresholdHelper"]" />
+                        </MudItem>
+                        <MudItem xs="12" sm="4">
+                            <MudNumericField T="double?" Label="@Loc["SmartDownscaleFactor"]"
+                                @bind-Value="@Profile.SmartDownscaleFactor"
+                                @bind-Value:after="OnInputChanged" Min="0.01" Max="0.99" Step="0.05" Clearable="true"
+                                HelperText="@Loc["SmartDownscaleFactorHelper"]" />
+                        </MudItem>
+                        <MudItem xs="12" sm="4">
+                            <MudNumericField T="double?" Label="@Loc["GrayscaleDetectionThreshold"]"
+                                @bind-Value="@Profile.GrayscaleDetectionThreshold"
+                                @bind-Value:after="OnInputChanged" Min="0" Max="24" Step="0.5" Clearable="true"
+                                HelperText="@Loc["GrayscaleDetectionThresholdHelper"]" />
+                        </MudItem>
+                    </MudGrid>
+                </MudExpansionPanel>
+            </MudExpansionPanels>
+        </MudItem>
     </MudGrid>
 </MudForm>
 
@@ -74,6 +121,22 @@
         bool requiredElementsValid =
             !string.IsNullOrWhiteSpace(Profile.Name)
             && UpscalerProfileValidation.IsSelectableScalingFactor(Profile.ScalingFactor);
-        return requiredElementsValid;
+
+        bool overridesValid =
+            Profile.MaxDimensionBeforeUpscaling is null or >= 0
+            && (
+                Profile.SmartDownscaleThreshold is not { } threshold
+                || (double.IsFinite(threshold) && threshold > 0)
+            )
+            && (
+                Profile.SmartDownscaleFactor is not { } factor
+                || (double.IsFinite(factor) && factor is > 0 and < 1)
+            )
+            && (
+                Profile.GrayscaleDetectionThreshold is not { } grayscaleThreshold
+                || (double.IsFinite(grayscaleThreshold) && grayscaleThreshold is >= 0 and <= 24)
+            );
+
+        return requiredElementsValid && overridesValid;
     }
 }

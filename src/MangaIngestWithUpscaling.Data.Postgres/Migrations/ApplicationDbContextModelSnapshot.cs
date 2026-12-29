@@ -197,6 +197,25 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                     b.ToTable("AspNetUsers", (string)null);
                 });
 
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.BackgroundTaskQueue.GlobalSchedulerSettings", b =>
+                {
+                    b.Property<int>("Id")
+                        .HasColumnType("integer");
+
+                    b.Property<bool>("ManualJobsBypassQuietHours")
+                        .HasColumnType("boolean");
+
+                    b.Property<DateTime>("ModifiedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<bool>("PauseAllMlWorkers")
+                        .HasColumnType("boolean");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("GlobalSchedulerSettings");
+                });
+
             modelBuilder.Entity("MangaIngestWithUpscaling.Data.BackgroundTaskQueue.PersistedTask", b =>
                 {
                     b.Property<int>("Id")
@@ -399,6 +418,82 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                     b.HasIndex("Status", "FinishedAt", "Id");
 
                     b.ToTable("TaskJobs");
+                });
+
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.BackgroundTaskQueue.WorkerSettings", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
+                    b.Property<string>("AvifEncoder")
+                        .HasColumnType("text");
+
+                    b.Property<string>("AvifGpuChroma")
+                        .HasColumnType("text");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("DisabledCapabilitiesJson")
+                        .HasColumnType("text");
+
+                    b.Property<string>("DisplayName")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<bool>("IsEphemeral")
+                        .HasColumnType("boolean");
+
+                    b.Property<bool>("IsPaused")
+                        .HasColumnType("boolean");
+
+                    b.Property<DateTime?>("LastSeenUtc")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<bool>("ManualJobsBypassQuietHours")
+                        .HasColumnType("boolean");
+
+                    b.Property<int?>("MaxCachedSessions")
+                        .HasColumnType("integer");
+
+                    b.Property<DateTime>("ModifiedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<bool?>("PageGrouping")
+                        .HasColumnType("boolean");
+
+                    b.Property<int?>("PageLookahead")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("QuietHoursJson")
+                        .HasColumnType("text");
+
+                    b.Property<int?>("TileSize")
+                        .HasColumnType("integer");
+
+                    b.Property<bool?>("UseFp16")
+                        .HasColumnType("boolean");
+
+                    b.Property<double?>("VramUtilizationFraction")
+                        .HasColumnType("double precision");
+
+                    b.Property<string>("WorkerId")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("IsEphemeral");
+
+                    b.HasIndex("WorkerId")
+                        .IsUnique();
+
+                    b.ToTable("WorkerSettings");
                 });
 
             modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.Chapter", b =>
@@ -902,6 +997,15 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                     b.Property<bool>("Deleted")
                         .HasColumnType("boolean");
 
+                    b.Property<bool?>("EnableSmartDownscale")
+                        .HasColumnType("boolean");
+
+                    b.Property<double?>("GrayscaleDetectionThreshold")
+                        .HasColumnType("double precision");
+
+                    b.Property<int?>("MaxDimensionBeforeUpscaling")
+                        .HasColumnType("integer");
+
                     b.Property<DateTime>("ModifiedAt")
                         .HasColumnType("timestamp with time zone");
 
@@ -915,6 +1019,12 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                     b.Property<string>("ScalingFactor")
                         .IsRequired()
                         .HasColumnType("text");
+
+                    b.Property<double?>("SmartDownscaleFactor")
+                        .HasColumnType("double precision");
+
+                    b.Property<double?>("SmartDownscaleThreshold")
+                        .HasColumnType("double precision");
 
                     b.Property<string>("UpscalerMethod")
                         .IsRequired()

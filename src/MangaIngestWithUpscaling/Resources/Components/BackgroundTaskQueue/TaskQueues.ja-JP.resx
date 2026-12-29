@@ -163,4 +163,58 @@
   <data name="DependsOn" xml:space="preserve">
     <value>依存先: {0}</value>
   </data>
+  <data name="GlobalPause_PauseAll" xml:space="preserve">
+    <value>全 ML を一時停止</value>
+  </data>
+  <data name="GlobalPause_ResumeAll" xml:space="preserve">
+    <value>全 ML を再開</value>
+  </data>
+  <data name="GlobalPause_PauseTooltip" xml:space="preserve">
+    <value>すべての ML ワーカーをグローバルに一時停止します (個別の一時停止に追加して適用)</value>
+  </data>
+  <data name="GlobalPause_ResumeTooltip" xml:space="preserve">
+    <value>すべての ML ワーカーをグローバルに再開します (個別に一時停止中のワーカーは停止のまま)</value>
+  </data>
+  <data name="GlobalManualBypass" xml:space="preserve">
+    <value>手動ジョブは静かな時間帯をバイパス</value>
+  </data>
+  <data name="Worker_Offline" xml:space="preserve">
+    <value>オフライン</value>
+  </data>
+  <data name="Worker_LastSeen" xml:space="preserve">
+    <value>最終確認 {0} UTC</value>
+  </data>
+  <data name="Worker_Ephemeral" xml:space="preserve">
+    <value>一時</value>
+  </data>
+  <data name="Worker_Paused" xml:space="preserve">
+    <value>一時停止中</value>
+  </data>
+  <data name="Worker_QuietHoursOverride" xml:space="preserve">
+    <value>このワーカーには個別の静かな時間帯の上書きが設定されています</value>
+  </data>
+  <data name="Worker_QuietHoursOverrideShort" xml:space="preserve">
+    <value>静穏上書き</value>
+  </data>
+  <data name="Worker_Pause" xml:space="preserve">
+    <value>ワーカーを一時停止</value>
+  </data>
+  <data name="Worker_Resume" xml:space="preserve">
+    <value>ワーカーを再開</value>
+  </data>
+  <data name="Worker_Settings" xml:space="preserve">
+    <value>ワーカー設定</value>
+  </data>
+  <data name="Worker_SettingsSaved" xml:space="preserve">
+    <value>ワーカー設定を保存しました</value>
+  </data>
+  <data name="Worker_Remove" xml:space="preserve">
+    <value>オフラインワーカーを削除</value>
+  </data>
+  <data name="Worker_Removed" xml:space="preserve">
+    <value>オフラインワーカーを削除しました</value>
+  </data>
+  <data name="Error_WorkerSettings" xml:space="preserve">
+    <value>ワーカー設定の更新に失敗しました: {0}</value>
+  </data>
 </root>

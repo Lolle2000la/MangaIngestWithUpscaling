@@ -163,4 +163,58 @@
   <data name="DependsOn" xml:space="preserve">
     <value>Depends on: {0}</value>
   </data>
+  <data name="GlobalPause_PauseAll" xml:space="preserve">
+    <value>Pause All ML</value>
+  </data>
+  <data name="GlobalPause_ResumeAll" xml:space="preserve">
+    <value>Resume All ML</value>
+  </data>
+  <data name="GlobalPause_PauseTooltip" xml:space="preserve">
+    <value>Pause all ML workers globally (in addition to per-worker pauses)</value>
+  </data>
+  <data name="GlobalPause_ResumeTooltip" xml:space="preserve">
+    <value>Resume all ML workers globally (individually paused workers stay paused)</value>
+  </data>
+  <data name="GlobalManualBypass" xml:space="preserve">
+    <value>Manual jobs bypass quiet hours</value>
+  </data>
+  <data name="Worker_Offline" xml:space="preserve">
+    <value>Offline</value>
+  </data>
+  <data name="Worker_LastSeen" xml:space="preserve">
+    <value>Last seen {0} UTC</value>
+  </data>
+  <data name="Worker_Ephemeral" xml:space="preserve">
+    <value>Ephemeral</value>
+  </data>
+  <data name="Worker_Paused" xml:space="preserve">
+    <value>Paused</value>
+  </data>
+  <data name="Worker_QuietHoursOverride" xml:space="preserve">
+    <value>This worker has a custom quiet hours override</value>
+  </data>
+  <data name="Worker_QuietHoursOverrideShort" xml:space="preserve">
+    <value>QH override</value>
+  </data>
+  <data name="Worker_Pause" xml:space="preserve">
+    <value>Pause worker</value>
+  </data>
+  <data name="Worker_Resume" xml:space="preserve">
+    <value>Resume worker</value>
+  </data>
+  <data name="Worker_Settings" xml:space="preserve">
+    <value>Worker settings</value>
+  </data>
+  <data name="Worker_SettingsSaved" xml:space="preserve">
+    <value>Worker settings saved</value>
+  </data>
+  <data name="Worker_Remove" xml:space="preserve">
+    <value>Remove offline worker</value>
+  </data>
+  <data name="Worker_Removed" xml:space="preserve">
+    <value>Offline worker removed</value>
+  </data>
+  <data name="Error_WorkerSettings" xml:space="preserve">
+    <value>Failed to update worker settings: {0}</value>
+  </data>
 </root>

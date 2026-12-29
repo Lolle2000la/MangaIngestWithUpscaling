@@ -335,6 +335,19 @@ public sealed class JobStagingStore(PageSpoolStore spoolStore, ILogger<JobStagin
 
         try
         {
+            var dirInfo = new DirectoryInfo(normalizedWorkDir);
+            if (
+                dirInfo.LinkTarget is not null
+                || (dirInfo.Attributes & FileAttributes.ReparsePoint) != 0
+            )
+            {
+                logger.LogWarning(
+                    "Refusing to delete orphaned repair work directory {Directory} because it is a symlink or reparse point.",
+                    normalizedWorkDir
+                );
+                return;
+            }
+
             Directory.Delete(normalizedWorkDir, recursive: true);
         }
         catch (Exception ex)

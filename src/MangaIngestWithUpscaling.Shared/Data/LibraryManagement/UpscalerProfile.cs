@@ -22,6 +22,21 @@ public class UpscalerProfile : IHasCreatedAt, IHasModifiedAt
     /// </summary>
     public bool Deleted { get; set; } = false;
 
+    /// <summary>Optional override for <c>UpscalerConfig.MaxDimensionBeforeUpscaling</c>. Null inherits server default.</summary>
+    public int? MaxDimensionBeforeUpscaling { get; set; }
+
+    /// <summary>Optional override for <c>UpscalerConfig.EnableSmartDownscale</c>. Null inherits server default.</summary>
+    public bool? EnableSmartDownscale { get; set; }
+
+    /// <summary>Optional override for <c>UpscalerConfig.SmartDownscaleThreshold</c>. Null inherits server default.</summary>
+    public double? SmartDownscaleThreshold { get; set; }
+
+    /// <summary>Optional override for <c>UpscalerConfig.SmartDownscaleFactor</c>. Null inherits server default.</summary>
+    public double? SmartDownscaleFactor { get; set; }
+
+    /// <summary>Optional override for <c>UpscalerConfig.GrayscaleDetectionThreshold</c>. Null inherits server default.</summary>
+    public double? GrayscaleDetectionThreshold { get; set; }
+
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
     public DateTime ModifiedAt { get; set; } = DateTime.UtcNow;
 }

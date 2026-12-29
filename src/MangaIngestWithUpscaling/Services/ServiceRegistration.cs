@@ -92,6 +92,7 @@ public static class ServiceRegistration
             spool.SetPinnedKeyPredicate(admission.IsTaskKeyPinned);
             return admission;
         });
+        services.AddSingleton<WorkerSettingsService>();
         services.AddSingleton<UnifiedTaskScheduler>();
         services.AddHostedService<LocalWorkerHost>();
         services.AddHostedService<JobCleanupService>();

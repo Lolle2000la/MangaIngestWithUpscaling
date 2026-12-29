@@ -1,16 +1,23 @@
 ﻿@page "/libraries"
+@using MangaIngestWithUpscaling.Data.Analysis
+@using MangaIngestWithUpscaling.Data.BackgroundTaskQueue
 @using MangaIngestWithUpscaling.Data.LibraryManagement
+@using MangaIngestWithUpscaling.Services.Analysis
 @using MangaIngestWithUpscaling.Services.BackgroundTaskQueue
 @using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling
 @using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks
+@using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps
 @using MangaIngestWithUpscaling.Services.LibraryIntegrity
+@using MangaIngestWithUpscaling.Shared.Data.Analysis
 @using MangaIngestWithUpscaling.Shared.Helpers
+@using MangaIngestWithUpscaling.Shared.Services.Analysis
 @using Humanizer
 @using System.Globalization
 
 @implements IDisposable
 
 @inject IDbContextFactory<ApplicationDbContext> DbContextFactory
+@inject IServiceProvider ServiceProvider
 @inject IDialogService DialogService
 @inject ISnackbar Snackbar
 @inject TaskQueue TaskQueue
@@ -335,13 +342,103 @@
             return;
         }
 
+        ISplitProcessingCoordinator? splitCoordinator =
+            ServiceProvider.GetService<ISplitProcessingCoordinator>();
+        await using ApplicationDbContext db = await DbContextFactory.CreateDbContextAsync();
+
+        var libraryChapterIds = library
+            .MangaSeries.SelectMany(m => m.Chapters)
+            .Where(c => !c.IsUpscaled)
+            .Select(c => c.Id)
+            .ToHashSet();
+        if (libraryChapterIds.Count == 0)
+        {
+            return;
+        }
+
+        List<PersistedTask> activeTasks = await db
+            .PersistedTasks.AsNoTracking()
+            .Where(t =>
+                (t.Status == PersistedTaskStatus.Pending || t.Status == PersistedTaskStatus.Processing)
+                && (
+                    t.TaskType == nameof(UpscalePagesTask)
+                    || t.TaskType == nameof(UpscaleTask)
+                    || t.TaskType == nameof(DetectSplitCandidatesTask)
+                )
+            )
+            .ToListAsync();
+
+        var activeUpscaleChapterIds = new HashSet<int>();
+        var activeSplitDetectChapterIds = new HashSet<int>();
+        foreach (PersistedTask task in activeTasks)
+        {
+            if (task.Data is UpscalePagesTask { IsRepair: false } up && up.ChapterId > 0)
+            {
+                activeUpscaleChapterIds.Add(up.ChapterId);
+            }
+            else if (task.Data is UpscaleTask ut && ut.ChapterId > 0)
+            {
+                activeUpscaleChapterIds.Add(ut.ChapterId);
+            }
+            else if (task.Data is DetectSplitCandidatesTask dt && dt.ChapterId > 0)
+            {
+                activeSplitDetectChapterIds.Add(dt.ChapterId);
+            }
+        }
+
+        var unappliedSplitChapterIds = new HashSet<int>();
+        if (library.StripDetectionMode != StripDetectionMode.None)
+        {
+            List<int> detectedIds = await db
+                .ChapterSplitProcessingStates.AsNoTracking()
+                .Where(s =>
+                    libraryChapterIds.Contains(s.ChapterId)
+                    && s.Status == SplitProcessingStatus.Detected
+                    && s.LastAppliedDetectorVersion < s.LastProcessedDetectorVersion
+                )
+                .Select(s => s.ChapterId)
+                .ToListAsync();
+            unappliedSplitChapterIds.UnionWith(detectedIds);
+        }
+
         foreach (var manga in library.MangaSeries)
         {
             foreach (var chapter in manga.Chapters)
             {
-                if (chapter.IsUpscaled)
+                if (chapter.IsUpscaled || activeUpscaleChapterIds.Contains(chapter.Id))
                 {
                     continue;
+                }
+
+                if (library.StripDetectionMode != StripDetectionMode.None)
+                {
+                    if (
+                        activeSplitDetectChapterIds.Contains(chapter.Id)
+                        || unappliedSplitChapterIds.Contains(chapter.Id)
+                    )
+                    {
+                        continue;
+                    }
+
+                    if (
+                        splitCoordinator is not null
+                        && await splitCoordinator.ShouldProcessAsync(
+                            chapter.Id,
+                            library.StripDetectionMode,
+                            db
+                        )
+                    )
+                    {
+                        await TaskScheduler.EnqueueSplitPipelineAsync(
+                            chapter.Id,
+                            SplitDetectionService.CURRENT_DETECTOR_VERSION,
+                            autoApply: library.StripDetectionMode
+                                == StripDetectionMode.DetectAndApply,
+                            origin: "LibrariesUI"
+                        );
+                        activeSplitDetectChapterIds.Add(chapter.Id);
+                        continue;
+                    }
                 }
 
                 var effectiveProfile =
@@ -355,6 +452,7 @@
                     friendlyEntryName: chapter.FileName,
                     origin: "LibrariesUI"
                 );
+                activeUpscaleChapterIds.Add(chapter.Id);
             }
         }
     }

@@ -312,7 +312,10 @@ public partial class UpscalingDistributionService
             // The server owns the preprocessing settings; send them so the streamed chapter is
             // preprocessed with the operator's intent rather than the worker's own config.
             PreprocessingJson = JsonSerializer.Serialize(
-                ImagePreprocessingOptions.FromConfig(_upscalerConfig),
+                ImagePreprocessingOptions.FromConfigAndProfile(
+                    _upscalerConfig,
+                    pageContext.Profile
+                ),
                 SharedJsonContext.Default.ImagePreprocessingOptions
             ),
             // The worker echoes the attempt id back on uploads so a page produced against a
@@ -2818,7 +2821,7 @@ public partial class UpscalingDistributionService
                 string identity = PageManifestBuilder.ComputeIdentity(
                     sourcePath,
                     profile,
-                    ImagePreprocessingOptions.FromConfig(_upscalerConfig)
+                    ImagePreprocessingOptions.FromConfigAndProfile(_upscalerConfig, profile)
                 );
                 if (!TryGetCachedPages(task.Id, identity, out List<SpoolPageDescriptor> pages))
                 {
@@ -2883,7 +2886,7 @@ public partial class UpscalingDistributionService
                             chapter.UpscaledFullPath,
                             profile,
                             cached.MissingPages,
-                            ImagePreprocessingOptions.FromConfig(_upscalerConfig)
+                            ImagePreprocessingOptions.FromConfigAndProfile(_upscalerConfig, profile)
                         ),
                         cached.Identity,
                         StringComparison.Ordinal
@@ -2950,7 +2953,7 @@ public partial class UpscalingDistributionService
                     chapter.UpscaledFullPath,
                     profile,
                     differences.MissingPages,
-                    ImagePreprocessingOptions.FromConfig(_upscalerConfig)
+                    ImagePreprocessingOptions.FromConfigAndProfile(_upscalerConfig, profile)
                 );
                 pageContextCache.Set(
                     task.Id,

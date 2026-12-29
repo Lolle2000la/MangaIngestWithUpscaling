@@ -43,6 +43,8 @@ public class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options
     public DbSet<UpscaleModelFile> UpscaleModelFiles { get; set; }
     public DbSet<ChapterPageUpscale> ChapterPageUpscales { get; set; }
     public DbSet<ChapterUpscaleSyncState> ChapterUpscaleSyncStates { get; set; }
+    public DbSet<WorkerSettings> WorkerSettings { get; set; }
+    public DbSet<GlobalSchedulerSettings> GlobalSchedulerSettings { get; set; }
 
     public DbSet<DataProtectionKey> DataProtectionKeys { get; set; } = null!;
 
@@ -503,6 +505,21 @@ public class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options
                             ? (ChapterUpscaleSyncStatus)v
                             : ChapterUpscaleSyncStatus.Unknown
                 );
+        });
+
+        builder.Entity<WorkerSettings>(entity =>
+        {
+            entity.HasIndex(e => e.WorkerId).IsUnique();
+            entity.HasIndex(e => e.IsEphemeral);
+            entity.Property(e => e.WorkerId).HasMaxLength(256);
+            entity.Property(e => e.DisplayName).HasMaxLength(256);
+            entity.Property(e => e.AvifEncoder).HasConversion<string>();
+            entity.Property(e => e.AvifGpuChroma).HasConversion<string>();
+        });
+
+        builder.Entity<GlobalSchedulerSettings>(entity =>
+        {
+            entity.Property(e => e.Id).ValueGeneratedNever();
         });
     }
 }

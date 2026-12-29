@@ -22,11 +22,16 @@ public sealed class KeepAlivePump(IServiceScopeFactory serviceScopeFactory)
     /// Invoked when the server reports the task is gone, before the pump cancels
     /// <paramref name="cts" />. Lets the owner distinguish a server-forced stop from a real failure.
     /// </param>
+    /// <param name="onResponse">
+    /// Optional callback invoked for each non-null <see cref="KeepAliveResponse" /> received from
+    /// the server.
+    /// </param>
     public Task RunAsync(
         CancellationTokenSource cts,
         Func<int?> taskIdProvider,
         Func<int, KeepAliveRequest> requestFactory,
-        Action? onTaskGone = null
+        Action? onTaskGone = null,
+        Action<KeepAliveResponse>? onResponse = null
     )
     {
         return Task.Run(
@@ -60,12 +65,14 @@ public sealed class KeepAlivePump(IServiceScopeFactory serviceScopeFactory)
                         // current server signals a task it no longer tracks by setting the RPC status
                         // to NotFound (handled below), which replaces this response, so this branch is
                         // not reached against it. Either shape means the task is gone.
-                        if (!ka.IsAlive)
+                        if (ka is not { IsAlive: true })
                         {
                             onTaskGone?.Invoke();
                             await cts.CancelAsync();
                             break;
                         }
+
+                        onResponse?.Invoke(ka);
                     }
                     catch (RpcException ex) when (ex.StatusCode == StatusCode.NotFound)
                     {

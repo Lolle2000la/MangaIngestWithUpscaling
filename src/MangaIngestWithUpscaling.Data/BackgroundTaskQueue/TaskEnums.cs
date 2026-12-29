@@ -104,4 +104,7 @@ public static class TaskCapabilities
 
     public static string UpscalerMethod(string methodName) =>
         $"upscaler:{methodName.ToLowerInvariant()}";
+
+    public static string ModelArchitecture(string architecture) =>
+        $"model:{architecture.Trim().ToLowerInvariant()}";
 }

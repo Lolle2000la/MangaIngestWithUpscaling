@@ -96,7 +96,7 @@ public sealed class CommitRepairHandler(
             }
 
             Library library = chapter.Manga.Library;
-            using var repairContext = new RepairContext
+            var repairContext = new RepairContext
             {
                 WorkDirectory = manifest.WorkDirectory,
                 UpscaledDirectory = manifest.UpscaledDirectory,
@@ -104,40 +104,52 @@ public sealed class CommitRepairHandler(
                 HasMissingPages = manifest.MissingPages.Count > 0,
             };
 
-            OriginalArchiveIndex index = await OriginalArchiveIndex
-                .LoadForLibraryAsync(dbContext, library, cancellationToken)
-                .ConfigureAwait(false);
-            UpscalerProfile? upscalerProfile = await dbContext
-                .UpscalerProfiles.FirstOrDefaultAsync(
-                    p => p.Id == manifest.UpscalerProfileId,
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
-            repairService.MergeRepairResults(
-                repairContext,
-                chapter.UpscaledFullPath,
-                logger,
-                index,
-                chapter.Id,
-                [library.NotUpscaledLibraryPath, library.UpscaledLibraryPath],
-                () =>
-                    OriginalArchiveIndex
-                        .LoadForLibraryAsync(dbContext, library, CancellationToken.None)
-                        .GetAwaiter()
-                        .GetResult(),
-                upscalerProfile: upscalerProfile
-            );
+            try
+            {
+                OriginalArchiveIndex index = await OriginalArchiveIndex
+                    .LoadForLibraryAsync(dbContext, library, cancellationToken)
+                    .ConfigureAwait(false);
+                UpscalerProfile? upscalerProfile = await dbContext
+                    .UpscalerProfiles.FirstOrDefaultAsync(
+                        p => p.Id == manifest.UpscalerProfileId,
+                        cancellationToken
+                    )
+                    .ConfigureAwait(false);
+                repairService.MergeRepairResults(
+                    repairContext,
+                    chapter.UpscaledFullPath,
+                    logger,
+                    index,
+                    chapter.Id,
+                    [library.NotUpscaledLibraryPath, library.UpscaledLibraryPath],
+                    () =>
+                        OriginalArchiveIndex
+                            .LoadForLibraryAsync(dbContext, library, CancellationToken.None)
+                            .GetAwaiter()
+                            .GetResult(),
+                    upscalerProfile: upscalerProfile
+                );
 
-            await metadataChanger
-                .ApplyMangaTitleToUpscaledAsync(
-                    chapter,
-                    chapter.Manga.PrimaryTitle,
-                    chapter.UpscaledFullPath
-                )
-                .ConfigureAwait(false);
-            _ = chapterChangedNotifier.Notify(chapter, true);
-            cleanupStaging = true;
-            return TaskOutcome.Completed();
+                await metadataChanger
+                    .ApplyMangaTitleToUpscaledAsync(
+                        chapter,
+                        chapter.Manga.PrimaryTitle,
+                        chapter.UpscaledFullPath
+                    )
+                    .ConfigureAwait(false);
+                _ = chapterChangedNotifier.Notify(chapter, true);
+                cleanupStaging = true;
+                return TaskOutcome.Completed();
+            }
+            finally
+            {
+                // Preserve manifest.WorkDirectory and staged missing pages on transient failure so
+                // CommitRepairTask retries can complete without re-running GPU inference.
+                if (cleanupStaging)
+                {
+                    repairContext.Dispose();
+                }
+            }
         }
         finally
         {

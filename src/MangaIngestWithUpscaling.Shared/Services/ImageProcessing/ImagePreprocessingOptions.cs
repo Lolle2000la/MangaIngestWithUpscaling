@@ -1,4 +1,5 @@
 using MangaIngestWithUpscaling.Shared.Configuration;
+using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 
 namespace MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 
@@ -59,13 +60,26 @@ public class ImagePreprocessingOptions
     /// path and the page-streaming path so both preprocess identically.
     /// </summary>
     public static ImagePreprocessingOptions FromConfig(UpscalerConfig config) =>
+        FromConfigAndProfile(config, null);
+
+    /// <summary>
+    /// Builds the options the upscaler applies before invoking the worker, applying any non-null
+    /// per-profile overrides on top of the server <paramref name="config"/> defaults.
+    /// </summary>
+    public static ImagePreprocessingOptions FromConfigAndProfile(
+        UpscalerConfig config,
+        UpscalerProfile? profile
+    ) =>
         new()
         {
-            MaxDimension = config.MaxDimensionBeforeUpscaling,
+            MaxDimension = profile?.MaxDimensionBeforeUpscaling
+                ?? config.MaxDimensionBeforeUpscaling,
             FormatConversionRules = config.EffectiveImageFormatConversionRules.ToList(),
-            EnableSmartDownscale = config.EnableSmartDownscale,
-            SmartDownscaleThreshold = config.SmartDownscaleThreshold,
-            SmartDownscaleFactor = config.SmartDownscaleFactor,
-            GrayscaleDetectionThreshold = config.GrayscaleDetectionThreshold,
+            EnableSmartDownscale = profile?.EnableSmartDownscale ?? config.EnableSmartDownscale,
+            SmartDownscaleThreshold = profile?.SmartDownscaleThreshold
+                ?? config.SmartDownscaleThreshold,
+            SmartDownscaleFactor = profile?.SmartDownscaleFactor ?? config.SmartDownscaleFactor,
+            GrayscaleDetectionThreshold = profile?.GrayscaleDetectionThreshold
+                ?? config.GrayscaleDetectionThreshold,
         };
 }

@@ -172,7 +172,11 @@ using (var scope = app.Services.CreateScope())
         try
         {
             connection = client.CheckConnection(
-                ServerCapabilities.CreateHandshakeRequest(),
+                ServerCapabilities.CreateHandshakeRequest(
+                    workerId: boundWorkerConfig.ResolveWorkerId(),
+                    isEphemeral: boundWorkerConfig.IsEphemeral,
+                    displayName: Environment.MachineName
+                ),
                 deadline: DateTime.UtcNow.AddSeconds(5)
             );
         }
@@ -237,6 +241,18 @@ using (var scope = app.Services.CreateScope())
     }
 
     logger.LogDebug("Connection test response: {Response}", connection);
+
+    var runtimeSettings = scope.ServiceProvider.GetRequiredService<WorkerRuntimeSettingsState>();
+    if (
+        !string.IsNullOrEmpty(connection.WorkerSettingsJson)
+        || !string.IsNullOrEmpty(connection.WorkerSettingsHash)
+    )
+    {
+        runtimeSettings.ApplyServerSettings(
+            connection.WorkerSettingsJson,
+            connection.WorkerSettingsHash
+        );
+    }
 
     // Store what the server supports for the lifetime of the worker. An older server sends no
     // capabilities (0), which leaves every optional feature on its legacy wire shape.

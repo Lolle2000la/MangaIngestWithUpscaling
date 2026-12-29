@@ -1,0 +1,169 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <xsd:schema id="root" xmlns="" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:msdata="urn:schemas-microsoft-com:xml-msdata">
+    <xsd:import namespace="http://www.w3.org/XML/1998/namespace" />
+    <xsd:element name="root" msdata:IsDataSet="true">
+      <xsd:complexType>
+        <xsd:choice maxOccurs="unbounded">
+          <xsd:element name="metadata">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" />
+              </xsd:sequence>
+              <xsd:attribute name="name" use="required" type="xsd:string" />
+              <xsd:attribute name="type" type="xsd:string" />
+              <xsd:attribute name="mimetype" type="xsd:string" />
+              <xsd:attribute ref="xml:space" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="assembly">
+            <xsd:complexType>
+              <xsd:attribute name="alias" type="xsd:string" />
+              <xsd:attribute name="name" type="xsd:string" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="data">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" msdata:Ordinal="1" />
+                <xsd:element name="comment" type="xsd:string" minOccurs="0" msdata:Ordinal="2" />
+              </xsd:sequence>
+              <xsd:attribute name="name" type="xsd:string" use="required" msdata:Ordinal="1" />
+              <xsd:attribute name="type" type="xsd:string" msdata:Ordinal="3" />
+              <xsd:attribute name="mimetype" type="xsd:string" msdata:Ordinal="4" />
+              <xsd:attribute ref="xml:space" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="resheader">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" msdata:Ordinal="1" />
+              </xsd:sequence>
+              <xsd:attribute name="name" type="xsd:string" use="required" />
+            </xsd:complexType>
+          </xsd:element>
+        </xsd:choice>
+      </xsd:complexType>
+    </xsd:element>
+  </xsd:schema>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>2.0</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <data name="Title" xml:space="preserve">
+    <value>Worker Settings</value>
+  </data>
+  <data name="Ephemeral" xml:space="preserve">
+    <value>Ephemeral</value>
+  </data>
+  <data name="DisplayName" xml:space="preserve">
+    <value>Display name</value>
+  </data>
+  <data name="IsPaused" xml:space="preserve">
+    <value>Paused</value>
+  </data>
+  <data name="ManualJobsBypassQuietHours" xml:space="preserve">
+    <value>Manual jobs bypass quiet hours</value>
+  </data>
+  <data name="Section_QuietHours" xml:space="preserve">
+    <value>Quiet Hours Override</value>
+  </data>
+  <data name="OverrideQuietHours" xml:space="preserve">
+    <value>Override server quiet hours</value>
+  </data>
+  <data name="QuietHours_Enabled" xml:space="preserve">
+    <value>Enabled</value>
+  </data>
+  <data name="QuietHours_TimeZone" xml:space="preserve">
+    <value>Time zone (IANA ID)</value>
+  </data>
+  <data name="QuietHours_Start" xml:space="preserve">
+    <value>Start (HH:mm)</value>
+  </data>
+  <data name="QuietHours_End" xml:space="preserve">
+    <value>End (HH:mm)</value>
+  </data>
+  <data name="Section_Capabilities" xml:space="preserve">
+    <value>Capabilities</value>
+  </data>
+  <data name="DisabledCapabilities" xml:space="preserve">
+    <value>Disabled capabilities / heavy models</value>
+  </data>
+  <data name="DisabledCapabilities_Help" xml:space="preserve">
+    <value>Comma-separated list of capabilities or model tags to disable on this worker (e.g. model:heavy-arch).</value>
+  </data>
+  <data name="Section_RuntimeOverrides" xml:space="preserve">
+    <value>Runtime Tuning Overrides</value>
+  </data>
+  <data name="RuntimeOverrides_Help" xml:space="preserve">
+    <value>Leave empty or Default to use the worker's own configured value.</value>
+  </data>
+  <data name="PageLookahead" xml:space="preserve">
+    <value>Page lookahead</value>
+  </data>
+  <data name="PageGrouping" xml:space="preserve">
+    <value>Page grouping</value>
+  </data>
+  <data name="TileSize" xml:space="preserve">
+    <value>Tile size</value>
+  </data>
+  <data name="VramUtilizationFraction" xml:space="preserve">
+    <value>VRAM utilization fraction (0–1]</value>
+  </data>
+  <data name="UseFp16" xml:space="preserve">
+    <value>Use FP16</value>
+  </data>
+  <data name="MaxCachedSessions" xml:space="preserve">
+    <value>Max cached sessions</value>
+  </data>
+  <data name="AvifEncoder" xml:space="preserve">
+    <value>AVIF encoder</value>
+  </data>
+  <data name="AvifGpuChroma" xml:space="preserve">
+    <value>AVIF GPU chroma</value>
+  </data>
+  <data name="TriState_Default" xml:space="preserve">
+    <value>Default</value>
+  </data>
+  <data name="TriState_Enabled" xml:space="preserve">
+    <value>Enabled</value>
+  </data>
+  <data name="TriState_Disabled" xml:space="preserve">
+    <value>Disabled</value>
+  </data>
+  <data name="Cancel" xml:space="preserve">
+    <value>Cancel</value>
+  </data>
+  <data name="Save" xml:space="preserve">
+    <value>Save</value>
+  </data>
+  <data name="Validation_PageLookahead" xml:space="preserve">
+    <value>Page lookahead must be 0 or greater.</value>
+  </data>
+  <data name="Validation_TileSize" xml:space="preserve">
+    <value>Tile size must be 0 or greater.</value>
+  </data>
+  <data name="Validation_MaxCachedSessions" xml:space="preserve">
+    <value>Max cached sessions must be 0 or greater.</value>
+  </data>
+  <data name="Validation_VramFraction" xml:space="preserve">
+    <value>VRAM utilization fraction must be greater than 0 and at most 1.</value>
+  </data>
+  <data name="Validation_TimeFormat" xml:space="preserve">
+    <value>Quiet hours start and end must use HH:mm format.</value>
+  </data>
+  <data name="Validation_TimeRequired" xml:space="preserve">
+    <value>Start and end times are required when quiet hours override is enabled.</value>
+  </data>
+  <data name="Validation_TimeZone" xml:space="preserve">
+    <value>Time zone must be a valid IANA or system time zone ID.</value>
+  </data>
+</root>

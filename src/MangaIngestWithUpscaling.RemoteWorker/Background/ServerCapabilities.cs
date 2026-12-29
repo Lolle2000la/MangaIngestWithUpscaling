@@ -45,11 +45,18 @@ public static class ServerCapabilities
     /// The <c>CheckConnection</c> request this worker sends: its protocol range and the optional
     /// capabilities it supports, so the server can compute the intersection.
     /// </summary>
-    public static CheckConnectionRequest CreateHandshakeRequest() =>
+    public static CheckConnectionRequest CreateHandshakeRequest(
+        string? workerId = null,
+        bool isEphemeral = false,
+        string? displayName = null
+    ) =>
         new()
         {
             ProtocolVersion = UpscalingProtocolVersion.Current,
             MinSupportedProtocolVersion = UpscalingProtocolVersion.MinSupported,
             Capabilities = (int)UpscalingCapabilities.Supported,
+            WorkerId = workerId ?? Environment.MachineName,
+            IsEphemeral = isEphemeral,
+            DisplayName = displayName ?? Environment.MachineName,
         };
 }

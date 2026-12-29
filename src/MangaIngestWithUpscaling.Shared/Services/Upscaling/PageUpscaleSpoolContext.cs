@@ -19,5 +19,6 @@ public sealed record PageUpscaleSpoolContext(
     string? DestinationIdentity = null,
     string? PipelineFingerprint = null,
     string? SourcePath = null,
-    IReadOnlyDictionary<string, PreprocessedPageMetadata>? PageMetadata = null
+    IReadOnlyDictionary<string, PreprocessedPageMetadata>? PageMetadata = null,
+    string? PreprocessingFingerprint = null
 );

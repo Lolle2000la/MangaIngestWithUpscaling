@@ -2,9 +2,12 @@ using System.Globalization;
 using System.Threading.Channels;
 using Grpc.Core;
 using MangaIngestWithUpscaling.Api.Upscaling;
+using MangaIngestWithUpscaling.RemoteWorker.Configuration;
+using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.QuietHours;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
+using Microsoft.Extensions.Options;
 using CompressionFormat = MangaIngestWithUpscaling.Shared.Data.LibraryManagement.CompressionFormat;
 using ScaleFactor = MangaIngestWithUpscaling.Shared.Data.LibraryManagement.ScaleFactor;
 using UpscalerMethod = MangaIngestWithUpscaling.Shared.Data.LibraryManagement.UpscalerMethod;
@@ -17,7 +20,11 @@ namespace MangaIngestWithUpscaling.RemoteWorker.Background;
 /// page-streaming protocol: upscale, repair and split-detection tasks are streamed page by page and
 /// assembled server-side. Whole-CBZ transfers are no longer supported.
 /// </summary>
-public class RemoteTaskProcessor(IServiceScopeFactory serviceScopeFactory) : BackgroundService
+public class RemoteTaskProcessor(
+    IServiceScopeFactory serviceScopeFactory,
+    WorkerRuntimeSettingsState? runtimeSettings = null,
+    IOptions<WorkerConfig>? workerConfig = null
+) : BackgroundService
 {
     private readonly SoftFailureTracker _softFailures = new();
     private readonly KeepAlivePump _keepAlivePump = new(serviceScopeFactory);
@@ -356,6 +363,31 @@ public class RemoteTaskProcessor(IServiceScopeFactory serviceScopeFactory) : Bac
     {
         using var scope = serviceScopeFactory.CreateScope();
         var quietHours = scope.ServiceProvider.GetRequiredService<IQuietHoursGate>();
+        var quietHoursOptions = scope.ServiceProvider.GetService<IOptions<QuietHoursConfig>>();
+
+        while (
+            runtimeSettings is not null
+            && (
+                runtimeSettings.IsPauseRequested
+                || (
+                    runtimeSettings.Current?.ManualJobsBypassQuietHours != true
+                    && runtimeSettings.IsQuietNow(
+                        quietHoursOptions?.Value ?? new QuietHoursConfig()
+                    )
+                )
+            )
+        )
+        {
+            await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
+        }
+
+        // When ManualJobsBypassQuietHours is enabled, keep polling the server during quiet hours:
+        // the server gates non-manual jobs per worker and returns only Manual jobs.
+        if (runtimeSettings?.Current?.ManualJobsBypassQuietHours == true)
+        {
+            return;
+        }
+
         // One value: the flag and the resume time come from the same clock read, so the log cannot
         // say "paused until " with no time.
         QuietHoursState state = quietHours.Current;
@@ -568,7 +600,22 @@ public class RemoteTaskProcessor(IServiceScopeFactory serviceScopeFactory) : Bac
                     persistentKeepAliveCts,
                     () => taskId,
                     id => new KeepAliveRequest { TaskId = id, Prefetch = true },
-                    keepAliveState.MarkTaskGone
+                    keepAliveState.MarkTaskGone,
+                    onResponse: ka =>
+                    {
+                        if (!string.IsNullOrEmpty(ka.WorkerSettingsJson))
+                        {
+                            runtimeSettings?.ApplyServerSettings(
+                                ka.WorkerSettingsJson,
+                                ka.WorkerSettingsHash
+                            );
+                        }
+
+                        if (ka.HasPauseRequested && ka.PauseRequested)
+                        {
+                            keepAliveState.CancelDrain();
+                        }
+                    }
                 );
 
                 // Hand the reserved task to the streaming loop; it owns the keep-alive from here.
@@ -688,6 +735,8 @@ public class RemoteTaskProcessor(IServiceScopeFactory serviceScopeFactory) : Bac
                 stoppingToken,
                 item.PersistentKeepAliveCts.Token
             );
+            using var drainCts = new CancellationTokenSource();
+            item.KeepAliveState.AttachDrainCts(drainCts);
 
             try
             {
@@ -697,7 +746,12 @@ public class RemoteTaskProcessor(IServiceScopeFactory serviceScopeFactory) : Bac
                         "Page-streaming split detection for task {TaskId}.",
                         item.TaskId
                     );
-                    await pageStreamClient.RunDetectionAsync(client, item.TaskId, streamCts.Token);
+                    await pageStreamClient.RunDetectionAsync(
+                        client,
+                        item.TaskId,
+                        streamCts.Token,
+                        drainCts.Token
+                    );
                 }
                 else
                 {
@@ -706,12 +760,45 @@ public class RemoteTaskProcessor(IServiceScopeFactory serviceScopeFactory) : Bac
                         client,
                         item.TaskId,
                         item.Profile,
-                        streamCts.Token
+                        streamCts.Token,
+                        drainCts.Token
                     );
                 }
 
                 // Completed without a soft failure; clear this task's counter.
                 _softFailures.Reset(item.TaskId);
+            }
+            catch (PageStreamPausedException)
+            {
+                // Cooperative pause between pages: in-flight page already uploaded and committed.
+                // Release the task back to the queue instead of reporting a failure.
+                _softFailures.Reset(item.TaskId);
+                string workerId = workerConfig?.Value.ResolveWorkerId() ?? Environment.MachineName;
+                logger.LogInformation(
+                    "Task {TaskId} paused cooperatively between pages; releasing back to server.",
+                    item.TaskId
+                );
+                try
+                {
+                    await client.ReleaseTaskAsync(
+                        new ReleaseTaskRequest
+                        {
+                            TaskId = item.TaskId,
+                            Reason = "Paused by server",
+                            WorkerId = workerId,
+                        },
+                        deadline: DateTime.UtcNow.AddSeconds(15),
+                        cancellationToken: stoppingToken
+                    );
+                }
+                catch (Exception releaseEx)
+                {
+                    logger.LogWarning(
+                        releaseEx,
+                        "Failed to release paused task {TaskId}; letting the server requeue it.",
+                        item.TaskId
+                    );
+                }
             }
             catch (OperationCanceledException)
             {
@@ -756,6 +843,7 @@ public class RemoteTaskProcessor(IServiceScopeFactory serviceScopeFactory) : Bac
             }
             finally
             {
+                item.KeepAliveState.DetachDrainCts();
                 await item.PersistentKeepAliveCts.CancelAsync();
                 try
                 {
@@ -833,9 +921,42 @@ public class RemoteTaskProcessor(IServiceScopeFactory serviceScopeFactory) : Bac
     private sealed class KeepAliveState
     {
         private int _taskGone;
+        private CancellationTokenSource? _drainCts;
+        private int _pauseRequested;
 
         public bool TaskGone => Volatile.Read(ref _taskGone) != 0;
 
         public void MarkTaskGone() => Interlocked.Exchange(ref _taskGone, 1);
+
+        public void AttachDrainCts(CancellationTokenSource drainCts)
+        {
+            Volatile.Write(ref _drainCts, drainCts);
+            if (Volatile.Read(ref _pauseRequested) != 0)
+            {
+                TryCancelDrain(drainCts);
+            }
+        }
+
+        public void DetachDrainCts() => Volatile.Write(ref _drainCts, null);
+
+        public void CancelDrain()
+        {
+            Interlocked.Exchange(ref _pauseRequested, 1);
+            TryCancelDrain(Volatile.Read(ref _drainCts));
+        }
+
+        private static void TryCancelDrain(CancellationTokenSource? cts)
+        {
+            if (cts is null)
+            {
+                return;
+            }
+
+            try
+            {
+                cts.Cancel();
+            }
+            catch (ObjectDisposedException) { }
+        }
     }
 }

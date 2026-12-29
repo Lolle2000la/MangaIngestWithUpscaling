@@ -7,6 +7,7 @@ using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
+using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Services.QuietHours;
 using Microsoft.EntityFrameworkCore;
 
@@ -68,7 +69,14 @@ public sealed record WorkerStatusSnapshot(
     int GroupUsedSlots,
     int GroupCapacity,
     bool ObeysQuietHours,
-    DateTime RegisteredAtUtc
+    DateTime RegisteredAtUtc,
+    bool IsPaused = false,
+    bool IsEphemeral = false,
+    bool IsOnline = true,
+    DateTime? LastSeenUtc = null,
+    IReadOnlyCollection<string>? DisabledCapabilities = null,
+    bool HasQuietHoursOverride = false,
+    bool ManualJobsBypassQuietHours = false
 );
 
 /// <summary>
@@ -100,6 +108,8 @@ public class UnifiedTaskScheduler : IDisposable
     private readonly ITaskLockService? _taskLockService;
     private readonly IDeletionMarkerManager? _deletionMarkers;
     private readonly IQuietHoursGate? _quietHours;
+    private WorkerSettingsService? _workerSettings;
+    private Action<string, bool>? _workerRemovedCallback;
     private readonly ILogger<UnifiedTaskScheduler> _logger;
 
     private readonly SemaphoreSlim _enqueueGate = new(1, 1);
@@ -145,6 +155,97 @@ public class UnifiedTaskScheduler : IDisposable
     public SpoolAdmissionController SpoolAdmission { get; }
     public TaskDefinitionCatalog Definitions => _definitions;
     public TaskHandlerRegistry Handlers => _handlers;
+    public bool GlobalMlPaused { get; private set; }
+
+    public void SetWorkerSettingsService(WorkerSettingsService workerSettings)
+    {
+        _workerSettings = workerSettings;
+    }
+
+    public void SetWorkerRemovedCallback(Action<string, bool>? callback)
+    {
+        _workerRemovedCallback = callback;
+    }
+
+    public void SetGlobalMlPaused(bool paused)
+    {
+        GlobalMlPaused = paused;
+        WorkersChanged?.Invoke();
+        if (!paused)
+        {
+            SignalWorkAvailable();
+        }
+    }
+
+    public bool IsWorkerEffectivelyPaused(string workerId)
+    {
+        lock (_stateLock)
+        {
+            if (!_workers.TryGetValue(workerId, out var entry))
+            {
+                return false;
+            }
+
+            return IsWorkerEffectivelyPaused(entry.Reg);
+        }
+    }
+
+    private bool IsWorkerEffectivelyPaused(WorkerRegistration worker)
+    {
+        bool isMlOrRemote =
+            worker.Kind == WorkerKind.Remote
+            || worker.Capabilities.Contains(TaskCapabilities.MlUpscale)
+            || worker.Capabilities.Contains(TaskCapabilities.MlSplitDetect);
+        if (!isMlOrRemote)
+        {
+            return false;
+        }
+
+        if (_workerSettings is not null)
+        {
+            return _workerSettings.IsPauseRequested(worker.WorkerId);
+        }
+
+        return GlobalMlPaused || worker.IsPaused;
+    }
+
+    public void UpdateWorkerRuntimePolicy(
+        string workerId,
+        bool isPaused,
+        IReadOnlySet<string> disabledCapabilities,
+        bool manualJobsBypassQuietHours,
+        QuietHoursConfig? quietHoursOverride
+    )
+    {
+        bool updated = false;
+        lock (_stateLock)
+        {
+            if (_workers.TryGetValue(workerId, out var entry))
+            {
+                entry.Reg.IsPaused = isPaused;
+                entry.Reg.DisabledCapabilities = disabledCapabilities;
+                entry.Reg.ManualJobsBypassQuietHours = manualJobsBypassQuietHours;
+                entry.Reg.QuietHoursOverride = quietHoursOverride;
+                updated = true;
+            }
+        }
+
+        if (updated)
+        {
+            WorkersChanged?.Invoke();
+            SignalWorkAvailable();
+        }
+    }
+
+    public string? GetAssignedWorkerId(int taskId)
+    {
+        lock (_stateLock)
+        {
+            return _activeLeases.TryGetValue(taskId, out ClaimedTaskLease? lease)
+                ? lease.Worker.WorkerId
+                : null;
+        }
+    }
 
     public event Func<PersistedTask, Task>? TaskChanged;
     public event Func<PersistedTask, Task>? TaskRemoved;
@@ -198,8 +299,14 @@ public class UnifiedTaskScheduler : IDisposable
     public void UnregisterWorker(string workerId)
     {
         bool removed;
+        bool isEphemeral = false;
         lock (_stateLock)
         {
+            if (_workers.TryGetValue(workerId, out var entry))
+            {
+                isEphemeral = entry.Reg.IsEphemeral;
+            }
+
             removed = _workers.Remove(workerId);
             if (removed)
             {
@@ -217,6 +324,7 @@ public class UnifiedTaskScheduler : IDisposable
 
         if (removed)
         {
+            _workerRemovedCallback?.Invoke(workerId, isEphemeral);
             WorkersChanged?.Invoke();
         }
     }
@@ -228,7 +336,7 @@ public class UnifiedTaskScheduler : IDisposable
     public int UnregisterStaleWorkers(TimeSpan maxIdle)
     {
         DateTime cutoff = DateTime.UtcNow - maxIdle;
-        int removedCount = 0;
+        List<(string WorkerId, bool IsEphemeral)> removedWorkers = [];
 
         lock (_stateLock)
         {
@@ -236,24 +344,24 @@ public class UnifiedTaskScheduler : IDisposable
                 .Values.Select(l => l.Worker.WorkerId)
                 .ToHashSet(StringComparer.Ordinal);
 
-            var staleIds = _workers
+            var staleEntries = _workers
                 .Where(kvp =>
                     kvp.Value.Reg.Kind == WorkerKind.Remote
                     && kvp.Value.RegisteredAtUtc < cutoff
                     && !busyWorkerIds.Contains(kvp.Key)
                 )
-                .Select(kvp => kvp.Key)
+                .Select(kvp => (kvp.Key, kvp.Value.Reg.IsEphemeral))
                 .ToList();
 
-            foreach (string id in staleIds)
+            foreach ((string id, bool isEphemeral) in staleEntries)
             {
                 if (_workers.Remove(id))
                 {
-                    removedCount++;
+                    removedWorkers.Add((id, isEphemeral));
                 }
             }
 
-            if (removedCount > 0)
+            if (removedWorkers.Count > 0)
             {
                 var remainingGroups = _workers.Values.Select(w => w.Reg.GroupId).ToHashSet();
                 foreach (string groupId in _groups.Keys.ToList())
@@ -266,12 +374,17 @@ public class UnifiedTaskScheduler : IDisposable
             }
         }
 
-        if (removedCount > 0)
+        if (removedWorkers.Count > 0)
         {
+            foreach ((string id, bool isEphemeral) in removedWorkers)
+            {
+                _workerRemovedCallback?.Invoke(id, isEphemeral);
+            }
+
             WorkersChanged?.Invoke();
         }
 
-        return removedCount;
+        return removedWorkers.Count;
     }
 
     public IReadOnlyList<WorkerStatusSnapshot> GetWorkersSnapshot()
@@ -283,6 +396,7 @@ public class UnifiedTaskScheduler : IDisposable
             {
                 int active = _activeLeases.Values.Count(l => l.Worker.WorkerId == reg.WorkerId);
                 ProcessorGroupState? group = _groups.GetValueOrDefault(reg.GroupId);
+                WorkerSettings? ws = _workerSettings?.TryGetWorkerSettings(reg.WorkerId);
                 result.Add(
                     new WorkerStatusSnapshot(
                         reg.WorkerId,
@@ -294,14 +408,66 @@ public class UnifiedTaskScheduler : IDisposable
                         active,
                         group?.UsedSlots ?? 0,
                         group?.Capacity ?? reg.GroupCapacity,
-                        reg.ObeysQuietHours,
-                        registeredAt
+                        reg.ObeysQuietHours || reg.QuietHoursOverride is not null,
+                        registeredAt,
+                        IsPaused: IsWorkerEffectivelyPaused(reg),
+                        IsEphemeral: reg.IsEphemeral,
+                        IsOnline: true,
+                        LastSeenUtc: ws?.LastSeenUtc,
+                        DisabledCapabilities: reg.DisabledCapabilities.ToArray(),
+                        HasQuietHoursOverride: reg.QuietHoursOverride is not null,
+                        ManualJobsBypassQuietHours: reg.ManualJobsBypassQuietHours
                     )
                 );
             }
 
             return result;
         }
+    }
+
+    public IReadOnlyList<WorkerStatusSnapshot> GetAllWorkerStatusesIncludingOffline()
+    {
+        var live = GetWorkersSnapshot().ToList();
+        if (_workerSettings is null)
+        {
+            return live;
+        }
+
+        var onlineIds = live.Select(w => w.WorkerId).ToHashSet(StringComparer.Ordinal);
+        foreach (WorkerSettings ws in _workerSettings.GetAllWorkerSettings())
+        {
+            if (onlineIds.Contains(ws.WorkerId) || ws.IsEphemeral)
+            {
+                continue;
+            }
+
+            IReadOnlySet<string> disabled = _workerSettings.GetDisabledCapabilities(ws.WorkerId);
+            QuietHoursConfig? qh = _workerSettings.GetQuietHoursOverride(ws.WorkerId);
+            live.Add(
+                new WorkerStatusSnapshot(
+                    ws.WorkerId,
+                    ws.WorkerId,
+                    WorkerKind.Remote,
+                    string.IsNullOrWhiteSpace(ws.DisplayName) ? ws.WorkerId : ws.DisplayName,
+                    [],
+                    EngineIdentity: null,
+                    ActiveTasks: 0,
+                    GroupUsedSlots: 0,
+                    GroupCapacity: 0,
+                    ObeysQuietHours: qh is not null,
+                    RegisteredAtUtc: ws.CreatedAt,
+                    IsPaused: GlobalMlPaused || ws.IsPaused,
+                    IsEphemeral: ws.IsEphemeral,
+                    IsOnline: false,
+                    LastSeenUtc: ws.LastSeenUtc,
+                    DisabledCapabilities: disabled.ToArray(),
+                    HasQuietHoursOverride: qh is not null,
+                    ManualJobsBypassQuietHours: ws.ManualJobsBypassQuietHours
+                )
+            );
+        }
+
+        return live;
     }
 
     public bool IsTaskRunning(int taskId)
@@ -786,7 +952,7 @@ public class UnifiedTaskScheduler : IDisposable
             worker = entry.Reg;
         }
 
-        if (worker.ObeysQuietHours && _quietHours?.Current.IsQuiet == true)
+        if (IsWorkerEffectivelyPaused(worker))
         {
             return null;
         }
@@ -849,13 +1015,37 @@ public class UnifiedTaskScheduler : IDisposable
                     continue;
                 }
 
+                // 2.5. Per-candidate quiet hours gate
+                bool obeysQuiet =
+                    worker.ObeysQuietHours
+                    || _workerSettings?.GetQuietHoursOverride(worker.WorkerId) is not null;
+                if (obeysQuiet)
+                {
+                    bool isQuiet = _workerSettings is not null
+                        ? _workerSettings.IsQuietNowForWorker(
+                            worker.WorkerId,
+                            candidate.Job?.Origin
+                        )
+                        : (worker.ObeysQuietHours && _quietHours?.Current.IsQuiet == true);
+                    if (isQuiet)
+                    {
+                        candidate.WaitingReason = "Waiting for quiet hours";
+                        continue;
+                    }
+                }
+
                 // 3. Locality & capability match
                 bool localityMatch =
                     candidate.Locality == TaskLocality.RemoteAllowed
                     || worker.Kind == WorkerKind.Local;
+                IReadOnlySet<string> disabledCaps = _workerSettings?.GetDisabledCapabilities(
+                    worker.WorkerId
+                ) ?? worker.DisabledCapabilities;
                 bool capsMatch =
                     localityMatch
-                    && candidate.RequiredCapabilities.All(cap => worker.Capabilities.Contains(cap));
+                    && candidate.RequiredCapabilities.All(cap =>
+                        worker.Capabilities.Contains(cap) && !disabledCaps.Contains(cap)
+                    );
 
                 // 4. Live lock conflict check (and writer-preference barrier for exclusive waiters)
                 IReadOnlyList<ResolvedLockTarget> reqLocks = resolvedLocks.GetValueOrDefault(
@@ -1324,6 +1514,104 @@ public class UnifiedTaskScheduler : IDisposable
                 ReleaseLease(taskId);
             }
         }
+    }
+
+    public async Task<bool> ReleaseTaskForPauseAsync(
+        int taskId,
+        string reason,
+        CancellationToken cancellationToken = default,
+        string? expectedWorkerId = null
+    )
+    {
+        ClaimedTaskLease? lease = GetActiveLease(taskId);
+        if (
+            !string.IsNullOrWhiteSpace(expectedWorkerId)
+            && lease is not null
+            && !string.Equals(lease.Worker.WorkerId, expectedWorkerId, StringComparison.Ordinal)
+        )
+        {
+            _logger.LogWarning(
+                "Ignoring ReleaseTask for task {TaskId} from stale worker {CallerWorkerId}; active lease belongs to {OwnerWorkerId}.",
+                taskId,
+                expectedWorkerId,
+                lease.Worker.WorkerId
+            );
+            return false;
+        }
+
+        int affected;
+        bool releaseLease = false;
+        try
+        {
+            using IServiceScope scope = _scopeFactory.CreateScope();
+            var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            PersistedTask? row = await dbContext
+                .PersistedTasks.FirstOrDefaultAsync(
+                    t => t.Id == taskId && t.Status == PersistedTaskStatus.Processing,
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
+            if (
+                row is not null
+                && !string.IsNullOrWhiteSpace(expectedWorkerId)
+                && !string.Equals(row.AssignedWorkerId, expectedWorkerId, StringComparison.Ordinal)
+            )
+            {
+                _logger.LogWarning(
+                    "Ignoring ReleaseTask for task {TaskId} from stale worker {CallerWorkerId}; DB row belongs to {OwnerWorkerId}.",
+                    taskId,
+                    expectedWorkerId,
+                    row.AssignedWorkerId
+                );
+                return false;
+            }
+
+            if (row is not null)
+            {
+                releaseLease = true;
+                row.Status = PersistedTaskStatus.Pending;
+                row.AssignedWorkerId = null;
+                row.LeaseExpiresAtUtc = null;
+                row.NotBeforeUtc = null;
+                row.WaitingReason = reason;
+                row.IsRemote = false;
+                await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                affected = 1;
+            }
+            else
+            {
+                affected = 0;
+            }
+
+            if (affected > 0 && lease is not null)
+            {
+                lease.Task.Status = PersistedTaskStatus.Pending;
+                lease.Task.AssignedWorkerId = null;
+                lease.Task.LeaseExpiresAtUtc = null;
+                lease.Task.NotBeforeUtc = null;
+                lease.Task.WaitingReason = reason;
+                lease.Task.IsRemote = false;
+                await NotifyTaskChangedAsync(lease.Task).ConfigureAwait(false);
+            }
+            else if (row is not null)
+            {
+                await NotifyTaskChangedAsync(row).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            if (releaseLease && lease is not null)
+            {
+                ReleaseLease(taskId);
+            }
+        }
+
+        if (affected > 0)
+        {
+            SignalWorkAvailable();
+        }
+
+        return affected > 0;
     }
 
     public async Task CancelFinishedAsync(
@@ -2220,6 +2508,13 @@ public class UnifiedTaskScheduler : IDisposable
         if (byPrio != 0)
         {
             return byPrio;
+        }
+
+        bool aManual = TaskJob.IsManualOrigin(a.Job?.Origin);
+        bool bManual = TaskJob.IsManualOrigin(b.Job?.Origin);
+        if (aManual != bManual)
+        {
+            return aManual ? -1 : 1;
         }
 
         if (

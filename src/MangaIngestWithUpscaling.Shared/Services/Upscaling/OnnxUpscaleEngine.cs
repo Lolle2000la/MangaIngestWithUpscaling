@@ -937,7 +937,14 @@ public class OnnxUpscaleEngine(
             string pipelineFingerprint = spoolContext?.PipelineFingerprint
                 is { Length: > 0 } suppliedPipeline
                 ? suppliedPipeline
-                : ComputePipelineFingerprint(cfg, engineIdentity, scale, format, quality);
+                : ComputePipelineFingerprint(
+                    cfg,
+                    engineIdentity,
+                    scale,
+                    format,
+                    quality,
+                    spoolContext?.PreprocessingFingerprint
+                );
 
             string sourceFingerprint = spoolContext?.SourceFingerprint
                 is { Length: > 0 } suppliedSource
@@ -1956,10 +1963,13 @@ public class OnnxUpscaleEngine(
         string engineIdentity,
         int scale,
         CompressionFormat format,
-        int? quality
+        int? quality,
+        string? preprocessingFingerprintOverride = null
     )
     {
-        ImagePreprocessingOptions preprocessing = ImagePreprocessingOptions.FromConfig(cfg);
+        string preprocessingFingerprint = !string.IsNullOrEmpty(preprocessingFingerprintOverride)
+            ? preprocessingFingerprintOverride
+            : ImagePreprocessingFingerprint.Compute(ImagePreprocessingOptions.FromConfig(cfg));
         var material = new StringBuilder("local-cbz-pipeline|v1|");
         material.Append("input=cbz|");
         material.Append("format=").Append((int)format).Append('|');
@@ -1971,10 +1981,7 @@ public class OnnxUpscaleEngine(
             .Append('|');
         // Preprocessing is deliberately separate from the engine identity: the local whole-CBZ path
         // owns preprocessing while the worker engine identity excludes server-owned preprocessing.
-        material
-            .Append("preprocessing=")
-            .Append(ImagePreprocessingFingerprint.Compute(preprocessing))
-            .Append('|');
+        material.Append("preprocessing=").Append(preprocessingFingerprint).Append('|');
         // Everything engine-specific (backend, precision, tiling, architectures, memory budget,
         // AVIF encoder/chroma, models/build/runtime and CudaPreferNhwc) comes from the canonical
         // engine identity so these inputs cannot drift from what a worker hashes.

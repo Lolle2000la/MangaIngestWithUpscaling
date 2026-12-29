@@ -1,0 +1,169 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <xsd:schema id="root" xmlns="" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:msdata="urn:schemas-microsoft-com:xml-msdata">
+    <xsd:import namespace="http://www.w3.org/XML/1998/namespace" />
+    <xsd:element name="root" msdata:IsDataSet="true">
+      <xsd:complexType>
+        <xsd:choice maxOccurs="unbounded">
+          <xsd:element name="metadata">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" />
+              </xsd:sequence>
+              <xsd:attribute name="name" use="required" type="xsd:string" />
+              <xsd:attribute name="type" type="xsd:string" />
+              <xsd:attribute name="mimetype" type="xsd:string" />
+              <xsd:attribute ref="xml:space" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="assembly">
+            <xsd:complexType>
+              <xsd:attribute name="alias" type="xsd:string" />
+              <xsd:attribute name="name" type="xsd:string" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="data">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" msdata:Ordinal="1" />
+                <xsd:element name="comment" type="xsd:string" minOccurs="0" msdata:Ordinal="2" />
+              </xsd:sequence>
+              <xsd:attribute name="name" type="xsd:string" use="required" msdata:Ordinal="1" />
+              <xsd:attribute name="type" type="xsd:string" msdata:Ordinal="3" />
+              <xsd:attribute name="mimetype" type="xsd:string" msdata:Ordinal="4" />
+              <xsd:attribute ref="xml:space" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="resheader">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" msdata:Ordinal="1" />
+              </xsd:sequence>
+              <xsd:attribute name="name" type="xsd:string" use="required" />
+            </xsd:complexType>
+          </xsd:element>
+        </xsd:choice>
+      </xsd:complexType>
+    </xsd:element>
+  </xsd:schema>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>2.0</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <data name="Title" xml:space="preserve">
+    <value>ワーカー設定</value>
+  </data>
+  <data name="Ephemeral" xml:space="preserve">
+    <value>一時</value>
+  </data>
+  <data name="DisplayName" xml:space="preserve">
+    <value>表示名</value>
+  </data>
+  <data name="IsPaused" xml:space="preserve">
+    <value>一時停止</value>
+  </data>
+  <data name="ManualJobsBypassQuietHours" xml:space="preserve">
+    <value>手動ジョブは静かな時間帯をバイパス</value>
+  </data>
+  <data name="Section_QuietHours" xml:space="preserve">
+    <value>静かな時間帯の上書き</value>
+  </data>
+  <data name="OverrideQuietHours" xml:space="preserve">
+    <value>サーバーの静かな時間帯を上書き</value>
+  </data>
+  <data name="QuietHours_Enabled" xml:space="preserve">
+    <value>有効</value>
+  </data>
+  <data name="QuietHours_TimeZone" xml:space="preserve">
+    <value>タイムゾーン (IANA ID)</value>
+  </data>
+  <data name="QuietHours_Start" xml:space="preserve">
+    <value>開始 (HH:mm)</value>
+  </data>
+  <data name="QuietHours_End" xml:space="preserve">
+    <value>終了 (HH:mm)</value>
+  </data>
+  <data name="Section_Capabilities" xml:space="preserve">
+    <value>機能</value>
+  </data>
+  <data name="DisabledCapabilities" xml:space="preserve">
+    <value>無効な機能 / 重量モデル</value>
+  </data>
+  <data name="DisabledCapabilities_Help" xml:space="preserve">
+    <value>このワーカーで無効にする機能またはモデルタグをカンマ区切りで指定します (例: model:heavy-arch)。</value>
+  </data>
+  <data name="Section_RuntimeOverrides" xml:space="preserve">
+    <value>ランタイム設定の上書き</value>
+  </data>
+  <data name="RuntimeOverrides_Help" xml:space="preserve">
+    <value>空またはデフォルトのままにすると、ワーカー自身の設定値が使用されます。</value>
+  </data>
+  <data name="PageLookahead" xml:space="preserve">
+    <value>ページ先読み</value>
+  </data>
+  <data name="PageGrouping" xml:space="preserve">
+    <value>ページグループ化</value>
+  </data>
+  <data name="TileSize" xml:space="preserve">
+    <value>タイルサイズ</value>
+  </data>
+  <data name="VramUtilizationFraction" xml:space="preserve">
+    <value>VRAM 使用率 (0–1]</value>
+  </data>
+  <data name="UseFp16" xml:space="preserve">
+    <value>FP16 を使用</value>
+  </data>
+  <data name="MaxCachedSessions" xml:space="preserve">
+    <value>最大キャッシュセッション数</value>
+  </data>
+  <data name="AvifEncoder" xml:space="preserve">
+    <value>AVIF エンコーダー</value>
+  </data>
+  <data name="AvifGpuChroma" xml:space="preserve">
+    <value>AVIF GPU クロマ</value>
+  </data>
+  <data name="TriState_Default" xml:space="preserve">
+    <value>デフォルト</value>
+  </data>
+  <data name="TriState_Enabled" xml:space="preserve">
+    <value>有効</value>
+  </data>
+  <data name="TriState_Disabled" xml:space="preserve">
+    <value>無効</value>
+  </data>
+  <data name="Cancel" xml:space="preserve">
+    <value>キャンセル</value>
+  </data>
+  <data name="Save" xml:space="preserve">
+    <value>保存</value>
+  </data>
+  <data name="Validation_PageLookahead" xml:space="preserve">
+    <value>ページ先読みは 0 以上である必要があります。</value>
+  </data>
+  <data name="Validation_TileSize" xml:space="preserve">
+    <value>タイルサイズは 0 以上である必要があります。</value>
+  </data>
+  <data name="Validation_MaxCachedSessions" xml:space="preserve">
+    <value>最大キャッシュセッション数は 0 以上である必要があります。</value>
+  </data>
+  <data name="Validation_VramFraction" xml:space="preserve">
+    <value>VRAM 使用率は 0 より大きく 1 以下である必要があります。</value>
+  </data>
+  <data name="Validation_TimeFormat" xml:space="preserve">
+    <value>静かな時間帯の開始・終了は HH:mm 形式で入力してください。</value>
+  </data>
+  <data name="Validation_TimeRequired" xml:space="preserve">
+    <value>静かな時間帯の上書きが有効な場合、開始・終了時刻は必須です。</value>
+  </data>
+  <data name="Validation_TimeZone" xml:space="preserve">
+    <value>タイムゾーンは有効な IANA またはシステムタイムゾーン ID である必要があります。</value>
+  </data>
+</root>
