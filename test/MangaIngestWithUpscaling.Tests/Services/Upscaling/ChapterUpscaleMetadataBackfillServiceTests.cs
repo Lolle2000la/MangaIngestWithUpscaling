@@ -105,7 +105,10 @@ public class ChapterUpscaleMetadataBackfillServiceTests : IAsyncDisposable
         Assert.Equal(1, summary.BatchesProcessed);
         Assert.Equal(
             2,
-            await _context.ChapterPageUpscales.CountAsync(p => p.ChapterId == chapters[0].Id, ct)
+            await _context.ChapterPageUpscales.CountAsync(
+                p => p.ChapterPage.ChapterId == chapters[0].Id,
+                ct
+            )
         );
         Assert.Equal(1, await _context.UpscaleModelFiles.CountAsync(ct));
         ChapterUpscaleSyncState state0 = await _context
@@ -502,10 +505,11 @@ public class ChapterUpscaleMetadataBackfillServiceTests : IAsyncDisposable
 
         List<ChapterPageUpscale> rows = await _context
             .ChapterPageUpscales.AsNoTracking()
-            .Where(p => p.ChapterId == chapters[0].Id)
-            .OrderBy(p => p.PageIndex)
+            .Include(p => p.ChapterPage)
+            .Where(p => p.ChapterPage.ChapterId == chapters[0].Id)
+            .OrderBy(p => p.ChapterPage.PageIndex)
             .ToListAsync(ct);
-        Assert.Equal([0, 1], rows.Select(r => r.PageIndex).ToArray());
+        Assert.Equal([0, 1], rows.Select(r => r.ChapterPage.PageIndex).ToArray());
         Assert.All(rows, row => Assert.Equal(ScaleFactor.ThreeX, row.ScaleFactor));
         Assert.Equal(["001.jpg", "002.jpg"], rows.Select(r => r.OutputEntryName).ToArray());
         ChapterUpscaleSyncState state = await _context
@@ -537,11 +541,18 @@ public class ChapterUpscaleMetadataBackfillServiceTests : IAsyncDisposable
                 )
             )
         );
+        var existingPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+        {
+            ChapterId = chapters[0].Id,
+            PageIndex = 0,
+        };
+        _context.ChapterPages.Add(existingPage);
+        await _context.SaveChangesAsync(ct);
+
         _context.ChapterPageUpscales.Add(
             new ChapterPageUpscale
             {
-                ChapterId = chapters[0].Id,
-                PageIndex = 0,
+                ChapterPageId = existingPage.Id,
                 OutputEntryName = "existing.jpg",
             }
         );
@@ -553,7 +564,8 @@ public class ChapterUpscaleMetadataBackfillServiceTests : IAsyncDisposable
         Assert.Equal(1, summary.ChaptersUnreadable);
         ChapterPageUpscale row = await _context
             .ChapterPageUpscales.AsNoTracking()
-            .SingleAsync(p => p.ChapterId == chapters[0].Id, ct);
+            .Include(p => p.ChapterPage)
+            .SingleAsync(p => p.ChapterPage.ChapterId == chapters[0].Id, ct);
         Assert.Equal("existing.jpg", row.OutputEntryName);
         ChapterUpscaleSyncState state = await _context
             .ChapterUpscaleSyncStates.AsNoTracking()
@@ -606,9 +618,10 @@ public class ChapterUpscaleMetadataBackfillServiceTests : IAsyncDisposable
         Assert.Equal(1, summary.ChaptersSynced);
         List<ChapterPageUpscale> rows = await _context
             .ChapterPageUpscales.AsNoTracking()
+            .Include(p => p.ChapterPage)
             .Include(p => p.ModelFile)
-            .Where(p => p.ChapterId == chapters[0].Id)
-            .OrderBy(p => p.PageIndex)
+            .Where(p => p.ChapterPage.ChapterId == chapters[0].Id)
+            .OrderBy(p => p.ChapterPage.PageIndex)
             .ToListAsync(ct);
         Assert.Equal(2, rows.Count);
         Assert.Equal(UpscaleModel.MangaJaNai2x1200pV1Esrgan70k, rows[0].Model);
@@ -616,18 +629,18 @@ public class ChapterUpscaleMetadataBackfillServiceTests : IAsyncDisposable
             UpscaleModelMapping.GetFileName(UpscaleModel.MangaJaNai2x1200pV1Esrgan70k),
             rows[0].ModelFile!.FileName
         );
-        Assert.Equal("scans/001.jpg", rows[0].SourceEntryName);
+        Assert.Equal("scans/001.jpg", rows[0].ChapterPage.EntryName);
         Assert.Equal("001.jpg", rows[0].OutputEntryName);
         Assert.Equal(CompressionFormat.Webp, rows[0].CompressionFormat);
         Assert.Equal(85, rows[0].Quality);
         Assert.Equal(1200, rows[0].MaxDimension);
         Assert.True(rows[0].MaxDimensionApplied);
-        Assert.Equal(100, rows[0].OriginalWidth);
+        Assert.Equal(100, rows[0].ChapterPage.Width);
         Assert.Equal(400, rows[0].UpscaledWidth);
 
         Assert.Null(rows[1].Model);
         Assert.Equal("custom.onnx", rows[1].ModelFile!.FileName);
-        Assert.Equal("002.png", rows[1].SourceEntryName);
+        Assert.Equal("002.png", rows[1].ChapterPage.EntryName);
         Assert.Equal("002.png", rows[1].OutputEntryName);
         Assert.Equal(ScaleFactor.TwoX, rows[1].ScaleFactor);
         Assert.Equal(CompressionFormat.Png, rows[1].CompressionFormat);
@@ -675,10 +688,11 @@ public class ChapterUpscaleMetadataBackfillServiceTests : IAsyncDisposable
         Assert.Equal(1, summary.ChaptersSynced);
         List<ChapterPageUpscale> rows = await _context
             .ChapterPageUpscales.AsNoTracking()
-            .Where(p => p.ChapterId == chapters[0].Id)
-            .OrderBy(p => p.PageIndex)
+            .Include(p => p.ChapterPage)
+            .Where(p => p.ChapterPage.ChapterId == chapters[0].Id)
+            .OrderBy(p => p.ChapterPage.PageIndex)
             .ToListAsync(ct);
-        Assert.Equal(["scans/001.jpg", "scans/010.png"], rows.Select(r => r.SourceEntryName));
+        Assert.Equal(["scans/001.jpg", "scans/010.png"], rows.Select(r => r.ChapterPage.EntryName));
         Assert.Equal(["001.webp", "010.webp"], rows.Select(r => r.OutputEntryName));
     }
 
@@ -722,15 +736,16 @@ public class ChapterUpscaleMetadataBackfillServiceTests : IAsyncDisposable
 
         var firstProjection = await _context
             .ChapterPageUpscales.AsNoTracking()
-            .OrderBy(p => p.ChapterId)
-            .ThenBy(p => p.PageIndex)
+            .Include(p => p.ChapterPage)
+            .OrderBy(p => p.ChapterPage.ChapterId)
+            .ThenBy(p => p.ChapterPage.PageIndex)
             .Select(p => new
             {
-                p.ChapterId,
-                p.PageIndex,
+                p.ChapterPage.ChapterId,
+                p.ChapterPage.PageIndex,
                 p.Model,
                 p.ModelFileId,
-                p.SourceEntryName,
+                SourceEntryName = p.ChapterPage.EntryName,
                 p.OutputEntryName,
             })
             .ToListAsync(ct);
@@ -766,15 +781,16 @@ public class ChapterUpscaleMetadataBackfillServiceTests : IAsyncDisposable
         Assert.Empty(_context.ChangeTracker.Entries<UpscaleModelFile>());
         var secondProjection = await _context
             .ChapterPageUpscales.AsNoTracking()
-            .OrderBy(p => p.ChapterId)
-            .ThenBy(p => p.PageIndex)
+            .Include(p => p.ChapterPage)
+            .OrderBy(p => p.ChapterPage.ChapterId)
+            .ThenBy(p => p.ChapterPage.PageIndex)
             .Select(p => new
             {
-                p.ChapterId,
-                p.PageIndex,
+                p.ChapterPage.ChapterId,
+                p.ChapterPage.PageIndex,
                 p.Model,
                 p.ModelFileId,
-                p.SourceEntryName,
+                SourceEntryName = p.ChapterPage.EntryName,
                 p.OutputEntryName,
             })
             .ToListAsync(ct);

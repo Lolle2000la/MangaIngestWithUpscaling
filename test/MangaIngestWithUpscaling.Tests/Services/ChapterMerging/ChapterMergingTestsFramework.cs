@@ -3372,19 +3372,22 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
         await context.SaveChangesAsync(TestContext.Current.CancellationToken);
 
         // Stale metadata describing the upscaled archive the transition invalidates.
+        var page0 = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+        {
+            ChapterId = existingMergedChapter.Id,
+            PageIndex = 0,
+        };
+        var page1 = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+        {
+            ChapterId = existingMergedChapter.Id,
+            PageIndex = 1,
+        };
+        context.ChapterPages.AddRange(page0, page1);
+        await context.SaveChangesAsync(TestContext.Current.CancellationToken);
+
         context.ChapterPageUpscales.AddRange(
-            new ChapterPageUpscale
-            {
-                ChapterId = existingMergedChapter.Id,
-                PageIndex = 0,
-                Quality = 90,
-            },
-            new ChapterPageUpscale
-            {
-                ChapterId = existingMergedChapter.Id,
-                PageIndex = 1,
-                Quality = 80,
-            }
+            new ChapterPageUpscale { ChapterPageId = page0.Id, Quality = 90 },
+            new ChapterPageUpscale { ChapterPageId = page1.Id, Quality = 80 }
         );
         context.ChapterUpscaleSyncStates.Add(
             new ChapterUpscaleSyncState
@@ -3445,7 +3448,7 @@ public class PartialUpscalingMergeTests : IAsyncDisposable
         Assert.Equal(
             0,
             await context.ChapterPageUpscales.CountAsync(
-                p => p.ChapterId == existingMergedChapter.Id,
+                p => p.ChapterPage.ChapterId == existingMergedChapter.Id,
                 TestContext.Current.CancellationToken
             )
         );

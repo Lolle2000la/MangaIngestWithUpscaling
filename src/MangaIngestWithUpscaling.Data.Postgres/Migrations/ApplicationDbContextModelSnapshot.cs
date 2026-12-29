@@ -541,12 +541,57 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                     b.ToTable("Chapters");
                 });
 
-            modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPageUpscale", b =>
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage", b =>
                 {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer");
+
+                    NpgsqlPropertyBuilderExtensions.UseIdentityByDefaultColumn(b.Property<int>("Id"));
+
                     b.Property<int>("ChapterId")
                         .HasColumnType("integer");
 
+                    b.Property<string>("ContentHash")
+                        .HasColumnType("text");
+
+                    b.Property<string>("EntryName")
+                        .HasColumnType("text");
+
+                    b.Property<long?>("FileSizeBytes")
+                        .HasColumnType("bigint");
+
+                    b.Property<string>("Format")
+                        .HasColumnType("text");
+
+                    b.Property<int?>("Height")
+                        .HasColumnType("integer");
+
+                    b.Property<bool?>("IsGrayscale")
+                        .HasColumnType("boolean");
+
                     b.Property<int>("PageIndex")
+                        .HasColumnType("integer");
+
+                    b.Property<decimal?>("PerceptualHash")
+                        .HasColumnType("numeric(20,0)");
+
+                    b.Property<int?>("Width")
+                        .HasColumnType("integer");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("PerceptualHash");
+
+                    b.HasIndex("ChapterId", "PageIndex")
+                        .IsUnique();
+
+                    b.ToTable("ChapterPages");
+                });
+
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPageUpscale", b =>
+                {
+                    b.Property<int>("ChapterPageId")
                         .HasColumnType("integer");
 
                     b.Property<int?>("CompressionFormat")
@@ -554,9 +599,6 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
 
                     b.Property<int?>("ExecutionSide")
                         .HasColumnType("integer");
-
-                    b.Property<bool?>("IsGrayscale")
-                        .HasColumnType("boolean");
 
                     b.Property<int?>("MaxDimension")
                         .HasColumnType("integer");
@@ -571,12 +613,6 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                         .HasColumnType("integer");
 
                     b.Property<int?>("ModelFileId")
-                        .HasColumnType("integer");
-
-                    b.Property<int?>("OriginalHeight")
-                        .HasColumnType("integer");
-
-                    b.Property<int?>("OriginalWidth")
                         .HasColumnType("integer");
 
                     b.Property<string>("OutputEntryName")
@@ -597,9 +633,6 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                     b.Property<double?>("SmartDownscaleFactor")
                         .HasColumnType("double precision");
 
-                    b.Property<string>("SourceEntryName")
-                        .HasColumnType("text");
-
                     b.Property<DateTime?>("UpscaledAtUtc")
                         .HasColumnType("timestamp with time zone");
 
@@ -612,7 +645,7 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                     b.Property<string>("UpscalerVersion")
                         .HasColumnType("text");
 
-                    b.HasKey("ChapterId", "PageIndex");
+                    b.HasKey("ChapterPageId");
 
                     b.HasIndex("ModelFileId");
 
@@ -1280,11 +1313,22 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                     b.Navigation("UpscalerProfile");
                 });
 
-            modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPageUpscale", b =>
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage", b =>
                 {
                     b.HasOne("MangaIngestWithUpscaling.Data.LibraryManagement.Chapter", "Chapter")
                         .WithMany()
                         .HasForeignKey("ChapterId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+
+                    b.Navigation("Chapter");
+                });
+
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPageUpscale", b =>
+                {
+                    b.HasOne("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage", "ChapterPage")
+                        .WithOne("Upscale")
+                        .HasForeignKey("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPageUpscale", "ChapterPageId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
 
@@ -1293,7 +1337,7 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                         .HasForeignKey("ModelFileId")
                         .OnDelete(DeleteBehavior.Restrict);
 
-                    b.Navigation("Chapter");
+                    b.Navigation("ChapterPage");
 
                     b.Navigation("ModelFile");
                 });
@@ -1462,6 +1506,11 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
             modelBuilder.Entity("MangaIngestWithUpscaling.Data.BackgroundTaskQueue.TaskJob", b =>
                 {
                     b.Navigation("Tasks");
+                });
+
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage", b =>
+                {
+                    b.Navigation("Upscale");
                 });
 
             modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.Library", b =>

@@ -92,9 +92,10 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
 
         List<ChapterPageUpscale> rows = await _context
             .ChapterPageUpscales.AsNoTracking()
+            .Include(p => p.ChapterPage)
             .Include(p => p.ModelFile)
-            .Where(p => p.ChapterId == chapter.Id)
-            .OrderBy(p => p.PageIndex)
+            .Where(p => p.ChapterPage.ChapterId == chapter.Id)
+            .OrderBy(p => p.ChapterPage.PageIndex)
             .ToListAsync(ct);
         Assert.Equal(2, rows.Count);
         Assert.Equal(UpscaleModel.MangaJaNai2x1200pV1Esrgan70k, rows[0].Model);
@@ -107,15 +108,15 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
         Assert.Equal("b.onnx", rows[1].ModelFile!.FileName);
         Assert.Equal(UpscaleExecutionSide.Worker, rows[1].ExecutionSide);
         Assert.Equal(new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc), rows[1].UpscaledAtUtc);
-        Assert.Equal(100, rows[1].OriginalWidth);
+        Assert.Equal(100, rows[1].ChapterPage.Width);
         Assert.Equal(800, rows[1].UpscaledHeight);
 
         // A marker page names its output by the extension-less stem; the archive's actual image
         // entries supply the authoritative output name (natural order: 001.jpg, 002.png). A
         // missing raw source name is completed from the same entry.
-        Assert.Equal("001.jpg", rows[0].SourceEntryName);
+        Assert.Equal("001.jpg", rows[0].ChapterPage.EntryName);
         Assert.Equal("001.jpg", rows[0].OutputEntryName);
-        Assert.Equal("002.png", rows[1].SourceEntryName);
+        Assert.Equal("002.png", rows[1].ChapterPage.EntryName);
         Assert.Equal("002.png", rows[1].OutputEntryName);
         // Pages without an encoding override inherit the root profile's encoding and quality.
         Assert.All(rows, r =>
@@ -177,14 +178,15 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
 
         List<ChapterPageUpscale> rows = await _context
             .ChapterPageUpscales.AsNoTracking()
-            .Where(p => p.ChapterId == chapter.Id)
-            .OrderBy(p => p.PageIndex)
+            .Include(p => p.ChapterPage)
+            .Where(p => p.ChapterPage.ChapterId == chapter.Id)
+            .OrderBy(p => p.ChapterPage.PageIndex)
             .ToListAsync(ct);
         Assert.Equal(2, rows.Count);
 
         // The marker's raw source name survives (the archive attests the output, not the source),
         // and the output side is the archive's actual entry.
-        Assert.Equal("pages/001.jpg", rows[0].SourceEntryName);
+        Assert.Equal("pages/001.jpg", rows[0].ChapterPage.EntryName);
         Assert.Equal("001.jpg", rows[0].OutputEntryName);
         // Avif is the defined value 0: it must survive the sync as 0, not collapse to NULL the way
         // the other nullable per-page enums collapse their Unknown (0).
@@ -194,14 +196,14 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
         Assert.Equal(1500, rows[0].MaxDimension);
         Assert.True(rows[0].MaxDimensionSelected);
         Assert.True(rows[0].MaxDimensionApplied);
-        Assert.Equal(100, rows[0].OriginalWidth);
-        Assert.Equal(200, rows[0].OriginalHeight);
+        Assert.Equal(100, rows[0].ChapterPage.Width);
+        Assert.Equal(200, rows[0].ChapterPage.Height);
         Assert.Equal(100, rows[0].PreprocessedWidth);
         Assert.Equal(200, rows[0].PreprocessedHeight);
         Assert.Equal(400, rows[0].UpscaledWidth);
         Assert.Equal(800, rows[0].UpscaledHeight);
 
-        Assert.Equal("002.png", rows[1].SourceEntryName);
+        Assert.Equal("002.png", rows[1].ChapterPage.EntryName);
         Assert.Equal("002.png", rows[1].OutputEntryName);
         Assert.Equal(CompressionFormat.Png, rows[1].CompressionFormat);
         Assert.Equal(80, rows[1].Quality);
@@ -243,15 +245,16 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
 
         List<ChapterPageUpscale> rows = await _context
             .ChapterPageUpscales.AsNoTracking()
-            .Where(p => p.ChapterId == chapter.Id)
-            .OrderBy(p => p.PageIndex)
+            .Include(p => p.ChapterPage)
+            .Where(p => p.ChapterPage.ChapterId == chapter.Id)
+            .OrderBy(p => p.ChapterPage.PageIndex)
             .ToListAsync(ct);
         // The output side always takes the archive's actual entry name — the stale marker names
         // cannot survive. The source side keeps the marker's value: the archive attests the
         // output, not the source.
-        Assert.Equal("001.jpg", rows[0].SourceEntryName);
+        Assert.Equal("001.jpg", rows[0].ChapterPage.EntryName);
         Assert.Equal("001.webp", rows[0].OutputEntryName);
-        Assert.Equal("002.jpg", rows[1].SourceEntryName);
+        Assert.Equal("002.jpg", rows[1].ChapterPage.EntryName);
         Assert.Equal("002.webp", rows[1].OutputEntryName);
 
         ChapterUpscaleSyncState state = await _context
@@ -286,8 +289,11 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
         await _context.ChapterPageUpscales.AddAsync(
             new ChapterPageUpscale
             {
-                ChapterId = chapter.Id,
-                PageIndex = 0,
+                ChapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 0,
+                },
                 OutputEntryName = "existing.jpg",
             },
             ct
@@ -304,7 +310,8 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
         Assert.Equal(0, result.PagesWritten);
         ChapterPageUpscale row = await _context
             .ChapterPageUpscales.AsNoTracking()
-            .SingleAsync(p => p.ChapterId == chapter.Id, ct);
+            .Include(p => p.ChapterPage)
+            .SingleAsync(p => p.ChapterPage.ChapterId == chapter.Id, ct);
         Assert.Equal("existing.jpg", row.OutputEntryName);
         ChapterUpscaleSyncState state = await _context
             .ChapterUpscaleSyncStates.AsNoTracking()
@@ -348,13 +355,14 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
         Assert.Equal(ChapterUpscaleSyncOutcome.Synced, result.Outcome);
         List<ChapterPageUpscale> rows = await _context
             .ChapterPageUpscales.AsNoTracking()
-            .Where(p => p.ChapterId == chapter.Id)
-            .OrderBy(p => p.PageIndex)
+            .Include(p => p.ChapterPage)
+            .Where(p => p.ChapterPage.ChapterId == chapter.Id)
+            .OrderBy(p => p.ChapterPage.PageIndex)
             .ToListAsync(ct);
         Assert.Equal(2, rows.Count);
-        Assert.Equal("originals/001.jpg", rows[0].SourceEntryName);
+        Assert.Equal("originals/001.jpg", rows[0].ChapterPage.EntryName);
         Assert.Equal("001.jpg", rows[0].OutputEntryName);
-        Assert.Equal("002.png", rows[1].SourceEntryName);
+        Assert.Equal("002.png", rows[1].ChapterPage.EntryName);
         Assert.Equal("002.png", rows[1].OutputEntryName);
     }
 
@@ -401,11 +409,12 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
         Assert.Equal(2, result.PagesWritten);
         List<ChapterPageUpscale> rows = await _context
             .ChapterPageUpscales.AsNoTracking()
+            .Include(p => p.ChapterPage)
             .Include(p => p.ModelFile)
-            .Where(p => p.ChapterId == chapter.Id)
-            .OrderBy(p => p.PageIndex)
+            .Where(p => p.ChapterPage.ChapterId == chapter.Id)
+            .OrderBy(p => p.ChapterPage.PageIndex)
             .ToListAsync(ct);
-        Assert.Equal(["001.jpg", "002.png"], rows.Select(r => r.SourceEntryName));
+        Assert.Equal(["001.jpg", "002.png"], rows.Select(r => r.ChapterPage.EntryName));
         Assert.Equal(["001.jpg", "002.png"], rows.Select(r => r.OutputEntryName));
         Assert.Equal(["a.onnx", "b.onnx"], rows.Select(r => r.ModelFile!.FileName));
     }
@@ -454,11 +463,12 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
         Assert.Equal(1, result.PagesWritten);
         ChapterPageUpscale row = await _context
             .ChapterPageUpscales.AsNoTracking()
-            .SingleAsync(p => p.ChapterId == chapter.Id, ct);
+            .Include(p => p.ChapterPage)
+            .SingleAsync(p => p.ChapterPage.ChapterId == chapter.Id, ct);
         // The archive could not be enumerated for the mapping, so the marker's raw source stands
         // and the output falls back to the extension-less page stem.
-        Assert.Equal(0, row.PageIndex);
-        Assert.Equal("001.jpg", row.SourceEntryName);
+        Assert.Equal(0, row.ChapterPage.PageIndex);
+        Assert.Equal("001.jpg", row.ChapterPage.EntryName);
         Assert.Equal("001", row.OutputEntryName);
         ChapterUpscaleSyncState state = await _context
             .ChapterUpscaleSyncStates.AsNoTracking()
@@ -495,10 +505,11 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
 
         List<ChapterPageUpscale> rows = await _context
             .ChapterPageUpscales.AsNoTracking()
-            .Where(p => p.ChapterId == chapter.Id)
-            .OrderBy(p => p.PageIndex)
+            .Include(p => p.ChapterPage)
+            .Where(p => p.ChapterPage.ChapterId == chapter.Id)
+            .OrderBy(p => p.ChapterPage.PageIndex)
             .ToListAsync(ct);
-        Assert.Equal([0, 1, 2], rows.Select(r => r.PageIndex));
+        Assert.Equal([0, 1, 2], rows.Select(r => r.ChapterPage.PageIndex));
         Assert.All(rows, r =>
         {
             Assert.Equal(ScaleFactor.ThreeX, r.ScaleFactor);
@@ -507,8 +518,8 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
             Assert.Null(r.ExecutionSide);
             Assert.Null(r.UpscalerVersion);
             Assert.Null(r.UpscaledAtUtc);
-            Assert.Null(r.OriginalWidth);
-            Assert.Null(r.OriginalHeight);
+            Assert.Null(r.ChapterPage.Width);
+            Assert.Null(r.ChapterPage.Height);
             Assert.Null(r.PreprocessedWidth);
             Assert.Null(r.PreprocessedHeight);
             Assert.Null(r.UpscaledWidth);
@@ -517,7 +528,7 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
             Assert.Null(r.MaxDimensionSelected);
             Assert.Null(r.MaxDimensionApplied);
             Assert.Null(r.SmartDownscaleFactor);
-            Assert.Null(r.IsGrayscale);
+            Assert.Null(r.ChapterPage.IsGrayscale);
             // A legacy marker records no per-page data, so the encoding snapshot stays unknown.
             Assert.Null(r.CompressionFormat);
             Assert.Null(r.Quality);
@@ -525,11 +536,11 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
 
         // Best-effort identity: a legacy marker names no pages, so each row carries the archive's
         // image entry (natural order: 1.png, 2.jpg, 10.jpg) on both sides.
-        Assert.Equal("1.png", rows[0].SourceEntryName);
+        Assert.Equal("1.png", rows[0].ChapterPage.EntryName);
         Assert.Equal("1.png", rows[0].OutputEntryName);
-        Assert.Equal("2.jpg", rows[1].SourceEntryName);
+        Assert.Equal("2.jpg", rows[1].ChapterPage.EntryName);
         Assert.Equal("2.jpg", rows[1].OutputEntryName);
-        Assert.Equal("10.jpg", rows[2].SourceEntryName);
+        Assert.Equal("10.jpg", rows[2].ChapterPage.EntryName);
         Assert.Equal("10.jpg", rows[2].OutputEntryName);
 
         ChapterUpscaleSyncState state = await _context
@@ -562,7 +573,8 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
         Assert.Equal(ChapterUpscaleSyncOutcome.LegacyMarker, result.Outcome);
         ChapterPageUpscale row = await _context
             .ChapterPageUpscales.AsNoTracking()
-            .SingleAsync(p => p.ChapterId == chapter.Id, ct);
+            .Include(p => p.ChapterPage)
+            .SingleAsync(p => p.ChapterPage.ChapterId == chapter.Id, ct);
         Assert.Null(row.ScaleFactor);
     }
 
@@ -692,7 +704,14 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
         ]);
         // Seed an existing row set that must survive the unreadable read.
         await _context.ChapterPageUpscales.AddAsync(
-            new ChapterPageUpscale { ChapterId = chapter.Id, PageIndex = 0 },
+            new ChapterPageUpscale
+            {
+                ChapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 0,
+                },
+            },
             ct
         );
         await _context.SaveChangesAsync(ct);
@@ -731,8 +750,11 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
         await _context.ChapterPageUpscales.AddAsync(
             new ChapterPageUpscale
             {
-                ChapterId = chapter.Id,
-                PageIndex = 0,
+                ChapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 0,
+                },
                 OutputEntryName = "existing.jpg",
             },
             ct
@@ -750,7 +772,8 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
         Assert.Equal(ChapterUpscaleSyncOutcome.Unreadable, result.Outcome);
         ChapterPageUpscale row = await _context
             .ChapterPageUpscales.AsNoTracking()
-            .SingleAsync(p => p.ChapterId == chapter.Id, ct);
+            .Include(p => p.ChapterPage)
+            .SingleAsync(p => p.ChapterPage.ChapterId == chapter.Id, ct);
         Assert.Equal("existing.jpg", row.OutputEntryName);
         ChapterUpscaleSyncState state = await _context
             .ChapterUpscaleSyncStates.AsNoTracking()
@@ -776,8 +799,11 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
         await _context.ChapterPageUpscales.AddAsync(
             new ChapterPageUpscale
             {
-                ChapterId = chapter.Id,
-                PageIndex = 0,
+                ChapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 0,
+                },
                 OutputEntryName = "existing.jpg",
             },
             ct
@@ -796,7 +822,8 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
             (
                 await _context
                     .ChapterPageUpscales.AsNoTracking()
-                    .SingleAsync(p => p.ChapterId == chapter.Id, ct)
+                    .Include(p => p.ChapterPage)
+                    .SingleAsync(p => p.ChapterPage.ChapterId == chapter.Id, ct)
             ).OutputEntryName
         );
     }
@@ -824,8 +851,11 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
         await _context.ChapterPageUpscales.AddAsync(
             new ChapterPageUpscale
             {
-                ChapterId = chapter.Id,
-                PageIndex = 0,
+                ChapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 0,
+                },
                 OutputEntryName = "existing.jpg",
             },
             ct
@@ -844,7 +874,8 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
             (
                 await _context
                     .ChapterPageUpscales.AsNoTracking()
-                    .SingleAsync(p => p.ChapterId == chapter.Id, ct)
+                    .Include(p => p.ChapterPage)
+                    .SingleAsync(p => p.ChapterPage.ChapterId == chapter.Id, ct)
             ).OutputEntryName
         );
     }
@@ -858,7 +889,14 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
 
         // Seed a distinguishable prior state and row so "no DB change" is observable.
         _context.ChapterPageUpscales.Add(
-            new ChapterPageUpscale { ChapterId = chapter.Id, PageIndex = 0 }
+            new ChapterPageUpscale
+            {
+                ChapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 0,
+                },
+            }
         );
         _context.ChapterUpscaleSyncStates.Add(
             new ChapterUpscaleSyncState
@@ -1065,10 +1103,11 @@ public class ChapterUpscaleSyncServiceTests : IAsyncDisposable
         Assert.Equal(ChapterUpscaleSyncOutcome.Synced, result.Outcome);
         List<ChapterPageUpscale> rows = await _context
             .ChapterPageUpscales.AsNoTracking()
-            .Where(p => p.ChapterId == chapter.Id)
-            .OrderBy(p => p.PageIndex)
+            .Include(p => p.ChapterPage)
+            .Where(p => p.ChapterPage.ChapterId == chapter.Id)
+            .OrderBy(p => p.ChapterPage.PageIndex)
             .ToListAsync(ct);
-        Assert.Equal(["scans/001.jpg", "scans/010.png"], rows.Select(r => r.SourceEntryName));
+        Assert.Equal(["scans/001.jpg", "scans/010.png"], rows.Select(r => r.ChapterPage.EntryName));
         Assert.Equal(["001.webp", "010.webp"], rows.Select(r => r.OutputEntryName));
     }
 

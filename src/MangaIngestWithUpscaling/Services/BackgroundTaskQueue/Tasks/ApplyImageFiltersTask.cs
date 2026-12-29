@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.IO.Compression;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
@@ -7,6 +8,7 @@ using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.ImageFiltering;
 using MangaIngestWithUpscaling.Shared.Helpers;
 using Microsoft.EntityFrameworkCore;
+using ChapterPage = MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 
@@ -151,6 +153,34 @@ public class ApplyImageFiltersTask : BaseTask
             }
         }
 
+        bool hasMd5OnlyFilters = libraryFilters.Any(f => !f.PerceptualHash.HasValue);
+        ulong[] filterHashes = libraryFilters
+            .Where(f => f.PerceptualHash.HasValue)
+            .Select(f => f.PerceptualHash!.Value)
+            .ToArray();
+
+        // Read-only projected load of ChapterPages for the entire library so fully-hashed chapters
+        // with no matching pHash can be skipped without opening their CBZ archive.
+        Dictionary<int, List<ChapterPageHashProjection>> pagesByChapter;
+        if (dbContextFactory is not null)
+        {
+            await using ApplicationDbContext hashContext =
+                await dbContextFactory.CreateDbContextAsync(cancellationToken);
+            pagesByChapter = await LoadChapterPageHashesAsync(
+                hashContext,
+                LibraryId,
+                cancellationToken
+            );
+        }
+        else
+        {
+            pagesByChapter = await LoadChapterPageHashesAsync(
+                dbContext,
+                LibraryId,
+                cancellationToken
+            );
+        }
+
         // Aggregated on worker completion, applied to the tracked entities on the main thread below.
         var filterMatchCounts = new ConcurrentDictionary<FilteredImage, int>(
             ReferenceEqualityComparer.Instance
@@ -236,7 +266,28 @@ public class ApplyImageFiltersTask : BaseTask
                         // operation workspace reuses one settled snapshot per library across chapters:
                         // each chapter still acquires its own batch, marks and publishes exactly one
                         // mutation version.
-                        if (File.Exists(originalPath))
+                        if (
+                            !hasMd5OnlyFilters
+                            && filterHashes.Length > 0
+                            && pagesByChapter.TryGetValue(
+                                chapter.Id,
+                                out List<ChapterPageHashProjection>? chapterPages
+                            )
+                            && ShouldSkipChapterByPerceptualHash(
+                                chapterPages,
+                                filterHashes,
+                                imageFilterService
+                            )
+                        )
+                        {
+                            logger.LogDebug(
+                                "Skipping chapter {ChapterFile} (ID {ChapterId}): all {PageCount} pages have perceptual hashes with no filter match",
+                                chapter.FileName,
+                                chapter.Id,
+                                chapterPages.Count
+                            );
+                        }
+                        else if (File.Exists(originalPath))
                         {
                             var mutationScope = new ImageFilterLibraryMutationScope
                             {
@@ -263,6 +314,32 @@ public class ApplyImageFiltersTask : BaseTask
                                     "Image filter application for chapter {ChapterFile} reported errors: {Errors}",
                                     chapter.FileName,
                                     string.Join("; ", result.ErrorMessages)
+                                );
+                            }
+
+                            // Persist computed perceptual hashes for unhashed chapters so the next
+                            // run can take the fast path without opening the CBZ.
+                            bool needsHashes =
+                                !pagesByChapter.TryGetValue(
+                                    chapter.Id,
+                                    out List<ChapterPageHashProjection>? existingPages
+                                )
+                                || existingPages.Count == 0
+                                || existingPages.Any(p => !p.PerceptualHash.HasValue);
+                            if (
+                                needsHashes
+                                && result.ErrorMessages.Count == 0
+                                && File.Exists(originalPath)
+                            )
+                            {
+                                await PersistChapterPageHashesAsync(
+                                    dbContextFactory,
+                                    dbContext,
+                                    sharedContextLoaderGate,
+                                    chapter.Id,
+                                    originalPath,
+                                    imageFilterService,
+                                    token
                                 );
                             }
 
@@ -374,4 +451,186 @@ public class ApplyImageFiltersTask : BaseTask
     /// </summary>
     internal static int ResolveChapterConcurrency(int processorCount) =>
         Math.Clamp(processorCount, 1, MaxChapterConcurrency);
+
+    internal readonly record struct ChapterPageHashProjection(
+        int Id,
+        int ChapterId,
+        string? EntryName,
+        ulong? PerceptualHash
+    );
+
+    private static async Task<
+        Dictionary<int, List<ChapterPageHashProjection>>
+    > LoadChapterPageHashesAsync(
+        ApplicationDbContext dbContext,
+        int libraryId,
+        CancellationToken cancellationToken
+    )
+    {
+        var rows = await dbContext
+            .ChapterPages.AsNoTracking()
+            .Where(p => p.Chapter.Manga.LibraryId == libraryId)
+            .Select(p => new ChapterPageHashProjection(
+                p.Id,
+                p.ChapterId,
+                p.EntryName,
+                p.PerceptualHash
+            ))
+            .ToListAsync(cancellationToken);
+
+        return rows.GroupBy(r => r.ChapterId).ToDictionary(g => g.Key, g => g.ToList());
+    }
+
+    internal static bool ShouldSkipChapterByPerceptualHash(
+        IReadOnlyCollection<ChapterPageHashProjection> chapterPages,
+        IReadOnlyCollection<ulong> filterHashes,
+        IImageFilterService imageFilterService
+    )
+    {
+        if (chapterPages.Count == 0 || filterHashes.Count == 0)
+        {
+            return false;
+        }
+
+        foreach (ChapterPageHashProjection page in chapterPages)
+        {
+            if (!page.PerceptualHash.HasValue)
+            {
+                return false;
+            }
+
+            ulong pageHash = page.PerceptualHash.Value;
+            foreach (ulong filterHash in filterHashes)
+            {
+                if (
+                    imageFilterService.CalculateImageSimilarity(pageHash, filterHash)
+                    >= ImageFilterService.MinSimilarityPercentage
+                )
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    private static async Task PersistChapterPageHashesAsync(
+        IDbContextFactory<ApplicationDbContext>? dbContextFactory,
+        ApplicationDbContext fallbackContext,
+        SemaphoreSlim? sharedContextGate,
+        int chapterId,
+        string originalCbzPath,
+        IImageFilterService imageFilterService,
+        CancellationToken cancellationToken
+    )
+    {
+        var computed =
+            new List<(
+                int PageIndex,
+                string EntryName,
+                ulong PerceptualHash,
+                long FileSizeBytes,
+                string? Format
+            )>();
+        using (ZipArchive archive = ZipFile.OpenRead(originalCbzPath))
+        {
+            var imageEntries = archive
+                .Entries.Where(e =>
+                    !string.IsNullOrEmpty(e.Name) && IsSupportedImageExtension(e.FullName)
+                )
+                .OrderBy(e => e.FullName, StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            for (int i = 0; i < imageEntries.Count; i++)
+            {
+                ZipArchiveEntry entry = imageEntries[i];
+                using Stream stream = entry.Open();
+                using var ms = new MemoryStream();
+                await stream.CopyToAsync(ms, cancellationToken);
+                ulong hash = imageFilterService.CalculatePerceptualHash(ms.ToArray());
+                string ext = Path.GetExtension(entry.FullName).TrimStart('.').ToLowerInvariant();
+                computed.Add(
+                    (
+                        i,
+                        entry.FullName.Replace('\\', '/'),
+                        hash,
+                        entry.Length,
+                        string.IsNullOrEmpty(ext) ? null : ext
+                    )
+                );
+            }
+        }
+
+        if (computed.Count == 0)
+        {
+            return;
+        }
+
+        async Task SaveAsync(ApplicationDbContext ctx)
+        {
+            Dictionary<int, ChapterPage> existingByIndex = await ctx
+                .ChapterPages.Where(p => p.ChapterId == chapterId)
+                .ToDictionaryAsync(p => p.PageIndex, cancellationToken);
+
+            foreach (var item in computed)
+            {
+                if (!existingByIndex.TryGetValue(item.PageIndex, out ChapterPage? page))
+                {
+                    ctx.ChapterPages.Add(
+                        new ChapterPage
+                        {
+                            ChapterId = chapterId,
+                            PageIndex = item.PageIndex,
+                            EntryName = item.EntryName,
+                            PerceptualHash = item.PerceptualHash,
+                            FileSizeBytes = item.FileSizeBytes,
+                            Format = item.Format,
+                        }
+                    );
+                }
+                else
+                {
+                    page.EntryName ??= item.EntryName;
+                    page.PerceptualHash = item.PerceptualHash;
+                    page.FileSizeBytes ??= item.FileSizeBytes;
+                    page.Format ??= item.Format;
+                }
+            }
+
+            await ctx.SaveChangesAsync(cancellationToken);
+        }
+
+        if (dbContextFactory is not null)
+        {
+            await using ApplicationDbContext writeContext =
+                await dbContextFactory.CreateDbContextAsync(cancellationToken);
+            await SaveAsync(writeContext);
+        }
+        else
+        {
+            await sharedContextGate!.WaitAsync(cancellationToken);
+            try
+            {
+                await SaveAsync(fallbackContext);
+            }
+            finally
+            {
+                sharedContextGate.Release();
+            }
+        }
+    }
+
+    private static bool IsSupportedImageExtension(string entryName)
+    {
+        string ext = Path.GetExtension(entryName);
+        return ext.Equals(".jpg", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".jpeg", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".png", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".webp", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".avif", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".bmp", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".gif", StringComparison.OrdinalIgnoreCase)
+            || ext.Equals(".jxl", StringComparison.OrdinalIgnoreCase);
+    }
 }

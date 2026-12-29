@@ -135,9 +135,10 @@ public sealed class MarkerModelIdentityIntegrationTests : IAsyncDisposable
         Assert.Equal(ChapterUpscaleSyncOutcome.Synced, result.Outcome);
         List<ChapterPageUpscale> rows = await _context
             .ChapterPageUpscales.AsNoTracking()
+            .Include(p => p.ChapterPage)
             .Include(p => p.ModelFile)
-            .Where(p => p.ChapterId == chapter.Id)
-            .OrderBy(p => p.PageIndex)
+            .Where(p => p.ChapterPage.ChapterId == chapter.Id)
+            .OrderBy(p => p.ChapterPage.PageIndex)
             .ToListAsync(ct);
         Assert.Equal(2, rows.Count);
         Assert.Equal(known, rows[0].Model);

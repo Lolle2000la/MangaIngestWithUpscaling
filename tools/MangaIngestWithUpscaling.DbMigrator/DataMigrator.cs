@@ -311,9 +311,11 @@ public static class DataMigrator
         Add("MangaSeries", c => c.MangaSeries, target.MangaSeries);
         Add("MangaAlternativeTitles", c => c.MangaAlternativeTitles, target.MangaAlternativeTitles);
         Add("Chapters", c => c.Chapters, target.Chapters);
-        // UpscaleModelFiles is a shared lookup that ChapterPageUpscales references, so it must be
-        // copied before the pages that point at it (and cleared after them under --force).
+        // UpscaleModelFiles is a shared lookup that ChapterPageUpscales references, and ChapterPages
+        // owns the 1:0..1 ChapterPageUpscales rows, so both parents must be copied before them
+        // (and cleared after them under --force).
         Add("UpscaleModelFiles", c => c.UpscaleModelFiles, target.UpscaleModelFiles);
+        Add("ChapterPages", c => c.ChapterPages, target.ChapterPages);
         Add("ChapterPageUpscales", c => c.ChapterPageUpscales, target.ChapterPageUpscales);
         Add(
             "ChapterUpscaleSyncStates",
@@ -748,6 +750,7 @@ public static class DataMigrator
         "AspNetUserClaims",
         "ChapterSplitProcessingStates",
         "Chapters",
+        "ChapterPages",
         "DataProtectionKeys",
         "FilteredImages",
         "Libraries",

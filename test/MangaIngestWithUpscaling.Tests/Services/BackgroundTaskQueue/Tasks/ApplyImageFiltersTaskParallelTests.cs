@@ -61,7 +61,8 @@ public class ApplyImageFiltersTaskParallelTests : IAsyncDisposable
         };
         await task.ProcessAsync(provider, ct).WaitAsync(TimeSpan.FromSeconds(30), ct);
 
-        Assert.Equal(2 * ConcurrentLoaderCallsPerChapter, factory.CreatedCount);
+        // +1 for the read-only projected ChapterPages perceptual-hash load before the parallel loop.
+        Assert.Equal(1 + 2 * ConcurrentLoaderCallsPerChapter, factory.CreatedCount);
         Assert.Equal(2 * ConcurrentLoaderCallsPerChapter, results.Count);
         Assert.All(results, index => Assert.True(index.IsComplete));
     }

@@ -1,14 +1,13 @@
-using System.ComponentModel.DataAnnotations;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 
 namespace MangaIngestWithUpscaling.Data.LibraryManagement;
 
 /// <summary>
-/// Durable per-page upscale metadata for one page of an upscaled chapter, keyed by the page's
-/// zero-based position. This is the DB row form of the shared <see cref="PageUpscaleMetadata" />
-/// record: every captured page gets exactly one row, and the row's lifecycle is the chapter's
-/// (deleting a chapter cascade-deletes its pages).
+/// Durable per-page upscale metadata for one page of an upscaled chapter, linked 1:0..1 to
+/// <see cref="ChapterPage" /> via <see cref="ChapterPageId" />. This is the DB row form of the
+/// upscale-specific fields of <see cref="PageUpscaleMetadata" />; page identity, original
+/// dimensions, grayscale flag, and perceptual hash live on <see cref="ChapterPage" />.
 /// <para>
 /// The enum columns are nullable on purpose: DB <c>NULL</c> means "unknown" (the marker never
 /// recorded the value, or the chapter predates per-page metadata). <c>Unknown</c> is never stored
@@ -17,13 +16,10 @@ namespace MangaIngestWithUpscaling.Data.LibraryManagement;
 /// </summary>
 public class ChapterPageUpscale
 {
-    /// <summary>Owning chapter; cascade-deleted with it.</summary>
-    public int ChapterId { get; set; }
+    /// <summary>Owning page (PK and FK); cascade-deleted with its <see cref="ChapterPage" />.</summary>
+    public int ChapterPageId { get; set; }
 
-    public Chapter Chapter { get; set; } = null!;
-
-    /// <summary>Zero-based position of the page within the upscaled chapter.</summary>
-    public int PageIndex { get; set; }
+    public ChapterPage ChapterPage { get; set; } = null!;
 
     /// <summary>
     /// The shipped model that produced the page, or <c>null</c> when unknown. The stored numeric
@@ -53,12 +49,6 @@ public class ChapterPageUpscale
 
     /// <summary>UTC instant the page was upscaled, when known.</summary>
     public DateTime? UpscaledAtUtc { get; set; }
-
-    /// <summary>Decoded size of the original page before any preprocessing.</summary>
-    public int? OriginalWidth { get; set; }
-
-    /// <summary>Decoded size of the original page before any preprocessing.</summary>
-    public int? OriginalHeight { get; set; }
 
     /// <summary>Size of the page handed to the engine after preprocessing.</summary>
     public int? PreprocessedWidth { get; set; }
@@ -90,21 +80,9 @@ public class ChapterPageUpscale
     /// <summary>The smart-downscale factor applied to this page, <c>null</c> when none applied.</summary>
     public double? SmartDownscaleFactor { get; set; }
 
-    /// <summary>Whether the page was detected as grayscale, <c>null</c> when unknown.</summary>
-    public bool? IsGrayscale { get; set; }
-
-    /// <summary>
-    /// Relative archive entry name of the source page this row describes, or <c>null</c> when
-    /// unknown. Together with <see cref="OutputEntryName" /> it pairs the source page with the
-    /// upscaled page for targeted replacement; <see cref="PageIndex" /> remains the ordering key
-    /// and the names carry format-conversion renames and collision suffixes. No length cap: the
-    /// column is plain text.
-    /// </summary>
-    public string? SourceEntryName { get; set; }
-
     /// <summary>
     /// Relative archive entry name of the produced upscaled page, or <c>null</c> when unknown.
-    /// Normalized like <see cref="SourceEntryName" />; no length cap.
+    /// Normalized like <see cref="ChapterPage.EntryName" />; no length cap.
     /// </summary>
     public string? OutputEntryName { get; set; }
 

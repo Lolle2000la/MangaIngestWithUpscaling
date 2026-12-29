@@ -3146,7 +3146,7 @@ public class ChapterMergeCoordinator(
         // tracked deletes commits them in the caller's same SaveChanges as the flag update, so a
         // failed save leaves the rows (and the flag) intact and consistent.
         List<ChapterPageUpscale> stalePageRows = await dbContext
-            .ChapterPageUpscales.Where(row => row.ChapterId == existingMergedChapter.Id)
+            .ChapterPageUpscales.Where(row => row.ChapterPage.ChapterId == existingMergedChapter.Id)
             .ToListAsync(cancellationToken);
         if (stalePageRows.Count > 0)
         {
@@ -6634,7 +6634,7 @@ public class ChapterMergeCoordinator(
             if (targetId is int clearTargetId)
             {
                 List<ChapterPageUpscale> pageRows = await dbContext
-                    .ChapterPageUpscales.Where(row => row.ChapterId == clearTargetId)
+                    .ChapterPageUpscales.Where(row => row.ChapterPage.ChapterId == clearTargetId)
                     .ToListAsync(cancellationToken);
                 if (pageRows.Count > 0)
                 {

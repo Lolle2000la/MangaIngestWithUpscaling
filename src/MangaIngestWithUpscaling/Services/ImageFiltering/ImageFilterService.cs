@@ -17,6 +17,13 @@ namespace MangaIngestWithUpscaling.Services.ImageFiltering;
 [RegisterScoped]
 public class ImageFilterService : IImageFilterService
 {
+    /// <summary>
+    /// Minimum perceptual hash similarity percentage (0-100) required to treat an image as a
+    /// filter match. Shared with <see cref="Services.BackgroundTaskQueue.Tasks.ApplyImageFiltersTask" />
+    /// so the fast path and full scan agree on the threshold.
+    /// </summary>
+    internal const double MinSimilarityPercentage = 98.5;
+
     private readonly ILogger<ImageFilterService> _logger;
     private readonly IStringLocalizer<ImageFilterService> _localizer;
     private readonly IFileSystem _fileSystem;
@@ -1557,12 +1564,10 @@ public class ImageFilterService : IImageFilterService
 
         // For manga images, use a high similarity threshold
         // 90% similarity means very similar images (perfect for manga pages with slight differences)
-        const double minSimilarityPercentage = 98.5;
-
         foreach (var filter in filters.Where(f => f.PerceptualHash.HasValue))
         {
             var similarity = CalculateImageSimilarity(perceptualHash, filter.PerceptualHash!.Value);
-            if (similarity >= minSimilarityPercentage)
+            if (similarity >= MinSimilarityPercentage)
             {
                 _logger.LogInformation(
                     "Found perceptual hash match for {ImageName}: similarity={Similarity:F1}%, filter={FilterFileName}",
@@ -1579,7 +1584,7 @@ public class ImageFilterService : IImageFilterService
                     imageName,
                     similarity,
                     filter.OriginalFileName,
-                    minSimilarityPercentage
+                    MinSimilarityPercentage
                 );
             }
         }

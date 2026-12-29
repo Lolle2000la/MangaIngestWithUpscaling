@@ -5,6 +5,7 @@ using MangaIngestWithUpscaling.Shared.Services.ImageProcessing;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
+using ChapterPage = MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage;
 
 namespace MangaIngestWithUpscaling.Services.Upscaling;
 
@@ -280,7 +281,7 @@ internal static class ChapterUpscaleMetadataPersistence
         try
         {
             await dbContext
-                .ChapterPageUpscales.Where(p => p.ChapterId == chapterId)
+                .ChapterPageUpscales.Where(p => p.ChapterPage.ChapterId == chapterId)
                 .ExecuteDeleteAsync(cancellationToken);
             await dbContext
                 .ChapterUpscaleSyncStates.Where(s => s.ChapterId == chapterId)
@@ -368,6 +369,16 @@ internal static class ChapterUpscaleMetadataPersistence
         foreach (
             Microsoft.EntityFrameworkCore.ChangeTracking.EntityEntry<ChapterPageUpscale> entry in dbContext
                 .ChangeTracker.Entries<ChapterPageUpscale>()
+                .Where(e => e.Entity.ChapterPage?.ChapterId == chapterId)
+                .ToList()
+        )
+        {
+            entry.State = EntityState.Detached;
+        }
+
+        foreach (
+            Microsoft.EntityFrameworkCore.ChangeTracking.EntityEntry<ChapterPage> entry in dbContext
+                .ChangeTracker.Entries<ChapterPage>()
                 .Where(e => e.Entity.ChapterId == chapterId)
                 .ToList()
         )
@@ -376,8 +387,24 @@ internal static class ChapterUpscaleMetadataPersistence
         }
 
         await dbContext
-            .ChapterPageUpscales.Where(p => p.ChapterId == chapterId)
+            .ChapterPageUpscales.Where(p => p.ChapterPage.ChapterId == chapterId)
             .ExecuteDeleteAsync(cancellationToken);
+
+        // Load existing ChapterPage rows by PageIndex so we preserve any previously computed
+        // PerceptualHash / ContentHash / FileSizeBytes / Format on pages that are being upserted.
+        Dictionary<int, ChapterPage> existingPagesByIndex = await dbContext
+            .ChapterPages.Where(p => p.ChapterId == chapterId)
+            .ToDictionaryAsync(p => p.PageIndex, cancellationToken);
+
+        var activePageIndices = new HashSet<int>(pages.Select(p => p.PageIndex));
+        List<ChapterPage> obsoletePages = existingPagesByIndex
+            .Where(kvp => !activePageIndices.Contains(kvp.Key))
+            .Select(kvp => kvp.Value)
+            .ToList();
+        if (obsoletePages.Count > 0)
+        {
+            dbContext.ChapterPages.RemoveRange(obsoletePages);
+        }
 
         // Resolve each page's normalized model identity (known shipped model first, then the
         // normalized file name) and ensure its shared lookup row exists. The resolver saves its
@@ -413,19 +440,42 @@ internal static class ChapterUpscaleMetadataPersistence
             cancellationToken
         );
 
-        var rows = pageIdentities
-            .Select(entry =>
-                ToRow(
-                    chapterId,
-                    entry.Page,
-                    entry.Identity.KnownModel,
-                    entry.Identity.LookupFileName is { } lookupName
-                    && fileIds.TryGetValue(lookupName, out int id)
-                        ? id
-                        : null
-                )
-            )
-            .ToList();
+        var rows = new List<ChapterPageUpscale>(pageIdentities.Count);
+        foreach ((PageUpscaleMetadata page, PageModelIdentity identity) in pageIdentities)
+        {
+            string? normalizedSourceEntryName = NormalizeEntryName(page.SourceEntryName);
+            if (!existingPagesByIndex.TryGetValue(page.PageIndex, out ChapterPage? chapterPage))
+            {
+                chapterPage = new ChapterPage
+                {
+                    ChapterId = chapterId,
+                    PageIndex = page.PageIndex,
+                    EntryName = normalizedSourceEntryName,
+                    Width = page.OriginalWidth,
+                    Height = page.OriginalHeight,
+                    IsGrayscale = page.IsGrayscale,
+                };
+                dbContext.ChapterPages.Add(chapterPage);
+                addedEntities.Add(chapterPage);
+            }
+            else
+            {
+                chapterPage.EntryName = normalizedSourceEntryName ?? chapterPage.EntryName;
+                chapterPage.Width = page.OriginalWidth ?? chapterPage.Width;
+                chapterPage.Height = page.OriginalHeight ?? chapterPage.Height;
+                chapterPage.IsGrayscale = page.IsGrayscale ?? chapterPage.IsGrayscale;
+                addedEntities.Add(chapterPage);
+            }
+
+            int? modelFileId =
+                identity.LookupFileName is { } lookupName
+                && fileIds.TryGetValue(lookupName, out int id)
+                    ? id
+                    : null;
+            ChapterPageUpscale row = ToRow(chapterPage, page, identity.KnownModel, modelFileId);
+            rows.Add(row);
+        }
+
         await dbContext.ChapterPageUpscales.AddRangeAsync(rows, cancellationToken);
         foreach (ChapterPageUpscale row in rows)
         {
@@ -436,15 +486,14 @@ internal static class ChapterUpscaleMetadataPersistence
     }
 
     private static ChapterPageUpscale ToRow(
-        int chapterId,
+        ChapterPage chapterPage,
         PageUpscaleMetadata page,
         UpscaleModel? knownModel,
         int? modelFileId
     ) =>
         new()
         {
-            ChapterId = chapterId,
-            PageIndex = page.PageIndex,
+            ChapterPage = chapterPage,
             Model =
                 knownModel is UpscaleModel known
                 && Enum.IsDefined(known)
@@ -455,8 +504,6 @@ internal static class ChapterUpscaleMetadataPersistence
             UpscalerVersion = page.UpscalerVersion,
             ExecutionSide = NormalizeEnum(page.ExecutionSide),
             UpscaledAtUtc = page.UpscaledAtUtc,
-            OriginalWidth = page.OriginalWidth,
-            OriginalHeight = page.OriginalHeight,
             PreprocessedWidth = page.PreprocessedWidth,
             PreprocessedHeight = page.PreprocessedHeight,
             UpscaledWidth = page.UpscaledWidth,
@@ -466,8 +513,6 @@ internal static class ChapterUpscaleMetadataPersistence
             MaxDimensionSelected = page.MaxDimensionSelected,
             MaxDimensionApplied = page.MaxDimensionApplied,
             SmartDownscaleFactor = page.SmartDownscaleFactor,
-            IsGrayscale = page.IsGrayscale,
-            SourceEntryName = NormalizeEntryName(page.SourceEntryName),
             OutputEntryName = NormalizeEntryName(page.OutputEntryName),
             CompressionFormat = NormalizeCompressionFormat(page.CompressionFormat),
             Quality = page.Quality,

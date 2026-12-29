@@ -243,19 +243,22 @@ public class ChapterDeletionTests : IAsyncDisposable
         await WriteFileAsync(upscaledPath, "upscaled-bytes");
 
         // Per-page rows and a sync state describing the archive about to be deleted.
+        var page0 = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+        {
+            ChapterId = chapter.Id,
+            PageIndex = 0,
+        };
+        var page1 = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+        {
+            ChapterId = chapter.Id,
+            PageIndex = 1,
+        };
+        _dbContext.ChapterPages.AddRange(page0, page1);
+        await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+
         _dbContext.ChapterPageUpscales.AddRange(
-            new ChapterPageUpscale
-            {
-                ChapterId = chapter.Id,
-                PageIndex = 0,
-                Quality = 90,
-            },
-            new ChapterPageUpscale
-            {
-                ChapterId = chapter.Id,
-                PageIndex = 1,
-                Quality = 80,
-            }
+            new ChapterPageUpscale { ChapterPageId = page0.Id, Quality = 90 },
+            new ChapterPageUpscale { ChapterPageId = page1.Id, Quality = 80 }
         );
         _dbContext.ChapterUpscaleSyncStates.Add(
             new ChapterUpscaleSyncState
@@ -285,7 +288,7 @@ public class ChapterDeletionTests : IAsyncDisposable
         Assert.Equal(
             0,
             await _dbContext.ChapterPageUpscales.CountAsync(
-                p => p.ChapterId == chapter.Id,
+                p => p.ChapterPage.ChapterId == chapter.Id,
                 TestContext.Current.CancellationToken
             )
         );
@@ -316,13 +319,16 @@ public class ChapterDeletionTests : IAsyncDisposable
         // The chapter is already not upscaled, but stale per-page rows and a sync state survive
         // from a transition that failed halfway through: there is no upscaled archive for them
         // to describe.
+        var stalePage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+        {
+            ChapterId = chapter.Id,
+            PageIndex = 0,
+        };
+        _dbContext.ChapterPages.Add(stalePage);
+        await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+
         _dbContext.ChapterPageUpscales.Add(
-            new ChapterPageUpscale
-            {
-                ChapterId = chapter.Id,
-                PageIndex = 0,
-                Quality = 90,
-            }
+            new ChapterPageUpscale { ChapterPageId = stalePage.Id, Quality = 90 }
         );
         _dbContext.ChapterUpscaleSyncStates.Add(
             new ChapterUpscaleSyncState
@@ -344,7 +350,7 @@ public class ChapterDeletionTests : IAsyncDisposable
         Assert.Equal(
             0,
             await _dbContext.ChapterPageUpscales.CountAsync(
-                p => p.ChapterId == chapter.Id,
+                p => p.ChapterPage.ChapterId == chapter.Id,
                 TestContext.Current.CancellationToken
             )
         );
@@ -383,13 +389,16 @@ public class ChapterDeletionTests : IAsyncDisposable
         string originalPath = Path.Combine(library.NotUpscaledLibraryPath, chapter.RelativePath);
         await WriteFileAsync(originalPath, "original-bytes");
 
+        var stalePage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+        {
+            ChapterId = chapter.Id,
+            PageIndex = 0,
+        };
+        _dbContext.ChapterPages.Add(stalePage);
+        await _dbContext.SaveChangesAsync(TestContext.Current.CancellationToken);
+
         _dbContext.ChapterPageUpscales.Add(
-            new ChapterPageUpscale
-            {
-                ChapterId = chapter.Id,
-                PageIndex = 0,
-                Quality = 90,
-            }
+            new ChapterPageUpscale { ChapterPageId = stalePage.Id, Quality = 90 }
         );
         _dbContext.ChapterUpscaleSyncStates.Add(
             new ChapterUpscaleSyncState
@@ -414,7 +423,7 @@ public class ChapterDeletionTests : IAsyncDisposable
         Assert.Equal(
             1,
             await _dbContext.ChapterPageUpscales.CountAsync(
-                p => p.ChapterId == chapter.Id,
+                p => p.ChapterPage.ChapterId == chapter.Id,
                 TestContext.Current.CancellationToken
             )
         );

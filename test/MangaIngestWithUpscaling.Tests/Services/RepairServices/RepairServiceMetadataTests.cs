@@ -118,10 +118,11 @@ public sealed class RepairServiceMetadataTests
             await using ApplicationDbContext verify = await harness.Database.CreateContextAsync(ct);
             List<ChapterPageUpscale> rows = await verify
                 .ChapterPageUpscales.AsNoTracking()
-                .Where(p => p.ChapterId == harness.ChapterId)
-                .OrderBy(p => p.PageIndex)
+                .Include(p => p.ChapterPage)
+                .Where(p => p.ChapterPage.ChapterId == harness.ChapterId)
+                .OrderBy(p => p.ChapterPage.PageIndex)
                 .ToListAsync(ct);
-            Assert.Equal([0, 1, 2, 3], rows.Select(r => r.PageIndex).ToArray());
+            Assert.Equal([0, 1, 2, 3], rows.Select(r => r.ChapterPage.PageIndex).ToArray());
             Assert.Equal(
                 new ScaleFactor?[]
                 {
@@ -362,10 +363,11 @@ public sealed class RepairServiceMetadataTests
             await using ApplicationDbContext verify = await harness.Database.CreateContextAsync(ct);
             List<ChapterPageUpscale> rows = await verify
                 .ChapterPageUpscales.AsNoTracking()
-                .Where(p => p.ChapterId == harness.ChapterId)
-                .OrderBy(p => p.PageIndex)
+                .Include(p => p.ChapterPage)
+                .Where(p => p.ChapterPage.ChapterId == harness.ChapterId)
+                .OrderBy(p => p.ChapterPage.PageIndex)
                 .ToListAsync(ct);
-            Assert.Equal([0, 1], rows.Select(r => r.PageIndex).ToArray());
+            Assert.Equal([0, 1], rows.Select(r => r.ChapterPage.PageIndex).ToArray());
             Assert.Equal(
                 new ScaleFactor?[] { ScaleFactor.FourX, ScaleFactor.ThreeX },
                 rows.Select(r => r.ScaleFactor).ToArray()
@@ -705,10 +707,11 @@ public sealed class RepairServiceMetadataTests
             await using ApplicationDbContext verify = await harness.Database.CreateContextAsync(ct);
             List<ChapterPageUpscale> rows = await verify
                 .ChapterPageUpscales.AsNoTracking()
-                .Where(p => p.ChapterId == harness.ChapterId)
-                .OrderBy(p => p.PageIndex)
+                .Include(p => p.ChapterPage)
+                .Where(p => p.ChapterPage.ChapterId == harness.ChapterId)
+                .OrderBy(p => p.ChapterPage.PageIndex)
                 .ToListAsync(ct);
-            Assert.Equal([0, 1], rows.Select(r => r.PageIndex).ToArray());
+            Assert.Equal([0, 1], rows.Select(r => r.ChapterPage.PageIndex).ToArray());
             Assert.Equal(ScaleFactor.ThreeX, rows[0].ScaleFactor);
             Assert.Equal(ScaleFactor.TwoX, rows[1].ScaleFactor);
         }
@@ -772,8 +775,9 @@ public sealed class RepairServiceMetadataTests
             await using ApplicationDbContext verify = await harness.Database.CreateContextAsync(ct);
             List<ChapterPageUpscale> rows = await verify
                 .ChapterPageUpscales.AsNoTracking()
-                .Where(p => p.ChapterId == harness.ChapterId)
-                .OrderBy(p => p.PageIndex)
+                .Include(p => p.ChapterPage)
+                .Where(p => p.ChapterPage.ChapterId == harness.ChapterId)
+                .OrderBy(p => p.ChapterPage.PageIndex)
                 .ToListAsync(ct);
             // The degraded old page carries the Unknown scale factor, which the row projection
             // stores as NULL (never 0); the repaired page keeps its actual record.
@@ -819,7 +823,7 @@ public sealed class RepairServiceMetadataTests
             Assert.Equal(
                 0,
                 await verify.ChapterPageUpscales.CountAsync(
-                    p => p.ChapterId == harness.ChapterId,
+                    p => p.ChapterPage.ChapterId == harness.ChapterId,
                     ct
                 )
             );
@@ -869,17 +873,28 @@ public sealed class RepairServiceMetadataTests
             // only runs after the published archive verifies.
             await using (ApplicationDbContext seed = await harness.Database.CreateContextAsync(ct))
             {
+                var page0 = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = harness.ChapterId,
+                    PageIndex = 0,
+                };
+                var page1 = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = harness.ChapterId,
+                    PageIndex = 1,
+                };
+                seed.ChapterPages.AddRange(page0, page1);
+                await seed.SaveChangesAsync(ct);
+
                 seed.ChapterPageUpscales.AddRange(
                     new ChapterPageUpscale
                     {
-                        ChapterId = harness.ChapterId,
-                        PageIndex = 0,
+                        ChapterPageId = page0.Id,
                         ScaleFactor = ScaleFactor.ThreeX,
                     },
                     new ChapterPageUpscale
                     {
-                        ChapterId = harness.ChapterId,
-                        PageIndex = 1,
+                        ChapterPageId = page1.Id,
                         ScaleFactor = ScaleFactor.ThreeX,
                     }
                 );
@@ -919,10 +934,11 @@ public sealed class RepairServiceMetadataTests
             await using ApplicationDbContext verify = await harness.Database.CreateContextAsync(ct);
             List<ChapterPageUpscale> rows = await verify
                 .ChapterPageUpscales.AsNoTracking()
-                .Where(p => p.ChapterId == harness.ChapterId)
-                .OrderBy(p => p.PageIndex)
+                .Include(p => p.ChapterPage)
+                .Where(p => p.ChapterPage.ChapterId == harness.ChapterId)
+                .OrderBy(p => p.ChapterPage.PageIndex)
                 .ToListAsync(ct);
-            Assert.Equal([0, 1], rows.Select(r => r.PageIndex).ToArray());
+            Assert.Equal([0, 1], rows.Select(r => r.ChapterPage.PageIndex).ToArray());
             Assert.All(rows, r => Assert.Equal(ScaleFactor.ThreeX, r.ScaleFactor));
             Assert.Equal(
                 0,
