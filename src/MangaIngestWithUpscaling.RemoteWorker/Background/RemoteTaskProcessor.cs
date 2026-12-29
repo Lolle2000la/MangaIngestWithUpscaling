@@ -369,11 +369,23 @@ public class RemoteTaskProcessor(
             runtimeSettings is not null
             && (
                 runtimeSettings.IsPauseRequested
-                || runtimeSettings.IsQuietNow(quietHoursOptions?.Value ?? new QuietHoursConfig())
+                || (
+                    runtimeSettings.Current?.ManualJobsBypassQuietHours != true
+                    && runtimeSettings.IsQuietNow(
+                        quietHoursOptions?.Value ?? new QuietHoursConfig()
+                    )
+                )
             )
         )
         {
             await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
+        }
+
+        // When ManualJobsBypassQuietHours is enabled, keep polling the server during quiet hours:
+        // the server gates non-manual jobs per worker and returns only Manual jobs.
+        if (runtimeSettings?.Current?.ManualJobsBypassQuietHours == true)
+        {
+            return;
         }
 
         // One value: the flag and the resume time come from the same clock read, so the log cannot

@@ -1519,11 +1519,28 @@ public class UnifiedTaskScheduler : IDisposable
     public async Task<bool> ReleaseTaskForPauseAsync(
         int taskId,
         string reason,
-        CancellationToken cancellationToken = default
+        CancellationToken cancellationToken = default,
+        string? expectedWorkerId = null
     )
     {
         ClaimedTaskLease? lease = GetActiveLease(taskId);
+        if (
+            !string.IsNullOrWhiteSpace(expectedWorkerId)
+            && lease is not null
+            && !string.Equals(lease.Worker.WorkerId, expectedWorkerId, StringComparison.Ordinal)
+        )
+        {
+            _logger.LogWarning(
+                "Ignoring ReleaseTask for task {TaskId} from stale worker {CallerWorkerId}; active lease belongs to {OwnerWorkerId}.",
+                taskId,
+                expectedWorkerId,
+                lease.Worker.WorkerId
+            );
+            return false;
+        }
+
         int affected;
+        bool releaseLease = false;
         try
         {
             using IServiceScope scope = _scopeFactory.CreateScope();
@@ -1534,8 +1551,24 @@ public class UnifiedTaskScheduler : IDisposable
                     cancellationToken
                 )
                 .ConfigureAwait(false);
+            if (
+                row is not null
+                && !string.IsNullOrWhiteSpace(expectedWorkerId)
+                && !string.Equals(row.AssignedWorkerId, expectedWorkerId, StringComparison.Ordinal)
+            )
+            {
+                _logger.LogWarning(
+                    "Ignoring ReleaseTask for task {TaskId} from stale worker {CallerWorkerId}; DB row belongs to {OwnerWorkerId}.",
+                    taskId,
+                    expectedWorkerId,
+                    row.AssignedWorkerId
+                );
+                return false;
+            }
+
             if (row is not null)
             {
+                releaseLease = true;
                 row.Status = PersistedTaskStatus.Pending;
                 row.AssignedWorkerId = null;
                 row.LeaseExpiresAtUtc = null;
@@ -1567,7 +1600,7 @@ public class UnifiedTaskScheduler : IDisposable
         }
         finally
         {
-            if (lease is not null)
+            if (releaseLease && lease is not null)
             {
                 ReleaseLease(taskId);
             }
@@ -2477,8 +2510,8 @@ public class UnifiedTaskScheduler : IDisposable
             return byPrio;
         }
 
-        bool aManual = string.Equals(a.Job?.Origin, "Manual", StringComparison.OrdinalIgnoreCase);
-        bool bManual = string.Equals(b.Job?.Origin, "Manual", StringComparison.OrdinalIgnoreCase);
+        bool aManual = TaskJob.IsManualOrigin(a.Job?.Origin);
+        bool bManual = TaskJob.IsManualOrigin(b.Job?.Origin);
         if (aManual != bManual)
         {
             return aManual ? -1 : 1;

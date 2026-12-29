@@ -272,7 +272,7 @@
             return;
         }
 
-        if (_vramUtilizationFraction is double vram && (vram <= 0 || vram > 1.0))
+        if (_vramUtilizationFraction is double vram && (!double.IsFinite(vram) || vram <= 0 || vram > 1.0))
         {
             _validationError = Loc["Validation_VramFraction"];
             return;
@@ -284,9 +284,25 @@
             TimeSpan? start = null;
             TimeSpan? end = null;
 
+            if (!string.IsNullOrWhiteSpace(_quietHoursTimeZone))
+            {
+                if (!TimeZoneInfo.TryFindSystemTimeZoneById(_quietHoursTimeZone.Trim(), out _))
+                {
+                    _validationError = Loc["Validation_TimeZone"];
+                    return;
+                }
+            }
+
             if (!string.IsNullOrWhiteSpace(_quietHoursStart))
             {
-                if (!TimeSpan.TryParseExact(_quietHoursStart.Trim(), @"hh\:mm", CultureInfo.InvariantCulture, out TimeSpan parsedStart))
+                if (
+                    !TimeSpan.TryParseExact(
+                        _quietHoursStart.Trim(),
+                        [@"hh\:mm", @"h\:mm"],
+                        CultureInfo.InvariantCulture,
+                        out TimeSpan parsedStart
+                    )
+                )
                 {
                     _validationError = Loc["Validation_TimeFormat"];
                     return;
@@ -296,7 +312,14 @@
 
             if (!string.IsNullOrWhiteSpace(_quietHoursEnd))
             {
-                if (!TimeSpan.TryParseExact(_quietHoursEnd.Trim(), @"hh\:mm", CultureInfo.InvariantCulture, out TimeSpan parsedEnd))
+                if (
+                    !TimeSpan.TryParseExact(
+                        _quietHoursEnd.Trim(),
+                        [@"hh\:mm", @"h\:mm"],
+                        CultureInfo.InvariantCulture,
+                        out TimeSpan parsedEnd
+                    )
+                )
                 {
                     _validationError = Loc["Validation_TimeFormat"];
                     return;

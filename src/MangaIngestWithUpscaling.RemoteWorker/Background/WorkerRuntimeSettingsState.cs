@@ -56,12 +56,19 @@ public sealed class WorkerRuntimeSettingsState
             }
 
             var dto = WorkerEffectiveSettingsDto.FromJson(json);
+            if (dto is null)
+            {
+                // Ignore empty or malformed payloads so a transient bad frame cannot wipe current
+                // settings or accidentally clear IsPauseRequested.
+                return;
+            }
+
             Current = dto;
             CurrentHash = hash;
-            IsPauseRequested = dto?.IsPaused ?? false;
+            IsPauseRequested = dto.IsPaused;
             if (_upscalerConfig is not null && _tuningBaseline is not null)
             {
-                (dto ?? _tuningBaseline).ApplyTuningTo(_upscalerConfig, _tuningBaseline);
+                dto.ApplyTuningTo(_upscalerConfig, _tuningBaseline);
             }
 
             handler = SettingsChanged;

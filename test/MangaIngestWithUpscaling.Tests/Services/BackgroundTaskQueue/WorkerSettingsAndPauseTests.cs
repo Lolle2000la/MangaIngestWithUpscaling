@@ -384,6 +384,58 @@ public class WorkerSettingsAndPauseTests
         Assert.Null(await scheduler.TryClaimForWorkerAsync("remote-1", ct));
     }
 
+    [Theory]
+    [InlineData("LibrariesUI")]
+    [InlineData("ChapterListUI")]
+    [InlineData("MangasUI")]
+    public async Task Scheduler_UiOriginJobs_AreTreatedAsManualForPriorityAndQuietHoursBypass(
+        string uiOrigin
+    )
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var quietGate = Substitute.For<IQuietHoursGate>();
+        quietGate.Current.Returns(
+            new QuietHoursState(
+                IsQuiet: true,
+                TimeUntilResume: TimeSpan.FromHours(2),
+                ResumeAtLocal: new TimeOnly(6, 0)
+            )
+        );
+
+        await using TestDatabase db = TestDatabaseFactory.Create();
+        (ServiceProvider provider, UnifiedTaskScheduler scheduler, WorkerSettingsService settings) =
+            await BuildHarnessAsync(db, ct, quietGate);
+        await using ServiceProvider _ = provider;
+        using UnifiedTaskScheduler __ = scheduler;
+
+        scheduler.RegisterWorker(MakeRemoteWorker("remote-1", TaskCapabilities.MlUpscale));
+
+        PersistedTask watcherTask = MakeTask(
+            "WatcherJob",
+            TaskCapabilities.MlUpscale,
+            jobOrigin: "Watcher",
+            order: 1
+        );
+        PersistedTask uiTask = MakeTask(
+            "UiJob",
+            TaskCapabilities.MlUpscale,
+            jobOrigin: uiOrigin,
+            order: 2
+        );
+        await using (ApplicationDbContext ctx = await db.CreateContextAsync(ct))
+        {
+            ctx.PersistedTasks.AddRange(watcherTask, uiTask);
+            await ctx.SaveChangesAsync(ct);
+        }
+
+        await settings.SetGlobalManualBypassAsync(true, ct);
+
+        ClaimedTaskLease? firstLease = await scheduler.TryClaimForWorkerAsync("remote-1", ct);
+        Assert.NotNull(firstLease);
+        Assert.Equal(uiTask.Id, firstLease.Task.Id);
+        Assert.Null(await scheduler.TryClaimForWorkerAsync("remote-1", ct));
+    }
+
     [Fact]
     public async Task ReleaseTaskForPauseAsync_ResetsToPendingWithoutIncrementingRetryCount()
     {
@@ -418,5 +470,45 @@ public class WorkerSettingsAndPauseTests
         Assert.Null(reloaded.AssignedWorkerId);
         Assert.Null(reloaded.LeaseExpiresAtUtc);
         Assert.Equal(2, reloaded.RetryCount);
+    }
+
+    [Fact]
+    public async Task ReleaseTaskForPauseAsync_StaleWorkerId_IsRejectedWithoutReleasingTask()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase db = TestDatabaseFactory.Create();
+        (ServiceProvider provider, UnifiedTaskScheduler scheduler, WorkerSettingsService _) =
+            await BuildHarnessAsync(db, ct);
+        await using ServiceProvider _ = provider;
+        using UnifiedTaskScheduler __ = scheduler;
+
+        PersistedTask task = MakeTask(
+            "Upscale",
+            TaskCapabilities.MlUpscale,
+            status: PersistedTaskStatus.Processing
+        );
+        task.AssignedWorkerId = "worker-owner";
+        task.LeaseExpiresAtUtc = DateTime.UtcNow.AddMinutes(5);
+        task.RetryCount = 1;
+
+        await using (ApplicationDbContext ctx = await db.CreateContextAsync(ct))
+        {
+            ctx.PersistedTasks.Add(task);
+            await ctx.SaveChangesAsync(ct);
+        }
+
+        bool released = await scheduler.ReleaseTaskForPauseAsync(
+            task.Id,
+            "Paused by stale worker",
+            ct,
+            expectedWorkerId: "worker-stale"
+        );
+        Assert.False(released);
+
+        await using ApplicationDbContext verify = await db.CreateContextAsync(ct);
+        PersistedTask reloaded = await verify.PersistedTasks.SingleAsync(t => t.Id == task.Id, ct);
+        Assert.Equal(PersistedTaskStatus.Processing, reloaded.Status);
+        Assert.Equal("worker-owner", reloaded.AssignedWorkerId);
+        Assert.Equal(1, reloaded.RetryCount);
     }
 }

@@ -14,8 +14,19 @@ public class TaskJob
 
     public TaskJobStatus Status { get; set; } = TaskJobStatus.Pending;
 
-    /// <summary>Origin label (<c>Manual</c>, <c>Watcher</c>, <c>Periodic</c>, <c>Recovery</c>, <c>Internal</c>).</summary>
+    /// <summary>Origin label (<c>Manual</c>, <c>LibrariesUI</c>, <c>ChapterListUI</c>, <c>MangasUI</c>, <c>Watcher</c>, <c>Periodic</c>, <c>Recovery</c>, <c>Internal</c>).</summary>
     public string Origin { get; set; } = "Manual";
+
+    /// <summary>
+    ///     Returns whether the origin represents a direct user action from the UI (including
+    ///     specific UI caller labels such as <c>LibrariesUI</c>, <c>ChapterListUI</c>, and
+    ///     <c>MangasUI</c>).
+    /// </summary>
+    public static bool IsManualOrigin(string? origin) =>
+        string.Equals(origin, "Manual", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(origin, "LibrariesUI", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(origin, "ChapterListUI", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(origin, "MangasUI", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     ///     Durable staging key (for example <c>job-42</c>) shared across steps of this job. While

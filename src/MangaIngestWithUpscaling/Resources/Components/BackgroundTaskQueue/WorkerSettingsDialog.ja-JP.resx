@@ -163,4 +163,7 @@
   <data name="Validation_TimeRequired" xml:space="preserve">
     <value>静かな時間帯の上書きが有効な場合、開始・終了時刻は必須です。</value>
   </data>
+  <data name="Validation_TimeZone" xml:space="preserve">
+    <value>タイムゾーンは有効な IANA またはシステムタイムゾーン ID である必要があります。</value>
+  </data>
 </root>

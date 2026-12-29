@@ -163,4 +163,7 @@
   <data name="Validation_TimeRequired" xml:space="preserve">
     <value>Start- und Endzeit sind erforderlich, wenn die Ruhezeiten-Überschreibung aktiviert ist.</value>
   </data>
+  <data name="Validation_TimeZone" xml:space="preserve">
+    <value>Die Zeitzone muss eine gültige IANA- oder System-Zeitzonen-ID sein.</value>
+  </data>
 </root>

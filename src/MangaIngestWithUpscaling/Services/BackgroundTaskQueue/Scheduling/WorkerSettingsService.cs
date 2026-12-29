@@ -175,10 +175,7 @@ public sealed class WorkerSettingsService(
             }
         }
 
-        if (
-            string.Equals(jobOrigin, "Manual", StringComparison.OrdinalIgnoreCase)
-            && (globalBypass || workerBypass)
-        )
+        if (TaskJob.IsManualOrigin(jobOrigin) && (globalBypass || workerBypass))
         {
             return false;
         }

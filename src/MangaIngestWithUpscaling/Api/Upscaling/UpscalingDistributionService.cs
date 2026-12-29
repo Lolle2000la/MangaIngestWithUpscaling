@@ -339,7 +339,8 @@ public partial class UpscalingDistributionService(
         await taskScheduler.ReleaseTaskForPauseAsync(
             request.TaskId,
             request.HasReason ? request.Reason : "Paused by worker",
-            context.CancellationToken
+            context.CancellationToken,
+            request.HasWorkerId ? request.WorkerId : null
         );
         return new Empty();
     }

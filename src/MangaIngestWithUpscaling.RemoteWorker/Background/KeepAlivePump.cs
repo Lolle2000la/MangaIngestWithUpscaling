@@ -61,10 +61,6 @@ public sealed class KeepAlivePump(IServiceScopeFactory serviceScopeFactory)
                             deadline: DateTime.UtcNow.AddSeconds(10),
                             cancellationToken: cts.Token
                         );
-                        if (ka is not null)
-                        {
-                            onResponse?.Invoke(ka);
-                        }
                         // A success response carrying IsAlive = false is a defensive fallback: the
                         // current server signals a task it no longer tracks by setting the RPC status
                         // to NotFound (handled below), which replaces this response, so this branch is
@@ -75,6 +71,8 @@ public sealed class KeepAlivePump(IServiceScopeFactory serviceScopeFactory)
                             await cts.CancelAsync();
                             break;
                         }
+
+                        onResponse?.Invoke(ka);
                     }
                     catch (RpcException ex) when (ex.StatusCode == StatusCode.NotFound)
                     {

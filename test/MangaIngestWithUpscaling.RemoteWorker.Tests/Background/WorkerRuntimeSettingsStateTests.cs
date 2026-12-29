@@ -96,6 +96,28 @@ public class WorkerRuntimeSettingsStateTests
     }
 
     [Fact]
+    public void ApplyServerSettings_MalformedOrEmptyJson_PreservesExistingStateAndPause()
+    {
+        var state = new WorkerRuntimeSettingsState();
+        var initial = new WorkerEffectiveSettingsDto { IsPaused = true, TileSize = 256 };
+        string json = WorkerEffectiveSettingsDto.ToJson(initial);
+        string hash = WorkerEffectiveSettingsDto.ComputeHash(json);
+        state.ApplyServerSettings(json, hash);
+
+        int changedCount = 0;
+        state.SettingsChanged += () => changedCount++;
+
+        state.ApplyServerSettings("{not-valid-json", "bad-hash-1");
+        state.ApplyServerSettings("", "bad-hash-2");
+        state.ApplyServerSettings(null, "bad-hash-3");
+
+        Assert.Equal(0, changedCount);
+        Assert.Equal(hash, state.CurrentHash);
+        Assert.True(state.IsPauseRequested);
+        Assert.Equal(256, state.Current?.TileSize);
+    }
+
+    [Fact]
     public void WorkerConfig_ResolveWorkerId_ReturnsTrimmedValueOrMachineName()
     {
         var configured = new WorkerConfig { WorkerId = "  gpu-node-01  " };
