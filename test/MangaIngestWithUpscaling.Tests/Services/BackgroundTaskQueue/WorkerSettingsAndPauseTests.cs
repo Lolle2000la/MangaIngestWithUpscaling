@@ -781,4 +781,41 @@ public class WorkerSettingsAndPauseTests
         Assert.Equal("Old failure", jobRow.ErrorSummary);
         Assert.False(scheduler.SpoolAdmission.IsTaskKeyPinned("job-orphan-startup"));
     }
+
+    [Fact]
+    public async Task DisplayName_CustomNameSurvivesHeartbeat_AndAppliesToOnlineSnapshot()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase db = TestDatabaseFactory.Create();
+        (ServiceProvider provider, UnifiedTaskScheduler scheduler, WorkerSettingsService settings) =
+            await BuildHarnessAsync(db, ct);
+        await using ServiceProvider _ = provider;
+        using UnifiedTaskScheduler __ = scheduler;
+
+        scheduler.RegisterWorker(
+            new WorkerRegistration
+            {
+                WorkerId = "homepc-gpu",
+                GroupId = "homepc-gpu",
+                Kind = WorkerKind.Remote,
+                DisplayName = "5d06a01323e9",
+                Capabilities = new HashSet<string> { TaskCapabilities.MlUpscale },
+            }
+        );
+
+        await settings.RecordWorkerHeartbeatAsync("homepc-gpu", "5d06a01323e9", false, ct);
+        await settings.SaveWorkerSettingsAsync(
+            new WorkerSettings { WorkerId = "homepc-gpu", DisplayName = "Home PC GPU" },
+            ct
+        );
+
+        // Subsequent heartbeat with the container hostname must not overwrite the custom name.
+        await settings.RecordWorkerHeartbeatAsync("homepc-gpu", "5d06a01323e9", false, ct);
+
+        Assert.Equal("Home PC GPU", settings.TryGetWorkerSettings("homepc-gpu")?.DisplayName);
+        WorkerStatusSnapshot snapshot = Assert.Single(scheduler.GetWorkersSnapshot(), w =>
+            w.WorkerId == "homepc-gpu"
+        );
+        Assert.Equal("Home PC GPU", snapshot.DisplayName);
+    }
 }

@@ -402,7 +402,9 @@ public class UnifiedTaskScheduler : IDisposable
                         reg.WorkerId,
                         reg.GroupId,
                         reg.Kind,
-                        reg.DisplayName ?? reg.WorkerId,
+                        !string.IsNullOrWhiteSpace(ws?.DisplayName)
+                            ? ws.DisplayName
+                            : reg.DisplayName ?? reg.WorkerId,
                         reg.Capabilities.ToArray(),
                         reg.EngineIdentity,
                         active,

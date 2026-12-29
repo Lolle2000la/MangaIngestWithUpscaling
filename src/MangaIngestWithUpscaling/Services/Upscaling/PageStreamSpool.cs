@@ -1588,14 +1588,18 @@ public sealed class PageStreamSpool : IPageSpoolStore
     /// sweep reclaims it once it is older than the retention — or sooner when the soft limit forces
     /// an LRU eviction — so a chapter that resumes within the window still finds its pages.
     /// </summary>
-    public void SweepStale(TimeSpan retention)
+    public PageSpoolSweepResult SweepStale(
+        TimeSpan retention,
+        long? evictAboveBytes = null,
+        long? evictToBytes = null
+    )
     {
         _lifecycleLock.EnterReadLock();
         try
         {
             if (_shutdown)
             {
-                return;
+                return new PageSpoolSweepResult(0, 0, ApproxTotalBytes, 0, false);
             }
 
             DateTime cutoff = DateTime.UtcNow - retention;
@@ -1627,11 +1631,18 @@ public sealed class PageStreamSpool : IPageSpoolStore
             {
                 // The store sweep takes the spool root lock itself; keep it inside the lifecycle
                 // read lock so shutdown waits for it.
-                _store.Sweep(retention);
+                return _store.Sweep(
+                    retention,
+                    null,
+                    evictAboveBytes,
+                    evictToBytes,
+                    CancellationToken.None
+                );
             }
             catch (Exception ex)
             {
                 _logger.LogWarning(ex, "Page spool sweep failed.");
+                return new PageSpoolSweepResult(0, 0, ApproxTotalBytes, 0, false);
             }
         }
         finally

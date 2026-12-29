@@ -221,6 +221,88 @@ public class PageSpoolSweepTests
     }
 
     [Fact]
+    public void Sweep_WithCustomThresholds_EvictsTerminalAttemptsBeforeResumableDownToTarget()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "100");
+        DateTime older = DateTime.UtcNow.AddHours(-2);
+        DateTime newer = DateTime.UtcNow.AddMinutes(-5);
+
+        // Total is 95 bytes (below 100 soft limit, above 89 custom high-water trigger).
+        // The newer Published attempt must be evicted before the older Interrupted attempt.
+        string interrupted = MakeAttempt(
+            env.SpoolDirectory,
+            "task-interrupted",
+            "attempt-1",
+            PageSpoolState.Interrupted,
+            older,
+            pageBytes: 50
+        );
+        string published = MakeAttempt(
+            env.SpoolDirectory,
+            "task-published",
+            "attempt-2",
+            PageSpoolState.Published,
+            newer,
+            pageBytes: 45
+        );
+
+        PageSpoolSweepResult result = env.Store.Sweep(
+            TimeSpan.FromHours(24),
+            staleAttemptRetention: null,
+            evictAboveBytes: 89,
+            evictToBytes: 70,
+            cancellationToken: TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(1, result.DeletedCount);
+        Assert.Equal(45, result.DeletedBytes);
+        Assert.Equal(50, result.RemainingBytes);
+        Assert.False(Directory.Exists(published));
+        Assert.True(Directory.Exists(interrupted));
+        Assert.False(result.OverTarget);
+    }
+
+    [Fact]
+    public void Sweep_PinnedTaskKey_DoesNotProtectPublishedOrAbandonedAttempt()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "100");
+        env.Store.SetPinnedKeyPredicate(key =>
+            string.Equals(
+                key,
+                PageSpoolStore.GetSanitizedTaskKey("chapter-42"),
+                StringComparison.Ordinal
+            )
+        );
+
+        string published = MakeAttempt(
+            env.SpoolDirectory,
+            "chapter-42",
+            "attempt-pub",
+            PageSpoolState.Published,
+            DateTime.UtcNow.AddMinutes(-10),
+            pageBytes: 60
+        );
+        string abandoned = MakeAttempt(
+            env.SpoolDirectory,
+            "chapter-42",
+            "attempt-abn",
+            PageSpoolState.Abandoned,
+            DateTime.UtcNow.AddMinutes(-5),
+            pageBytes: 60
+        );
+
+        PageSpoolSweepResult result = env.Store.Sweep(
+            TimeSpan.FromHours(24),
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.True(result.DeletedCount >= 1);
+        Assert.False(Directory.Exists(published));
+        Assert.True(Directory.Exists(abandoned));
+        Assert.False(result.OverTarget);
+    }
+
+    [Fact]
     public void Sweep_ActiveLockedAttempt_IsProtectedAndOverTargetIsReported()
     {
         using var env = new SpoolTestEnvironment(softLimitBytes: "10");

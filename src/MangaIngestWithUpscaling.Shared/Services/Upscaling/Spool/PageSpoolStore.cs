@@ -1030,17 +1030,38 @@ public sealed class PageSpoolStore
         TimeSpan retention,
         TimeSpan? staleAttemptRetention,
         CancellationToken cancellationToken
+    ) => Sweep(retention, staleAttemptRetention, null, null, cancellationToken);
+
+    /// <summary>
+    ///     Sweeps the spool using optional soft-limit eviction overrides so callers with an
+    ///     admission controller can trigger eviction at their high-water mark and reclaim down
+    ///     below their low-water hysteresis threshold.
+    /// </summary>
+    public PageSpoolSweepResult Sweep(
+        TimeSpan retention,
+        TimeSpan? staleAttemptRetention,
+        long? evictAboveBytes,
+        long? evictToBytes,
+        CancellationToken cancellationToken = default
     )
     {
         lock (_sweepGate)
         {
-            return SweepCore(retention, staleAttemptRetention, cancellationToken);
+            return SweepCore(
+                retention,
+                staleAttemptRetention,
+                evictAboveBytes,
+                evictToBytes,
+                cancellationToken
+            );
         }
     }
 
     private PageSpoolSweepResult SweepCore(
         TimeSpan retention,
         TimeSpan? staleAttemptRetention,
+        long? evictAboveBytes,
+        long? evictToBytes,
         CancellationToken cancellationToken
     )
     {
@@ -1172,7 +1193,7 @@ public sealed class PageSpoolStore
         int deletedCount = 0;
         long deletedBytes = 0;
         var renamedForDeletion = new List<string>();
-        var idle = new List<(string Directory, long Bytes, DateTime Touched)>();
+        var idle = new List<(string Directory, long Bytes, DateTime Touched, bool IsTerminal)>();
         var staleDeletes = new List<(string Directory, long Bytes)>();
 
         // Phase 3: short validation and structural mutation under the root lock. Every probe here is
@@ -1225,11 +1246,22 @@ public sealed class PageSpoolStore
 
                     totalBytes += inspection.Bytes;
 
-                    // Attempts owned by a non-terminal job (e.g. sitting unlocked between
-                    // UpscalePages and FinalizeUpscale) are pinned so the sweep never evicts them.
+                    // An unlocked Active attempt is a crash leftover: treat it as Interrupted so
+                    // staleness and LRU eviction can reclaim it.
+                    PageSpoolState state = inspection.Sentinels.State;
+                    PageSpoolState effective =
+                        state == PageSpoolState.Active ? PageSpoolState.Interrupted : state;
+                    bool isTerminal =
+                        effective is PageSpoolState.Published or PageSpoolState.Abandoned;
+
+                    // Non-terminal attempts owned by a non-terminal job (e.g. sitting unlocked
+                    // between UpscalePages and FinalizeUpscale) are pinned so the sweep never
+                    // evicts them. Terminal attempts (Published/Abandoned) can never be resumed,
+                    // so a later job for the same chapter must not pin old finished output.
                     string? parentTaskKey = Path.GetFileName(Path.GetDirectoryName(attemptDir));
                     if (
-                        parentTaskKey is not null
+                        !isTerminal
+                        && parentTaskKey is not null
                         && _pinnedKeyPredicate is { } pinned
                         && pinned(parentTaskKey)
                     )
@@ -1238,19 +1270,13 @@ public sealed class PageSpoolStore
                         continue;
                     }
 
-                    // An unlocked Active attempt is a crash leftover: treat it as Interrupted so
-                    // staleness and LRU eviction can reclaim it.
-                    PageSpoolState state = inspection.Sentinels.State;
-                    PageSpoolState effective =
-                        state == PageSpoolState.Active ? PageSpoolState.Interrupted : state;
-
                     if (IsSweepReclaimable(effective) && inspection.TouchedUtc < staleCutoff)
                     {
                         staleDeletes.Add((attemptDir, inspection.Bytes));
                     }
                     else if (effective != PageSpoolState.Quarantined)
                     {
-                        idle.Add((attemptDir, inspection.Bytes, inspection.TouchedUtc));
+                        idle.Add((attemptDir, inspection.Bytes, inspection.TouchedUtc, isTerminal));
                     }
                 }
                 finally
@@ -1335,15 +1361,18 @@ public sealed class PageSpoolStore
                 }
             }
 
-            // Soft-limit eviction: oldest-touched idle attempts first, down to the low water mark.
-            if (SoftLimitEnabled && totalBytes > SoftLimitBytes)
+            // Soft-limit eviction: evict terminal attempts (Published/Abandoned) before resumable
+            // ones, then oldest-touched first, down to the low water mark.
+            long triggerBytes = evictAboveBytes ?? SoftLimitBytes;
+            if (SoftLimitEnabled && totalBytes > triggerBytes)
             {
-                long lowWater = SoftLimitBytes - (SoftLimitBytes / 5);
+                long lowWater = evictToBytes ?? (SoftLimitBytes - (SoftLimitBytes / 5));
                 bool warnedRenameFailure = false;
                 foreach (
-                    (string directory, long bytes, DateTime _) in idle.OrderBy(entry =>
-                            entry.Touched
+                    (string directory, long bytes, DateTime _, bool _) in idle.OrderBy(entry =>
+                            entry.IsTerminal ? 0 : 1
                         )
+                        .ThenBy(entry => entry.Touched)
                         .ThenBy(entry => entry.Directory, StringComparer.Ordinal)
                 )
                 {

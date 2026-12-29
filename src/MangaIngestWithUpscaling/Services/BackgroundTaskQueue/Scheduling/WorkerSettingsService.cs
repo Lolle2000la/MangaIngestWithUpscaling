@@ -257,15 +257,15 @@ public sealed class WorkerSettingsService(
             }
             else
             {
+                // Preserve user-customized display names; only seed from the worker's reported
+                // hostname when no display name has been stored yet.
                 if (
                     !string.IsNullOrWhiteSpace(displayName)
-                    && (
-                        string.IsNullOrWhiteSpace(entity.DisplayName)
-                        || !string.Equals(entity.DisplayName, displayName, StringComparison.Ordinal)
-                    )
+                    && string.IsNullOrWhiteSpace(entity.DisplayName)
                 )
                 {
                     entity.DisplayName = displayName;
+                    shouldNotify = true;
                 }
 
                 if (entity.IsEphemeral != isEphemeral)
