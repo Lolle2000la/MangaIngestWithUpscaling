@@ -1977,54 +1977,79 @@ public partial class IngestProcessor(
             }
         }
 
+        var chapterNameComparer = new NaturalSortComparer<Chapter>(c => c.FileName);
         var chaptersDeferredForSplit = new HashSet<int>();
         if (library.StripDetectionMode != StripDetectionMode.None)
         {
-            foreach (var chapter in allProcessedChapters)
+            foreach (var mangaChapters in allProcessedChapters.GroupBy(c => c.MangaId))
             {
-                bool queued = await splitProcessingCoordinator.EnqueueDetectionIfPlausibleAsync(
-                    chapter.Id,
-                    dbContext,
-                    cancellationToken
-                );
-                if (queued)
+                foreach (
+                    var chapter in mangaChapters
+                        .OrderBy(c => c, chapterNameComparer)
+                        .ThenBy(c => c.Id)
+                )
                 {
-                    chaptersDeferredForSplit.Add(chapter.Id);
-                    logger.LogInformation(
-                        "Queued split detection for chapter {FileName} (Chapter ID: {ChapterId}) on ingest",
-                        chapter.FileName,
-                        chapter.Id
+                    bool queued = await splitProcessingCoordinator.EnqueueDetectionIfPlausibleAsync(
+                        chapter.Id,
+                        dbContext,
+                        cancellationToken
                     );
+                    if (queued)
+                    {
+                        chaptersDeferredForSplit.Add(chapter.Id);
+                        logger.LogInformation(
+                            "Queued split detection for chapter {FileName} (Chapter ID: {ChapterId}) on ingest",
+                            chapter.FileName,
+                            chapter.Id
+                        );
+                    }
                 }
             }
         }
 
-        foreach (var chapterTuple in chaptersToUpscale)
+        foreach (var mangaChapters in chaptersToUpscale.GroupBy(c => c.MangaId))
         {
-            if (!chaptersDeferredForSplit.Contains(chapterTuple.Id))
+            bool enqueuedForManga = false;
+            foreach (
+                var chapterTuple in mangaChapters
+                    .OrderBy(c => c, chapterNameComparer)
+                    .ThenBy(c => c.Id)
+            )
             {
-                if (chapterTuple.Manga.Library.UpscalerProfile is null)
+                if (!chaptersDeferredForSplit.Contains(chapterTuple.Id))
                 {
-                    throw new InvalidOperationException(
-                        $"Cannot enqueue upscale job for chapter {chapterTuple.Id} ({chapterTuple.FileName}): library {chapterTuple.Manga.Library.Id} has no upscaler profile configured."
+                    if (chapterTuple.Manga.Library.UpscalerProfile is null)
+                    {
+                        throw new InvalidOperationException(
+                            $"Cannot enqueue upscale job for chapter {chapterTuple.Id} ({chapterTuple.FileName}): library {chapterTuple.Manga.Library.Id} has no upscaler profile configured."
+                        );
+                    }
+
+                    await taskScheduler.EnqueueUpscaleJobAsync(
+                        chapterTuple.Id,
+                        chapterTuple.Manga.Library.UpscalerProfile.Id,
+                        updateIfProfileNew: false,
+                        friendlyEntryName: chapterTuple.FileName,
+                        origin: "Ingest",
+                        cancellationToken: cancellationToken
+                    );
+                    enqueuedForManga = true;
+                }
+                else
+                {
+                    logger.LogInformation(
+                        "Deferred upscaling for chapter {FileName} (Chapter ID: {ChapterId}) pending split detection",
+                        chapterTuple.FileName,
+                        chapterTuple.Id
                     );
                 }
-
-                await taskScheduler.EnqueueUpscaleJobAsync(
-                    chapterTuple.Id,
-                    chapterTuple.Manga.Library.UpscalerProfile.Id,
-                    updateIfProfileNew: false,
-                    friendlyEntryName: chapterTuple.FileName,
-                    origin: "Ingest",
-                    cancellationToken: cancellationToken
-                );
             }
-            else
+
+            if (enqueuedForManga)
             {
-                logger.LogInformation(
-                    "Deferred upscaling for chapter {FileName} (Chapter ID: {ChapterId}) pending split detection",
-                    chapterTuple.FileName,
-                    chapterTuple.Id
+                await taskScheduler.ReorderPendingUpscaleJobsForMangaAsync(
+                    mangaChapters.Key,
+                    cancellationToken
                 );
             }
         }
