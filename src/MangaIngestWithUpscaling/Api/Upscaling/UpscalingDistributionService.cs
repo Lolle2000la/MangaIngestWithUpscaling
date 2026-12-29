@@ -15,6 +15,7 @@ using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.Upscaling;
+using MangaIngestWithUpscaling.Shared.Auth;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
@@ -29,7 +30,7 @@ using Microsoft.Extensions.Options;
 
 namespace MangaIngestWithUpscaling.Api.Upscaling;
 
-[Authorize(AuthenticationSchemes = "ApiKey")]
+[Authorize(Policy = ApiKeyPolicies.WorkerUpscale)]
 public partial class UpscalingDistributionService(
     DistributedUpscaleTaskProcessor taskProcessor,
     ApplicationDbContext dbContext,

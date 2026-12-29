@@ -1,19 +1,99 @@
+:root {
+    color-scheme: light dark;
+}
+
 html, body {
     font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif;
 }
 
+/* Dark mode overrides for the static SSR MudBlazor shell and initial pre-hydration paint. */
+[data-theme="dark"],
+[data-bs-theme="dark"] {
+    --mud-palette-black: #27272f;
+    --mud-palette-white: #ffffff;
+    --mud-palette-primary: #776be7;
+    --mud-palette-primary-rgb: 119, 107, 231;
+    --mud-palette-primary-text: #ffffff;
+    --mud-palette-primary-darken: rgb(90, 75, 226);
+    --mud-palette-primary-lighten: rgb(151, 141, 236);
+    --mud-palette-background: #32333d;
+    --mud-palette-background-gray: #27272f;
+    --mud-palette-surface: #373740;
+    --mud-palette-appbar-background: #27272f;
+    --mud-palette-appbar-text: rgba(255, 255, 255, 0.7);
+    --mud-palette-drawer-background: #27272f;
+    --mud-palette-drawer-text: rgba(255, 255, 255, 0.7);
+    --mud-palette-drawer-icon: rgba(255, 255, 255, 0.5);
+    --mud-palette-text-primary: rgba(255, 255, 255, 0.7);
+    --mud-palette-text-secondary: rgba(255, 255, 255, 0.5);
+    --mud-palette-text-disabled: rgba(255, 255, 255, 0.25);
+    --mud-palette-action-default: #adadb1;
+    --mud-palette-action-default-hover: rgba(255, 255, 255, 0.06);
+    --mud-palette-action-disabled: rgba(255, 255, 255, 0.26);
+    --mud-palette-lines-default: rgba(255, 255, 255, 0.12);
+    --mud-palette-lines-inputs: rgba(255, 255, 255, 0.3);
+    --mud-palette-table-lines: rgba(255, 255, 255, 0.12);
+    --mud-palette-table-striped: rgba(255, 255, 255, 0.03);
+    --mud-palette-table-hover: rgba(255, 255, 255, 0.04);
+    --mud-palette-divider: rgba(255, 255, 255, 0.12);
+    --mud-palette-divider-light: rgba(255, 255, 255, 0.06);
+    background-color: #32333d;
+    color: rgba(255, 255, 255, 0.85);
+}
+
+[data-theme="dark"] body,
+[data-bs-theme="dark"] body {
+    background-color: var(--mud-palette-background);
+    color: var(--mud-palette-text-primary);
+}
+
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+        --mud-palette-black: #27272f;
+        --mud-palette-white: #ffffff;
+        --mud-palette-primary: #776be7;
+        --mud-palette-primary-rgb: 119, 107, 231;
+        --mud-palette-primary-text: #ffffff;
+        --mud-palette-primary-darken: rgb(90, 75, 226);
+        --mud-palette-primary-lighten: rgb(151, 141, 236);
+        --mud-palette-background: #32333d;
+        --mud-palette-background-gray: #27272f;
+        --mud-palette-surface: #373740;
+        --mud-palette-appbar-background: #27272f;
+        --mud-palette-appbar-text: rgba(255, 255, 255, 0.7);
+        --mud-palette-drawer-background: #27272f;
+        --mud-palette-drawer-text: rgba(255, 255, 255, 0.7);
+        --mud-palette-drawer-icon: rgba(255, 255, 255, 0.5);
+        --mud-palette-text-primary: rgba(255, 255, 255, 0.7);
+        --mud-palette-text-secondary: rgba(255, 255, 255, 0.5);
+        --mud-palette-text-disabled: rgba(255, 255, 255, 0.25);
+        --mud-palette-action-default: #adadb1;
+        --mud-palette-action-default-hover: rgba(255, 255, 255, 0.06);
+        --mud-palette-action-disabled: rgba(255, 255, 255, 0.26);
+        --mud-palette-lines-default: rgba(255, 255, 255, 0.12);
+        --mud-palette-lines-inputs: rgba(255, 255, 255, 0.3);
+        --mud-palette-table-lines: rgba(255, 255, 255, 0.12);
+        --mud-palette-table-striped: rgba(255, 255, 255, 0.03);
+        --mud-palette-table-hover: rgba(255, 255, 255, 0.04);
+        --mud-palette-divider: rgba(255, 255, 255, 0.12);
+        --mud-palette-divider-light: rgba(255, 255, 255, 0.06);
+        background-color: #32333d;
+        color: rgba(255, 255, 255, 0.85);
+    }
+}
+
 a, .btn-link {
-    color: #006bb7;
+    color: light-dark(#006bb7, #6cb6ff);
 }
 
 .btn-primary {
     color: #fff;
-    background-color: #1b6ec2;
-    border-color: #1861ac;
+    background-color: light-dark(#1b6ec2, #2f81f7);
+    border-color: light-dark(#1861ac, #2973dd);
 }
 
 .btn:focus, .btn:active:focus, .btn-link.nav-link:focus, .form-control:focus, .form-check-input:focus {
-    box-shadow: 0 0 0 0.1rem white, 0 0 0 0.25rem #258cfb;
+    box-shadow: 0 0 0 0.1rem light-dark(#fff, #27272f), 0 0 0 0.25rem #258cfb;
 }
 
 .content {
@@ -29,11 +109,11 @@ h1:focus {
 }
 
 .invalid {
-    outline: 1px solid #e50000;
+    outline: 1px solid light-dark(#e50000, #ff6b6b);
 }
 
 .validation-message {
-    color: #e50000;
+    color: light-dark(#e50000, #ff6b6b);
 }
 
 .blazor-error-boundary {
@@ -47,7 +127,7 @@ h1:focus {
     }
 
 .darker-border-checkbox.form-check-input {
-    border-color: #929292;
+    border-color: light-dark(#929292, #6b7280);
 }
 
 .form-floating > .form-control-plaintext::placeholder, .form-floating > .form-control::placeholder {
@@ -58,7 +138,6 @@ h1:focus {
 .form-floating > .form-control-plaintext:focus::placeholder, .form-floating > .form-control:focus::placeholder {
     text-align: start;
 }
-
 
 .mud-table-toolbar {
     height: unset !important;

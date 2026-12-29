@@ -1,6 +1,9 @@
 ﻿@inherits LayoutComponentBase
+@using Microsoft.AspNetCore.Http
 @using Microsoft.Extensions.Localization
 @inject IStringLocalizer<MainLayout> Loc
+@inject IHttpContextAccessor HttpContextAccessor
+@inject IJSRuntime JS
 
 <MudThemeProvider @ref="@_mudThemeProvider" @bind-IsDarkMode="@_isDarkMode" />
 <MudPopoverProvider />
@@ -39,22 +42,63 @@
 </div>
 
 @code {
-    bool _drawerOpen = true;
+    private const string ThemeCookieName = "miwu-theme";
+    private bool _drawerOpen = true;
+    private bool _isDarkMode;
+    private string _themePreference = "system";
+    private MudThemeProvider? _mudThemeProvider;
 
-    void DrawerToggle()
+    protected override void OnInitialized()
+    {
+        string? cookieValue = HttpContextAccessor.HttpContext?.Request.Cookies[ThemeCookieName];
+        _themePreference = cookieValue is "light" or "dark" ? cookieValue : "system";
+        if (_themePreference == "dark")
+        {
+            _isDarkMode = true;
+        }
+        else if (_themePreference == "light")
+        {
+            _isDarkMode = false;
+        }
+    }
+
+    private void DrawerToggle()
     {
         _drawerOpen = !_drawerOpen;
     }
 
-    private bool _isDarkMode;
-    private MudThemeProvider? _mudThemeProvider;
-
     protected override async Task OnAfterRenderAsync(bool firstRender)
     {
-        if (firstRender && _mudThemeProvider != null)
+        if (firstRender)
         {
-            _isDarkMode = await _mudThemeProvider.GetSystemDarkModeAsync();
-            StateHasChanged();
+            try
+            {
+                // Always read the effective preference/state from the browser so Blazor Server
+                // reconnects (where HttpContextAccessor.HttpContext is null) stay in sync.
+                string browserPref = await JS.InvokeAsync<string>("miwuTheme.getPref");
+                _themePreference = browserPref is "light" or "dark" ? browserPref : "system";
+                bool shouldBeDark = _themePreference switch
+                {
+                    "dark" => true,
+                    "light" => false,
+                    _ => _mudThemeProvider is not null
+                        ? await _mudThemeProvider.GetSystemDarkModeAsync()
+                        : await JS.InvokeAsync<bool>("miwuTheme.isDark"),
+                };
+
+                if (shouldBeDark != _isDarkMode)
+                {
+                    _isDarkMode = shouldBeDark;
+                    StateHasChanged();
+                }
+            }
+            catch (JSException)
+            {
+                // Keep server-initialized value if JS interop is unavailable.
+            }
+            catch (JSDisconnectedException)
+            {
+            }
         }
     }
 }

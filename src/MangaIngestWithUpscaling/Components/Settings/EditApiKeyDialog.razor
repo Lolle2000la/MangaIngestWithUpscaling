@@ -1,0 +1,76 @@
+@using Microsoft.Extensions.Localization
+@inject IStringLocalizer<EditApiKeyDialog> Loc
+
+<MudDialog>
+    <DialogContent>
+        @if (!string.IsNullOrEmpty(_validationError))
+        {
+            <MudAlert Severity="Severity.Error" Dense="true" Class="mb-3">@_validationError</MudAlert>
+        }
+
+        <MudStack Spacing="2">
+            <MudTextField @bind-Value="_name"
+                          Label="@Loc["NameLabel"]"
+                          MaxLength="100"
+                          Required="true"
+                          Variant="Variant.Outlined"
+                          Margin="Margin.Dense" />
+
+            <MudTextField @bind-Value="_description"
+                          Label="@Loc["DescriptionLabel"]"
+                          MaxLength="500"
+                          Lines="2"
+                          Variant="Variant.Outlined"
+                          Margin="Margin.Dense" />
+        </MudStack>
+    </DialogContent>
+    <DialogActions>
+        <MudButton OnClick="Cancel">@Loc["Cancel"]</MudButton>
+        <MudButton Color="Color.Primary" Variant="Variant.Filled" OnClick="Submit">@Loc["Save"]</MudButton>
+    </DialogActions>
+</MudDialog>
+
+@code {
+    public sealed record EditApiKeyInput(string Name, string? Description);
+
+    [CascadingParameter]
+    private IMudDialogInstance MudDialog { get; set; } = default!;
+
+    [Parameter]
+    public string InitialName { get; set; } = string.Empty;
+
+    [Parameter]
+    public string? InitialDescription { get; set; }
+
+    private string _name = string.Empty;
+    private string? _description;
+    private string? _validationError;
+
+    protected override void OnInitialized()
+    {
+        _name = InitialName;
+        _description = InitialDescription;
+    }
+
+    private void Cancel() => MudDialog.Cancel();
+
+    private void Submit()
+    {
+        _validationError = null;
+        string trimmedName = _name.Trim();
+        if (trimmedName.Length == 0)
+        {
+            _validationError = Loc["Validation_NameRequired"];
+            return;
+        }
+
+        MudDialog.Close(
+            DialogResult.Ok(
+                new EditApiKeyInput(
+                    trimmedName,
+                    string.IsNullOrWhiteSpace(_description) ? null : _description.Trim()
+                )
+            )
+        );
+    }
+}

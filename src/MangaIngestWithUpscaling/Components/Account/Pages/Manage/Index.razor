@@ -1,5 +1,6 @@
 ﻿@page "/Account/Manage"
 @using System.ComponentModel.DataAnnotations
+@using Microsoft.AspNetCore.Http
 @using Microsoft.AspNetCore.Identity
 @using Microsoft.Extensions.Localization
 
@@ -33,12 +34,21 @@
                 </InputSelect>
                 <label for="Input.PreferredCulture" class="form-label">@Loc["PreferredLanguageLabel"]</label>
             </div>
+            <div class="form-floating mb-3">
+                <InputSelect @bind-Value="Input!.ThemePreference" id="Input.ThemePreference" class="form-select">
+                    <option value="system">@Loc["Theme_System"]</option>
+                    <option value="light">@Loc["Theme_Light"]</option>
+                    <option value="dark">@Loc["Theme_Dark"]</option>
+                </InputSelect>
+                <label for="Input.ThemePreference" class="form-label">@Loc["ThemeLabel"]</label>
+            </div>
             <button type="submit" class="w-100 btn btn-lg btn-primary">@Loc["Save"]</button>
         </EditForm>
     </div>
 </div>
 
 @code {
+    private const string ThemeCookieName = "miwu-theme";
     private ApplicationUser user = default!;
     private string? username;
 
@@ -55,6 +65,11 @@
         username = await UserManager.GetUserNameAsync(user);
 
         Input.PreferredCulture ??= user.PreferredCulture;
+        if (string.IsNullOrEmpty(Input.ThemePreference))
+        {
+            string? themeCookie = HttpContext.Request.Cookies[ThemeCookieName];
+            Input.ThemePreference = themeCookie is "light" or "dark" ? themeCookie : "system";
+        }
     }
 
     private async Task OnValidSubmitAsync()
@@ -65,6 +80,30 @@
             await UserManager.UpdateAsync(user);
         }
 
+        string theme = Input.ThemePreference is "light" or "dark" ? Input.ThemePreference : "system";
+        if (theme == "system")
+        {
+            HttpContext.Response.Cookies.Delete(
+                ThemeCookieName,
+                new CookieOptions { Path = "/", SameSite = SameSiteMode.Lax }
+            );
+        }
+        else
+        {
+            HttpContext.Response.Cookies.Append(
+                ThemeCookieName,
+                theme,
+                new CookieOptions
+                {
+                    Path = "/",
+                    HttpOnly = false,
+                    SameSite = SameSiteMode.Lax,
+                    MaxAge = TimeSpan.FromDays(365),
+                    IsEssential = true,
+                }
+            );
+        }
+
         await SignInManager.RefreshSignInAsync(user);
         RedirectManager.RedirectToCurrentPageWithStatus(Loc["Status_ProfileUpdated"], HttpContext);
     }
@@ -73,5 +112,8 @@
     {
         [Display(Name = "Preferred Language")]
         public string? PreferredCulture { get; set; }
+
+        [Display(Name = "Theme")]
+        public string? ThemePreference { get; set; }
     }
 }

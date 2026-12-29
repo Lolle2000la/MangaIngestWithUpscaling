@@ -82,6 +82,18 @@
   <data name="DefaultBrowser" xml:space="preserve">
     <value>デフォルト (ブラウザ)</value>
   </data>
+  <data name="ThemeLabel" xml:space="preserve">
+    <value>テーマ</value>
+  </data>
+  <data name="Theme_System" xml:space="preserve">
+    <value>システム</value>
+  </data>
+  <data name="Theme_Light" xml:space="preserve">
+    <value>ライト</value>
+  </data>
+  <data name="Theme_Dark" xml:space="preserve">
+    <value>ダーク</value>
+  </data>
   <data name="Save" xml:space="preserve">
     <value>保存</value>
   </data>

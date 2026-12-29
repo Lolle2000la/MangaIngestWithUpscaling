@@ -8,6 +8,7 @@
 @inject IdentityUserAccessor UserAccessor
 @inject IdentityRedirectManager RedirectManager
 @inject ILogger<Disable2fa> Logger
+@inject IConfiguration Configuration
 @inject IStringLocalizer<Disable2fa> Loc
 
 <PageTitle>@Loc["PageTitle"]</PageTitle>
@@ -39,6 +40,12 @@
 
     protected override async Task OnInitializedAsync()
     {
+        if (Configuration.GetValue<bool>("OIDC:Enabled"))
+        {
+            RedirectManager.RedirectTo("/");
+            return;
+        }
+
         user = await UserAccessor.GetRequiredUserAsync(HttpContext);
 
         if (HttpMethods.IsGet(HttpContext.Request.Method) && !await UserManager.GetTwoFactorEnabledAsync(user))

@@ -1,0 +1,63 @@
+@using Microsoft.Extensions.Localization
+@inject IJSRuntime JS
+@inject ISnackbar Snackbar
+@inject IStringLocalizer<RevealApiKeyDialog> Loc
+
+<MudDialog>
+    <DialogContent>
+        <MudStack Spacing="2">
+            <MudAlert Severity="Severity.Warning" Dense="true">
+                @Loc["OneTimeWarning"]
+            </MudAlert>
+
+            <MudText Typo="Typo.body2">
+                <strong>@Loc["KeyNameLabel"]:</strong> @KeyName
+            </MudText>
+
+            <MudTextField Value="@PlaintextKey"
+                          Label="@Loc["ApiKeyLabel"]"
+                          ReadOnly="true"
+                          Variant="Variant.Outlined"
+                          Margin="Margin.Dense"
+                          Style="font-family: monospace"
+                          Adornment="Adornment.End"
+                          AdornmentIcon="@Icons.Material.Filled.ContentCopy"
+                          AdornmentAriaLabel="@Loc["Copy"]"
+                          OnAdornmentClick="CopyToClipboardAsync" />
+        </MudStack>
+    </DialogContent>
+    <DialogActions>
+        <MudButton StartIcon="@Icons.Material.Filled.ContentCopy"
+                   Variant="Variant.Outlined"
+                   OnClick="CopyToClipboardAsync">
+            @Loc["Copy"]
+        </MudButton>
+        <MudButton Color="Color.Primary" Variant="Variant.Filled" OnClick="Close">@Loc["Done"]</MudButton>
+    </DialogActions>
+</MudDialog>
+
+@code {
+    [CascadingParameter]
+    private IMudDialogInstance MudDialog { get; set; } = default!;
+
+    [Parameter]
+    public string KeyName { get; set; } = string.Empty;
+
+    [Parameter]
+    public string PlaintextKey { get; set; } = string.Empty;
+
+    private async Task CopyToClipboardAsync()
+    {
+        try
+        {
+            await JS.InvokeVoidAsync("navigator.clipboard.writeText", PlaintextKey);
+            Snackbar.Add(Loc["Copied"], Severity.Success);
+        }
+        catch (Exception)
+        {
+            Snackbar.Add(Loc["CopyFailed"], Severity.Warning);
+        }
+    }
+
+    private void Close() => MudDialog.Close(DialogResult.Ok(true));
+}

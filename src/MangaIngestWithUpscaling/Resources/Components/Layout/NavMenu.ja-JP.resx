@@ -82,6 +82,18 @@
   <data name="Settings" xml:space="preserve">
     <value>設定</value>
   </data>
+  <data name="ApiKeys" xml:space="preserve">
+    <value>APIキー</value>
+  </data>
+  <data name="Login" xml:space="preserve">
+    <value>ログイン</value>
+  </data>
+  <data name="Register" xml:space="preserve">
+    <value>登録</value>
+  </data>
+  <data name="LoginWithOidc" xml:space="preserve">
+    <value>OIDCでログイン</value>
+  </data>
   <data name="Language" xml:space="preserve">
     <value>言語</value>
   </data>

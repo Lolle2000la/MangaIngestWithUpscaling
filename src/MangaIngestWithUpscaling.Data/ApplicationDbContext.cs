@@ -380,7 +380,21 @@ public class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options
 
         builder.Entity<ApiKey>(entity =>
         {
-            entity.HasIndex(e => e.Key).IsUnique();
+            entity.Property(e => e.Name).HasMaxLength(100).IsRequired();
+            entity.Property(e => e.Description).HasMaxLength(500);
+            entity.Property(e => e.KeyPrefix).HasMaxLength(32).IsRequired();
+            entity.Property(e => e.KeyHash).HasMaxLength(64);
+            entity.Property(e => e.Scopes).HasMaxLength(500).IsRequired();
+
+            // NULLs remain unconstrained while startup backfill converts legacy plaintext rows.
+            entity.HasIndex(e => e.KeyHash).IsUnique().HasFilter("\"KeyHash\" IS NOT NULL");
+            entity.HasIndex(e => e.CreatedByUserId);
+
+            entity
+                .HasOne(e => e.CreatedByUser)
+                .WithMany()
+                .HasForeignKey(e => e.CreatedByUserId)
+                .OnDelete(DeleteBehavior.SetNull);
         });
 
         builder.Entity<UpscaleModelFile>(entity =>

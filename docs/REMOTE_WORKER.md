@@ -21,7 +21,7 @@ The important configuration sections are:
 }
 ```
 
-- `WorkerConfig:ApiKey`: This is the secret key used to authenticate with the main application's API. You can find the API key in the main application's UI under **`https://your-main-app-url:port/Account/Manage/ApiKeys`**.
+- `WorkerConfig:ApiKey`: This is the secret key used to authenticate with the main application's API. Create one in the main application's UI under **`https://your-main-app-url:port/settings/api-keys`** (the legacy `/Account/Manage/ApiKeys` URL redirects there). Server-global keys support multiple named workers, optional expiration, and the `worker:upscale` scope. For security, the plaintext key (prefixed `miwu_`) is shown **only once** at creation time; only its SHA-256 hash is stored. Existing active legacy keys are automatically migrated on upgrade as unexpiring `worker:upscale` keys.
 - `WorkerConfig:ApiUrl`: This is the URL of the main application's API. HTTPS is strongly recommended; an `http://` URL works too (gRPC h2c) as a deliberate choice for a trusted LAN, and the worker logs a startup warning that the API key then travels in cleartext. If you are running the remote worker on a different machine, you will need to change this to the IP address or hostname of the machine running the main application.
 - `WorkerConfig:ConcurrentUploads` (optional, default `3`): Number of concurrent page upload streams per task.
 - `WorkerConfig:ChunkSizeBytes` (optional, default unset): Fixed upload chunk size in bytes. When unset, chunk sizes adapt between `128 KiB` and `1 MiB` (starting at `256 KiB`).

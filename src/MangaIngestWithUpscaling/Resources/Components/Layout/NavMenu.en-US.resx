@@ -82,6 +82,18 @@
   <data name="Settings" xml:space="preserve">
     <value>Settings</value>
   </data>
+  <data name="ApiKeys" xml:space="preserve">
+    <value>API Keys</value>
+  </data>
+  <data name="Login" xml:space="preserve">
+    <value>Login</value>
+  </data>
+  <data name="Register" xml:space="preserve">
+    <value>Register</value>
+  </data>
+  <data name="LoginWithOidc" xml:space="preserve">
+    <value>Login with OIDC</value>
+  </data>
   <data name="Language" xml:space="preserve">
     <value>Language</value>
   </data>
