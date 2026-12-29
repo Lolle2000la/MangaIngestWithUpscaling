@@ -556,4 +556,49 @@
   <data name="Graph_ShowLess" xml:space="preserve">
     <value>折りたたむ</value>
   </data>
+  <data name="Worker_GroupSlots" xml:space="preserve">
+    <value>グループスロット ({0})</value>
+  </data>
+  <data name="Worker_GroupSlotsTooltip" xml:space="preserve">
+    <value>グループ「{0}」の共有同時実行枠です（グループ全体で最大 {1} 件を同時実行。各ワーカー自体は 1 件ずつ実行します）。</value>
+  </data>
+  <data name="Bulk_SelectAll" xml:space="preserve">
+    <value>表示中をすべて選択</value>
+  </data>
+  <data name="Bulk_SelectedCount" xml:space="preserve">
+    <value>{0} 件選択中</value>
+  </data>
+  <data name="Bulk_RunNow" xml:space="preserve">
+    <value>選択項目を今すぐ実行</value>
+  </data>
+  <data name="Bulk_Retry" xml:space="preserve">
+    <value>選択項目を再試行</value>
+  </data>
+  <data name="Bulk_Cancel" xml:space="preserve">
+    <value>選択項目をキャンセル</value>
+  </data>
+  <data name="Bulk_ClearSelection" xml:space="preserve">
+    <value>選択解除</value>
+  </data>
+  <data name="Action_RunNowMenu" xml:space="preserve">
+    <value>その他の実行オプション</value>
+  </data>
+  <data name="Action_RunThisJob" xml:space="preserve">
+    <value>このジョブを今すぐ実行</value>
+  </data>
+  <data name="Action_MoveMangaToTop" xml:space="preserve">
+    <value>「{1}」の {0} 件をすべて先頭へ</value>
+  </data>
+  <data name="Action_SelectMangaJobs" xml:space="preserve">
+    <value>「{1}」の {0} 件をすべて選択</value>
+  </data>
+  <data name="Snackbar_PromotedJobs" xml:space="preserve">
+    <value>{0} 件のタスクを先頭へ移動しました。</value>
+  </data>
+  <data name="Snackbar_RetriedJobs" xml:space="preserve">
+    <value>{0} 件のステップの再試行を予約しました。</value>
+  </data>
+  <data name="Snackbar_CanceledJobs" xml:space="preserve">
+    <value>{0} 件のジョブをキャンセルしました。</value>
+  </data>
 </root>

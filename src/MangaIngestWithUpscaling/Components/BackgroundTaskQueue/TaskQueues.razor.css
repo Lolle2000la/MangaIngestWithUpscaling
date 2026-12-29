@@ -355,24 +355,62 @@ button.tq-kpi-card {
     margin-inline-start: auto;
 }
 
+.tq-group-slots-label {
+    border-block-end: 1px dotted var(--mud-palette-text-secondary);
+    cursor: help;
+}
+
+.tq-bulk-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-inline: 8px;
+    padding-block: 4px;
+    margin-block-end: 8px;
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--mud-palette-background-gray) 65%, transparent);
+    border: 1px solid var(--mud-palette-lines-default);
+}
+
+.tq-bulk-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+
+.tq-bulk-count {
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--mud-palette-primary);
+    padding-inline-end: 4px;
+}
+
 /* Active Job Cards */
 .tq-job-list {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 6px;
 }
 
 .tq-job-card {
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    padding-inline: 16px;
-    padding-block: 12px;
-    border-radius: 10px;
+    gap: 6px;
+    padding-inline: 12px;
+    padding-block: 7px;
+    border-radius: 8px;
     border: 1px solid var(--mud-palette-lines-default);
     border-inline-start-width: 4px;
     background: var(--mud-palette-surface);
     color: var(--mud-palette-text-primary);
+}
+
+.tq-job-card-selected {
+    border-color: var(--mud-palette-primary);
+    background: color-mix(in srgb, var(--mud-palette-primary) 7%, var(--mud-palette-surface));
 }
 
 .tq-job-card-processing {
@@ -400,49 +438,71 @@ button.tq-kpi-card {
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 6px;
 }
 
 .tq-job-card-title-group {
     display: flex;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     min-inline-size: 0;
+    flex: 1 1 320px;
+}
+
+::deep .tq-job-checkbox {
+    margin: 0;
+    padding: 0;
+}
+
+::deep .tq-job-checkbox .mud-checkbox-dense {
+    padding: 2px;
 }
 
 .tq-job-id {
     font-size: 0.75rem;
     font-weight: 600;
     color: var(--mud-palette-text-secondary);
+    flex-shrink: 0;
 }
 
 .tq-kind-pill {
-    padding-inline: 8px;
-    padding-block: 2px;
-    border-radius: 6px;
-    font-size: 0.75rem;
+    padding-inline: 6px;
+    padding-block: 1px;
+    border-radius: 5px;
+    font-size: 0.6875rem;
     font-weight: 600;
     background: var(--mud-palette-background-gray);
     color: var(--mud-palette-text-primary);
     border: 1px solid var(--mud-palette-lines-default);
+    white-space: nowrap;
+    flex-shrink: 0;
 }
 
 .tq-job-title {
-    font-size: 0.9375rem;
+    font-size: 0.875rem;
     font-weight: 600;
     color: var(--mud-palette-text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .tq-job-card-meta {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
+::deep .tq-compact-chip {
+    block-size: 22px;
+    font-size: 0.6875rem;
 }
 
 .tq-job-time {
-    font-size: 0.75rem;
+    font-size: 0.6875rem;
     color: var(--mud-palette-text-secondary);
 }
 
@@ -450,24 +510,26 @@ button.tq-kpi-card {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
+    padding-inline-start: 28px;
 }
 
 .tq-pipeline-arrow {
     color: var(--mud-palette-text-secondary);
+    font-size: 0.75rem;
     font-weight: 600;
 }
 
 .tq-step-chip {
     display: flex;
     flex-direction: column;
-    gap: 4px;
-    padding-inline: 10px;
-    padding-block: 6px;
-    border-radius: 8px;
+    gap: 3px;
+    padding-inline: 8px;
+    padding-block: 2px;
+    border-radius: 6px;
     border: 1px solid var(--mud-palette-lines-default);
     background: var(--mud-palette-background-gray);
-    font-size: 0.75rem;
+    font-size: 0.6875rem;
 }
 
 .tq-step-chip-processing {
@@ -540,8 +602,22 @@ button.tq-kpi-card {
 
 .tq-job-action-group {
     display: flex;
-    flex-wrap: wrap;
-    gap: 8px;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 2px;
+}
+
+::deep .tq-split-run .mud-button-root {
+    min-inline-size: 0;
+    padding-inline: 6px;
+    block-size: 26px;
+    font-size: 0.6875rem;
+}
+
+::deep .tq-split-run .mud-menu .mud-icon-button {
+    padding: 2px;
+    block-size: 26px;
+    inline-size: 22px;
 }
 
 .tq-job-drawer {

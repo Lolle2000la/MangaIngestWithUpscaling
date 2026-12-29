@@ -556,4 +556,49 @@
   <data name="Graph_ShowLess" xml:space="preserve">
     <value>Weniger anzeigen</value>
   </data>
+  <data name="Worker_GroupSlots" xml:space="preserve">
+    <value>Gruppenslots ({0})</value>
+  </data>
+  <data name="Worker_GroupSlotsTooltip" xml:space="preserve">
+    <value>Gemeinsamer Kapazitätspool für Gruppe „{0}“ (max. {1} Aufgaben gleichzeitig über alle Worker dieser Gruppe; jeder einzelne Worker führt 1 Aufgabe zur selben Zeit aus).</value>
+  </data>
+  <data name="Bulk_SelectAll" xml:space="preserve">
+    <value>Alle sichtbaren auswählen</value>
+  </data>
+  <data name="Bulk_SelectedCount" xml:space="preserve">
+    <value>{0} ausgewählt</value>
+  </data>
+  <data name="Bulk_RunNow" xml:space="preserve">
+    <value>Ausgewählte jetzt starten</value>
+  </data>
+  <data name="Bulk_Retry" xml:space="preserve">
+    <value>Ausgewählte wiederholen</value>
+  </data>
+  <data name="Bulk_Cancel" xml:space="preserve">
+    <value>Ausgewählte abbrechen</value>
+  </data>
+  <data name="Bulk_ClearSelection" xml:space="preserve">
+    <value>Auswahl aufheben</value>
+  </data>
+  <data name="Action_RunNowMenu" xml:space="preserve">
+    <value>Weitere Startoptionen</value>
+  </data>
+  <data name="Action_RunThisJob" xml:space="preserve">
+    <value>Diesen Job jetzt starten</value>
+  </data>
+  <data name="Action_MoveMangaToTop" xml:space="preserve">
+    <value>Alle {0} Jobs für „{1}“ nach oben</value>
+  </data>
+  <data name="Action_SelectMangaJobs" xml:space="preserve">
+    <value>Alle {0} Jobs für „{1}“ auswählen</value>
+  </data>
+  <data name="Snackbar_PromotedJobs" xml:space="preserve">
+    <value>{0} Aufgabe(n) an den Anfang der Warteschlange verschoben.</value>
+  </data>
+  <data name="Snackbar_RetriedJobs" xml:space="preserve">
+    <value>Wiederholung für {0} Schritt(e) eingereiht.</value>
+  </data>
+  <data name="Snackbar_CanceledJobs" xml:space="preserve">
+    <value>{0} Job(s) abgebrochen.</value>
+  </data>
 </root>

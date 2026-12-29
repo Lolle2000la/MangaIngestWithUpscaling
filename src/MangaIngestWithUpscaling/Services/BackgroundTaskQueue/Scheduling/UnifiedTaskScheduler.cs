@@ -2227,6 +2227,60 @@ public class UnifiedTaskScheduler : IDisposable
         SignalWorkAvailable();
     }
 
+    /// <summary>
+    ///     Promotes multiple pending tasks to the front of the queue in a single transaction,
+    ///     preserving their relative <see cref="PersistedTask.Order" />.
+    /// </summary>
+    public async Task<int> PromoteTasksAsync(
+        IReadOnlyCollection<int> taskIds,
+        CancellationToken cancellationToken = default
+    )
+    {
+        List<int> distinctIds = taskIds.Distinct().ToList();
+        if (distinctIds.Count == 0)
+        {
+            return 0;
+        }
+
+        using IServiceScope scope = _scopeFactory.CreateScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        int minOrder = (
+            await dbContext
+                .PersistedTasks.MinAsync(t => (int?)t.Order, cancellationToken)
+                .ConfigureAwait(false)
+        ) ?? 0;
+
+        List<PersistedTask> rows = await dbContext
+            .PersistedTasks.Where(t =>
+                distinctIds.Contains(t.Id) && t.Status == PersistedTaskStatus.Pending
+            )
+            .OrderBy(t => t.Order)
+            .ThenBy(t => t.Id)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+        if (rows.Count == 0)
+        {
+            return 0;
+        }
+
+        int nextOrder = minOrder - rows.Count;
+        foreach (PersistedTask row in rows)
+        {
+            row.Priority = Math.Max(row.Priority, PriorityRunNow);
+            row.Order = nextOrder++;
+            row.NotBeforeUtc = null;
+        }
+
+        await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        foreach (PersistedTask row in rows)
+        {
+            await NotifyTaskChangedAsync(row).ConfigureAwait(false);
+        }
+
+        SignalWorkAvailable();
+        return rows.Count;
+    }
+
     public async Task RemoveTasksAsync(
         IEnumerable<PersistedTask> tasks,
         CancellationToken cancellationToken = default

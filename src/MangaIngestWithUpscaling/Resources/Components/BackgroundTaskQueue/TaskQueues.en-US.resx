@@ -556,4 +556,49 @@
   <data name="Graph_ShowLess" xml:space="preserve">
     <value>Show fewer</value>
   </data>
+  <data name="Worker_GroupSlots" xml:space="preserve">
+    <value>Group slots ({0})</value>
+  </data>
+  <data name="Worker_GroupSlotsTooltip" xml:space="preserve">
+    <value>Shared concurrency pool for group "{0}" (max {1} tasks running simultaneously across all workers in this group; each individual worker runs 1 task at a time).</value>
+  </data>
+  <data name="Bulk_SelectAll" xml:space="preserve">
+    <value>Select all visible</value>
+  </data>
+  <data name="Bulk_SelectedCount" xml:space="preserve">
+    <value>{0} selected</value>
+  </data>
+  <data name="Bulk_RunNow" xml:space="preserve">
+    <value>Run selected now</value>
+  </data>
+  <data name="Bulk_Retry" xml:space="preserve">
+    <value>Retry selected</value>
+  </data>
+  <data name="Bulk_Cancel" xml:space="preserve">
+    <value>Cancel selected</value>
+  </data>
+  <data name="Bulk_ClearSelection" xml:space="preserve">
+    <value>Clear</value>
+  </data>
+  <data name="Action_RunNowMenu" xml:space="preserve">
+    <value>More run options</value>
+  </data>
+  <data name="Action_RunThisJob" xml:space="preserve">
+    <value>Run this job now</value>
+  </data>
+  <data name="Action_MoveMangaToTop" xml:space="preserve">
+    <value>Move all {0} jobs for "{1}" to top</value>
+  </data>
+  <data name="Action_SelectMangaJobs" xml:space="preserve">
+    <value>Select all {0} jobs for "{1}"</value>
+  </data>
+  <data name="Snackbar_PromotedJobs" xml:space="preserve">
+    <value>Moved {0} task(s) to the front of the queue.</value>
+  </data>
+  <data name="Snackbar_RetriedJobs" xml:space="preserve">
+    <value>Queued retry for {0} step(s).</value>
+  </data>
+  <data name="Snackbar_CanceledJobs" xml:space="preserve">
+    <value>Canceled {0} job(s).</value>
+  </data>
 </root>

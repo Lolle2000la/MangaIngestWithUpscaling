@@ -1,8 +1,10 @@
-﻿@using MangaIngestWithUpscaling.Data.BackgroundTaskQueue
+﻿@using MangaIngestWithUpscaling.Data
+@using MangaIngestWithUpscaling.Data.BackgroundTaskQueue
 @using MangaIngestWithUpscaling.Services.BackgroundTaskQueue
 @using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling
 @using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks
 @using MangaIngestWithUpscaling.Shared.Services.QuietHours
+@using Microsoft.EntityFrameworkCore
 @using System.Globalization
 @implements IAsyncDisposable
 
@@ -118,7 +120,16 @@
                     {
                         <div class="tq-worker-capacity">
                             <div class="tq-worker-capacity-row">
-                                <span class="tq-muted">@Loc["Worker_Slots"]</span>
+                                @if (w.GroupCapacity > 1)
+                                {
+                                    <MudTooltip Text="@string.Format(Loc["Worker_GroupSlotsTooltip"], w.GroupId, w.GroupCapacity)">
+                                        <span class="tq-muted tq-group-slots-label">@string.Format(Loc["Worker_GroupSlots"], w.GroupId)</span>
+                                    </MudTooltip>
+                                }
+                                else
+                                {
+                                    <span class="tq-muted">@Loc["Worker_Slots"]</span>
+                                }
                                 <span class="tq-tabular">@($"{w.GroupUsedSlots}/{w.GroupCapacity}")</span>
                             </div>
                             <div class="tq-capacity-track" role="progressbar"
@@ -321,6 +332,61 @@
                     @{
                         List<TaskJob> filteredJobs = GetFilteredActiveJobs();
                         List<PersistedTask> filteredOrphans = GetFilteredUnparentedTasks();
+                        bool allVisibleSelected = filteredJobs.Count > 0 && filteredJobs.All(j => _selectedJobIds.Contains(j.Id));
+                        bool someVisibleSelected = !allVisibleSelected && filteredJobs.Any(j => _selectedJobIds.Contains(j.Id));
+                    }
+
+                    @if (filteredJobs.Count > 0)
+                    {
+                        <div class="tq-bulk-toolbar">
+                            <MudCheckBox T="bool?"
+                                         Value="@(allVisibleSelected ? true : someVisibleSelected ? (bool?)null : false)"
+                                         ValueChanged="@(v => ToggleSelectAllVisible(filteredJobs, v == true))"
+                                         TriState="false"
+                                         Color="Color.Primary"
+                                         Dense="true"
+                                         Size="Size.Small"
+                                         Label="@Loc["Bulk_SelectAll"]"
+                                         data-testid="bulk-select-all" />
+
+                            @if (_selectedJobIds.Count > 0)
+                            {
+                                <div class="tq-bulk-actions" data-testid="bulk-action-bar">
+                                    <span class="tq-bulk-count tq-tabular">
+                                        @string.Format(Loc["Bulk_SelectedCount"], _selectedJobIds.Count)
+                                    </span>
+                                    <MudButton Size="Size.Small"
+                                               Variant="Variant.Filled"
+                                               Color="Color.Primary"
+                                               StartIcon="@Icons.Material.Filled.PlayArrow"
+                                               OnClick="OnBulkRunNowAsync"
+                                               data-testid="bulk-run-now">
+                                        @Loc["Bulk_RunNow"]
+                                    </MudButton>
+                                    <MudButton Size="Size.Small"
+                                               Variant="Variant.Outlined"
+                                               Color="Color.Warning"
+                                               StartIcon="@Icons.Material.Filled.Refresh"
+                                               OnClick="OnBulkRetryAsync"
+                                               data-testid="bulk-retry">
+                                        @Loc["Bulk_Retry"]
+                                    </MudButton>
+                                    <MudButton Size="Size.Small"
+                                               Variant="Variant.Outlined"
+                                               Color="Color.Error"
+                                               StartIcon="@Icons.Material.Filled.Cancel"
+                                               OnClick="OnBulkCancelAsync"
+                                               data-testid="bulk-cancel">
+                                        @Loc["Bulk_Cancel"]
+                                    </MudButton>
+                                    <MudButton Size="Size.Small"
+                                               Variant="Variant.Text"
+                                               OnClick="ClearSelection">
+                                        @Loc["Bulk_ClearSelection"]
+                                    </MudButton>
+                                </div>
+                            }
+                        </div>
                     }
 
                     @if (filteredJobs.Count == 0 && filteredOrphans.Count == 0)
@@ -536,6 +602,10 @@
     private string _statusFilter = "All";
     private readonly HashSet<int> _expandedActiveJobIds = [];
     private readonly HashSet<int> _expandedHistoryJobIds = [];
+    private readonly HashSet<int> _selectedJobIds = [];
+    private Dictionary<int, (int MangaId, string Title)> _mangaByChapterId = new();
+    private Dictionary<int, string> _mangaTitlesById = new();
+    private IServiceScopeFactory? _scopeFactory;
 
     private int _kpiProcessingCount;
     private int _kpiPendingCount;
@@ -568,15 +638,18 @@
     }
 
     private RenderFragment RenderActiveJobCard(TaskJob job) =>
-        @<article class="@($"tq-job-card tq-job-card-{job.Status.ToString().ToLowerInvariant()}")"
+        @<article class="@($"tq-job-card tq-job-card-{job.Status.ToString().ToLowerInvariant()} {(_selectedJobIds.Contains(job.Id) ? "tq-job-card-selected" : string.Empty)}")"
                   data-testid="@($"active-job-card-{job.Id}")">
             @{
                 bool expanded = _expandedActiveJobIds.Contains(job.Id);
+                bool selected = _selectedJobIds.Contains(job.Id);
                 bool canCancel = HasCancellableSteps(job);
                 List<PersistedTask> orderedSteps = job.Tasks.OrderBy(t => t.Order).ThenBy(t => t.Id).ToList();
                 PersistedTask? rep = GetRepresentativeStep(job);
                 PersistedTask? firstPending = orderedSteps.FirstOrDefault(t => t.Status == PersistedTaskStatus.Pending);
                 PersistedTask? firstFailed = orderedSteps.FirstOrDefault(t => t.Status is PersistedTaskStatus.Failed or PersistedTaskStatus.Canceled);
+                (int MangaId, string Title)? jobManga = ResolveJobManga(job);
+                List<TaskJob> mangaJobs = jobManga is { } m ? GetActiveJobsForManga(m.MangaId) : [];
                 List<string> warnings = orderedSteps
                     .Where(t => !string.IsNullOrWhiteSpace(t.WaitingReason))
                     .Select(t => t.WaitingReason!)
@@ -591,6 +664,14 @@
 
             <div class="tq-job-card-head">
                 <div class="tq-job-card-title-group">
+                    <MudCheckBox T="bool"
+                                 Value="@selected"
+                                 ValueChanged="@(v => ToggleJobSelection(job.Id, v))"
+                                 Color="Color.Primary"
+                                 Dense="true"
+                                 Size="Size.Small"
+                                 Class="tq-job-checkbox"
+                                 data-testid="@($"select-job-{job.Id}")" />
                     <MudIcon Icon="@GetJobStatusIcon(job.Status)"
                              Color="@GetJobStatusColor(job.Status)"
                              Size="Size.Small" />
@@ -613,13 +694,80 @@
                              Size="Size.Small"
                              Color="@GetJobStatusColor(job.Status)"
                              Variant="Variant.Filled"
-                             Class="ma-0">
+                             Class="ma-0 tq-compact-chip">
                         @LocalizeJobStatus(job.Status)
                     </MudChip>
                     <span class="tq-mini-chip">@LocalizeOrigin(job.Origin)</span>
                     <span class="tq-job-time tq-tabular">
                         <LocalTime Value="@job.CreatedAt" />
                     </span>
+
+                    <div class="tq-job-action-group">
+                        <MudTooltip Text="@(expanded ? Loc["CollapseSteps"] : Loc["ExpandSteps"])">
+                            <MudIconButton Size="Size.Small"
+                                           Icon="@(expanded ? Icons.Material.Filled.ExpandLess : Icons.Material.Filled.ExpandMore)"
+                                           OnClick="@(() => ToggleActiveJob(job.Id))"
+                                           data-testid="@($"toggle-active-job-{job.Id}")" />
+                        </MudTooltip>
+                        @if (firstPending is not null)
+                        {
+                            <MudButtonGroup Size="Size.Small"
+                                            Variant="Variant.Outlined"
+                                            Color="Color.Primary"
+                                            Class="tq-split-run">
+                                <MudButton Size="Size.Small"
+                                           StartIcon="@Icons.Material.Filled.PlayArrow"
+                                           OnClick="@(() => OnRunNow(firstPending))"
+                                           data-testid="@($"run-now-job-{job.Id}")">
+                                    @Loc["Action_RunNow"]
+                                </MudButton>
+                                <MudMenu Icon="@Icons.Material.Filled.ArrowDropDown"
+                                         Size="Size.Small"
+                                         Dense="true"
+                                         Color="Color.Primary"
+                                         AnchorOrigin="Origin.BottomRight"
+                                         TransformOrigin="Origin.TopRight"
+                                         AriaLabel="@Loc["Action_RunNowMenu"]"
+                                         data-testid="@($"run-now-menu-{job.Id}")">
+                                    <MudMenuItem Icon="@Icons.Material.Filled.PlayArrow"
+                                                 OnClick="@(() => OnRunNow(firstPending))">
+                                        @Loc["Action_RunThisJob"]
+                                    </MudMenuItem>
+                                    @if (jobManga is { } mangaInfo && mangaJobs.Count > 0)
+                                    {
+                                        <MudMenuItem Icon="@Icons.Material.Filled.VerticalAlignTop"
+                                                     OnClick="@(() => OnPromoteMangaJobsAsync(mangaInfo.MangaId, mangaInfo.Title))"
+                                                     data-testid="@($"promote-manga-{job.Id}")">
+                                            @string.Format(Loc["Action_MoveMangaToTop"], mangaJobs.Count, mangaInfo.Title)
+                                        </MudMenuItem>
+                                        <MudMenuItem Icon="@Icons.Material.Filled.Checklist"
+                                                     OnClick="@(() => SelectMangaJobs(mangaInfo.MangaId))">
+                                            @string.Format(Loc["Action_SelectMangaJobs"], mangaJobs.Count, mangaInfo.Title)
+                                        </MudMenuItem>
+                                    }
+                                </MudMenu>
+                            </MudButtonGroup>
+                        }
+                        @if (firstFailed is not null)
+                        {
+                            <MudTooltip Text="@Loc["Action_Retry"]">
+                                <MudIconButton Size="Size.Small"
+                                               Icon="@Icons.Material.Filled.Refresh"
+                                               Color="Color.Warning"
+                                               OnClick="@(() => OnRetryFailed(firstFailed))" />
+                            </MudTooltip>
+                        }
+                        @if (canCancel)
+                        {
+                            <MudTooltip Text="@Loc["CancelJob"]">
+                                <MudIconButton Size="Size.Small"
+                                               Icon="@Icons.Material.Filled.Cancel"
+                                               Color="Color.Error"
+                                               OnClick="@(() => OnCancelJobAsync(job.Id))"
+                                               data-testid="@($"cancel-job-{job.Id}")" />
+                            </MudTooltip>
+                        }
+                    </div>
                 </div>
             </div>
 
@@ -682,50 +830,6 @@
                     <span>@err</span>
                 </div>
             }
-
-            <div class="tq-job-card-actions">
-                <MudButton Size="Size.Small"
-                           Variant="Variant.Text"
-                           StartIcon="@(expanded ? Icons.Material.Filled.ExpandLess : Icons.Material.Filled.ExpandMore)"
-                           OnClick="@(() => ToggleActiveJob(job.Id))"
-                           data-testid="@($"toggle-active-job-{job.Id}")">
-                    @(expanded ? Loc["CollapseSteps"] : Loc["ExpandSteps"])
-                </MudButton>
-
-                <div class="tq-job-action-group">
-                    @if (firstPending is not null)
-                    {
-                        <MudButton Size="Size.Small"
-                                   Variant="Variant.Outlined"
-                                   Color="Color.Primary"
-                                   StartIcon="@Icons.Material.Filled.PlayArrow"
-                                   OnClick="@(() => OnRunNow(firstPending))">
-                            @Loc["Action_RunNow"]
-                        </MudButton>
-                    }
-                    @if (firstFailed is not null)
-                    {
-                        <MudButton Size="Size.Small"
-                                   Variant="Variant.Outlined"
-                                   Color="Color.Warning"
-                                   StartIcon="@Icons.Material.Filled.Refresh"
-                                   OnClick="@(() => OnRetryFailed(firstFailed))">
-                            @Loc["Action_Retry"]
-                        </MudButton>
-                    }
-                    @if (canCancel)
-                    {
-                        <MudButton Size="Size.Small"
-                                   Variant="Variant.Outlined"
-                                   Color="Color.Error"
-                                   StartIcon="@Icons.Material.Filled.Cancel"
-                                   OnClick="@(() => OnCancelJobAsync(job.Id))"
-                                   data-testid="@($"cancel-job-{job.Id}")">
-                            @Loc["CancelJob"]
-                        </MudButton>
-                    }
-                </div>
-            </div>
 
             @if (expanded)
             {
@@ -1106,17 +1210,22 @@
         );
         _kpiFailedCount = allSnapshotTasks.Count(t => t.Status == PersistedTaskStatus.Failed);
         _kpiCompletedCount = allSnapshotTasks.Count(t => t.Status == PersistedTaskStatus.Completed);
+
+        HashSet<int> activeJobIdSet = _activeJobs.Select(j => j.Id).ToHashSet();
+        _selectedJobIds.IntersectWith(activeJobIdSet);
     }
 
-    protected override Task OnInitializedAsync()
+    protected override async Task OnInitializedAsync()
     {
         _runTimeCulture = string.IsNullOrEmpty(CultureInfo.CurrentUICulture.Name)
             ? CultureInfo.GetCultureInfo("en-US")
             : CultureInfo.CurrentUICulture;
         _workerSettings = ServiceProvider.GetService<WorkerSettingsService>();
         _scheduler = ServiceProvider.GetService<UnifiedTaskScheduler>();
+        _scopeFactory = ServiceProvider.GetService<IServiceScopeFactory>();
         _quietState = CurrentQuietState();
         RefreshSchedulerState();
+        await RefreshMangaLookupAsync();
         TaskRegistry.JobsChanged += OnJobsOrWorkersChanged;
         TaskRegistry.StandardTasksChanged += OnTasksChanged;
         TaskRegistry.UpscaleTasksChanged += OnTasksChanged;
@@ -1125,7 +1234,6 @@
             _workerSettings.SettingsChanged += OnWorkerSettingsChanged;
         }
         _quietHoursRefreshTask = RefreshQuietHoursBadgeAsync(_quietHoursRefresh.Token);
-        return Task.CompletedTask;
     }
 
     protected override void OnParametersSet()
@@ -1312,6 +1420,7 @@
         _ = InvokeAsync(async () =>
         {
             RestoreCulture();
+            await RefreshMangaLookupAsync();
             StateHasChanged();
             await ReloadHistoryAsync();
         });
@@ -1522,6 +1631,291 @@
             Logger.LogError(ex, "Failed to move task {TaskId} to the front", task.Id);
             Snackbar.Add(string.Format(Loc["Error_RunNow"], ex.Message), Severity.Error);
             StateHasChanged();
+        }
+    }
+
+    private void ToggleJobSelection(int jobId, bool isSelected)
+    {
+        if (isSelected)
+        {
+            _selectedJobIds.Add(jobId);
+        }
+        else
+        {
+            _selectedJobIds.Remove(jobId);
+        }
+    }
+
+    private void ToggleSelectAllVisible(List<TaskJob> visibleJobs, bool selectAll)
+    {
+        if (selectAll)
+        {
+            foreach (TaskJob job in visibleJobs)
+            {
+                _selectedJobIds.Add(job.Id);
+            }
+        }
+        else
+        {
+            foreach (TaskJob job in visibleJobs)
+            {
+                _selectedJobIds.Remove(job.Id);
+            }
+        }
+    }
+
+    private void ClearSelection() => _selectedJobIds.Clear();
+
+    private void SelectMangaJobs(int mangaId)
+    {
+        foreach (TaskJob job in GetActiveJobsForManga(mangaId))
+        {
+            _selectedJobIds.Add(job.Id);
+        }
+    }
+
+    private async Task OnBulkRunNowAsync()
+    {
+        List<int> pendingIds = _activeJobs
+            .Where(j => _selectedJobIds.Contains(j.Id))
+            .SelectMany(j => j.Tasks)
+            .Where(t => t.Status == PersistedTaskStatus.Pending)
+            .Select(t => t.Id)
+            .Distinct()
+            .ToList();
+        if (pendingIds.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            int promoted = await TaskQueue.PromoteTasksAsync(pendingIds);
+            Snackbar.Add(string.Format(Loc["Snackbar_PromotedJobs"], promoted), Severity.Success);
+            _selectedJobIds.Clear();
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to promote selected tasks.");
+            Snackbar.Add(string.Format(Loc["Error_RunNow"], ex.Message), Severity.Error);
+        }
+    }
+
+    private async Task OnBulkRetryAsync()
+    {
+        List<PersistedTask> failedSteps = _activeJobs
+            .Where(j => _selectedJobIds.Contains(j.Id))
+            .SelectMany(j => j.Tasks)
+            .Where(t => t.Status is PersistedTaskStatus.Failed or PersistedTaskStatus.Canceled)
+            .ToList();
+        int retried = 0;
+        foreach (PersistedTask step in failedSteps)
+        {
+            try
+            {
+                await OnRetryFailed(step);
+                retried++;
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError(ex, "Failed to retry task {TaskId}.", step.Id);
+            }
+        }
+
+        if (retried > 0)
+        {
+            Snackbar.Add(string.Format(Loc["Snackbar_RetriedJobs"], retried), Severity.Info);
+            _selectedJobIds.Clear();
+        }
+    }
+
+    private async Task OnBulkCancelAsync()
+    {
+        List<int> jobIds = _activeJobs
+            .Where(j => _selectedJobIds.Contains(j.Id) && HasCancellableSteps(j))
+            .Select(j => j.Id)
+            .ToList();
+        int canceled = 0;
+        foreach (int jobId in jobIds)
+        {
+            try
+            {
+                await TaskRegistry.CancelJobAsync(jobId);
+                canceled++;
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError(ex, "Failed to cancel job {JobId}.", jobId);
+            }
+        }
+
+        if (canceled > 0)
+        {
+            Snackbar.Add(string.Format(Loc["Snackbar_CanceledJobs"], canceled), Severity.Info);
+            _selectedJobIds.Clear();
+        }
+    }
+
+    private async Task OnPromoteMangaJobsAsync(int mangaId, string mangaTitle)
+    {
+        List<TaskJob> mangaJobs = GetActiveJobsForManga(mangaId);
+        List<int> pendingIds = mangaJobs
+            .SelectMany(j => j.Tasks)
+            .Where(t => t.Status == PersistedTaskStatus.Pending)
+            .Select(t => t.Id)
+            .Distinct()
+            .ToList();
+        if (pendingIds.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            await TaskQueue.PromoteTasksAsync(pendingIds);
+            Snackbar.Add(
+                string.Format(Loc["Snackbar_PromotedJobs"], mangaJobs.Count),
+                Severity.Success
+            );
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to promote jobs for manga {MangaId} ({Title}).", mangaId, mangaTitle);
+            Snackbar.Add(string.Format(Loc["Error_RunNow"], ex.Message), Severity.Error);
+        }
+    }
+
+    private List<TaskJob> GetActiveJobsForManga(int mangaId) =>
+        _activeJobs
+            .Where(j => ResolveJobManga(j) is { } m && m.MangaId == mangaId)
+            .ToList();
+
+    private (int MangaId, string Title)? ResolveJobManga(TaskJob job)
+    {
+        foreach (PersistedTask task in job.Tasks)
+        {
+            if (task.Locks is { Count: > 0 })
+            {
+                PersistedTaskLock? mangaLock = task.Locks.FirstOrDefault(l => l.ScopeKind == TaskLockScopeKind.Manga);
+                if (mangaLock is not null && _mangaTitlesById.TryGetValue(mangaLock.ScopeId, out string? mt))
+                {
+                    return (mangaLock.ScopeId, mt);
+                }
+
+                PersistedTaskLock? chapterLock = task.Locks.FirstOrDefault(l => l.ScopeKind == TaskLockScopeKind.Chapter);
+                if (chapterLock is not null && _mangaByChapterId.TryGetValue(chapterLock.ScopeId, out var cm))
+                {
+                    return cm;
+                }
+            }
+
+            if (task.Data is not null)
+            {
+                IReadOnlyCollection<TaskResourceKey> keys = task.Data.GetResourceKeys();
+                foreach (TaskResourceKey key in keys)
+                {
+                    if (key.Kind == TaskResourceKind.Manga && _mangaTitlesById.TryGetValue(key.Id, out string? mt))
+                    {
+                        return (key.Id, mt);
+                    }
+
+                    if (key.Kind == TaskResourceKind.Chapter && _mangaByChapterId.TryGetValue(key.Id, out var cm))
+                    {
+                        return cm;
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    private async Task RefreshMangaLookupAsync()
+    {
+        if (_scopeFactory is null || _activeJobs.Count == 0)
+        {
+            return;
+        }
+
+        var chapterIds = new HashSet<int>();
+        var mangaIds = new HashSet<int>();
+        foreach (TaskJob job in _activeJobs)
+        {
+            foreach (PersistedTask task in job.Tasks)
+            {
+                if (task.Locks is { Count: > 0 })
+                {
+                    foreach (PersistedTaskLock l in task.Locks)
+                    {
+                        if (l.ScopeKind == TaskLockScopeKind.Chapter && !_mangaByChapterId.ContainsKey(l.ScopeId))
+                        {
+                            chapterIds.Add(l.ScopeId);
+                        }
+                        else if (l.ScopeKind == TaskLockScopeKind.Manga && !_mangaTitlesById.ContainsKey(l.ScopeId))
+                        {
+                            mangaIds.Add(l.ScopeId);
+                        }
+                    }
+                }
+                else if (task.Data is not null)
+                {
+                    foreach (TaskResourceKey key in task.Data.GetResourceKeys())
+                    {
+                        if (key.Kind == TaskResourceKind.Chapter && !_mangaByChapterId.ContainsKey(key.Id))
+                        {
+                            chapterIds.Add(key.Id);
+                        }
+                        else if (key.Kind == TaskResourceKind.Manga && !_mangaTitlesById.ContainsKey(key.Id))
+                        {
+                            mangaIds.Add(key.Id);
+                        }
+                    }
+                }
+            }
+        }
+
+        if (chapterIds.Count == 0 && mangaIds.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            using IServiceScope scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetService<ApplicationDbContext>();
+            if (db is null)
+            {
+                return;
+            }
+
+            if (chapterIds.Count > 0)
+            {
+                var rows = await db.Chapters.AsNoTracking()
+                    .Where(c => chapterIds.Contains(c.Id))
+                    .Select(c => new { c.Id, c.MangaId, MangaTitle = c.Manga.PrimaryTitle })
+                    .ToListAsync();
+                foreach (var r in rows)
+                {
+                    _mangaByChapterId[r.Id] = (r.MangaId, r.MangaTitle);
+                    _mangaTitlesById[r.MangaId] = r.MangaTitle;
+                }
+            }
+
+            if (mangaIds.Count > 0)
+            {
+                var rows = await db.MangaSeries.AsNoTracking()
+                    .Where(m => mangaIds.Contains(m.Id))
+                    .Select(m => new { m.Id, m.PrimaryTitle })
+                    .ToListAsync();
+                foreach (var r in rows)
+                {
+                    _mangaTitlesById[r.Id] = r.PrimaryTitle;
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Logger.LogDebug(ex, "Failed to resolve manga lookup for active jobs.");
         }
     }
 }
