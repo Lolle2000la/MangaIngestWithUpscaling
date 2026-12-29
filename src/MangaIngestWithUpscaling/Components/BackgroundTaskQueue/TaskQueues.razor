@@ -268,11 +268,19 @@
                  Rounded="false"
                  ApplyEffectsToContainer="true"
                  TabPanelsClass="tq-tab-panel">
-            <MudTabPanel Text="@Loc["Tab_ActiveJobs"]"
-                         Icon="@Icons.Material.Filled.PlaylistPlay"
-                         BadgeData="@(TotalActiveCardsCount > 0 ? TotalActiveCardsCount.ToString(CultureInfo.InvariantCulture) : null)"
-                         BadgeColor="Color.Primary">
-                <div data-testid="active-jobs-panel">
+            <MudTabPanel>
+                <TabContent>
+                    <span class="tq-tab-label">
+                        <MudIcon Icon="@Icons.Material.Filled.PlaylistPlay" Size="Size.Small" />
+                        <span>@Loc["Tab_ActiveJobs"]</span>
+                        @if (TotalActiveCardsCount > 0)
+                        {
+                            <span class="tq-tab-count tq-tabular">@TotalActiveCardsCount.ToString(CultureInfo.InvariantCulture)</span>
+                        }
+                    </span>
+                </TabContent>
+                <ChildContent>
+                    <div data-testid="active-jobs-panel">
                     <div class="tq-toolbar">
                         <MudTextField T="string"
                                       @bind-Value="_activeSearchText"
@@ -410,6 +418,7 @@
                         </div>
                     }
                 </div>
+                </ChildContent>
             </MudTabPanel>
 
             <MudTabPanel Text="@Loc["Tab_DependencyGraph"]"

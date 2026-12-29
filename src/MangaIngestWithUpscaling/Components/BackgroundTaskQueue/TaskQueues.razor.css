@@ -306,6 +306,28 @@ button.tq-kpi-card {
     padding: 16px;
 }
 
+.tq-tab-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    white-space: nowrap;
+}
+
+.tq-tab-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-inline-size: 20px;
+    block-size: 18px;
+    padding-inline: 6px;
+    border-radius: 999px;
+    background-color: var(--mud-palette-primary);
+    color: var(--mud-palette-primary-text);
+    font-size: 0.72rem;
+    font-weight: 700;
+    line-height: 1;
+}
+
 .tq-toolbar {
     display: flex;
     flex-wrap: wrap;
