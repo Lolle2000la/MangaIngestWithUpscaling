@@ -224,8 +224,9 @@ public partial class UpscalingDistributionService(
             );
         }
 
-        Shared.Data.LibraryManagement.UpscalerProfile? upscalerProfile =
-            await dbContext.UpscalerProfiles.FindAsync(upscalerProfileId);
+        Shared.Data.LibraryManagement.UpscalerProfile? upscalerProfile = await dbContext
+            .UpscalerProfiles.IgnoreQueryFilters()
+            .FirstOrDefaultAsync(p => p.Id == upscalerProfileId);
 
         if (upscalerProfile == null)
         {

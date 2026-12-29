@@ -3671,7 +3671,10 @@ public partial class UpscalingDistributionService
     private async Task<SharedUpscalerProfile?> LoadProfileAsync(
         int profileId,
         CancellationToken ct
-    ) => await dbContext.UpscalerProfiles.FirstOrDefaultAsync(p => p.Id == profileId, ct);
+    ) =>
+        await dbContext
+            .UpscalerProfiles.IgnoreQueryFilters()
+            .FirstOrDefaultAsync(p => p.Id == profileId, ct);
 
     private static TaskType ToProtoTaskType(PageContextKind kind) =>
         kind == PageContextKind.Detect ? TaskType.SplitDetection : TaskType.Upscale;

@@ -31,7 +31,9 @@ public class UpscaleTaskDescriber(
             return localizer["Title_UpscaleTask_Unknown", t.ChapterId].Value;
         }
 
-        var profile = await db.UpscalerProfiles.FindAsync(t.UpscalerProfileId);
+        var profile = await db
+            .UpscalerProfiles.IgnoreQueryFilters()
+            .FirstOrDefaultAsync(p => p.Id == t.UpscalerProfileId);
         var profileName = profile?.Name ?? "Unknown Profile";
 
         return localizer[

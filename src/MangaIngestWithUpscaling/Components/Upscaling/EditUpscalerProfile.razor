@@ -145,6 +145,11 @@
                 CompressionFormat = Profile.CompressionFormat,
                 Quality = Profile.Quality,
                 UpscalerMethod = Profile.UpscalerMethod,
+                MaxDimensionBeforeUpscaling = Profile.MaxDimensionBeforeUpscaling,
+                EnableSmartDownscale = Profile.EnableSmartDownscale,
+                SmartDownscaleThreshold = Profile.SmartDownscaleThreshold,
+                SmartDownscaleFactor = Profile.SmartDownscaleFactor,
+                GrayscaleDetectionThreshold = Profile.GrayscaleDetectionThreshold,
                 CreatedAt = current.CreatedAt,
                 ModifiedAt = now,
             };
@@ -163,6 +168,10 @@
                 .ExecuteUpdateAsync(s =>
                     s.SetProperty(m => m.UpscalerProfilePreferenceId, replacement.Id)
                 );
+
+            await db
+                .Chapters.Where(c => c.UpscalerProfileId == oldProfileId)
+                .ExecuteUpdateAsync(s => s.SetProperty(c => c.UpscalerProfileId, replacement.Id));
 
             await db.SaveChangesAsync();
             await transaction.CommitAsync();

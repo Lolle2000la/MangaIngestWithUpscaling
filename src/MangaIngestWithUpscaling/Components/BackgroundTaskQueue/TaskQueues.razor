@@ -18,6 +18,10 @@
 
 @page "/tasks"
 
+@{
+    RestoreCulture();
+}
+
 <PageTitle>@Loc["PageTitle"]</PageTitle>
 
 <MudText Typo="Typo.h4" Class="mb-2">@Loc["Title"]</MudText>
@@ -200,15 +204,15 @@
                                 data-testid="@($"toggle-active-job-{job.Id}")" />
                         </td>
                         <td>#@job.Id</td>
-                        <td>@job.Kind</td>
-                        <td>@job.Status</td>
-                        <td>@job.Origin</td>
+                        <td>@LocalizeJobKind(job.Kind)</td>
+                        <td>@LocalizeJobStatus(job.Status)</td>
+                        <td>@LocalizeOrigin(job.Origin)</td>
                         <td>
                             @foreach (PersistedTask step in job.Tasks.OrderBy(t => t.Order).ThenBy(t => t.Id))
                             {
                                 <div class="d-flex flex-wrap align-center gap-1 my-1">
-                                    <MudChip T="string" Size="Size.Small" Variant="Variant.Outlined">@step.TaskType</MudChip>
-                                    <span>@step.Status</span>
+                                    <MudChip T="string" Size="Size.Small" Variant="Variant.Outlined">@LocalizeTaskType(step.TaskType)</MudChip>
+                                    <span>@LocalizeStepStatus(step.Status)</span>
                                     @if (!string.IsNullOrWhiteSpace(step.AssignedWorkerId))
                                     {
                                         <MudChip T="string" Size="Size.Small" Color="Color.Info" Variant="Variant.Text">@step.AssignedWorkerId</MudChip>
@@ -257,9 +261,9 @@
             <MudSelect T="TaskJobStatus?" Value="_historyStatusFilter" ValueChanged="OnHistoryFilterChanged"
                 Dense="true" Margin="Margin.Dense" Style="max-width: 180px;">
                 <MudSelectItem T="TaskJobStatus?" Value="@((TaskJobStatus?)null)">@Loc["Filter_All"]</MudSelectItem>
-                <MudSelectItem T="TaskJobStatus?" Value="@((TaskJobStatus?)TaskJobStatus.Completed)">@TaskJobStatus.Completed</MudSelectItem>
-                <MudSelectItem T="TaskJobStatus?" Value="@((TaskJobStatus?)TaskJobStatus.Failed)">@TaskJobStatus.Failed</MudSelectItem>
-                <MudSelectItem T="TaskJobStatus?" Value="@((TaskJobStatus?)TaskJobStatus.Canceled)">@TaskJobStatus.Canceled</MudSelectItem>
+                <MudSelectItem T="TaskJobStatus?" Value="@((TaskJobStatus?)TaskJobStatus.Completed)">@LocalizeJobStatus(TaskJobStatus.Completed)</MudSelectItem>
+                <MudSelectItem T="TaskJobStatus?" Value="@((TaskJobStatus?)TaskJobStatus.Failed)">@LocalizeJobStatus(TaskJobStatus.Failed)</MudSelectItem>
+                <MudSelectItem T="TaskJobStatus?" Value="@((TaskJobStatus?)TaskJobStatus.Canceled)">@LocalizeJobStatus(TaskJobStatus.Canceled)</MudSelectItem>
             </MudSelect>
             <MudIconButton Icon="@Icons.Material.Filled.Refresh" Size="Size.Small" OnClick="ReloadHistoryAsync" title="@Loc["Refresh"]" />
         </ToolBarContent>
@@ -284,9 +288,9 @@
                     data-testid="@($"toggle-history-job-{context.Id}")" />
             </MudTd>
             <MudTd>#@context.Id</MudTd>
-            <MudTd>@context.Kind</MudTd>
+            <MudTd>@LocalizeJobKind(context.Kind)</MudTd>
             <MudTd>
-                @context.Status
+                @LocalizeJobStatus(context.Status)
                 @if (!string.IsNullOrWhiteSpace(context.ErrorSummary))
                 {
                     <div>
@@ -294,7 +298,7 @@
                     </div>
                 }
             </MudTd>
-            <MudTd>@context.Origin</MudTd>
+            <MudTd>@LocalizeOrigin(context.Origin)</MudTd>
             <MudTd>
                 @if (context.FinishedAt is DateTime finished)
                 {
@@ -305,7 +309,7 @@
                 @foreach (PersistedTask step in context.Tasks.OrderBy(t => t.Order).ThenBy(t => t.Id))
                 {
                     <MudChip T="string" Size="Size.Small" Variant="Variant.Outlined" Class="mr-1 my-0">
-                        @($"{step.TaskType}: {step.Status}")
+                        @($"{LocalizeTaskType(step.TaskType)}: {LocalizeStepStatus(step.Status)}")
                     </MudChip>
                 }
             </MudTd>
@@ -349,7 +353,9 @@
     private IReadOnlyList<WorkerStatusSnapshot> _workers = Array.Empty<WorkerStatusSnapshot>();
     private WorkerSettingsService? _workerSettings;
     private UnifiedTaskScheduler? _scheduler;
-    private CultureInfo _runTimeCulture = CultureInfo.CurrentUICulture;
+    private CultureInfo _runTimeCulture = string.IsNullOrEmpty(CultureInfo.CurrentUICulture.Name)
+        ? CultureInfo.GetCultureInfo("en-US")
+        : CultureInfo.CurrentUICulture;
     private bool _globalMlPaused;
     private bool _globalManualBypass;
     private SpoolPressureLevel _spoolPressure = SpoolPressureLevel.Normal;
@@ -394,14 +400,33 @@
             _ => Color.Default,
         };
 
+    private string LocalizeOrFallback(string key, string fallback)
+    {
+        LocalizedString s = Loc[key];
+        return s.ResourceNotFound ? fallback : s.Value;
+    }
+
+    private string LocalizeJobStatus(TaskJobStatus status) =>
+        LocalizeOrFallback($"JobStatus_{status}", status.ToString());
+
+    private string LocalizeStepStatus(PersistedTaskStatus status) =>
+        LocalizeOrFallback($"StepStatus_{status}", status.ToString());
+
+    private string LocalizeJobKind(string kind) => LocalizeOrFallback($"JobKind_{kind}", kind);
+
+    private string LocalizeTaskType(string taskType) =>
+        LocalizeOrFallback($"TaskType_{taskType}", taskType);
+
+    private string LocalizeOrigin(string origin) => LocalizeOrFallback($"Origin_{origin}", origin);
+
     private RenderFragment RenderJobSteps(TaskJob job) =>
         @<div class="d-flex flex-column gap-1" data-testid="@($"job-steps-{job.Id}")">
             @foreach (PersistedTask step in job.Tasks.OrderBy(t => t.Order).ThenBy(t => t.Id))
             {
                 <div class="d-flex flex-wrap align-center gap-2 py-1">
                     <MudText Typo="Typo.caption">#@step.Id</MudText>
-                    <MudChip T="string" Size="Size.Small" Variant="Variant.Outlined">@step.TaskType</MudChip>
-                    <MudChip T="string" Size="Size.Small" Color="@GetStepStatusColor(step.Status)" Variant="Variant.Filled">@step.Status</MudChip>
+                    <MudChip T="string" Size="Size.Small" Variant="Variant.Outlined">@LocalizeTaskType(step.TaskType)</MudChip>
+                    <MudChip T="string" Size="Size.Small" Color="@GetStepStatusColor(step.Status)" Variant="Variant.Filled">@LocalizeStepStatus(step.Status)</MudChip>
                     @foreach (string capability in step.RequiredCapabilities)
                     {
                         <MudChip T="string" Size="Size.Small" Color="Color.Secondary" Variant="Variant.Outlined">@capability</MudChip>
@@ -490,7 +515,9 @@
         // The quiet-hours badge is read from an in-memory gate, so it has no event to subscribe to:
         // a coarse poll is enough to make it disappear when the schedule ends, and it stops on
         // navigation with the component.
-        _runTimeCulture = CultureInfo.CurrentUICulture;
+        _runTimeCulture = string.IsNullOrEmpty(CultureInfo.CurrentUICulture.Name)
+            ? CultureInfo.GetCultureInfo("en-US")
+            : CultureInfo.CurrentUICulture;
         _workerSettings = ServiceProvider.GetService<WorkerSettingsService>();
         _scheduler = ServiceProvider.GetService<UnifiedTaskScheduler>();
         _quietState = CurrentQuietState();
@@ -504,6 +531,11 @@
         }
         _quietHoursRefreshTask = RefreshQuietHoursBadgeAsync(_quietHoursRefresh.Token);
         return Task.CompletedTask;
+    }
+
+    protected override void OnParametersSet()
+    {
+        RestoreCulture();
     }
 
     private void RefreshSchedulerState()
@@ -692,7 +724,11 @@
                 }
 
                 _quietState = current;
-                await InvokeAsync(StateHasChanged);
+                await InvokeAsync(() =>
+                {
+                    RestoreCulture();
+                    StateHasChanged();
+                });
             }
         }
         catch (OperationCanceledException)
@@ -781,7 +817,7 @@
         catch (Exception ex)
         {
             Logger.LogError(ex, "Failed to clear failed tasks");
-            Snackbar.Add("Failed to clear failed tasks: " + ex.Message, Severity.Error);
+            Snackbar.Add(string.Format(Loc["Error_ClearFailed"], ex.Message), Severity.Error);
             StateHasChanged();
         }
     }
@@ -810,7 +846,7 @@
         catch (Exception ex)
         {
             Logger.LogError(ex, "Failed to retry task {TaskId}", task.Id);
-            Snackbar.Add("Failed to retry task: " + ex.Message, Severity.Error);
+            Snackbar.Add(string.Format(Loc["Error_RetryFailed"], ex.Message), Severity.Error);
             StateHasChanged();
         }
     }
@@ -824,7 +860,7 @@
         catch (Exception ex)
         {
             Logger.LogError(ex, "Failed to delete task {TaskId}", task.Id);
-            Snackbar.Add("Failed to delete task: " + ex.Message, Severity.Error);
+            Snackbar.Add(string.Format(Loc["Error_DeleteTask"], ex.Message), Severity.Error);
             StateHasChanged();
         }
     }
@@ -848,7 +884,7 @@
         catch (Exception ex)
         {
             Logger.LogError(ex, "Failed to cancel task {TaskId}", task.Id);
-            Snackbar.Add("Failed to cancel task: " + ex.Message, Severity.Error);
+            Snackbar.Add(string.Format(Loc["Error_CancelRunningFailed"], ex.Message), Severity.Error);
             StateHasChanged();
         }
     }

@@ -1,27 +1,41 @@
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
+using Microsoft.Extensions.Localization;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers;
 
 /// <summary>Describer for internal workflow DAG step payloads.</summary>
 [RegisterScoped(typeof(WorkflowStepTaskDescriber))]
-public sealed class WorkflowStepTaskDescriber : ITaskDescriber<Tasks.BaseTask>
+public sealed class WorkflowStepTaskDescriber(IStringLocalizer<TaskStrings> localizer)
+    : ITaskDescriber<Tasks.BaseTask>
 {
     public Task<string> GetTitleAsync(Tasks.BaseTask task) =>
         Task.FromResult(
             task switch
             {
                 PrepareRepairTask p when !string.IsNullOrWhiteSpace(p.FriendlyEntryName) =>
-                    $"Prepare repair: {p.FriendlyEntryName}",
-                PrepareRepairTask p => $"Prepare repair (chapter {p.ChapterId})",
+                    localizer["Title_PrepareRepairTask", p.FriendlyEntryName].Value,
+                PrepareRepairTask p => localizer[
+                    "Title_PrepareRepairTask_Chapter",
+                    p.ChapterId
+                ].Value,
                 UpscalePagesTask u when !string.IsNullOrWhiteSpace(u.FriendlyEntryName) =>
-                    $"Upscale pages: {u.FriendlyEntryName}",
-                UpscalePagesTask u => $"Upscale pages (chapter {u.ChapterId})",
+                    localizer["Title_UpscalePagesTask", u.FriendlyEntryName].Value,
+                UpscalePagesTask u => localizer[
+                    "Title_UpscalePagesTask_Chapter",
+                    u.ChapterId
+                ].Value,
                 CommitRepairTask c when !string.IsNullOrWhiteSpace(c.FriendlyEntryName) =>
-                    $"Commit repair: {c.FriendlyEntryName}",
-                CommitRepairTask c => $"Commit repair (chapter {c.ChapterId})",
+                    localizer["Title_CommitRepairTask", c.FriendlyEntryName].Value,
+                CommitRepairTask c => localizer[
+                    "Title_CommitRepairTask_Chapter",
+                    c.ChapterId
+                ].Value,
                 FinalizeUpscaleTask f when !string.IsNullOrWhiteSpace(f.FriendlyEntryName) =>
-                    $"Finalize upscale: {f.FriendlyEntryName}",
-                FinalizeUpscaleTask f => $"Finalize upscale (chapter {f.ChapterId})",
+                    localizer["Title_FinalizeUpscaleTask", f.FriendlyEntryName].Value,
+                FinalizeUpscaleTask f => localizer[
+                    "Title_FinalizeUpscaleTask_Chapter",
+                    f.ChapterId
+                ].Value,
                 _ => task.GetType().Name,
             }
         );

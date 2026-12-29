@@ -1005,10 +1005,12 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
                 .FirstOrDefaultAsync(c => c.Id == repairTask.ChapterId, cancellationToken);
 
             UpscalerProfile? upscalerProfile = chapter?.UpscalerProfile
-                ?? await dbContext.UpscalerProfiles.FirstOrDefaultAsync(
-                    c => c.Id == repairTask.UpscalerProfileId,
-                    cancellationToken
-                );
+                ?? await dbContext
+                    .UpscalerProfiles.IgnoreQueryFilters()
+                    .FirstOrDefaultAsync(
+                        c => c.Id == repairTask.UpscalerProfileId,
+                        cancellationToken
+                    );
 
             if (chapter == null || upscalerProfile == null)
             {
@@ -1324,11 +1326,13 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
                 ];
                 // The repair task's own profile stamps the merged marker; the preparation's
                 // resolved profile is the fallback when the task's profile row is gone.
-                UpscalerProfile? mergeProfile =
-                    await dbContext.UpscalerProfiles.FirstOrDefaultAsync(
+                UpscalerProfile? mergeProfile = await dbContext
+                    .UpscalerProfiles.IgnoreQueryFilters()
+                    .FirstOrDefaultAsync(
                         c => c.Id == repairTask.UpscalerProfileId,
                         cancellationToken
-                    ) ?? upscalerProfile;
+                    )
+                    ?? upscalerProfile;
                 repairService.MergeRepairResults(
                     repairContext,
                     upscaleTargetPath,

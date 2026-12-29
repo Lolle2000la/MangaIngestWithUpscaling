@@ -110,10 +110,8 @@ public sealed class CommitRepairHandler(
                     .LoadForLibraryAsync(dbContext, library, cancellationToken)
                     .ConfigureAwait(false);
                 UpscalerProfile? upscalerProfile = await dbContext
-                    .UpscalerProfiles.FirstOrDefaultAsync(
-                        p => p.Id == manifest.UpscalerProfileId,
-                        cancellationToken
-                    )
+                    .UpscalerProfiles.IgnoreQueryFilters()
+                    .FirstOrDefaultAsync(p => p.Id == manifest.UpscalerProfileId, cancellationToken)
                     .ConfigureAwait(false);
                 repairService.MergeRepairResults(
                     repairContext,
