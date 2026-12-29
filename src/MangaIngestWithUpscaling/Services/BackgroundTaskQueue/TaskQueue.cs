@@ -46,6 +46,12 @@ public interface ITaskQueue
 
     // Convenience to move a task to the front of its queue safely
     Task MoveToFrontAsync(PersistedTask task, CancellationToken cancellationToken = default);
+
+    // Convenience to promote multiple pending tasks to the front while preserving relative order
+    Task<int> PromoteTasksAsync(
+        IReadOnlyCollection<int> taskIds,
+        CancellationToken cancellationToken = default
+    ) => Task.FromResult(0);
 }
 
 /// <summary>
@@ -164,6 +170,11 @@ public class TaskQueue : ITaskQueue, IHostedService
         PersistedTask task,
         CancellationToken cancellationToken = default
     ) => _scheduler.MoveToFrontAsync(task, cancellationToken);
+
+    public Task<int> PromoteTasksAsync(
+        IReadOnlyCollection<int> taskIds,
+        CancellationToken cancellationToken = default
+    ) => _scheduler.PromoteTasksAsync(taskIds, cancellationToken);
 
     public async Task RemoveTaskAsync(PersistedTask task)
     {

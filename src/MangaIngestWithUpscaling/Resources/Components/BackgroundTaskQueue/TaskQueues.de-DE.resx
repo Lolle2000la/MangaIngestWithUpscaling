@@ -397,4 +397,208 @@
   <data name="Origin_ChapterMergeRecovery" xml:space="preserve">
     <value>Kapitelzusammenführung (Wiederherstellung)</value>
   </data>
+  <data name="Workers_Title" xml:space="preserve">
+    <value>Worker</value>
+  </data>
+  <data name="Worker_Online" xml:space="preserve">
+    <value>Online</value>
+  </data>
+  <data name="Worker_Active" xml:space="preserve">
+    <value>Aktiv</value>
+  </data>
+  <data name="Worker_Slots" xml:space="preserve">
+    <value>Slots</value>
+  </data>
+  <data name="Kpi_Summary" xml:space="preserve">
+    <value>Warteschlangen-Übersicht</value>
+  </data>
+  <data name="Kpi_Processing" xml:space="preserve">
+    <value>In Bearbeitung</value>
+  </data>
+  <data name="Kpi_PendingWaiting" xml:space="preserve">
+    <value>Ausstehend / Wartend</value>
+  </data>
+  <data name="Kpi_BlockedSub" xml:space="preserve">
+    <value>{0} blockiert</value>
+  </data>
+  <data name="Kpi_Failed" xml:space="preserve">
+    <value>Fehlgeschlagen</value>
+  </data>
+  <data name="Kpi_Completed" xml:space="preserve">
+    <value>Abgeschlossen</value>
+  </data>
+  <data name="Tab_ActiveJobs" xml:space="preserve">
+    <value>Aktive Jobs</value>
+  </data>
+  <data name="Tab_DependencyGraph" xml:space="preserve">
+    <value>Abhängigkeitsgraph</value>
+  </data>
+  <data name="Tab_History" xml:space="preserve">
+    <value>Verlauf</value>
+  </data>
+  <data name="Search_Placeholder" xml:space="preserve">
+    <value>Jobs, Schritte, Worker suchen…</value>
+  </data>
+  <data name="FilterKind_All" xml:space="preserve">
+    <value>Alle</value>
+  </data>
+  <data name="FilterKind_Upscale" xml:space="preserve">
+    <value>Upscale</value>
+  </data>
+  <data name="FilterKind_Repair" xml:space="preserve">
+    <value>Reparatur</value>
+  </data>
+  <data name="FilterKind_Split" xml:space="preserve">
+    <value>Split</value>
+  </data>
+  <data name="FilterKind_Maintenance" xml:space="preserve">
+    <value>Wartung</value>
+  </data>
+  <data name="FilterStatus_All" xml:space="preserve">
+    <value>Alle</value>
+  </data>
+  <data name="FilterStatus_Processing" xml:space="preserve">
+    <value>In Bearbeitung</value>
+  </data>
+  <data name="FilterStatus_Pending" xml:space="preserve">
+    <value>Ausstehend</value>
+  </data>
+  <data name="FilterStatus_Waiting" xml:space="preserve">
+    <value>Wartend</value>
+  </data>
+  <data name="FilterStatus_Failed" xml:space="preserve">
+    <value>Fehlgeschlagen</value>
+  </data>
+  <data name="Action_ClearFailed" xml:space="preserve">
+    <value>Fehlgeschlagene leeren</value>
+  </data>
+  <data name="Action_ClearCompleted" xml:space="preserve">
+    <value>Abgeschlossene leeren</value>
+  </data>
+  <data name="Action_RunNow" xml:space="preserve">
+    <value>Jetzt ausführen</value>
+  </data>
+  <data name="Action_Retry" xml:space="preserve">
+    <value>Wiederholen</value>
+  </data>
+  <data name="Action_Cancel" xml:space="preserve">
+    <value>Abbrechen</value>
+  </data>
+  <data name="Action_Delete" xml:space="preserve">
+    <value>Löschen</value>
+  </data>
+  <data name="ActiveJobs_Empty" xml:space="preserve">
+    <value>Keine aktiven Jobs entsprechen dem aktuellen Filter.</value>
+  </data>
+  <data name="Orphan_Legacy" xml:space="preserve">
+    <value>Eigenständig</value>
+  </data>
+  <data name="Col_Duration" xml:space="preserve">
+    <value>Dauer</value>
+  </data>
+  <data name="History_NoStepDetails" xml:space="preserve">
+    <value>Keine Schrittdetails</value>
+  </data>
+  <data name="History_NoSteps" xml:space="preserve">
+    <value>Keine Schritte</value>
+  </data>
+  <data name="Graph_SearchPlaceholder" xml:space="preserve">
+    <value>Graph filtern…</value>
+  </data>
+  <data name="Graph_FilterAll" xml:space="preserve">
+    <value>Alle aktiven</value>
+  </data>
+  <data name="Graph_FilterConflicts" xml:space="preserve">
+    <value>Konflikte / mehrstufig</value>
+  </data>
+  <data name="Graph_Legend" xml:space="preserve">
+    <value>Kantenlegende</value>
+  </data>
+  <data name="Graph_LegendDependency" xml:space="preserve">
+    <value>Abhängigkeit</value>
+  </data>
+  <data name="Graph_LegendLockWait" xml:space="preserve">
+    <value>Ressourcensperre</value>
+  </data>
+  <data name="Graph_CapCounts" xml:space="preserve">
+    <value>{0} aktiv · {1} wartend</value>
+  </data>
+  <data name="Graph_Empty" xml:space="preserve">
+    <value>Keine aktiven Aufgaben für den Graphen vorhanden.</value>
+  </data>
+  <data name="Graph_LockWaitBadge" xml:space="preserve">
+    <value>Sperre</value>
+  </data>
+  <data name="Graph_Inspector" xml:space="preserve">
+    <value>Schritt-Inspektor</value>
+  </data>
+  <data name="Graph_CloseInspector" xml:space="preserve">
+    <value>Inspektor schließen</value>
+  </data>
+  <data name="Graph_Attempt" xml:space="preserve">
+    <value>Versuch</value>
+  </data>
+  <data name="Graph_Worker" xml:space="preserve">
+    <value>Worker</value>
+  </data>
+  <data name="Graph_Capabilities" xml:space="preserve">
+    <value>Fähigkeiten</value>
+  </data>
+  <data name="Graph_ResourceLocks" xml:space="preserve">
+    <value>Ressourcensperren</value>
+  </data>
+  <data name="Graph_ShowingCount" xml:space="preserve">
+    <value>{0} von {1} Jobs angezeigt</value>
+  </data>
+  <data name="Graph_ShowAll" xml:space="preserve">
+    <value>Alle anzeigen</value>
+  </data>
+  <data name="Graph_ShowLess" xml:space="preserve">
+    <value>Weniger anzeigen</value>
+  </data>
+  <data name="Worker_GroupSlots" xml:space="preserve">
+    <value>Gruppenslots ({0})</value>
+  </data>
+  <data name="Worker_GroupSlotsTooltip" xml:space="preserve">
+    <value>Gemeinsamer Kapazitätspool für Gruppe „{0}“ (max. {1} Aufgaben gleichzeitig über alle Worker dieser Gruppe; jeder einzelne Worker führt 1 Aufgabe zur selben Zeit aus).</value>
+  </data>
+  <data name="Bulk_SelectAll" xml:space="preserve">
+    <value>Alle sichtbaren auswählen</value>
+  </data>
+  <data name="Bulk_SelectedCount" xml:space="preserve">
+    <value>{0} ausgewählt</value>
+  </data>
+  <data name="Bulk_RunNow" xml:space="preserve">
+    <value>Ausgewählte jetzt starten</value>
+  </data>
+  <data name="Bulk_Retry" xml:space="preserve">
+    <value>Ausgewählte wiederholen</value>
+  </data>
+  <data name="Bulk_Cancel" xml:space="preserve">
+    <value>Ausgewählte abbrechen</value>
+  </data>
+  <data name="Bulk_ClearSelection" xml:space="preserve">
+    <value>Auswahl aufheben</value>
+  </data>
+  <data name="Action_RunNowMenu" xml:space="preserve">
+    <value>Weitere Startoptionen</value>
+  </data>
+  <data name="Action_RunThisJob" xml:space="preserve">
+    <value>Diesen Job jetzt starten</value>
+  </data>
+  <data name="Action_MoveMangaToTop" xml:space="preserve">
+    <value>Alle {0} Jobs für „{1}“ nach oben</value>
+  </data>
+  <data name="Action_SelectMangaJobs" xml:space="preserve">
+    <value>Alle {0} Jobs für „{1}“ auswählen</value>
+  </data>
+  <data name="Snackbar_PromotedJobs" xml:space="preserve">
+    <value>{0} Aufgabe(n) an den Anfang der Warteschlange verschoben.</value>
+  </data>
+  <data name="Snackbar_RetriedJobs" xml:space="preserve">
+    <value>Wiederholung für {0} Schritt(e) eingereiht.</value>
+  </data>
+  <data name="Snackbar_CanceledJobs" xml:space="preserve">
+    <value>{0} Job(s) abgebrochen.</value>
+  </data>
 </root>

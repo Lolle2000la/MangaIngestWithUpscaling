@@ -171,6 +171,8 @@ public class TaskRegistry : IHostedService, IDisposable
             .Take(Math.Clamp(take, 1, 200))
             .Include(j => j.Tasks)
                 .ThenInclude(t => t.Dependencies)
+            .Include(j => j.Tasks)
+                .ThenInclude(t => t.Locks)
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
         return (items, total);
@@ -312,6 +314,8 @@ public class TaskRegistry : IHostedService, IDisposable
             .TaskJobs.AsNoTracking()
             .Include(j => j.Tasks)
                 .ThenInclude(t => t.Dependencies)
+            .Include(j => j.Tasks)
+                .ThenInclude(t => t.Locks)
             .Where(j => j.Status == TaskJobStatus.Pending || j.Status == TaskJobStatus.Processing)
             .OrderByDescending(j => j.CreatedAt)
             .ToListAsync(cancellationToken);

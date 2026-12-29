@@ -397,4 +397,208 @@
   <data name="Origin_ChapterMergeRecovery" xml:space="preserve">
     <value>チャプター統合 (リカバリ)</value>
   </data>
+  <data name="Workers_Title" xml:space="preserve">
+    <value>ワーカー</value>
+  </data>
+  <data name="Worker_Online" xml:space="preserve">
+    <value>オンライン</value>
+  </data>
+  <data name="Worker_Active" xml:space="preserve">
+    <value>稼働中</value>
+  </data>
+  <data name="Worker_Slots" xml:space="preserve">
+    <value>スロット</value>
+  </data>
+  <data name="Kpi_Summary" xml:space="preserve">
+    <value>キュー概要</value>
+  </data>
+  <data name="Kpi_Processing" xml:space="preserve">
+    <value>処理中</value>
+  </data>
+  <data name="Kpi_PendingWaiting" xml:space="preserve">
+    <value>待機中</value>
+  </data>
+  <data name="Kpi_BlockedSub" xml:space="preserve">
+    <value>{0} 件ブロック中</value>
+  </data>
+  <data name="Kpi_Failed" xml:space="preserve">
+    <value>失敗</value>
+  </data>
+  <data name="Kpi_Completed" xml:space="preserve">
+    <value>完了</value>
+  </data>
+  <data name="Tab_ActiveJobs" xml:space="preserve">
+    <value>アクティブジョブ</value>
+  </data>
+  <data name="Tab_DependencyGraph" xml:space="preserve">
+    <value>依存関係グラフ</value>
+  </data>
+  <data name="Tab_History" xml:space="preserve">
+    <value>履歴</value>
+  </data>
+  <data name="Search_Placeholder" xml:space="preserve">
+    <value>ジョブ・ステップ・ワーカーを検索…</value>
+  </data>
+  <data name="FilterKind_All" xml:space="preserve">
+    <value>すべて</value>
+  </data>
+  <data name="FilterKind_Upscale" xml:space="preserve">
+    <value>アップスケール</value>
+  </data>
+  <data name="FilterKind_Repair" xml:space="preserve">
+    <value>修復</value>
+  </data>
+  <data name="FilterKind_Split" xml:space="preserve">
+    <value>分割</value>
+  </data>
+  <data name="FilterKind_Maintenance" xml:space="preserve">
+    <value>メンテナンス</value>
+  </data>
+  <data name="FilterStatus_All" xml:space="preserve">
+    <value>すべて</value>
+  </data>
+  <data name="FilterStatus_Processing" xml:space="preserve">
+    <value>処理中</value>
+  </data>
+  <data name="FilterStatus_Pending" xml:space="preserve">
+    <value>保留中</value>
+  </data>
+  <data name="FilterStatus_Waiting" xml:space="preserve">
+    <value>待機中</value>
+  </data>
+  <data name="FilterStatus_Failed" xml:space="preserve">
+    <value>失敗</value>
+  </data>
+  <data name="Action_ClearFailed" xml:space="preserve">
+    <value>失敗をクリア</value>
+  </data>
+  <data name="Action_ClearCompleted" xml:space="preserve">
+    <value>完了をクリア</value>
+  </data>
+  <data name="Action_RunNow" xml:space="preserve">
+    <value>今すぐ実行</value>
+  </data>
+  <data name="Action_Retry" xml:space="preserve">
+    <value>再試行</value>
+  </data>
+  <data name="Action_Cancel" xml:space="preserve">
+    <value>キャンセル</value>
+  </data>
+  <data name="Action_Delete" xml:space="preserve">
+    <value>削除</value>
+  </data>
+  <data name="ActiveJobs_Empty" xml:space="preserve">
+    <value>現在のフィルターに一致するアクティブなジョブはありません。</value>
+  </data>
+  <data name="Orphan_Legacy" xml:space="preserve">
+    <value>単独タスク</value>
+  </data>
+  <data name="Col_Duration" xml:space="preserve">
+    <value>所要時間</value>
+  </data>
+  <data name="History_NoStepDetails" xml:space="preserve">
+    <value>ステップ詳細なし</value>
+  </data>
+  <data name="History_NoSteps" xml:space="preserve">
+    <value>ステップなし</value>
+  </data>
+  <data name="Graph_SearchPlaceholder" xml:space="preserve">
+    <value>グラフを絞り込み…</value>
+  </data>
+  <data name="Graph_FilterAll" xml:space="preserve">
+    <value>すべて</value>
+  </data>
+  <data name="Graph_FilterConflicts" xml:space="preserve">
+    <value>競合・複数ステップ</value>
+  </data>
+  <data name="Graph_Legend" xml:space="preserve">
+    <value>エッジ凡例</value>
+  </data>
+  <data name="Graph_LegendDependency" xml:space="preserve">
+    <value>依存関係</value>
+  </data>
+  <data name="Graph_LegendLockWait" xml:space="preserve">
+    <value>リソースロック待機</value>
+  </data>
+  <data name="Graph_CapCounts" xml:space="preserve">
+    <value>実行中 {0} · 待機 {1}</value>
+  </data>
+  <data name="Graph_Empty" xml:space="preserve">
+    <value>グラフに表示するアクティブなタスクはありません。</value>
+  </data>
+  <data name="Graph_LockWaitBadge" xml:space="preserve">
+    <value>ロック待機</value>
+  </data>
+  <data name="Graph_Inspector" xml:space="preserve">
+    <value>ステップ詳細</value>
+  </data>
+  <data name="Graph_CloseInspector" xml:space="preserve">
+    <value>詳細を閉じる</value>
+  </data>
+  <data name="Graph_Attempt" xml:space="preserve">
+    <value>試行回数</value>
+  </data>
+  <data name="Graph_Worker" xml:space="preserve">
+    <value>ワーカー</value>
+  </data>
+  <data name="Graph_Capabilities" xml:space="preserve">
+    <value>必要機能</value>
+  </data>
+  <data name="Graph_ResourceLocks" xml:space="preserve">
+    <value>リソースロック</value>
+  </data>
+  <data name="Graph_ShowingCount" xml:space="preserve">
+    <value>{1} 件中 {0} 件を表示</value>
+  </data>
+  <data name="Graph_ShowAll" xml:space="preserve">
+    <value>すべて表示</value>
+  </data>
+  <data name="Graph_ShowLess" xml:space="preserve">
+    <value>折りたたむ</value>
+  </data>
+  <data name="Worker_GroupSlots" xml:space="preserve">
+    <value>グループスロット ({0})</value>
+  </data>
+  <data name="Worker_GroupSlotsTooltip" xml:space="preserve">
+    <value>グループ「{0}」の共有同時実行枠です（グループ全体で最大 {1} 件を同時実行。各ワーカー自体は 1 件ずつ実行します）。</value>
+  </data>
+  <data name="Bulk_SelectAll" xml:space="preserve">
+    <value>表示中をすべて選択</value>
+  </data>
+  <data name="Bulk_SelectedCount" xml:space="preserve">
+    <value>{0} 件選択中</value>
+  </data>
+  <data name="Bulk_RunNow" xml:space="preserve">
+    <value>選択項目を今すぐ実行</value>
+  </data>
+  <data name="Bulk_Retry" xml:space="preserve">
+    <value>選択項目を再試行</value>
+  </data>
+  <data name="Bulk_Cancel" xml:space="preserve">
+    <value>選択項目をキャンセル</value>
+  </data>
+  <data name="Bulk_ClearSelection" xml:space="preserve">
+    <value>選択解除</value>
+  </data>
+  <data name="Action_RunNowMenu" xml:space="preserve">
+    <value>その他の実行オプション</value>
+  </data>
+  <data name="Action_RunThisJob" xml:space="preserve">
+    <value>このジョブを今すぐ実行</value>
+  </data>
+  <data name="Action_MoveMangaToTop" xml:space="preserve">
+    <value>「{1}」の {0} 件をすべて先頭へ</value>
+  </data>
+  <data name="Action_SelectMangaJobs" xml:space="preserve">
+    <value>「{1}」の {0} 件をすべて選択</value>
+  </data>
+  <data name="Snackbar_PromotedJobs" xml:space="preserve">
+    <value>{0} 件のタスクを先頭へ移動しました。</value>
+  </data>
+  <data name="Snackbar_RetriedJobs" xml:space="preserve">
+    <value>{0} 件のステップの再試行を予約しました。</value>
+  </data>
+  <data name="Snackbar_CanceledJobs" xml:space="preserve">
+    <value>{0} 件のジョブをキャンセルしました。</value>
+  </data>
 </root>
