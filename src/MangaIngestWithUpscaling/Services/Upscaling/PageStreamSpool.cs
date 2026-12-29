@@ -1591,7 +1591,8 @@ public sealed class PageStreamSpool : IPageSpoolStore
     public PageSpoolSweepResult SweepStale(
         TimeSpan retention,
         long? evictAboveBytes = null,
-        long? evictToBytes = null
+        long? evictToBytes = null,
+        TimeSpan? terminalRetention = null
     )
     {
         _lifecycleLock.EnterReadLock();
@@ -1636,6 +1637,7 @@ public sealed class PageStreamSpool : IPageSpoolStore
                     null,
                     evictAboveBytes,
                     evictToBytes,
+                    terminalRetention,
                     CancellationToken.None
                 );
             }

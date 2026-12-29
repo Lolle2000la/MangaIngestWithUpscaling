@@ -1043,6 +1043,28 @@ public sealed class PageSpoolStore
         long? evictAboveBytes,
         long? evictToBytes,
         CancellationToken cancellationToken = default
+    ) =>
+        Sweep(
+            retention,
+            staleAttemptRetention,
+            evictAboveBytes,
+            evictToBytes,
+            terminalRetention: null,
+            cancellationToken
+        );
+
+    /// <summary>
+    ///     Sweeps the spool using optional soft-limit eviction overrides and an optional shorter
+    ///     retention window for terminal (<see cref="PageSpoolState.Published"/> /
+    ///     <see cref="PageSpoolState.Abandoned"/>) attempts that are never resumable.
+    /// </summary>
+    public PageSpoolSweepResult Sweep(
+        TimeSpan retention,
+        TimeSpan? staleAttemptRetention,
+        long? evictAboveBytes,
+        long? evictToBytes,
+        TimeSpan? terminalRetention,
+        CancellationToken cancellationToken = default
     )
     {
         lock (_sweepGate)
@@ -1052,6 +1074,7 @@ public sealed class PageSpoolStore
                 staleAttemptRetention,
                 evictAboveBytes,
                 evictToBytes,
+                terminalRetention,
                 cancellationToken
             );
         }
@@ -1062,11 +1085,13 @@ public sealed class PageSpoolStore
         TimeSpan? staleAttemptRetention,
         long? evictAboveBytes,
         long? evictToBytes,
+        TimeSpan? terminalRetention,
         CancellationToken cancellationToken
     )
     {
         TimeSpan stale = staleAttemptRetention ?? retention;
         DateTime staleCutoff = DateTime.UtcNow - stale;
+        DateTime terminalCutoff = DateTime.UtcNow - (terminalRetention ?? stale);
         DateTime retentionCutoff = DateTime.UtcNow - retention;
 
         // Phase 1: snapshot the directory layout under the root lock. Cheap: names only, no page
@@ -1270,7 +1295,8 @@ public sealed class PageSpoolStore
                         continue;
                     }
 
-                    if (IsSweepReclaimable(effective) && inspection.TouchedUtc < staleCutoff)
+                    DateTime attemptCutoff = isTerminal ? terminalCutoff : staleCutoff;
+                    if (IsSweepReclaimable(effective) && inspection.TouchedUtc < attemptCutoff)
                     {
                         staleDeletes.Add((attemptDir, inspection.Bytes));
                     }
@@ -1512,13 +1538,12 @@ public sealed class PageSpoolStore
         long current = Volatile.Read(ref _approxTotalBytes);
         if (SoftLimitEnabled && current > SoftLimitBytes)
         {
+            // The soft limit is eviction-only for unpinned/terminal attempts; never block a
+            // scheduled task just because remaining active/pinned attempts exceed it.
             _logger.LogWarning(
-                "Refusing to admit a new spool attempt: {Bytes} bytes are spooled over the {Limit} byte soft limit.",
+                "Admitting new spool attempt while over soft limit: {Bytes} bytes spooled vs {Limit} byte soft limit (remaining attempts are active or pinned).",
                 current,
                 SoftLimitBytes
-            );
-            throw new PageSpoolCapacityException(
-                $"The page spool is over its {SoftLimitBytes} byte soft limit ({current} bytes spooled) and every remaining attempt is active."
             );
         }
     }

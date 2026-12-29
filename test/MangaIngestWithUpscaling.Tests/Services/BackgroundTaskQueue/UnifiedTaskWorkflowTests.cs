@@ -150,7 +150,7 @@ public class UnifiedTaskWorkflowTests
     }
 
     [Fact]
-    public async Task SpoolHighWater_PausesNewProducer_AndBoostsConsumer()
+    public async Task SpoolHighWater_BoostsConsumer_WithoutPausingScheduledProducer()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         await using TestDatabase database = TestDatabaseFactory.Create();
@@ -187,11 +187,7 @@ public class UnifiedTaskWorkflowTests
         Assert.NotNull(first);
         Assert.Equal(nameof(FinalizeUpscaleTask), first.Task.TaskType);
 
-        // New producer must stay paused at high-water.
-        Assert.Null(await sched.TryClaimForWorkerAsync("w1", ct));
-
-        // Dropping below low-water (75%) resumes producer dispatch.
-        setBytes(500);
+        // Soft watermark is eviction-only: scheduled producers still run at high-water.
         ClaimedTaskLease? second = await sched.TryClaimForWorkerAsync("w1", ct);
         Assert.NotNull(second);
         Assert.Equal(nameof(UpscalePagesTask), second.Task.TaskType);

@@ -1517,6 +1517,12 @@ public partial class UpscalingDistributionService
         }
 
         pageContextCache.Remove(session.TaskId);
+
+        if (state is PageSpoolState.Published or PageSpoolState.Abandoned)
+        {
+            string directory = session.Directory;
+            _ = Task.Run(() => pageStreamSpool.DeleteDirectory(directory));
+        }
     }
 
     public override async Task<UploadDetectionResultResponse> UploadPageDetection(

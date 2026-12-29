@@ -20,6 +20,7 @@ public sealed class PageSpoolSweepService(
     private static readonly TimeSpan PressureCheckInterval = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan HighWaterSweepCooldown = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan Retention = TimeSpan.FromHours(24);
+    private static readonly TimeSpan TerminalRetention = TimeSpan.FromMinutes(15);
 
     private readonly TaskCompletionSource _startupSweepCompleted = new(
         TaskCreationOptions.RunContinuationsAsynchronously
@@ -110,7 +111,12 @@ public sealed class PageSpoolSweepService(
                 evictTo = (long)(softLimit * Math.Max(0.1, spoolAdmission.LowWaterRatio - 0.05));
             }
 
-            PageSpoolSweepResult result = spool.SweepStale(Retention, evictAbove, evictTo);
+            PageSpoolSweepResult result = spool.SweepStale(
+                Retention,
+                evictAbove,
+                evictTo,
+                TerminalRetention
+            );
             if (result.DeletedCount > 0)
             {
                 logger.LogInformation(

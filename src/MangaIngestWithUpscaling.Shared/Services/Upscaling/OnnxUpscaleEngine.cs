@@ -1525,10 +1525,20 @@ public class OnnxUpscaleEngine(
                         {
                             _pageSpoolStore.CloseAttempt(spoolAttempt, PageSpoolState.Published);
                         }
+
+                        _pageSpoolStore.DeleteAttemptDirectory(spoolAttempt.Directory);
                     }
-                    else if (!spoolAttempt.Closed)
+                    else
                     {
-                        _pageSpoolStore.CloseAttempt(spoolAttempt, failureState);
+                        if (!spoolAttempt.Closed)
+                        {
+                            _pageSpoolStore.CloseAttempt(spoolAttempt, failureState);
+                        }
+
+                        if (failureState == PageSpoolState.Abandoned)
+                        {
+                            _pageSpoolStore.DeleteAttemptDirectory(spoolAttempt.Directory);
+                        }
                     }
                 }
                 catch (Exception ex)

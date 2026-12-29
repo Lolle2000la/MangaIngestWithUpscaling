@@ -323,11 +323,49 @@ public class PageSpoolSweepTests
         Assert.Equal(60, result.RemainingBytes);
         Assert.True(Directory.Exists(attempt.Directory));
 
-        // Admission stops while the spool is over the limit and everything left is active.
-        Assert.Throws<PageSpoolCapacityException>(() =>
-        {
-            _ = env.Store.OpenOrAdopt(SpoolTestEnvironment.Request(taskKey: "task-b"));
-        });
+        // The soft limit is eviction-only: active attempts remain protected, OverTarget is reported,
+        // and new scheduled attempts are still admitted rather than throwing.
+        using PageSpoolAttempt admitted = env.Store.OpenOrAdopt(
+            SpoolTestEnvironment.Request(taskKey: "task-b")
+        );
+        Assert.True(Directory.Exists(admitted.Directory));
+    }
+
+    [Fact]
+    public void Sweep_TerminalRetention_ReclaimsPublishedBeforeGeneralRetention()
+    {
+        using var env = new SpoolTestEnvironment(softLimitBytes: "0");
+        DateTime twentyMinutesAgo = DateTime.UtcNow.AddMinutes(-20);
+
+        string published = MakeAttempt(
+            env.SpoolDirectory,
+            "task-pub",
+            "attempt-1",
+            PageSpoolState.Published,
+            twentyMinutesAgo,
+            pageBytes: 20
+        );
+        string interrupted = MakeAttempt(
+            env.SpoolDirectory,
+            "task-int",
+            "attempt-2",
+            PageSpoolState.Interrupted,
+            twentyMinutesAgo,
+            pageBytes: 20
+        );
+
+        PageSpoolSweepResult result = env.Store.Sweep(
+            retention: TimeSpan.FromHours(24),
+            staleAttemptRetention: null,
+            evictAboveBytes: null,
+            evictToBytes: null,
+            terminalRetention: TimeSpan.FromMinutes(15),
+            cancellationToken: TestContext.Current.CancellationToken
+        );
+
+        Assert.Equal(1, result.DeletedCount);
+        Assert.False(Directory.Exists(published));
+        Assert.True(Directory.Exists(interrupted));
     }
 
     [Fact]

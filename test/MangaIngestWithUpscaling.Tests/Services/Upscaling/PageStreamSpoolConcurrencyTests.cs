@@ -1763,21 +1763,17 @@ public class PageStreamSpoolConcurrencyTests : IDisposable
             Assert.False(spool.IsFinalized(reused));
             Assert.Same(session, spool.TryGetSession(taskId));
 
-            // Different identity: the old attempt is still active and the sweep cannot reclaim
-            // it, so the fresh open is refused by the capacity check.
-            Assert.Throws<PageSpoolCapacityException>(() =>
-                spool.GetOrCreateSession(taskId, IdentityB, Engine, 1)
-            );
-
-            // The refused open left the live session untouched: still current, not finalized,
-            // its attempt still open, and no second attempt was ever created.
-            Assert.Same(session, spool.TryGetSession(taskId));
-            Assert.False(spool.IsFinalized(session));
-            Assert.False(session.Attempt.Closed);
+            // Different identity: the soft limit is eviction-only, so the fresh open is admitted
+            // rather than throwing PageSpoolCapacityException, and replaces the held session.
+            PageStreamSession replaced = spool.GetOrCreateSession(taskId, IdentityB, Engine, 1);
+            Assert.NotSame(session, replaced);
+            Assert.Same(replaced, spool.TryGetSession(taskId));
+            Assert.True(spool.IsFinalized(session));
+            Assert.False(spool.IsFinalized(replaced));
             Assert.Equal(1, store.OpenAttemptCount);
 
-            // The same-identity manifest still reuses the session after the refused open.
-            Assert.Same(session, spool.GetOrCreateSession(taskId, IdentityA, Engine, 1));
+            // A repeat manifest for the new identity reuses the replacement session.
+            Assert.Same(replaced, spool.GetOrCreateSession(taskId, IdentityB, Engine, 1));
         }
         finally
         {

@@ -834,7 +834,11 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
             {
                 try
                 {
-                    spool.SealSession(capturedSession, state);
+                    bool sealedHere = spool.SealSession(capturedSession, state);
+                    if (sealedHere && state is PageSpoolState.Published or PageSpoolState.Abandoned)
+                    {
+                        spool.DeleteDirectory(capturedSession.Directory);
+                    }
                     ClearSpoolDropWarning(taskId);
                 }
                 catch (Exception ex)

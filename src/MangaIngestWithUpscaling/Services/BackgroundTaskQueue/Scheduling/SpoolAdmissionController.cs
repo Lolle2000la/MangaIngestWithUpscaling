@@ -146,18 +146,15 @@ public sealed class SpoolAdmissionController
     }
 
     /// <summary>
-    ///     Whether a spool-producing step may be dispatched right now. Resumed attempts (those
-    ///     that already have staged bytes in the spool) are allowed to finish even at high-water
-    ///     so they release their space rather than stalling indefinitely.
+    ///     Whether a spool-producing step may be dispatched right now. The soft watermark is
+    ///     eviction-only (unpinned/terminal attempts are reclaimed LRU) and drives consumer
+    ///     priority boost via <see cref="ShouldBoostConsumers" />, so scheduled tasks are never
+    ///     paused by it.
     /// </summary>
     public bool CanDispatchProducer(bool isResumingExistingAttempt)
     {
-        if (isResumingExistingAttempt)
-        {
-            return true;
-        }
-
-        return GetPressureLevel() != SpoolPressureLevel.HighWater;
+        _ = isResumingExistingAttempt;
+        return true;
     }
 
     /// <summary>Whether spool-consuming steps should receive a priority boost right now.</summary>

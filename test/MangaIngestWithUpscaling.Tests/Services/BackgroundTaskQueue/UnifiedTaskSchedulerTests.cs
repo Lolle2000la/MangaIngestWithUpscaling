@@ -177,13 +177,13 @@ public class UnifiedTaskSchedulerTests
 
         bytes = 910;
         Assert.Equal(SpoolPressureLevel.HighWater, admission.GetPressureLevel());
-        Assert.False(admission.CanDispatchProducer(isResumingExistingAttempt: false));
+        Assert.True(admission.CanDispatchProducer(isResumingExistingAttempt: false));
         Assert.True(admission.CanDispatchProducer(isResumingExistingAttempt: true));
         Assert.True(admission.ShouldBoostConsumers());
 
         bytes = 800;
         Assert.Equal(SpoolPressureLevel.HighWater, admission.GetPressureLevel());
-        Assert.False(admission.CanDispatchProducer(isResumingExistingAttempt: false));
+        Assert.True(admission.CanDispatchProducer(isResumingExistingAttempt: false));
 
         bytes = 700;
         Assert.Equal(SpoolPressureLevel.Normal, admission.GetPressureLevel());
