@@ -27,6 +27,7 @@ public sealed class LibraryMutationBatch : IDisposable, IAsyncDisposable
     private int _mutationStarted;
     private int _originalMutationStarted;
     private int _versionPublished;
+    private int _originalVersionPublished;
     private int _disposed;
 
     /// <summary>
@@ -115,7 +116,7 @@ public sealed class LibraryMutationBatch : IDisposable, IAsyncDisposable
     {
         lock (_stateSync)
         {
-            if (_versionPublished != 0)
+            if (!NeedsPublishLocked())
             {
                 return;
             }
@@ -216,7 +217,7 @@ public sealed class LibraryMutationBatch : IDisposable, IAsyncDisposable
             }
 
             _disposed = 1;
-            publishIfStarted = _mutationStarted != 0;
+            publishIfStarted = _mutationStarted != 0 && NeedsPublishLocked();
         }
 
         try
@@ -225,7 +226,7 @@ public sealed class LibraryMutationBatch : IDisposable, IAsyncDisposable
             {
                 lock (_stateSync)
                 {
-                    if (_versionPublished == 0)
+                    if (NeedsPublishLocked())
                     {
                         PublishVersionCoreLocked();
                     }
@@ -258,13 +259,30 @@ public sealed class LibraryMutationBatch : IDisposable, IAsyncDisposable
         return true;
     }
 
+    private bool NeedsPublishLocked() =>
+        _versionPublished == 0 || (_originalMutationStarted != 0 && _originalVersionPublished == 0);
+
     /// <summary>Publishes this batch's generation bump; the caller must hold <see cref="_stateSync" />.</summary>
     private void PublishVersionCoreLocked()
     {
         // Publish updates every derived gate key under one coordinator lock, so readers observe the
-        // whole root set advancing together while the held gate blocks competing writers. The flag
-        // is only set after publication succeeds, so a throwing publish stays retryable by an
+        // whole root set advancing together while the held gate blocks competing writers. The flags
+        // are only set after publication succeeds, so a throwing publish stays retryable by an
         // explicit caller (disposal still releases the lease either way).
+        // If the batch already published NonOriginalOnly and subsequently escalated to
+        // OriginalArchivePaths, advance only OriginalPathGenerations so Generations is not
+        // double-incremented.
+        if (_versionPublished != 0)
+        {
+            if (_originalMutationStarted != 0 && _originalVersionPublished == 0)
+            {
+                LibraryMutationCoordinator.PublishOriginalPathsOnly(_rootSet);
+                _originalVersionPublished = 1;
+            }
+
+            return;
+        }
+
         // Only publish NonOriginalOnly when the batch explicitly opted into it (and never also
         // marked OriginalArchivePaths). Direct PublishMutationVersion() calls on an unmarked
         // batch must remain fail-closed as OriginalArchivePaths.
@@ -274,5 +292,9 @@ public sealed class LibraryMutationBatch : IDisposable, IAsyncDisposable
                 : LibraryMutationScope.OriginalArchivePaths;
         LibraryMutationCoordinator.Publish(_rootSet, scope);
         _versionPublished = 1;
+        if (scope == LibraryMutationScope.OriginalArchivePaths)
+        {
+            _originalVersionPublished = 1;
+        }
     }
 }

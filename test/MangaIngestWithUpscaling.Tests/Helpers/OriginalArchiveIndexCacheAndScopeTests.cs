@@ -369,4 +369,196 @@ public sealed class OriginalArchiveIndexCacheAndScopeTests : IDisposable
             Assert.True(reused.SharesIndexStorageWith(firstIndex));
         }
     }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void ResolveUpscaledMutationScope_NestedRawRootUnderUpscaledRoot_StaysOriginalArchivePaths()
+    {
+        string upscaledRoot = Path.Combine(_tempRoot, "nested-upscaled");
+        string nestedRawRoot = Path.Combine(upscaledRoot, "raw");
+        string siblingRawRoot = Path.Combine(_tempRoot, "sibling-raw");
+        Directory.CreateDirectory(nestedRawRoot);
+        Directory.CreateDirectory(siblingRawRoot);
+
+        string targetInsideRaw = Path.Combine(nestedRawRoot, "Series A", "Ch001.cbz");
+        string targetOutsideRaw = Path.Combine(upscaledRoot, "Series A", "Ch001.cbz");
+
+        Assert.Equal(
+            LibraryMutationScope.OriginalArchivePaths,
+            LibraryMutationValidation.ResolveUpscaledMutationScope(
+                targetInsideRaw,
+                upscaledRoot,
+                nestedRawRoot
+            )
+        );
+        Assert.Equal(
+            LibraryMutationScope.NonOriginalOnly,
+            LibraryMutationValidation.ResolveUpscaledMutationScope(
+                targetOutsideRaw,
+                upscaledRoot,
+                nestedRawRoot
+            )
+        );
+        Assert.Equal(
+            LibraryMutationScope.NonOriginalOnly,
+            LibraryMutationValidation.ResolveUpscaledMutationScope(
+                targetOutsideRaw,
+                upscaledRoot,
+                siblingRawRoot
+            )
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task WorkspaceSettleAsync_OriginalPathOnlyCompositeStamp_FailsClosedAndDropsSlot()
+    {
+        (string notRoot, string upRoot) = CreateRoots("workspace-orig-only");
+        OriginalArchiveIndex first = OriginalArchiveIndex.FromEntries(
+            [new OriginalArchiveEntry(1, Path.Combine(notRoot, "Series A", "Ch001.cbz"))],
+            libraryRoots: [notRoot, upRoot]
+        );
+
+        using (
+            LibraryMutationBatch nonOriginal = LibraryArchiveMutationGate.AcquireBatch([
+                notRoot,
+                upRoot,
+            ])
+        )
+        {
+            nonOriginal.MarkNonOriginalMutationStarting();
+        }
+
+        OriginalArchiveIndex second = OriginalArchiveIndex.FromEntries(
+            [new OriginalArchiveEntry(2, Path.Combine(notRoot, "Series A", "Ch002.cbz"))],
+            libraryRoots: [notRoot, upRoot]
+        );
+        OriginalArchiveIndex composite = OriginalArchiveIndex.Combine(first, second);
+        Assert.True(composite.IsComplete, composite.FailureReason);
+        Assert.Empty(composite.MutationStamp.Generations);
+        Assert.True(composite.MutationStamp.IsOriginalPathsCurrent);
+
+        var workspace = new LibraryIndexWorkspace();
+        workspace.Seed("lib", LibraryRootSet.Create([notRoot, upRoot]), composite);
+
+        bool settled = await workspace.SettleAsync(
+            "lib",
+            expectedPublishedRoots: null,
+            applyDelta: null,
+            heldBatch: null,
+            cancellationToken: TestContext.Current.CancellationToken
+        );
+
+        Assert.False(settled);
+        Assert.False(workspace.HasSlot("lib"));
+        Assert.True(composite.IsStale);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task Cache_ConcurrentColdMissesCoalesceToSingleDbLoad()
+    {
+        (string notRoot, string upRoot) = CreateRoots("cache-coalesce");
+        string dbPath = Path.Combine(_tempRoot, "coalesce.sqlite");
+        var counter1 = new QueryCountingInterceptor();
+        var counter2 = new QueryCountingInterceptor();
+
+        DbContextOptions<ApplicationDbContext> options1 =
+            new DbContextOptionsBuilder<ApplicationDbContext>()
+                .UseSqlite($"Data Source={dbPath}")
+                .AddInterceptors(counter1)
+                .Options;
+        DbContextOptions<ApplicationDbContext> options2 =
+            new DbContextOptionsBuilder<ApplicationDbContext>()
+                .UseSqlite($"Data Source={dbPath}")
+                .AddInterceptors(counter2)
+                .Options;
+
+        await using var db1 = new ApplicationDbContext(options1);
+        await using var db2 = new ApplicationDbContext(options2);
+        await db1.Database.EnsureCreatedAsync(TestContext.Current.CancellationToken);
+        (Library library, _) = await SeedAsync(db1, notRoot, upRoot);
+
+        var cache = new OriginalArchiveIndexCache();
+        var firstEntered = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var releaseFirst = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+
+        OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db1, () =>
+        {
+            firstEntered.TrySetResult();
+            releaseFirst.Task.GetAwaiter().GetResult();
+        });
+
+        try
+        {
+            counter1.Reset();
+            counter2.Reset();
+            Task<OriginalArchiveIndex> task1 = Task.Run(
+                () => cache.GetOrLoadAsync(db1, library, TestContext.Current.CancellationToken),
+                TestContext.Current.CancellationToken
+            );
+            await firstEntered.Task.WaitAsync(
+                TimeSpan.FromSeconds(5),
+                TestContext.Current.CancellationToken
+            );
+
+            Task<OriginalArchiveIndex> task2 = Task.Run(
+                () => cache.GetOrLoadAsync(db2, library, TestContext.Current.CancellationToken),
+                TestContext.Current.CancellationToken
+            );
+            await Task.Delay(50, TestContext.Current.CancellationToken);
+            releaseFirst.TrySetResult();
+
+            OriginalArchiveIndex first = await task1;
+            OriginalArchiveIndex second = await task2;
+
+            Assert.True(counter1.ReaderCount > 0);
+            Assert.Equal(0, counter2.ReaderCount);
+            Assert.True(first.SharesIndexStorageWith(second));
+            Assert.NotSame(first, second);
+        }
+        finally
+        {
+            releaseFirst.TrySetResult();
+            OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db1, null);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task Cache_InvalidateDuringInFlightLoad_DoesNotCacheAndReturnsStaleSnapshot()
+    {
+        (string notRoot, string upRoot) = CreateRoots("cache-invalidate-inflight");
+        (ApplicationDbContext db, QueryCountingInterceptor counter) = CreateDb();
+        await using (db)
+        {
+            (Library library, _) = await SeedAsync(db, notRoot, upRoot);
+            var cache = new OriginalArchiveIndexCache();
+
+            OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, () =>
+                cache.Invalidate(library.Id)
+            );
+            try
+            {
+                counter.Reset();
+                OriginalArchiveIndex result = await cache.GetOrLoadAsync(
+                    db,
+                    library,
+                    TestContext.Current.CancellationToken
+                );
+
+                Assert.True(counter.ReaderCount > 0);
+                Assert.True(result.IsStale);
+                Assert.Null(cache.TryGetCurrent(library));
+            }
+            finally
+            {
+                OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, null);
+            }
+        }
+    }
 }

@@ -1513,15 +1513,12 @@ public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
     )
     {
         string? publishDirectory = Path.GetDirectoryName(publishTarget);
-        bool publishTargetStrictlyUnderUpscaledRoot =
-            !string.IsNullOrWhiteSpace(publishLibrary.UpscaledLibraryPath)
-            && ArchiveFileSafety.IsStrictlyUnderDirectory(
+        LibraryMutationScope upscaledPublishScope =
+            LibraryMutationValidation.ResolveUpscaledMutationScope(
                 publishTarget,
-                publishLibrary.UpscaledLibraryPath
+                publishLibrary.UpscaledLibraryPath,
+                publishLibrary.NotUpscaledLibraryPath
             );
-        LibraryMutationScope upscaledPublishScope = publishTargetStrictlyUnderUpscaledRoot
-            ? LibraryMutationScope.NonOriginalOnly
-            : LibraryMutationScope.OriginalArchivePaths;
         bool createdPublishDirectory = false;
         if (!string.IsNullOrEmpty(publishDirectory) && !Directory.Exists(publishDirectory))
         {

@@ -234,6 +234,32 @@ public static class LibraryMutationCoordinator
     }
 
     /// <summary>
+    ///     Marks every distinct gate key of <paramref name="rootSet" /> as having advanced its
+    ///     <c>OriginalPathGenerations</c> only. Used when a batch that already published
+    ///     <see cref="LibraryMutationScope.NonOriginalOnly" /> subsequently escalates to
+    ///     <see cref="LibraryMutationScope.OriginalArchivePaths" /> so <c>Generations</c> is not
+    ///     double-incremented.
+    /// </summary>
+    internal static void PublishOriginalPathsOnly(LibraryRootSet rootSet)
+    {
+        ArgumentNullException.ThrowIfNull(rootSet);
+
+        if (rootSet.IsEmpty)
+        {
+            return;
+        }
+
+        lock (Sync)
+        {
+            foreach (string key in rootSet.GateKeys)
+            {
+                OriginalPathGenerations.TryGetValue(key, out long originalGeneration);
+                OriginalPathGenerations[key] = unchecked(originalGeneration + 1);
+            }
+        }
+    }
+
+    /// <summary>
     ///     Waits for exclusive use of every gate key in <paramref name="rootSet" />, releasing every
     ///     already-acquired key in reverse on cancellation or failure.
     /// </summary>

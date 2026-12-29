@@ -2277,15 +2277,12 @@ public partial class UpscalingDistributionService
                 );
             }
 
-            bool stagingTargetStrictlyUnderUpscaledRoot =
-                !string.IsNullOrWhiteSpace(library.UpscaledLibraryPath)
-                && ArchiveFileSafety.IsStrictlyUnderDirectory(
+            LibraryMutationScope stagingScope =
+                LibraryMutationValidation.ResolveUpscaledMutationScope(
                     destination,
-                    library.UpscaledLibraryPath
+                    library.UpscaledLibraryPath,
+                    library.NotUpscaledLibraryPath
                 );
-            LibraryMutationScope stagingScope = stagingTargetStrictlyUnderUpscaledRoot
-                ? LibraryMutationScope.NonOriginalOnly
-                : LibraryMutationScope.OriginalArchivePaths;
 
             if (destinationDirectory is not null && !Directory.Exists(destinationDirectory))
             {
@@ -2441,12 +2438,6 @@ public partial class UpscalingDistributionService
             // verified targets may be adopted (or replaced with a durable backup for an intentional
             // profile update) while unverified targets are preserved and the new output is staged
             // durably.
-            bool publishTargetStrictlyUnderUpscaledRoot =
-                !string.IsNullOrWhiteSpace(library.UpscaledLibraryPath)
-                && ArchiveFileSafety.IsStrictlyUnderDirectory(
-                    destination,
-                    library.UpscaledLibraryPath
-                );
             var publishRequest = new ArchivePublishRequest(
                 replacement.TempPath,
                 destination,
@@ -2455,9 +2446,11 @@ public partial class UpscalingDistributionService
                 chapter.Id,
                 ClassifyExistingTargetAsync,
                 FreshOriginalsLoader: token => LoadOriginalsForLibraryAsync(library, token),
-                MutationScope: publishTargetStrictlyUnderUpscaledRoot
-                    ? LibraryMutationScope.NonOriginalOnly
-                    : LibraryMutationScope.OriginalArchivePaths
+                MutationScope: LibraryMutationValidation.ResolveUpscaledMutationScope(
+                    destination,
+                    library.UpscaledLibraryPath,
+                    library.NotUpscaledLibraryPath
+                )
             );
             UpscaledFileReconciliationResult publishResult =
                 await ArchiveMutationBoundary.PublishStagedArchiveAsync(

@@ -17,6 +17,26 @@ internal static class LibraryMutationValidation
             .ToArray();
     }
 
+    /// <summary>
+    ///     Returns <see cref="LibraryMutationScope.NonOriginalOnly" /> only when
+    ///     <paramref name="targetPath" /> is strictly under <paramref name="upscaledRoot" /> and
+    ///     not under (or equal to) <paramref name="notUpscaledRoot" />, preventing a nested raw
+    ///     root from being misclassified as non-original.
+    /// </summary>
+    internal static LibraryMutationScope ResolveUpscaledMutationScope(
+        string targetPath,
+        string? upscaledRoot,
+        string? notUpscaledRoot
+    ) =>
+        !string.IsNullOrWhiteSpace(upscaledRoot)
+        && ArchiveFileSafety.IsStrictlyUnderDirectory(targetPath, upscaledRoot)
+        && (
+            string.IsNullOrWhiteSpace(notUpscaledRoot)
+            || !ArchiveFileSafety.IsSameOrUnderDirectory(targetPath, notUpscaledRoot)
+        )
+            ? LibraryMutationScope.NonOriginalOnly
+            : LibraryMutationScope.OriginalArchivePaths;
+
     public static string? ValidateVersionedSnapshot(
         OriginalArchiveIndex? index,
         IReadOnlyCollection<string?> requiredRoots

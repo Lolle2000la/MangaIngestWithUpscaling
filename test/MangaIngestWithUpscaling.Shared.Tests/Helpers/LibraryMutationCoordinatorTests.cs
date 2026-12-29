@@ -928,6 +928,128 @@ public class LibraryMutationCoordinatorTests : IDisposable
         }
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void TryMerge_OriginalPathOnlyWithManualTwoArgStamp_MergesOriginalPathGenerationsAndFailsOnConflict()
+    {
+        string rootA = CreateRoot("merge-mixed-a");
+        string rootB = CreateRoot("merge-mixed-b");
+        try
+        {
+            LibraryRootSet rootSetA = LibraryRootSet.Create([rootA]);
+            LibraryRootSet rootSetB = LibraryRootSet.Create([rootB]);
+            LibraryRootSet combinedRoots = LibraryRootSet.Union(rootSetA, rootSetB);
+
+            // Disjoint roots: original-path-only + manual 2-arg stamp must preserve both keys and
+            // remain original-path-only (Generations empty).
+            LibraryMutationStamp baseA = LibraryMutationCoordinator.CaptureStamp(rootSetA);
+            LibraryMutationStamp origOnlyA = LibraryMutationStamp.CreateOriginalPathOnly(
+                rootSetA,
+                baseA.OriginalPathGenerations
+            );
+            var manualBMap = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            foreach (string key in rootSetB.GateKeys)
+            {
+                manualBMap[key] = 0;
+            }
+
+            LibraryMutationStamp manualB = LibraryMutationStamp.Create(rootSetB, manualBMap);
+            Assert.True(
+                LibraryMutationStamp.TryMerge(
+                    origOnlyA,
+                    manualB,
+                    combinedRoots,
+                    out LibraryMutationStamp? mergedDisjoint,
+                    out string? disjointFailure
+                )
+            );
+            Assert.Null(disjointFailure);
+            Assert.NotNull(mergedDisjoint);
+            Assert.True(mergedDisjoint!.IsVersioned);
+            Assert.Empty(mergedDisjoint.Generations);
+            Assert.True(mergedDisjoint.Covers(combinedRoots));
+            Assert.False(mergedDisjoint.IsCurrent);
+
+            // Conflicting shared key between original-path-only and manual 2-arg stamp must fail
+            // closed instead of ignoring empty Generations.
+            var conflictingAMap = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            foreach (KeyValuePair<string, long> pair in baseA.OriginalPathGenerations)
+            {
+                conflictingAMap[pair.Key] = pair.Value + 99;
+            }
+
+            LibraryMutationStamp manualConflictA = LibraryMutationStamp.Create(
+                rootSetA,
+                conflictingAMap
+            );
+            Assert.False(
+                LibraryMutationStamp.TryMerge(
+                    origOnlyA,
+                    manualConflictA,
+                    rootSetA,
+                    out LibraryMutationStamp? mergedConflict,
+                    out string? conflictFailure
+                )
+            );
+            Assert.Null(mergedConflict);
+            Assert.Equal(LibraryMutationStamp.ConflictReason, conflictFailure);
+
+            // 3-arg Create rejects mismatched non-empty key sets.
+            Assert.Throws<ArgumentException>(() =>
+                LibraryMutationStamp.Create(combinedRoots, baseA.Generations, manualBMap)
+            );
+        }
+        finally
+        {
+            DeleteRoot(rootA);
+            DeleteRoot(rootB);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void Batch_NonOriginalPublishThenEscalateToOriginal_AdvancesOriginalPathGenerationsOnceWithoutDoubleBumpingGenerations()
+    {
+        string root = CreateRoot("escalate-after-publish");
+        try
+        {
+            LibraryRootSet rootSet = LibraryRootSet.Create([root]);
+            LibraryMutationStamp before = LibraryMutationCoordinator.CaptureStamp(rootSet);
+
+            using (LibraryMutationBatch batch = LibraryArchiveMutationGate.AcquireBatch([root]))
+            {
+                batch.MarkNonOriginalMutationStarting();
+                batch.PublishMutationVersion();
+
+                LibraryMutationStamp mid = LibraryMutationCoordinator.CaptureStamp(rootSet);
+                AssertSingleIncrementPerKey(before.Generations, mid.Generations);
+                Assert.Equal(before.OriginalPathGenerations, mid.OriginalPathGenerations);
+
+                // Calling PublishMutationVersion again without escalating is an idempotent no-op.
+                batch.PublishMutationVersion();
+                LibraryMutationStamp midIdempotent = LibraryMutationCoordinator.CaptureStamp(
+                    rootSet
+                );
+                Assert.Equal(mid.Generations, midIdempotent.Generations);
+                Assert.Equal(mid.OriginalPathGenerations, midIdempotent.OriginalPathGenerations);
+
+                // Escalate to OriginalArchivePaths after the NonOriginalOnly publish.
+                batch.MarkMutationStarting();
+            }
+
+            LibraryMutationStamp after = LibraryMutationCoordinator.CaptureStamp(rootSet);
+            AssertSingleIncrementPerKey(before.Generations, after.Generations);
+            AssertSingleIncrementPerKey(
+                before.OriginalPathGenerations,
+                after.OriginalPathGenerations
+            );
+        }
+        finally
+        {
+            DeleteRoot(root);
+        }
+    }
+
     /// <summary>
     ///     The exposed collection must refuse a cast to either mutable storage type: a castable
     ///     <see cref="List{T}" /> or array backing would let a caller mutate the root set through

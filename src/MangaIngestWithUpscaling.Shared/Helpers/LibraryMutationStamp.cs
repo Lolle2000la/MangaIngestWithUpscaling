@@ -258,6 +258,28 @@ public sealed class LibraryMutationStamp
             return Empty;
         }
 
+        if (generations.Count > 0 && originalPathGenerations.Count > 0)
+        {
+            if (generations.Count != originalPathGenerations.Count)
+            {
+                throw new ArgumentException(
+                    "Full generations and original-path generations must contain the exact same gate keys.",
+                    nameof(originalPathGenerations)
+                );
+            }
+
+            foreach (string key in generations.Keys)
+            {
+                if (!originalPathGenerations.ContainsKey(key))
+                {
+                    throw new ArgumentException(
+                        $"Original-path generations is missing gate key '{key}'.",
+                        nameof(originalPathGenerations)
+                    );
+                }
+            }
+        }
+
         return new LibraryMutationStamp(
             rootSet,
             CopyMap(generations),
@@ -306,7 +328,7 @@ public sealed class LibraryMutationStamp
         ArgumentNullException.ThrowIfNull(second);
         ArgumentNullException.ThrowIfNull(combinedRoots);
 
-        if (first.HasSeparateOriginalPathGenerations && second.HasSeparateOriginalPathGenerations)
+        if (first.HasSeparateOriginalPathGenerations || second.HasSeparateOriginalPathGenerations)
         {
             if (
                 !TryMergeGenerations(
