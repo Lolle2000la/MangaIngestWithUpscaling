@@ -97,18 +97,25 @@ public class DbMigratorRoundTripTests
             seed.UpscaleModelFiles.AddRange(customModelFile, knownModelFile);
             await seed.SaveChangesAsync(ct);
 
+            var chapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+            {
+                ChapterId = chapter.Id,
+                PageIndex = 0,
+                EntryName = "volume1/001.jpg",
+            };
+            seed.ChapterPages.Add(chapterPage);
+            await seed.SaveChangesAsync(ct);
+
             seed.ChapterPageUpscales.Add(
                 new ChapterPageUpscale
                 {
-                    ChapterId = chapter.Id,
-                    PageIndex = 0,
+                    ChapterPageId = chapterPage.Id,
                     Model = UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
                     ModelFileId = customModelFile.Id,
                     UpscalerVersion = "9.9.9",
                     // Identity + encoding snapshot: proves the migrator copies the new columns
                     // verbatim, including Avif — whose stored value is 0 and must never be
                     // confused with a NULL "unknown".
-                    SourceEntryName = "volume1/001.jpg",
                     OutputEntryName = "volume1/001.webp",
                     CompressionFormat = CompressionFormat.Avif,
                     Quality = 90,
@@ -183,9 +190,10 @@ public class DbMigratorRoundTripTests
             // The migrated page row carries its identity and encoding snapshot verbatim — the
             // Avif format included, which stores as 0 and must not read back as null.
             ChapterPageUpscale migratedPage = await postgres
-                .ChapterPageUpscales.Include(p => p.ModelFile)
+                .ChapterPageUpscales.Include(p => p.ChapterPage)
+                .Include(p => p.ModelFile)
                 .SingleAsync(ct);
-            Assert.Equal("volume1/001.jpg", migratedPage.SourceEntryName);
+            Assert.Equal("volume1/001.jpg", migratedPage.ChapterPage.EntryName);
             Assert.Equal("volume1/001.webp", migratedPage.OutputEntryName);
             Assert.Equal(CompressionFormat.Avif, migratedPage.CompressionFormat);
             Assert.Equal(90, migratedPage.Quality);
@@ -243,10 +251,10 @@ public class DbMigratorRoundTripTests
         Assert.Equal(chapterId, roundTrippedData.ChapterId);
 
         // The page row survived the return leg with its identity and encoding snapshot intact.
-        ChapterPageUpscale roundTrippedPage = await roundTripped.ChapterPageUpscales.SingleAsync(
-            ct
-        );
-        Assert.Equal("volume1/001.jpg", roundTrippedPage.SourceEntryName);
+        ChapterPageUpscale roundTrippedPage = await roundTripped
+            .ChapterPageUpscales.Include(p => p.ChapterPage)
+            .SingleAsync(ct);
+        Assert.Equal("volume1/001.jpg", roundTrippedPage.ChapterPage.EntryName);
         Assert.Equal("volume1/001.webp", roundTrippedPage.OutputEntryName);
         Assert.Equal(CompressionFormat.Avif, roundTrippedPage.CompressionFormat);
         Assert.Equal(90, roundTrippedPage.Quality);

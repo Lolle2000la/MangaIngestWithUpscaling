@@ -86,7 +86,8 @@ public class CrossProviderSchemaParityTests
         "AspNetUsers.LockoutEnabled: sqlite=integer|False, postgres=boolean|False",
         "AspNetUsers.PhoneNumberConfirmed: sqlite=integer|False, postgres=boolean|False",
         "AspNetUsers.TwoFactorEnabled: sqlite=integer|False, postgres=boolean|False",
-        "ChapterPageUpscales.IsGrayscale: sqlite=integer|False, postgres=boolean|False",
+        "ChapterPages.IsGrayscale: sqlite=integer|False, postgres=boolean|False",
+        "ChapterPageUpscales.ChapterPageId: sqlite=integer|False, postgres=integer|True",
         "ChapterPageUpscales.MaxDimensionApplied: sqlite=integer|False, postgres=boolean|False",
         "ChapterPageUpscales.MaxDimensionSelected: sqlite=integer|False, postgres=boolean|False",
         "Chapters.IsUpscaled: sqlite=integer|False, postgres=boolean|False",
@@ -105,6 +106,7 @@ public class CrossProviderSchemaParityTests
         // Soft-delete flag, added by ALTER TABLE with a default on SQLite.
         "UpscalerProfiles.Deleted: sqlite=integer|True, postgres=boolean|False",
         // ulong (PerceptualHash) maps to INTEGER on SQLite and numeric(20,0) on PostgreSQL.
+        "ChapterPages.PerceptualHash: sqlite=integer|False, postgres=numeric|False",
         "FilteredImages.PerceptualHash: sqlite=integer|False, postgres=numeric|False",
         // Added by UnifiedTaskScheduler: SQLite's FK table rebuild drops AddColumn defaults
         // (including the historical PersistedTasks.Order default) while PostgreSQL retains them.

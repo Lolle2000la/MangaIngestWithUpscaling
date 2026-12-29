@@ -41,6 +41,7 @@ public class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options
     public DbSet<StripSplitFinding> StripSplitFindings { get; set; }
     public DbSet<ChapterSplitProcessingState> ChapterSplitProcessingStates { get; set; }
     public DbSet<UpscaleModelFile> UpscaleModelFiles { get; set; }
+    public DbSet<Data.LibraryManagement.ChapterPage> ChapterPages { get; set; }
     public DbSet<ChapterPageUpscale> ChapterPageUpscales { get; set; }
     public DbSet<ChapterUpscaleSyncState> ChapterUpscaleSyncStates { get; set; }
     public DbSet<WorkerSettings> WorkerSettings { get; set; }
@@ -407,16 +408,27 @@ public class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options
             entity.HasIndex(e => e.Model).IsUnique().HasFilter("\"Model\" IS NOT NULL");
         });
 
-        builder.Entity<ChapterPageUpscale>(entity =>
+        builder.Entity<Data.LibraryManagement.ChapterPage>(entity =>
         {
-            // Composite key: one row per page position within a chapter. ChapterId leads the key,
-            // so it needs no separate FK index.
-            entity.HasKey(e => new { e.ChapterId, e.PageIndex });
+            entity.HasIndex(e => new { e.ChapterId, e.PageIndex }).IsUnique();
+            entity.HasIndex(e => e.PerceptualHash);
 
             entity
                 .HasOne(e => e.Chapter)
                 .WithMany()
                 .HasForeignKey(e => e.ChapterId)
+                .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        builder.Entity<ChapterPageUpscale>(entity =>
+        {
+            // 1:0..1 with ChapterPage: ChapterPageId is both the primary key and the foreign key.
+            entity.HasKey(e => e.ChapterPageId);
+
+            entity
+                .HasOne(e => e.ChapterPage)
+                .WithOne(p => p.Upscale)
+                .HasForeignKey<ChapterPageUpscale>(e => e.ChapterPageId)
                 .OnDelete(DeleteBehavior.Cascade);
 
             // The model-file lookup is shared and outlives chapters: a referenced file must not be

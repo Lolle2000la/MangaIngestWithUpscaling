@@ -360,18 +360,27 @@ public class DbMigratorDataFidelityTests
         context.UpscaleModelFiles.AddRange(customModelFile, knownModelFile);
         await context.SaveChangesAsync(ct);
 
+        var chapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+        {
+            ChapterId = chapter.Id,
+            PageIndex = 0,
+            EntryName = "第１話/001.jpg",
+            Width = 1000,
+            Height = 1500,
+            IsGrayscale = false,
+        };
+        context.ChapterPages.Add(chapterPage);
+        await context.SaveChangesAsync(ct);
+
         context.ChapterPageUpscales.Add(
             new ChapterPageUpscale
             {
-                ChapterId = chapter.Id,
-                PageIndex = 0,
+                ChapterPageId = chapterPage.Id,
                 Model = UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
                 ModelFileId = customModelFile.Id,
                 UpscalerVersion = "1.2.3",
                 ExecutionSide = UpscaleExecutionSide.Worker,
                 UpscaledAtUtc = new DateTime(2024, 5, 6, 7, 8, 9, DateTimeKind.Utc),
-                OriginalWidth = 1000,
-                OriginalHeight = 1500,
                 PreprocessedWidth = 1024,
                 PreprocessedHeight = 1536,
                 UpscaledWidth = 2048,
@@ -381,10 +390,8 @@ public class DbMigratorDataFidelityTests
                 MaxDimensionSelected = true,
                 MaxDimensionApplied = false,
                 SmartDownscaleFactor = 0.75,
-                IsGrayscale = false,
                 // Identity + encoding snapshot: Avif stores as 0 (never NULL), so this row also
                 // proves the migrator does not confuse the defined 0 with an unknown value.
-                SourceEntryName = "第１話/001.jpg",
                 OutputEntryName = "第１話/001.avif",
                 CompressionFormat = CompressionFormat.Avif,
                 Quality = 85,
@@ -462,17 +469,18 @@ public class DbMigratorDataFidelityTests
 
         // The page row keeps every value-converted and nullable column across both providers.
         ChapterPageUpscale page = await context
-            .ChapterPageUpscales.Include(p => p.ModelFile)
+            .ChapterPageUpscales.Include(p => p.ChapterPage)
+            .Include(p => p.ModelFile)
             .SingleAsync(ct);
-        Assert.Equal(0, page.PageIndex);
+        Assert.Equal(0, page.ChapterPage.PageIndex);
         Assert.Equal(UpscaleModel.MangaJaNai2x1200pV1Esrgan70k, page.Model);
         Assert.Equal(UpscaleExecutionSide.Worker, page.ExecutionSide);
         Assert.Equal(ScaleFactor.TwoX, page.ScaleFactor);
         Assert.Equal("1.2.3", page.UpscalerVersion);
         Assert.Equal("4x_漫画_Ünïcode.onnx", page.ModelFile!.FileName);
         Assert.Equal(new DateTime(2024, 5, 6, 7, 8, 9, DateTimeKind.Utc), page.UpscaledAtUtc);
-        Assert.Equal(1000, page.OriginalWidth);
-        Assert.Equal(1500, page.OriginalHeight);
+        Assert.Equal(1000, page.ChapterPage.Width);
+        Assert.Equal(1500, page.ChapterPage.Height);
         Assert.Equal(1024, page.PreprocessedWidth);
         Assert.Equal(1536, page.PreprocessedHeight);
         Assert.Equal(2048, page.UpscaledWidth);
@@ -481,8 +489,8 @@ public class DbMigratorDataFidelityTests
         Assert.Equal(true, page.MaxDimensionSelected);
         Assert.Equal(false, page.MaxDimensionApplied);
         Assert.Equal(0.75, page.SmartDownscaleFactor);
-        Assert.Equal(false, page.IsGrayscale);
-        Assert.Equal("第１話/001.jpg", page.SourceEntryName);
+        Assert.Equal(false, page.ChapterPage.IsGrayscale);
+        Assert.Equal("第１話/001.jpg", page.ChapterPage.EntryName);
         Assert.Equal("第１話/001.avif", page.OutputEntryName);
         Assert.Equal(CompressionFormat.Avif, page.CompressionFormat);
         Assert.Equal(85, page.Quality);

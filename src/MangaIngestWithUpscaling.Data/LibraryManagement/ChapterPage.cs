@@ -1,0 +1,49 @@
+namespace MangaIngestWithUpscaling.Data.LibraryManagement;
+
+/// <summary>
+/// Normalized identity and intrinsic metadata for one original page of a chapter, keyed by a
+/// surrogate <see cref="Id" /> and uniquely indexed by <c>(ChapterId, PageIndex)</c>. Deleting a
+/// chapter cascade-deletes its pages and any linked <see cref="ChapterPageUpscale" /> metadata.
+/// </summary>
+public class ChapterPage
+{
+    public int Id { get; set; }
+
+    /// <summary>Owning chapter; cascade-deleted with it.</summary>
+    public int ChapterId { get; set; }
+
+    public Chapter Chapter { get; set; } = null!;
+
+    /// <summary>Zero-based position of the page within the chapter.</summary>
+    public int PageIndex { get; set; }
+
+    /// <summary>
+    /// Normalized relative archive entry name of the original page inside the original CBZ, or
+    /// <c>null</c> when unknown.
+    /// </summary>
+    public string? EntryName { get; set; }
+
+    /// <summary>64-bit DCT perceptual hash (pHash) of the original page, when computed.</summary>
+    public ulong? PerceptualHash { get; set; }
+
+    /// <summary>Optional hex digest (e.g. MD5/SHA-256) for exact dedup or change detection.</summary>
+    public string? ContentHash { get; set; }
+
+    /// <summary>Decoded width of the original page in pixels, when known.</summary>
+    public int? Width { get; set; }
+
+    /// <summary>Decoded height of the original page in pixels, when known.</summary>
+    public int? Height { get; set; }
+
+    /// <summary>Compressed byte size of the original page entry, when known.</summary>
+    public long? FileSizeBytes { get; set; }
+
+    /// <summary>Normalized lowercase extension or format token (e.g. <c>png</c>, <c>jpg</c>).</summary>
+    public string? Format { get; set; }
+
+    /// <summary>Whether the original page was detected as grayscale, <c>null</c> when unknown.</summary>
+    public bool? IsGrayscale { get; set; }
+
+    /// <summary>Linked upscale metadata for this page, if the page has been upscaled.</summary>
+    public ChapterPageUpscale? Upscale { get; set; }
+}

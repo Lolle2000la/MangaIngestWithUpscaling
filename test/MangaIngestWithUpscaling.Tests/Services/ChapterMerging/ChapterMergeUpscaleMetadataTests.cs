@@ -211,12 +211,13 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
         // The committed merge synced the target row's per-page metadata from that marker.
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
         List<ChapterPageUpscale> rows = await verify
-            .ChapterPageUpscales.Where(row => row.ChapterId == mergedRow.Id)
-            .OrderBy(row => row.PageIndex)
+            .ChapterPageUpscales.Include(row => row.ChapterPage)
+            .Where(row => row.ChapterPage.ChapterId == mergedRow.Id)
+            .OrderBy(row => row.ChapterPage.PageIndex)
             .ToListAsync(ct);
         Assert.Equal(3, rows.Count);
         Assert.Equal(["p1-0", "p1-1", "p2-0"], rows.Select(row => row.UpscalerVersion).ToArray());
-        Assert.Equal([0, 1, 2], rows.Select(row => row.PageIndex).ToArray());
+        Assert.Equal([0, 1, 2], rows.Select(row => row.ChapterPage.PageIndex).ToArray());
         Assert.All(rows, row => Assert.Equal(ScaleFactor.TwoX, row.ScaleFactor));
         Assert.Equal(
             ChapterUpscaleSyncStatus.Synced,
@@ -554,7 +555,10 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
         Assert.Equal(
             0,
-            await verify.ChapterPageUpscales.CountAsync(r => r.ChapterId == mergedRow.Id, ct)
+            await verify.ChapterPageUpscales.CountAsync(
+                r => r.ChapterPage.ChapterId == mergedRow.Id,
+                ct
+            )
         );
         List<Chapter> restoredRows = await verify
             .Chapters.Where(c => c.MangaId == manga.Id && c.FileName != "Chapter 21.cbz")
@@ -564,13 +568,13 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
         Chapter firstRow = restoredRows.Single(c => c.FileName == "Chapter 20.cbz");
         Chapter secondRow = restoredRows.Single(c => c.FileName == "Chapter 20.2.cbz");
         List<ChapterPageUpscale> firstRows = await verify
-            .ChapterPageUpscales.Where(row => row.ChapterId == firstRow.Id)
-            .OrderBy(row => row.PageIndex)
+            .ChapterPageUpscales.Where(row => row.ChapterPage.ChapterId == firstRow.Id)
+            .OrderBy(row => row.ChapterPage.PageIndex)
             .ToListAsync(ct);
         Assert.Equal(["p1-0", "p1-1"], firstRows.Select(row => row.UpscalerVersion).ToArray());
         List<ChapterPageUpscale> secondRows = await verify
-            .ChapterPageUpscales.Where(row => row.ChapterId == secondRow.Id)
-            .OrderBy(row => row.PageIndex)
+            .ChapterPageUpscales.Where(row => row.ChapterPage.ChapterId == secondRow.Id)
+            .OrderBy(row => row.ChapterPage.PageIndex)
             .ToListAsync(ct);
         Assert.Equal(["p2-0"], secondRows.Select(row => row.UpscalerVersion).ToArray());
     }
@@ -698,7 +702,7 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
         foreach (Chapter row in restoredRows)
         {
             List<ChapterPageUpscale> pageRows = await verify
-                .ChapterPageUpscales.Where(r => r.ChapterId == row.Id)
+                .ChapterPageUpscales.Where(r => r.ChapterPage.ChapterId == row.Id)
                 .ToListAsync(ct);
             Assert.NotEmpty(pageRows);
             Assert.All(pageRows, pageRow => Assert.Equal(ScaleFactor.TwoX, pageRow.ScaleFactor));
@@ -785,10 +789,11 @@ public class ChapterMergeUpscaleMetadataTests : IAsyncDisposable
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
         List<ChapterPageUpscale> rows = await verify
             .ChapterPageUpscales.AsNoTracking()
-            .Where(row => row.ChapterId == mergedRow.Id)
-            .OrderBy(row => row.PageIndex)
+            .Include(row => row.ChapterPage)
+            .Where(row => row.ChapterPage.ChapterId == mergedRow.Id)
+            .OrderBy(row => row.ChapterPage.PageIndex)
             .ToListAsync(ct);
-        Assert.Equal([0, 1, 2], rows.Select(row => row.PageIndex).ToArray());
+        Assert.Equal([0, 1, 2], rows.Select(row => row.ChapterPage.PageIndex).ToArray());
         Assert.All(rows, row =>
         {
             Assert.Equal(ScaleFactor.TwoX, row.ScaleFactor);

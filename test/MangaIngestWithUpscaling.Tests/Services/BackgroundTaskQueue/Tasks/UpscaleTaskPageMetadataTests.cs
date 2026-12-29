@@ -174,17 +174,18 @@ public sealed class UpscaleTaskPageMetadataTests : IAsyncDisposable
 
         List<ChapterPageUpscale> rows = await verify
             .ChapterPageUpscales.AsNoTracking()
-            .Where(p => p.ChapterId == chapterId)
-            .OrderBy(p => p.PageIndex)
+            .Include(p => p.ChapterPage)
+            .Where(p => p.ChapterPage.ChapterId == chapterId)
+            .OrderBy(p => p.ChapterPage.PageIndex)
             .ToListAsync(ct);
-        Assert.Equal(new[] { 0, 1 }, rows.Select(r => r.PageIndex).ToArray());
+        Assert.Equal(new[] { 0, 1 }, rows.Select(r => r.ChapterPage.PageIndex).ToArray());
         Assert.All(rows, r =>
         {
             Assert.Equal(UpscaleModel.MangaJaNai2x1200pV1Esrgan70k, r.Model);
             Assert.Equal(UpscaleExecutionSide.Server, r.ExecutionSide);
             Assert.Equal(CapturedAtUtc, r.UpscaledAtUtc);
-            Assert.Equal(1000, r.OriginalWidth);
-            Assert.Equal(1400, r.OriginalHeight);
+            Assert.Equal(1000, r.ChapterPage.Width);
+            Assert.Equal(1400, r.ChapterPage.Height);
             Assert.Equal(2000, r.UpscaledWidth);
             Assert.Equal(2800, r.UpscaledHeight);
             Assert.Equal(ScaleFactor.TwoX, r.ScaleFactor);
@@ -233,11 +234,12 @@ public sealed class UpscaleTaskPageMetadataTests : IAsyncDisposable
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
         List<ChapterPageUpscale> rows = await verify
             .ChapterPageUpscales.AsNoTracking()
-            .Where(p => p.ChapterId == chapterId)
-            .OrderBy(p => p.PageIndex)
+            .Include(p => p.ChapterPage)
+            .Where(p => p.ChapterPage.ChapterId == chapterId)
+            .OrderBy(p => p.ChapterPage.PageIndex)
             .ToListAsync(ct);
         // One row per image entry of the published archive (the marker and ComicInfo are not pages).
-        Assert.Equal(new[] { 0, 1 }, rows.Select(r => r.PageIndex).ToArray());
+        Assert.Equal(new[] { 0, 1 }, rows.Select(r => r.ChapterPage.PageIndex).ToArray());
         Assert.All(rows, r => Assert.Equal(ScaleFactor.TwoX, r.ScaleFactor));
         Assert.All(rows, r => Assert.Null(r.Model));
         Assert.All(rows, r => Assert.Null(r.UpscaledAtUtc));
@@ -272,10 +274,28 @@ public sealed class UpscaleTaskPageMetadataTests : IAsyncDisposable
         // Pre-existing stale rows must not survive a run whose published archive has no marker.
         await using (ApplicationDbContext seed = await _database.CreateContextAsync(ct))
         {
+            var page0 = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+            {
+                ChapterId = chapterId,
+                PageIndex = 0,
+            };
+            var page1 = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+            {
+                ChapterId = chapterId,
+                PageIndex = 1,
+            };
+            var page2 = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+            {
+                ChapterId = chapterId,
+                PageIndex = 2,
+            };
+            seed.ChapterPages.AddRange(page0, page1, page2);
+            await seed.SaveChangesAsync(ct);
+
             seed.ChapterPageUpscales.AddRange(
-                new ChapterPageUpscale { ChapterId = chapterId, PageIndex = 0 },
-                new ChapterPageUpscale { ChapterId = chapterId, PageIndex = 1 },
-                new ChapterPageUpscale { ChapterId = chapterId, PageIndex = 2 }
+                new ChapterPageUpscale { ChapterPageId = page0.Id },
+                new ChapterPageUpscale { ChapterPageId = page1.Id },
+                new ChapterPageUpscale { ChapterPageId = page2.Id }
             );
             await seed.SaveChangesAsync(ct);
         }
@@ -289,7 +309,10 @@ public sealed class UpscaleTaskPageMetadataTests : IAsyncDisposable
         await using ApplicationDbContext verify = await _database.CreateContextAsync(ct);
         Assert.Equal(
             0,
-            await verify.ChapterPageUpscales.CountAsync(p => p.ChapterId == chapterId, ct)
+            await verify.ChapterPageUpscales.CountAsync(
+                p => p.ChapterPage.ChapterId == chapterId,
+                ct
+            )
         );
         ChapterUpscaleSyncState syncState = await verify
             .ChapterUpscaleSyncStates.AsNoTracking()

@@ -14,6 +14,7 @@ using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.ChapterMerging;
 using MangaIngestWithUpscaling.Services.ChapterRecognition;
+using MangaIngestWithUpscaling.Services.ImageFiltering;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Services.Upscaling;
 using MangaIngestWithUpscaling.Shared.Constants;
@@ -52,7 +53,8 @@ public partial class LibraryIntegrityChecker(
     LibraryArchiveInspector? archiveInspector = null,
     IChapterUpscaleSyncService? upscaleSyncService = null,
     IChapterUpscaleMetadataService? upscaleMetadataService = null,
-    IDeletionMarkerQuery? deletionMarkers = null
+    IDeletionMarkerQuery? deletionMarkers = null,
+    IChapterPageIndexingService? pageIndexingService = null
 ) : ILibraryIntegrityChecker
 {
     // Bound concurrency to avoid overloading disk/CPU and to keep services thread-safe
@@ -3925,6 +3927,21 @@ public partial class LibraryIntegrityChecker(
                 chapter.Manga.PrimaryTitle
             );
             return IntegrityCheckResult.Invalid;
+        }
+
+        // Best-effort one-time ChapterPage hash indexing for healthy original archives; skips
+        // opening the CBZ when all existing rows already have both PerceptualHash and ContentHash.
+        if (pageIndexingService is not null)
+        {
+            string verifiedOriginalPath = ChapterArchivePath.In(
+                chapter,
+                library.NotUpscaledLibraryPath
+            );
+            await pageIndexingService.IndexChapterIfMissingHashesAsync(
+                chapter.Id,
+                verifiedOriginalPath,
+                ct
+            );
         }
 
         if (originalOutcome == OriginalFileOutcome.Missing)

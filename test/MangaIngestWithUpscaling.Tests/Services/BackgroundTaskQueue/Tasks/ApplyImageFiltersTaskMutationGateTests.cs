@@ -446,6 +446,27 @@ public class ApplyImageFiltersTaskMutationGateTests : IAsyncDisposable
 
         await db.SaveChangesAsync(ct);
 
+        FilteredImage seededFilter = library.FilteredImages.First();
+        foreach (Chapter chapter in chapters)
+        {
+            db.ChapterPages.Add(
+                new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 0,
+                    EntryName = "blocked.jpg",
+                    ContentHash = matchBlockedBytes
+                        ? seededFilter.ContentHash ?? "blocked-hash"
+                        : "non-matching-hash",
+                    PerceptualHash = matchBlockedBytes
+                        ? seededFilter.PerceptualHash ?? 0xCAFEUL
+                        : 0x1234UL,
+                }
+            );
+        }
+
+        await db.SaveChangesAsync(ct);
+
         var archives = new List<ChapterArchive>();
         for (int i = 0; i < chapters.Count; i++)
         {

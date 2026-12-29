@@ -547,10 +547,11 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         // as NULL rather than 0.
         List<ChapterPageUpscale> rows = await context
             .ChapterPageUpscales.AsNoTracking()
-            .Where(p => p.ChapterId == _chapterId)
-            .OrderBy(p => p.PageIndex)
+            .Include(p => p.ChapterPage)
+            .Where(p => p.ChapterPage.ChapterId == _chapterId)
+            .OrderBy(p => p.ChapterPage.PageIndex)
             .ToListAsync(TestContext.Current.CancellationToken);
-        Assert.Equal(new[] { 0, 1 }, rows.Select(r => r.PageIndex).ToArray());
+        Assert.Equal(new[] { 0, 1 }, rows.Select(r => r.ChapterPage.PageIndex).ToArray());
         Assert.All(rows, r =>
         {
             Assert.Equal(UpscaleExecutionSide.Worker, r.ExecutionSide);
@@ -560,9 +561,9 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
             Assert.Null(r.CompressionFormat);
             Assert.Null(r.Quality);
         });
-        Assert.Equal("001.jpg", rows[0].SourceEntryName);
+        Assert.Equal("001.jpg", rows[0].ChapterPage.EntryName);
         Assert.Equal("001.webp", rows[0].OutputEntryName);
-        Assert.Equal("002.jpg", rows[1].SourceEntryName);
+        Assert.Equal("002.jpg", rows[1].ChapterPage.EntryName);
         Assert.Equal("002.webp", rows[1].OutputEntryName);
         ChapterUpscaleSyncState syncState = await context
             .ChapterUpscaleSyncStates.AsNoTracking()
@@ -3784,7 +3785,7 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
 
         public async Task<UpscaleJobResult> RunChapterAsync(
             ChapterJobRequest request,
-            IAsyncEnumerable<ChapterPage> pages,
+            IAsyncEnumerable<MangaIngestWithUpscaling.Shared.Services.Upscaling.ChapterPage> pages,
             IProgress<UpscaleProgress>? progress,
             Action<UpscaleJobFile> onPageDone,
             CancellationToken cancellationToken,
@@ -3792,7 +3793,11 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         )
         {
             var files = new List<UpscaleJobFile>();
-            await foreach (ChapterPage page in pages.WithCancellation(cancellationToken))
+            await foreach (
+                MangaIngestWithUpscaling.Shared.Services.Upscaling.ChapterPage page in pages.WithCancellation(
+                    cancellationToken
+                )
+            )
             {
                 byte[] source = await File.ReadAllBytesAsync(page.Path, cancellationToken);
                 string outputPath = Path.Combine(

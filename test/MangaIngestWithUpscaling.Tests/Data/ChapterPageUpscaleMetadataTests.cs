@@ -43,22 +43,46 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
 
         // Two pages of the same chapter coexist only because PageIndex is part of the key.
         _context.ChapterPageUpscales.Add(
-            new ChapterPageUpscale { ChapterId = chapter.Id, PageIndex = 0 }
+            new ChapterPageUpscale
+            {
+                ChapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 0,
+                },
+            }
         );
         _context.ChapterPageUpscales.Add(
-            new ChapterPageUpscale { ChapterId = chapter.Id, PageIndex = 1 }
+            new ChapterPageUpscale
+            {
+                ChapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 1,
+                },
+            }
         );
         await _context.SaveChangesAsync(ct);
         Assert.Equal(
             2,
-            await _context.ChapterPageUpscales.CountAsync(p => p.ChapterId == chapter.Id, ct)
+            await _context.ChapterPageUpscales.CountAsync(
+                p => p.ChapterPage.ChapterId == chapter.Id,
+                ct
+            )
         );
 
         // A second row repeating the full key is rejected by the database. A fresh context avoids
         // the change tracker's client-side duplicate detection, so this proves the DB constraint.
         await using ApplicationDbContext other = _testDb.CreateContext();
         other.ChapterPageUpscales.Add(
-            new ChapterPageUpscale { ChapterId = chapter.Id, PageIndex = 0 }
+            new ChapterPageUpscale
+            {
+                ChapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 0,
+                },
+            }
         );
         await Assert.ThrowsAsync<DbUpdateException>(() => other.SaveChangesAsync(ct));
     }
@@ -88,16 +112,22 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
         _context.ChapterPageUpscales.Add(
             new ChapterPageUpscale
             {
-                ChapterId = chapter.Id,
-                PageIndex = 0,
+                ChapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 0,
+                },
                 ModelFileId = modelFile.Id,
             }
         );
         _context.ChapterPageUpscales.Add(
             new ChapterPageUpscale
             {
-                ChapterId = chapter.Id,
-                PageIndex = 1,
+                ChapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 1,
+                },
                 ModelFileId = modelFile.Id,
             }
         );
@@ -106,9 +136,10 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
         // One lookup row serves both pages, and each page resolves back to it.
         Assert.Equal(1, await _context.UpscaleModelFiles.CountAsync(ct));
         ChapterPageUpscale[] pages = await _context
-            .ChapterPageUpscales.Include(p => p.ModelFile)
-            .Where(p => p.ChapterId == chapter.Id)
-            .OrderBy(p => p.PageIndex)
+            .ChapterPageUpscales.Include(p => p.ChapterPage)
+            .Include(p => p.ModelFile)
+            .Where(p => p.ChapterPage.ChapterId == chapter.Id)
+            .OrderBy(p => p.ChapterPage.PageIndex)
             .ToArrayAsync(ct);
         Assert.Equal(2, pages.Length);
         Assert.All(pages, p => Assert.Equal("shared.onnx", p.ModelFile!.FileName));
@@ -120,7 +151,14 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
         CancellationToken ct = TestContext.Current.CancellationToken;
         Chapter chapter = await SeedChapterAsync(_context, ct);
         _context.ChapterPageUpscales.Add(
-            new ChapterPageUpscale { ChapterId = chapter.Id, PageIndex = 0 }
+            new ChapterPageUpscale
+            {
+                ChapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 0,
+                },
+            }
         );
         _context.ChapterUpscaleSyncStates.Add(
             new ChapterUpscaleSyncState
@@ -141,7 +179,10 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
         await using ApplicationDbContext verifier = _testDb.CreateContext();
         Assert.Equal(
             0,
-            await verifier.ChapterPageUpscales.CountAsync(p => p.ChapterId == chapter.Id, ct)
+            await verifier.ChapterPageUpscales.CountAsync(
+                p => p.ChapterPage.ChapterId == chapter.Id,
+                ct
+            )
         );
         Assert.Equal(
             0,
@@ -160,8 +201,11 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
         _context.ChapterPageUpscales.Add(
             new ChapterPageUpscale
             {
-                ChapterId = chapter.Id,
-                PageIndex = 0,
+                ChapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 0,
+                },
                 ModelFileId = modelFile.Id,
             }
         );
@@ -206,8 +250,11 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
         _context.ChapterPageUpscales.Add(
             new ChapterPageUpscale
             {
-                ChapterId = chapter.Id,
-                PageIndex = 0,
+                ChapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 0,
+                },
                 Model = UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
                 ModelFileId = knownModelFile.Id,
             }
@@ -215,8 +262,11 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
         _context.ChapterPageUpscales.Add(
             new ChapterPageUpscale
             {
-                ChapterId = chapter.Id,
-                PageIndex = 1,
+                ChapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 1,
+                },
                 ModelFileId = customModelFile.Id,
             }
         );
@@ -239,7 +289,10 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
         await using ApplicationDbContext verifier = _testDb.CreateContext();
         Assert.Equal(
             0,
-            await verifier.ChapterPageUpscales.CountAsync(p => p.ChapterId == chapter.Id, ct)
+            await verifier.ChapterPageUpscales.CountAsync(
+                p => p.ChapterPage.ChapterId == chapter.Id,
+                ct
+            )
         );
         Assert.Equal(
             0,
@@ -260,13 +313,23 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
 
         // Page 0 leaves all three nullable enums unset (null); page 1 sets each to Unknown (0).
         _context.ChapterPageUpscales.Add(
-            new ChapterPageUpscale { ChapterId = chapter.Id, PageIndex = 0 }
+            new ChapterPageUpscale
+            {
+                ChapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 0,
+                },
+            }
         );
         _context.ChapterPageUpscales.Add(
             new ChapterPageUpscale
             {
-                ChapterId = chapter.Id,
-                PageIndex = 1,
+                ChapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 1,
+                },
                 Model = UpscaleModel.Unknown,
                 ExecutionSide = UpscaleExecutionSide.Unknown,
                 ScaleFactor = ScaleFactor.Unknown,
@@ -308,7 +371,8 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
         await ExecuteRawAsync(
             "UPDATE \"ChapterPageUpscales\" "
                 + "SET \"Model\" = 999, \"ExecutionSide\" = 0, \"ScaleFactor\" = NULL "
-                + "WHERE \"ChapterId\" = @chapterId AND \"PageIndex\" = @pageIndex",
+                + "WHERE \"ChapterPageId\" IN ("
+                + "SELECT \"Id\" FROM \"ChapterPages\" WHERE \"ChapterId\" = @chapterId AND \"PageIndex\" = @pageIndex)",
             ct,
             ("@chapterId", chapter.Id),
             ("@pageIndex", 0)
@@ -317,8 +381,9 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
         _context.ChangeTracker.Clear();
         ChapterPageUpscale[] pages = await _context
             .ChapterPageUpscales.AsNoTracking()
-            .Where(p => p.ChapterId == chapter.Id)
-            .OrderBy(p => p.PageIndex)
+            .Include(p => p.ChapterPage)
+            .Where(p => p.ChapterPage.ChapterId == chapter.Id)
+            .OrderBy(p => p.ChapterPage.PageIndex)
             .ToArrayAsync(ct);
 
         // The corrupted row reads every undefined/zero/null value back as null without throwing.
@@ -344,32 +409,43 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
         _context.ChapterPageUpscales.Add(
             new ChapterPageUpscale
             {
-                ChapterId = chapter.Id,
-                PageIndex = 0,
-                SourceEntryName = "volume1/001.jpg",
+                ChapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 0,
+                    EntryName = "volume1/001.jpg",
+                },
                 OutputEntryName = "volume1/001.webp",
                 CompressionFormat = CompressionFormat.Webp,
                 Quality = 90,
             }
         );
         _context.ChapterPageUpscales.Add(
-            new ChapterPageUpscale { ChapterId = chapter.Id, PageIndex = 1 }
+            new ChapterPageUpscale
+            {
+                ChapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 1,
+                },
+            }
         );
         await _context.SaveChangesAsync(ct);
 
         await using ApplicationDbContext verifier = _testDb.CreateContext();
         ChapterPageUpscale[] pages = await verifier
             .ChapterPageUpscales.AsNoTracking()
-            .Where(p => p.ChapterId == chapter.Id)
-            .OrderBy(p => p.PageIndex)
+            .Include(p => p.ChapterPage)
+            .Where(p => p.ChapterPage.ChapterId == chapter.Id)
+            .OrderBy(p => p.ChapterPage.PageIndex)
             .ToArrayAsync(ct);
 
-        Assert.Equal("volume1/001.jpg", pages[0].SourceEntryName);
+        Assert.Equal("volume1/001.jpg", pages[0].ChapterPage.EntryName);
         Assert.Equal("volume1/001.webp", pages[0].OutputEntryName);
         Assert.Equal(CompressionFormat.Webp, pages[0].CompressionFormat);
         Assert.Equal(90, pages[0].Quality);
 
-        Assert.Null(pages[1].SourceEntryName);
+        Assert.Null(pages[1].ChapterPage.EntryName);
         Assert.Null(pages[1].OutputEntryName);
         Assert.Null(pages[1].CompressionFormat);
         Assert.Null(pages[1].Quality);
@@ -385,21 +461,34 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
         // value 0: it must be stored as 0, never as the NULL the other nullable per-page enums use
         // for "unknown".
         _context.ChapterPageUpscales.Add(
-            new ChapterPageUpscale { ChapterId = chapter.Id, PageIndex = 0 }
+            new ChapterPageUpscale
+            {
+                ChapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 0,
+                },
+            }
         );
         _context.ChapterPageUpscales.Add(
             new ChapterPageUpscale
             {
-                ChapterId = chapter.Id,
-                PageIndex = 1,
+                ChapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 1,
+                },
                 CompressionFormat = CompressionFormat.Avif,
             }
         );
         _context.ChapterPageUpscales.Add(
             new ChapterPageUpscale
             {
-                ChapterId = chapter.Id,
-                PageIndex = 2,
+                ChapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 2,
+                },
                 CompressionFormat = CompressionFormat.Webp,
             }
         );
@@ -428,16 +517,22 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
         _context.ChapterPageUpscales.Add(
             new ChapterPageUpscale
             {
-                ChapterId = chapter.Id,
-                PageIndex = 0,
+                ChapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 0,
+                },
                 CompressionFormat = CompressionFormat.Png,
             }
         );
         _context.ChapterPageUpscales.Add(
             new ChapterPageUpscale
             {
-                ChapterId = chapter.Id,
-                PageIndex = 1,
+                ChapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 1,
+                },
                 CompressionFormat = CompressionFormat.Jpg,
             }
         );
@@ -445,14 +540,16 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
 
         await ExecuteRawAsync(
             "UPDATE \"ChapterPageUpscales\" SET \"CompressionFormat\" = 99 "
-                + "WHERE \"ChapterId\" = @chapterId AND \"PageIndex\" = @pageIndex",
+                + "WHERE \"ChapterPageId\" IN ("
+                + "SELECT \"Id\" FROM \"ChapterPages\" WHERE \"ChapterId\" = @chapterId AND \"PageIndex\" = @pageIndex)",
             ct,
             ("@chapterId", chapter.Id),
             ("@pageIndex", 0)
         );
         await ExecuteRawAsync(
             "UPDATE \"ChapterPageUpscales\" SET \"CompressionFormat\" = 0 "
-                + "WHERE \"ChapterId\" = @chapterId AND \"PageIndex\" = @pageIndex",
+                + "WHERE \"ChapterPageId\" IN ("
+                + "SELECT \"Id\" FROM \"ChapterPages\" WHERE \"ChapterId\" = @chapterId AND \"PageIndex\" = @pageIndex)",
             ct,
             ("@chapterId", chapter.Id),
             ("@pageIndex", 1)
@@ -461,8 +558,9 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
         _context.ChangeTracker.Clear();
         ChapterPageUpscale[] pages = await _context
             .ChapterPageUpscales.AsNoTracking()
-            .Where(p => p.ChapterId == chapter.Id)
-            .OrderBy(p => p.PageIndex)
+            .Include(p => p.ChapterPage)
+            .Where(p => p.ChapterPage.ChapterId == chapter.Id)
+            .OrderBy(p => p.ChapterPage.PageIndex)
             .ToArrayAsync(ct);
 
         // The undefined number reads as null without throwing; the stored 0 reads as Avif, not
@@ -676,8 +774,9 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
 
         List<ChapterPageUpscale> pages = await context
             .ChapterPageUpscales.AsNoTracking()
-            .Where(p => p.ChapterId == chapter.Id)
-            .OrderBy(p => p.PageIndex)
+            .Include(p => p.ChapterPage)
+            .Where(p => p.ChapterPage.ChapterId == chapter.Id)
+            .OrderBy(p => p.ChapterPage.PageIndex)
             .ToListAsync(ct);
         Assert.Equal(2, pages.Count);
         Assert.Equal((int?)customRow.Id, pages[0].ModelFileId);
@@ -708,8 +807,11 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
     private static ChapterPageUpscale NewDefinedPage(int chapterId, int pageIndex) =>
         new()
         {
-            ChapterId = chapterId,
-            PageIndex = pageIndex,
+            ChapterPage = new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
+            {
+                ChapterId = chapterId,
+                PageIndex = pageIndex,
+            },
             Model = UpscaleModel.MangaJaNai2x1200pV1Esrgan70k,
             ExecutionSide = UpscaleExecutionSide.Server,
             ScaleFactor = ScaleFactor.TwoX,
@@ -742,8 +844,9 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
     {
         // The reader owns the command; disposing the reader disposes the command.
         await using DbDataReader reader = await ExecuteReaderAsync(
-            "SELECT \"Model\", \"ExecutionSide\", \"ScaleFactor\" FROM \"ChapterPageUpscales\" "
-                + "WHERE \"ChapterId\" = @chapterId AND \"PageIndex\" = @pageIndex",
+            "SELECT u.\"Model\", u.\"ExecutionSide\", u.\"ScaleFactor\" FROM \"ChapterPageUpscales\" u "
+                + "INNER JOIN \"ChapterPages\" cp ON cp.\"Id\" = u.\"ChapterPageId\" "
+                + "WHERE cp.\"ChapterId\" = @chapterId AND cp.\"PageIndex\" = @pageIndex",
             ct,
             ("@chapterId", chapterId),
             ("@pageIndex", pageIndex)
@@ -764,8 +867,9 @@ public class ChapterPageUpscaleMetadataTests : IAsyncDisposable
     {
         // The reader owns the command; disposing the reader disposes the command.
         await using DbDataReader reader = await ExecuteReaderAsync(
-            "SELECT \"CompressionFormat\", \"Quality\" FROM \"ChapterPageUpscales\" "
-                + "WHERE \"ChapterId\" = @chapterId AND \"PageIndex\" = @pageIndex",
+            "SELECT u.\"CompressionFormat\", u.\"Quality\" FROM \"ChapterPageUpscales\" u "
+                + "INNER JOIN \"ChapterPages\" cp ON cp.\"Id\" = u.\"ChapterPageId\" "
+                + "WHERE cp.\"ChapterId\" = @chapterId AND cp.\"PageIndex\" = @pageIndex",
             ct,
             ("@chapterId", chapterId),
             ("@pageIndex", pageIndex)

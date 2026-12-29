@@ -11,7 +11,10 @@ using Microsoft.EntityFrameworkCore;
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 
 /// <summary>
-/// Background task to retroactively apply image filters to existing chapters in a library.
+/// Background task to retroactively apply image filters to existing chapters in a library using
+/// pre-indexed <see cref="MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage" /> hashes.
+/// Discovery is strictly DB-only: chapters that are not yet indexed or have zero matching hashes
+/// are skipped without opening their CBZ archives.
 /// </summary>
 public class ApplyImageFiltersTask : BaseTask
 {
@@ -72,9 +75,6 @@ public class ApplyImageFiltersTask : BaseTask
             library.FilteredImages.Count
         );
 
-        // Get all chapters in the library. No-tracking with the full Manga -> Library include
-        // materializes immutable path/id snapshots for the workers without dependency on EF
-        // relationship fixup or tracked instances on worker threads.
         var chaptersQuery = dbContext
             .Chapters.AsNoTracking()
             .Include(c => c.Manga)
@@ -84,20 +84,12 @@ public class ApplyImageFiltersTask : BaseTask
         var totalChapters = await chaptersQuery.CountAsync(cancellationToken);
         logger.LogInformation("Found {TotalChapters} chapters to process", totalChapters);
 
-        // Initialize progress reporting (units: chapters)
-        // Progress.ProgressUnit = "chapters";
         Progress.Total = totalChapters;
         Progress.Current = 0;
-        // Progress.StatusMessage =
-        //     totalChapters == 0
-        //         ? "No chapters to process"
-        //         : $"Processing 0/{totalChapters} chapters";
 
         int processedChapters = 0;
         int filteredImages = 0;
 
-        // Materialize before the parallel loop: enumerating an EF async stream while the loop body
-        // runs concurrently uses the same DbContext from several threads, which EF forbids.
         var chapters = await chaptersQuery.ToListAsync(cancellationToken);
 
         string?[] libraryRoots = new[]
@@ -117,9 +109,6 @@ public class ApplyImageFiltersTask : BaseTask
         var originalsWorkspace = new LibraryIndexWorkspace();
         LibraryRootSet originalsRoots = LibraryRootSet.Create(libraryRoots);
 
-        // Without a factory, serialize loader calls on the task's scoped context: the EF context is
-        // not thread-safe, and parallel chapter workers (or a future held-batch path) can call the
-        // loader concurrently.
         SemaphoreSlim? sharedContextLoaderGate = dbContextFactory is null
             ? new SemaphoreSlim(1, 1)
             : null;
@@ -151,7 +140,28 @@ public class ApplyImageFiltersTask : BaseTask
             }
         }
 
-        // Aggregated on worker completion, applied to the tracked entities on the main thread below.
+        // Read-only projected load of ChapterPages for the entire library so discovery is strictly
+        // DB-only: unhashed chapters and non-matching chapters never open their CBZ archives.
+        Dictionary<int, List<ChapterPageHashProjection>> pagesByChapter;
+        if (dbContextFactory is not null)
+        {
+            await using ApplicationDbContext hashContext =
+                await dbContextFactory.CreateDbContextAsync(cancellationToken);
+            pagesByChapter = await LoadChapterPageHashesAsync(
+                hashContext,
+                LibraryId,
+                cancellationToken
+            );
+        }
+        else
+        {
+            pagesByChapter = await LoadChapterPageHashesAsync(
+                dbContext,
+                LibraryId,
+                cancellationToken
+            );
+        }
+
         var filterMatchCounts = new ConcurrentDictionary<FilteredImage, int>(
             ReferenceEqualityComparer.Instance
         );
@@ -213,7 +223,6 @@ public class ApplyImageFiltersTask : BaseTask
                 using (chapterLease)
                     try
                     {
-                        // Build paths for original and upscaled chapters
                         string originalPath = chapter.NotUpscaledFullPath;
                         string? upscaledPath = null;
 
@@ -224,86 +233,126 @@ public class ApplyImageFiltersTask : BaseTask
                             upscaledPath = chapter.UpscaledFullPath;
                             if (!File.Exists(upscaledPath))
                             {
-                                upscaledPath = null; // Don't pass invalid path
+                                upscaledPath = null;
                             }
                         }
 
-                        // Apply filters to both original and upscaled using the new optimized method.
-                        // The mutation scope routes each destructive rewrite through the library mutation
-                        // gate and validates a fresh complete versioned original archive index under that
-                        // gate. Sessions take the shared library gate per chapter, so parallel chapter
-                        // workers serialize without holding the gate across the read-only scan pass. The
-                        // operation workspace reuses one settled snapshot per library across chapters:
-                        // each chapter still acquires its own batch, marks and publishes exactly one
-                        // mutation version.
-                        if (File.Exists(originalPath))
+                        if (
+                            !pagesByChapter.TryGetValue(
+                                chapter.Id,
+                                out List<ChapterPageHashProjection>? chapterPages
+                            )
+                            || chapterPages.Count == 0
+                            || chapterPages.Any(p =>
+                                !p.PerceptualHash.HasValue || p.ContentHash is null
+                            )
+                        )
                         {
-                            var mutationScope = new ImageFilterLibraryMutationScope
-                            {
-                                LibraryRoots = libraryRoots,
-                                OriginalLibraryRoots = originalLibraryRoots,
-                                UpscaledLibraryRoots = upscaledLibraryRoots,
-                                FreshOriginalsLoader = LoadFreshOriginalsAsync,
-                                OriginalsWorkspace = originalsWorkspace,
-                                OriginalsWorkspaceSlot = OriginalsWorkspaceSlot,
-                                OriginalsWorkspaceRoots = originalsRoots,
-                                OwnerChapterId = chapter.Id,
-                            };
-                            var result = await imageFilterService.ApplyFiltersToChapterAsync(
-                                originalPath,
-                                upscaledPath,
-                                libraryFilters,
-                                mutationScope,
-                                token
+                            logger.LogDebug(
+                                "Skipping chapter {ChapterFile} (ID {ChapterId}): ChapterPage hashes are incomplete; run library integrity check to index it",
+                                chapter.FileName,
+                                chapter.Id
                             );
-
-                            if (result.ErrorMessages.Count > 0)
-                            {
-                                logger.LogWarning(
-                                    "Image filter application for chapter {ChapterFile} reported errors: {Errors}",
-                                    chapter.FileName,
-                                    string.Join("; ", result.ErrorMessages)
-                                );
-                            }
-
-                            // Atomically increment the total filtered images and aggregate per-filter match
-                            // counts; the shared filter entities are only mutated on the main thread below.
-                            Interlocked.Add(ref filteredImages, result.FilteredCount);
-                            foreach ((FilteredImage filter, int count) in result.FilterMatchCounts)
-                            {
-                                if (count > 0 && libraryFilterSet.Contains(filter))
-                                {
-                                    filterMatchCounts.AddOrUpdate(filter, count, (_, existing) =>
-                                        existing + count
-                                    );
-                                }
-                            }
-
-                            if (result.FilteredCount > 0)
-                            {
-                                var message =
-                                    upscaledPath != null
-                                        ? $"Filtered {result.FilteredCount} images from chapter {chapter.FileName} (both original and upscaled)"
-                                        : $"Filtered {result.FilteredCount} images from original chapter {chapter.FileName}";
-                                logger.LogInformation(message);
-                            }
                         }
                         else
                         {
-                            logger.LogWarning(
-                                "Original chapter file not found: {OriginalPath}",
-                                originalPath
+                            List<int> matchedPageIds = FindMatchedPageIds(
+                                chapterPages,
+                                libraryFilters,
+                                imageFilterService
                             );
+
+                            if (matchedPageIds.Count == 0)
+                            {
+                                logger.LogDebug(
+                                    "Skipping chapter {ChapterFile} (ID {ChapterId}): all {PageCount} indexed pages had no filter match",
+                                    chapter.FileName,
+                                    chapter.Id,
+                                    chapterPages.Count
+                                );
+                            }
+                            else if (File.Exists(originalPath))
+                            {
+                                var mutationScope = new ImageFilterLibraryMutationScope
+                                {
+                                    LibraryRoots = libraryRoots,
+                                    OriginalLibraryRoots = originalLibraryRoots,
+                                    UpscaledLibraryRoots = upscaledLibraryRoots,
+                                    FreshOriginalsLoader = LoadFreshOriginalsAsync,
+                                    OriginalsWorkspace = originalsWorkspace,
+                                    OriginalsWorkspaceSlot = OriginalsWorkspaceSlot,
+                                    OriginalsWorkspaceRoots = originalsRoots,
+                                    OwnerChapterId = chapter.Id,
+                                };
+                                var result = await imageFilterService.ApplyFiltersToChapterAsync(
+                                    originalPath,
+                                    upscaledPath,
+                                    libraryFilters,
+                                    mutationScope,
+                                    token
+                                );
+
+                                if (result.ErrorMessages.Count > 0)
+                                {
+                                    logger.LogWarning(
+                                        "Image filter application for chapter {ChapterFile} reported errors: {Errors}",
+                                        chapter.FileName,
+                                        string.Join("; ", result.ErrorMessages)
+                                    );
+                                }
+
+                                if (
+                                    result.ErrorMessages.Count == 0
+                                    && result.FilteredCount >= matchedPageIds.Count
+                                    && matchedPageIds.Count > 0
+                                )
+                                {
+                                    await DeleteChapterPagesAsync(
+                                        dbContextFactory,
+                                        dbContext,
+                                        sharedContextLoaderGate,
+                                        matchedPageIds,
+                                        token
+                                    );
+                                }
+
+                                Interlocked.Add(ref filteredImages, result.FilteredCount);
+                                foreach (
+                                    (FilteredImage filter, int count) in result.FilterMatchCounts
+                                )
+                                {
+                                    if (count > 0 && libraryFilterSet.Contains(filter))
+                                    {
+                                        filterMatchCounts.AddOrUpdate(
+                                            filter,
+                                            count,
+                                            (_, existing) => existing + count
+                                        );
+                                    }
+                                }
+
+                                if (result.FilteredCount > 0)
+                                {
+                                    var message =
+                                        upscaledPath != null
+                                            ? $"Filtered {result.FilteredCount} images from chapter {chapter.FileName} (both original and upscaled)"
+                                            : $"Filtered {result.FilteredCount} images from original chapter {chapter.FileName}";
+                                    logger.LogInformation(message);
+                                }
+                            }
+                            else
+                            {
+                                logger.LogWarning(
+                                    "Original chapter file not found: {OriginalPath}",
+                                    originalPath
+                                );
+                            }
                         }
 
-                        // Use Interlocked for thread-safe increment of processed chapters
                         int currentCount = Interlocked.Increment(ref processedChapters);
-
-                        // Use a lock to update the progress object
                         lock (Progress)
                         {
                             Progress.Current = currentCount;
-                            // Progress.StatusMessage = $"Processed: {chapter.FileName}";
                         }
 
                         if (currentCount % 10 == 0)
@@ -311,8 +360,8 @@ public class ApplyImageFiltersTask : BaseTask
                             logger.LogInformation(
                                 "Progress: {ProcessedChapters}/{TotalChapters} chapters processed, {FilteredImages} images filtered",
                                 currentCount,
-                                filteredImages,
-                                totalChapters
+                                totalChapters,
+                                filteredImages
                             );
                         }
                     }
@@ -336,7 +385,6 @@ public class ApplyImageFiltersTask : BaseTask
             pendingChapters = deferredChapters.ToList();
         }
 
-        // Apply aggregated occurrence counts to the tracked filters on the main thread.
         foreach ((FilteredImage filter, int count) in filterMatchCounts)
         {
             if (libraryFilterSet.Contains(filter))
@@ -345,7 +393,6 @@ public class ApplyImageFiltersTask : BaseTask
             }
         }
 
-        // Update last matched timestamps for filtered images
         foreach (var filteredImage in library.FilteredImages.Where(f => f.OccurrenceCount > 0))
         {
             filteredImage.LastMatchedAt = DateTime.UtcNow;
@@ -361,10 +408,7 @@ public class ApplyImageFiltersTask : BaseTask
             filteredImages
         );
 
-        // Final progress update
         Progress.Current = processedChapters;
-        // Progress.StatusMessage =
-        //     $"Completed: {processedChapters}/{totalChapters} chapters | Filtered images total: {filteredImages}";
     }
 
     /// <summary>
@@ -374,4 +418,127 @@ public class ApplyImageFiltersTask : BaseTask
     /// </summary>
     internal static int ResolveChapterConcurrency(int processorCount) =>
         Math.Clamp(processorCount, 1, MaxChapterConcurrency);
+
+    internal readonly record struct ChapterPageHashProjection(
+        int Id,
+        int ChapterId,
+        string? EntryName,
+        ulong? PerceptualHash,
+        string? ContentHash
+    );
+
+    private static async Task<
+        Dictionary<int, List<ChapterPageHashProjection>>
+    > LoadChapterPageHashesAsync(
+        ApplicationDbContext dbContext,
+        int libraryId,
+        CancellationToken cancellationToken
+    )
+    {
+        var rows = await dbContext
+            .ChapterPages.AsNoTracking()
+            .Where(p => p.Chapter.Manga.LibraryId == libraryId)
+            .Select(p => new ChapterPageHashProjection(
+                p.Id,
+                p.ChapterId,
+                p.EntryName,
+                p.PerceptualHash,
+                p.ContentHash
+            ))
+            .ToListAsync(cancellationToken);
+
+        return rows.GroupBy(r => r.ChapterId).ToDictionary(g => g.Key, g => g.ToList());
+    }
+
+    internal static List<int> FindMatchedPageIds(
+        IReadOnlyCollection<ChapterPageHashProjection> chapterPages,
+        IReadOnlyCollection<FilteredImage> filters,
+        IImageFilterService imageFilterService
+    )
+    {
+        var matched = new List<int>();
+        foreach (ChapterPageHashProjection page in chapterPages)
+        {
+            bool isMatch = false;
+            if (page.ContentHash is not null)
+            {
+                foreach (FilteredImage filter in filters)
+                {
+                    if (
+                        string.Equals(
+                            page.ContentHash,
+                            filter.ContentHash,
+                            StringComparison.Ordinal
+                        )
+                    )
+                    {
+                        isMatch = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!isMatch && page.PerceptualHash.HasValue)
+            {
+                ulong pageHash = page.PerceptualHash.Value;
+                foreach (FilteredImage filter in filters)
+                {
+                    if (
+                        filter.PerceptualHash.HasValue
+                        && imageFilterService.CalculateImageSimilarity(
+                            pageHash,
+                            filter.PerceptualHash.Value
+                        ) >= ImageFilterService.MinSimilarityPercentage
+                    )
+                    {
+                        isMatch = true;
+                        break;
+                    }
+                }
+            }
+
+            if (isMatch)
+            {
+                matched.Add(page.Id);
+            }
+        }
+
+        return matched;
+    }
+
+    private static async Task DeleteChapterPagesAsync(
+        IDbContextFactory<ApplicationDbContext>? dbContextFactory,
+        ApplicationDbContext fallbackContext,
+        SemaphoreSlim? sharedContextGate,
+        IReadOnlyCollection<int> pageIds,
+        CancellationToken cancellationToken
+    )
+    {
+        if (pageIds.Count == 0)
+        {
+            return;
+        }
+
+        if (dbContextFactory is not null)
+        {
+            await using ApplicationDbContext writeContext =
+                await dbContextFactory.CreateDbContextAsync(cancellationToken);
+            await writeContext
+                .ChapterPages.Where(p => pageIds.Contains(p.Id))
+                .ExecuteDeleteAsync(cancellationToken);
+            return;
+        }
+
+        await sharedContextGate!.WaitAsync(cancellationToken);
+        try
+        {
+            await fallbackContext
+                .ChapterPages.Where(p => pageIds.Contains(p.Id))
+                .ExecuteDeleteAsync(cancellationToken);
+        }
+        finally
+        {
+            sharedContextGate.Release();
+        }
+    }
 }

@@ -61,7 +61,8 @@ public class ApplyImageFiltersTaskParallelTests : IAsyncDisposable
         };
         await task.ProcessAsync(provider, ct).WaitAsync(TimeSpan.FromSeconds(30), ct);
 
-        Assert.Equal(2 * ConcurrentLoaderCallsPerChapter, factory.CreatedCount);
+        // +1 for the read-only projected ChapterPages perceptual-hash load before the parallel loop.
+        Assert.Equal(1 + 2 * ConcurrentLoaderCallsPerChapter, factory.CreatedCount);
         Assert.Equal(2 * ConcurrentLoaderCallsPerChapter, results.Count);
         Assert.All(results, index => Assert.True(index.IsComplete));
     }
@@ -230,9 +231,14 @@ public class ApplyImageFiltersTaskParallelTests : IAsyncDisposable
         Directory.CreateDirectory(libraryRoot);
         await using ApplicationDbContext db = _database.CreateContext();
         var library = new Library { Name = name, NotUpscaledLibraryPath = libraryRoot };
-        library.FilteredImages.Add(
-            new FilteredImage { Library = library, OriginalFileName = "blocked.jpg" }
-        );
+        var filter = new FilteredImage
+        {
+            Library = library,
+            OriginalFileName = "blocked.jpg",
+            ContentHash = "blocked-hash",
+            PerceptualHash = 0xCAFEUL,
+        };
+        library.FilteredImages.Add(filter);
         var manga = new Manga { PrimaryTitle = $"{name} Series", Library = library };
         library.MangaSeries.Add(manga);
         db.Libraries.Add(library);
@@ -244,13 +250,23 @@ public class ApplyImageFiltersTaskParallelTests : IAsyncDisposable
             string fullPath = Path.Combine(libraryRoot, relativePath);
             Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
             await File.WriteAllBytesAsync(fullPath, [0x01, 0x02, 0x03], ct);
-            db.Chapters.Add(
-                new Chapter
+            var chapter = new Chapter
+            {
+                FileName = $"Chapter {i}.cbz",
+                RelativePath = relativePath,
+                Manga = manga,
+                MangaId = manga.Id,
+            };
+            db.Chapters.Add(chapter);
+            await db.SaveChangesAsync(ct);
+            db.ChapterPages.Add(
+                new MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage
                 {
-                    FileName = $"Chapter {i}.cbz",
-                    RelativePath = relativePath,
-                    Manga = manga,
-                    MangaId = manga.Id,
+                    ChapterId = chapter.Id,
+                    PageIndex = 0,
+                    EntryName = "blocked.jpg",
+                    ContentHash = filter.ContentHash,
+                    PerceptualHash = filter.PerceptualHash,
                 }
             );
         }
