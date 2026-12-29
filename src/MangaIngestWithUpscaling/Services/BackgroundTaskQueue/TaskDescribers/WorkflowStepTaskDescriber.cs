@@ -9,50 +9,54 @@ namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers;
 [RegisterScoped(typeof(WorkflowStepTaskDescriber))]
 public sealed class WorkflowStepTaskDescriber(
     IStringLocalizer<TaskStrings> localizer,
-    IDbContextFactory<ApplicationDbContext> dbFactory,
-    ChapterTitleCache? titleCache = null
+    IDbContextFactory<ApplicationDbContext> dbFactory
 ) : ITaskDescriber<Tasks.BaseTask>
 {
-    public async Task<string> GetTitleAsync(Tasks.BaseTask task)
+    public void CollectLookupKeys(Tasks.BaseTask task, TaskTitleLookupKeys keys)
     {
-        (int ChapterId, string FriendlyEntryName, string TitleKey, string FallbackKey)? info =
-            task switch
-            {
-                PrepareRepairTask p => (
-                    p.ChapterId,
-                    p.FriendlyEntryName,
-                    "Title_PrepareRepairTask",
-                    "Title_PrepareRepairTask_Chapter"
-                ),
-                UpscalePagesTask u => (
-                    u.ChapterId,
-                    u.FriendlyEntryName,
-                    "Title_UpscalePagesTask",
-                    "Title_UpscalePagesTask_Chapter"
-                ),
-                CommitRepairTask c => (
-                    c.ChapterId,
-                    c.FriendlyEntryName,
-                    "Title_CommitRepairTask",
-                    "Title_CommitRepairTask_Chapter"
-                ),
-                FinalizeUpscaleTask f => (
-                    f.ChapterId,
-                    f.FriendlyEntryName,
-                    "Title_FinalizeUpscaleTask",
-                    "Title_FinalizeUpscaleTask_Chapter"
-                ),
-                _ => null,
-            };
+        if (TryExtractStepInfo(task) is { } step)
+        {
+            keys.ChapterIds.Add(step.ChapterId);
+        }
+    }
 
-        if (info is not { } step)
+    public string? TryFormatTitle(Tasks.BaseTask task, TaskTitleLookupData data)
+    {
+        if (TryExtractStepInfo(task) is not { } step)
         {
             return task.GetType().Name;
         }
 
-        string? targetLabel = await ResolveChapterLabelAsync(step.ChapterId);
-        if (!string.IsNullOrWhiteSpace(targetLabel))
+        if (!data.HasChapter(step.ChapterId))
         {
+            return null;
+        }
+
+        return FormatStepTitle(step, data);
+    }
+
+    public async Task<string> GetTitleAsync(Tasks.BaseTask task)
+    {
+        if (TryExtractStepInfo(task) is not { } step)
+        {
+            return task.GetType().Name;
+        }
+
+        var keys = new TaskTitleLookupKeys();
+        keys.ChapterIds.Add(step.ChapterId);
+        TaskTitleLookupData data = await TaskTitleBatchLoader.LoadKeysAsync(dbFactory, keys);
+        return FormatStepTitle(step, data);
+    }
+
+    private string FormatStepTitle(StepInfo step, TaskTitleLookupData data)
+    {
+        if (
+            data.TryGetChapter(step.ChapterId, out ChapterTitleInfo? chapter) && chapter is not null
+        )
+        {
+            string targetLabel = string.IsNullOrWhiteSpace(chapter.MangaTitle)
+                ? chapter.FileName
+                : localizer["Title_ChapterOfManga", chapter.FileName, chapter.MangaTitle].Value;
             return localizer[step.TitleKey, targetLabel].Value;
         }
 
@@ -64,34 +68,40 @@ public sealed class WorkflowStepTaskDescriber(
         return localizer[step.FallbackKey, step.ChapterId].Value;
     }
 
-    private async Task<string?> ResolveChapterLabelAsync(int chapterId)
-    {
-        ChapterTitleEntry? chapter;
-        if (titleCache is not null)
+    private static StepInfo? TryExtractStepInfo(Tasks.BaseTask task) =>
+        task switch
         {
-            chapter = await titleCache.GetOrLoadAsync(chapterId, dbFactory);
-        }
-        else
-        {
-            await using var db = await dbFactory.CreateDbContextAsync();
-            var row = await db
-                .Chapters.AsNoTracking()
-                .Where(c => c.Id == chapterId)
-                .Select(c => new { c.FileName, MangaTitle = c.Manga.PrimaryTitle })
-                .FirstOrDefaultAsync();
-            chapter = row is null ? null : new ChapterTitleEntry(row.FileName, row.MangaTitle);
-        }
+            PrepareRepairTask p => new StepInfo(
+                p.ChapterId,
+                p.FriendlyEntryName,
+                "Title_PrepareRepairTask",
+                "Title_PrepareRepairTask_Chapter"
+            ),
+            UpscalePagesTask u => new StepInfo(
+                u.ChapterId,
+                u.FriendlyEntryName,
+                "Title_UpscalePagesTask",
+                "Title_UpscalePagesTask_Chapter"
+            ),
+            CommitRepairTask c => new StepInfo(
+                c.ChapterId,
+                c.FriendlyEntryName,
+                "Title_CommitRepairTask",
+                "Title_CommitRepairTask_Chapter"
+            ),
+            FinalizeUpscaleTask f => new StepInfo(
+                f.ChapterId,
+                f.FriendlyEntryName,
+                "Title_FinalizeUpscaleTask",
+                "Title_FinalizeUpscaleTask_Chapter"
+            ),
+            _ => null,
+        };
 
-        if (chapter is null)
-        {
-            return null;
-        }
-
-        if (string.IsNullOrWhiteSpace(chapter.MangaTitle))
-        {
-            return chapter.FileName;
-        }
-
-        return localizer["Title_ChapterOfManga", chapter.FileName, chapter.MangaTitle].Value;
-    }
+    private readonly record struct StepInfo(
+        int ChapterId,
+        string FriendlyEntryName,
+        string TitleKey,
+        string FallbackKey
+    );
 }

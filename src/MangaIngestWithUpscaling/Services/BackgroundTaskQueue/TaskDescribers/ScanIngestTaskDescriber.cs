@@ -1,7 +1,6 @@
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers;
@@ -12,6 +11,38 @@ public class ScanIngestTaskDescriber(
     IDbContextFactory<ApplicationDbContext> dbFactory
 ) : ITaskDescriber<BaseTask>
 {
+    public void CollectLookupKeys(BaseTask task, TaskTitleLookupKeys keys)
+    {
+        if (task is ScanIngestTask t && string.IsNullOrEmpty(t.LibraryName))
+        {
+            keys.LibraryIds.Add(t.LibraryId);
+        }
+    }
+
+    public string? TryFormatTitle(BaseTask task, TaskTitleLookupData data)
+    {
+        if (task is not ScanIngestTask t)
+        {
+            return string.Empty;
+        }
+
+        if (!string.IsNullOrEmpty(t.LibraryName))
+        {
+            return localizer["Title_ScanIngestTask", t.LibraryName].Value;
+        }
+
+        if (!data.HasLibrary(t.LibraryId))
+        {
+            return null;
+        }
+
+        string name =
+            data.TryGetLibraryName(t.LibraryId, out string? libraryName) && libraryName is not null
+                ? libraryName
+                : "Unknown Library";
+        return localizer["Title_ScanIngestTask", name].Value;
+    }
+
     public async Task<string> GetTitleAsync(BaseTask task)
     {
         if (task is not ScanIngestTask t)
@@ -20,11 +51,18 @@ public class ScanIngestTaskDescriber(
         }
 
         if (!string.IsNullOrEmpty(t.LibraryName))
+        {
             return localizer["Title_ScanIngestTask", t.LibraryName].Value;
+        }
 
-        using var db = await dbFactory.CreateDbContextAsync();
-        var library = await db.Libraries.FindAsync(t.LibraryId);
-        return localizer["Title_ScanIngestTask", library?.Name ?? "Unknown Library"].Value;
+        var keys = new TaskTitleLookupKeys();
+        keys.LibraryIds.Add(t.LibraryId);
+        TaskTitleLookupData data = await TaskTitleBatchLoader.LoadKeysAsync(dbFactory, keys);
+        string name =
+            data.TryGetLibraryName(t.LibraryId, out string? libraryName) && libraryName is not null
+                ? libraryName
+                : "Unknown Library";
+        return localizer["Title_ScanIngestTask", name].Value;
     }
 
     public Task<string> GetProgressStatusAsync(BaseTask task, ProgressInfo progress)

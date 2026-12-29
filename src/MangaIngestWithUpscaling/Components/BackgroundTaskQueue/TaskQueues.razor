@@ -263,6 +263,8 @@
     </section>
 
     <MudPaper Elevation="2" Class="tq-tabs-surface">
+        @if (_initialLookupsLoaded)
+        {
         <MudTabs @bind-ActivePanelIndex="_activeTabIndex"
                  KeepPanelsAlive="true"
                  Rounded="false"
@@ -280,6 +282,7 @@
                     </span>
                 </TabContent>
                 <ChildContent>
+                <CascadingValue Value="@_activeTitleLookup" IsFixed="false">
                     <div data-testid="active-jobs-panel">
                     <div class="tq-toolbar">
                         <MudTextField T="string"
@@ -418,23 +421,27 @@
                         </div>
                     }
                 </div>
+                </CascadingValue>
                 </ChildContent>
             </MudTabPanel>
 
             <MudTabPanel Text="@Loc["Tab_DependencyGraph"]"
                          Icon="@Icons.Material.Filled.AccountTree">
-                <TaskJobGraphView ActiveJobs="_activeJobs"
-                                  UnparentedTasks="_unparentedActiveTasks"
-                                  Loc="Loc"
-                                  OnRunNow="OnRunNow"
-                                  OnRetryFailed="OnRetryFailed"
-                                  OnCancelRunning="OnCancelRunningTask"
-                                  OnCancelPending="OnCancelPendingTask" />
+                <CascadingValue Value="@_activeTitleLookup" IsFixed="false">
+                    <TaskJobGraphView ActiveJobs="_activeJobs"
+                                      UnparentedTasks="_unparentedActiveTasks"
+                                      Loc="Loc"
+                                      OnRunNow="OnRunNow"
+                                      OnRetryFailed="OnRetryFailed"
+                                      OnCancelRunning="OnCancelRunningTask"
+                                      OnCancelPending="OnCancelPendingTask" />
+                </CascadingValue>
             </MudTabPanel>
 
             <MudTabPanel Text="@Loc["Tab_History"]"
                          Icon="@Icons.Material.Filled.History">
-                <div data-testid="job-history-panel">
+                <CascadingValue Value="@_historyTitleLookup" IsFixed="false">
+                    <div data-testid="job-history-panel">
                     <MudTable T="TaskJob"
                               ServerData="LoadTerminalJobsAsync"
                               RowsPerPage="15"
@@ -566,9 +573,11 @@
                             <MudTablePager PageSizeOptions="new int[] { 15, 30, 50 }" />
                         </PagerContent>
                     </MudTable>
-                </div>
+                    </div>
+                </CascadingValue>
             </MudTabPanel>
         </MudTabs>
+        }
     </MudPaper>
 </div>
 
@@ -595,6 +604,11 @@
     private IReadOnlyList<TaskJob> _activeJobs = [];
     private IReadOnlyList<PersistedTask> _unparentedActiveTasks = [];
     private IReadOnlyList<WorkerStatusSnapshot> _workers = [];
+    private MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers.TaskTitleLookupData? _activeTitleLookup;
+    private MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers.TaskTitleLookupData? _historyTitleLookup;
+    private bool _initialLookupsLoaded;
+    private int _lookupRefreshPending;
+    private int _lookupRefreshRunning;
     private WorkerSettingsService? _workerSettings;
     private UnifiedTaskScheduler? _scheduler;
     private CultureInfo _runTimeCulture = string.IsNullOrEmpty(CultureInfo.CurrentUICulture.Name)
@@ -1256,7 +1270,14 @@
         _scopeFactory = ServiceProvider.GetService<IServiceScopeFactory>();
         _quietState = CurrentQuietState();
         RefreshSchedulerState();
-        await RefreshMangaLookupAsync();
+        try
+        {
+            await RefreshMangaLookupAsync();
+        }
+        finally
+        {
+            _initialLookupsLoaded = true;
+        }
         TaskRegistry.JobsChanged += OnJobsOrWorkersChanged;
         TaskRegistry.StandardTasksChanged += OnTasksChanged;
         TaskRegistry.UpscaleTasksChanged += OnTasksChanged;
@@ -1317,6 +1338,26 @@
                 _historyStatusFilter,
                 cancellationToken
             );
+            var titleLoader = ServiceProvider.GetService<MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers.TaskTitleBatchLoader>();
+            if (titleLoader is not null && items.Count > 0)
+            {
+                List<BaseTask> historyTasks = items
+                    .SelectMany(j => j.Tasks)
+                    .Where(t => t.Data is not null)
+                    .Select(t => t.Data!)
+                    .ToList();
+                var loaded = await titleLoader.LoadAsync(historyTasks, cancellationToken);
+                if (!cancellationToken.IsCancellationRequested)
+                {
+                    _historyTitleLookup = loaded;
+                    await InvokeAsync(StateHasChanged);
+                }
+            }
+            else if (titleLoader is not null && !cancellationToken.IsCancellationRequested)
+            {
+                _historyTitleLookup = MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers.TaskTitleLookupData.Empty;
+                await InvokeAsync(StateHasChanged);
+            }
             return new TableData<TaskJob> { Items = items, TotalItems = total };
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -1448,22 +1489,58 @@
     private void OnJobsOrWorkersChanged()
     {
         RefreshSchedulerState();
-        _ = InvokeAsync(async () =>
-        {
-            RestoreCulture();
-            await RefreshMangaLookupAsync();
-            StateHasChanged();
-            await ReloadHistoryAsync();
-        });
+        ScheduleLookupRefresh(reloadHistory: true);
     }
 
     private void OnTasksChanged()
     {
         RefreshSchedulerState();
-        _ = InvokeAsync(() =>
+        ScheduleLookupRefresh(reloadHistory: false);
+    }
+
+    private int _historyReloadPending;
+
+    private void ScheduleLookupRefresh(bool reloadHistory)
+    {
+        if (reloadHistory)
         {
-            RestoreCulture();
-            StateHasChanged();
+            Interlocked.Exchange(ref _historyReloadPending, 1);
+        }
+
+        Interlocked.Exchange(ref _lookupRefreshPending, 1);
+        if (Interlocked.CompareExchange(ref _lookupRefreshRunning, 1, 0) == 1)
+        {
+            return;
+        }
+
+        _ = InvokeAsync(async () =>
+        {
+            try
+            {
+                while (Interlocked.Exchange(ref _lookupRefreshPending, 0) == 1)
+                {
+                    bool shouldReloadHistory =
+                        Interlocked.Exchange(ref _historyReloadPending, 0) == 1;
+                    RestoreCulture();
+                    await RefreshMangaLookupAsync();
+                    StateHasChanged();
+                    if (shouldReloadHistory)
+                    {
+                        await ReloadHistoryAsync();
+                    }
+                }
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _lookupRefreshRunning, 0);
+            }
+
+            // Re-check after clearing the running flag so an event arriving between the loop
+            // exit and finally cannot be stranded.
+            if (Volatile.Read(ref _lookupRefreshPending) == 1)
+            {
+                ScheduleLookupRefresh(reloadHistory: false);
+            }
         });
     }
 
@@ -1863,8 +1940,13 @@
 
     private async Task RefreshMangaLookupAsync()
     {
-        if (_scopeFactory is null || _activeJobs.Count == 0)
+        if (_activeJobs.Count == 0 && _unparentedActiveTasks.Count == 0)
         {
+            if (ServiceProvider.GetService<MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers.TaskTitleBatchLoader>() is not null)
+            {
+                _activeTitleLookup = MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers.TaskTitleLookupData.Empty;
+            }
+
             return;
         }
 
@@ -1905,13 +1987,53 @@
             }
         }
 
-        if (chapterIds.Count == 0 && mangaIds.Count == 0)
-        {
-            return;
-        }
-
         try
         {
+            var titleLoader = ServiceProvider.GetService<MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers.TaskTitleBatchLoader>();
+            if (titleLoader is not null)
+            {
+                List<BaseTask> allActiveTasks = _activeJobs
+                    .SelectMany(j => j.Tasks)
+                    .Concat(_unparentedActiveTasks)
+                    .Where(t => t.Data is not null)
+                    .Select(t => t.Data!)
+                    .ToList();
+                var keys = new MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers.TaskTitleLookupKeys();
+                titleLoader.CollectKeys(allActiveTasks, keys);
+                keys.ChapterIds.UnionWith(chapterIds);
+                keys.MangaIds.UnionWith(mangaIds);
+                if (keys.IsEmpty)
+                {
+                    _activeTitleLookup = MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers.TaskTitleLookupData.Empty;
+                    return;
+                }
+
+                // Single DbContext populates both title formatting and manga grouping maps.
+                MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers.TaskTitleLookupData loaded =
+                    await titleLoader.LoadKeysAsync(keys);
+                _activeTitleLookup = loaded;
+                foreach (var (chapterId, info) in loaded.Chapters)
+                {
+                    if (info.MangaId > 0 && info.MangaTitle is not null)
+                    {
+                        _mangaByChapterId[chapterId] = (info.MangaId, info.MangaTitle);
+                        _mangaTitlesById[info.MangaId] = info.MangaTitle;
+                    }
+                }
+
+                foreach (var (mangaId, title) in loaded.MangaTitles)
+                {
+                    _mangaTitlesById[mangaId] = title;
+                }
+
+                return;
+            }
+
+            if (_scopeFactory is null || (chapterIds.Count == 0 && mangaIds.Count == 0))
+            {
+                return;
+            }
+
             using IServiceScope scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetService<ApplicationDbContext>();
             if (db is null)
@@ -1921,16 +2043,14 @@
 
             if (chapterIds.Count > 0)
             {
-                var titleCache = ServiceProvider.GetService<MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers.ChapterTitleCache>();
                 var rows = await db.Chapters.AsNoTracking()
                     .Where(c => chapterIds.Contains(c.Id))
-                    .Select(c => new { c.Id, c.FileName, c.MangaId, MangaTitle = c.Manga.PrimaryTitle })
+                    .Select(c => new { c.Id, c.MangaId, MangaTitle = c.Manga.PrimaryTitle })
                     .ToListAsync();
                 foreach (var r in rows)
                 {
                     _mangaByChapterId[r.Id] = (r.MangaId, r.MangaTitle);
                     _mangaTitlesById[r.MangaId] = r.MangaTitle;
-                    titleCache?.Set(r.Id, r.FileName, r.MangaTitle);
                 }
             }
 

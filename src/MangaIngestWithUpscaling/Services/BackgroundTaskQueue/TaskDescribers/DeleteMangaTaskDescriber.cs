@@ -1,7 +1,6 @@
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers;
@@ -12,14 +11,47 @@ public class DeleteMangaTaskDescriber(
     IDbContextFactory<ApplicationDbContext> dbFactory
 ) : ITaskDescriber<BaseTask>
 {
-    public async Task<string> GetTitleAsync(BaseTask task)
+    public void CollectLookupKeys(BaseTask task, TaskTitleLookupKeys keys)
     {
         if (task is DeleteMangaTask t)
         {
-            using var db = await dbFactory.CreateDbContextAsync();
-            var manga = await db.MangaSeries.FindAsync(t.MangaId);
-            return localizer["Title_DeleteMangaTask", manga?.PrimaryTitle ?? "Unknown Manga"].Value;
+            keys.MangaIds.Add(t.MangaId);
         }
-        return string.Empty;
+    }
+
+    public string? TryFormatTitle(BaseTask task, TaskTitleLookupData data)
+    {
+        if (task is not DeleteMangaTask t)
+        {
+            return string.Empty;
+        }
+
+        if (!data.HasManga(t.MangaId))
+        {
+            return null;
+        }
+
+        string title =
+            data.TryGetMangaTitle(t.MangaId, out string? mangaTitle) && mangaTitle is not null
+                ? mangaTitle
+                : "Unknown Manga";
+        return localizer["Title_DeleteMangaTask", title].Value;
+    }
+
+    public async Task<string> GetTitleAsync(BaseTask task)
+    {
+        if (task is not DeleteMangaTask t)
+        {
+            return string.Empty;
+        }
+
+        var keys = new TaskTitleLookupKeys();
+        keys.MangaIds.Add(t.MangaId);
+        TaskTitleLookupData data = await TaskTitleBatchLoader.LoadKeysAsync(dbFactory, keys);
+        string title =
+            data.TryGetMangaTitle(t.MangaId, out string? mangaTitle) && mangaTitle is not null
+                ? mangaTitle
+                : "Unknown Manga";
+        return localizer["Title_DeleteMangaTask", title].Value;
     }
 }

@@ -1,7 +1,6 @@
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers;
@@ -12,6 +11,30 @@ public class RepairUpscaleTaskDescriber(
     IDbContextFactory<ApplicationDbContext> dbFactory
 ) : ITaskDescriber<BaseTask>
 {
+    public void CollectLookupKeys(BaseTask task, TaskTitleLookupKeys keys)
+    {
+        if (task is RepairUpscaleTask t)
+        {
+            keys.ChapterIds.Add(t.ChapterId);
+            keys.UpscalerProfileIds.Add(t.UpscalerProfileId);
+        }
+    }
+
+    public string? TryFormatTitle(BaseTask task, TaskTitleLookupData data)
+    {
+        if (task is not RepairUpscaleTask t)
+        {
+            return string.Empty;
+        }
+
+        if (!data.HasChapter(t.ChapterId) || !data.HasUpscalerProfile(t.UpscalerProfileId))
+        {
+            return null;
+        }
+
+        return FormatTitle(t, data);
+    }
+
     public async Task<string> GetTitleAsync(BaseTask task)
     {
         if (task is not RepairUpscaleTask t)
@@ -19,25 +42,29 @@ public class RepairUpscaleTaskDescriber(
             return string.Empty;
         }
 
-        using var db = await dbFactory.CreateDbContextAsync();
-        var chapter = await db
-            .Chapters.Include(c => c.Manga)
-            .FirstOrDefaultAsync(c => c.Id == t.ChapterId);
+        var keys = new TaskTitleLookupKeys();
+        CollectLookupKeys(t, keys);
+        TaskTitleLookupData data = await TaskTitleBatchLoader.LoadKeysAsync(dbFactory, keys);
+        return FormatTitle(t, data);
+    }
 
-        if (chapter == null)
+    private string FormatTitle(RepairUpscaleTask t, TaskTitleLookupData data)
+    {
+        if (!data.TryGetChapter(t.ChapterId, out ChapterTitleInfo? chapter) || chapter is null)
         {
             return localizer["Title_RepairUpscaleTask_Unknown", t.ChapterId].Value;
         }
 
-        var profile = await db
-            .UpscalerProfiles.IgnoreQueryFilters()
-            .FirstOrDefaultAsync(p => p.Id == t.UpscalerProfileId);
-        var profileName = profile?.Name ?? "Unknown Profile";
+        string profileName =
+            data.TryGetUpscalerProfileName(t.UpscalerProfileId, out string? name)
+            && name is not null
+                ? name
+                : "Unknown Profile";
 
         return localizer[
             "Title_RepairUpscaleTask",
             chapter.FileName,
-            chapter.Manga.PrimaryTitle,
+            chapter.MangaTitle ?? string.Empty,
             profileName
         ].Value;
     }

@@ -11,6 +11,29 @@ public class DetectSplitCandidatesTaskDescriber(
     IDbContextFactory<ApplicationDbContext> dbFactory
 ) : ITaskDescriber<BaseTask>
 {
+    public void CollectLookupKeys(BaseTask task, TaskTitleLookupKeys keys)
+    {
+        if (task is DetectSplitCandidatesTask t)
+        {
+            keys.ChapterIds.Add(t.ChapterId);
+        }
+    }
+
+    public string? TryFormatTitle(BaseTask task, TaskTitleLookupData data)
+    {
+        if (task is not DetectSplitCandidatesTask t)
+        {
+            return string.Empty;
+        }
+
+        if (!data.HasChapter(t.ChapterId))
+        {
+            return null;
+        }
+
+        return FormatTitle(t, data);
+    }
+
     public async Task<string> GetTitleAsync(BaseTask task)
     {
         if (task is not DetectSplitCandidatesTask t)
@@ -18,14 +41,19 @@ public class DetectSplitCandidatesTaskDescriber(
             return string.Empty;
         }
 
-        await using var db = await dbFactory.CreateDbContextAsync();
-        var chapter = await db
-            .Chapters.AsNoTracking()
-            .Where(c => c.Id == t.ChapterId)
-            .Select(c => new { c.FileName, MangaTitle = c.Manga.PrimaryTitle })
-            .FirstOrDefaultAsync();
+        var keys = new TaskTitleLookupKeys();
+        keys.ChapterIds.Add(t.ChapterId);
+        TaskTitleLookupData data = await TaskTitleBatchLoader.LoadKeysAsync(dbFactory, keys);
+        return FormatTitle(t, data);
+    }
 
-        if (chapter is not null && !string.IsNullOrWhiteSpace(chapter.MangaTitle))
+    private string FormatTitle(DetectSplitCandidatesTask t, TaskTitleLookupData data)
+    {
+        if (
+            data.TryGetChapter(t.ChapterId, out ChapterTitleInfo? chapter)
+            && chapter is not null
+            && !string.IsNullOrWhiteSpace(chapter.MangaTitle)
+        )
         {
             return localizer[
                 "Title_DetectSplitCandidatesTask_Resolved",
