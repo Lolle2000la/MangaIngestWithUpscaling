@@ -325,7 +325,38 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
         _ = StatusChanged?.Invoke(task);
     }
 
-    internal bool RemoveFromRunningTasks(int taskId)
+    internal bool RemoveFromRunningTasks(
+        int taskId,
+        string expectedWorkerId,
+        int? expectedAttempt = null
+    )
+    {
+        if (string.IsNullOrWhiteSpace(expectedWorkerId))
+        {
+            return false;
+        }
+
+        using (_lock.EnterScope())
+        {
+            if (
+                !runningTasks.TryGetValue(taskId, out PersistedTask? tracked)
+                || !string.Equals(
+                    tracked.AssignedWorkerId,
+                    expectedWorkerId,
+                    StringComparison.Ordinal
+                )
+                || (expectedAttempt.HasValue && tracked.Attempt != expectedAttempt.Value)
+            )
+            {
+                return false;
+            }
+
+            awaitingHandoff.Remove(taskId);
+            return runningTasks.Remove(taskId);
+        }
+    }
+
+    private bool RemoveFromRunningTasks(int taskId)
     {
         using (_lock.EnterScope())
         {

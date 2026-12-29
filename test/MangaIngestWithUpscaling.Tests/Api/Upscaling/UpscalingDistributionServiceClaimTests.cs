@@ -300,6 +300,267 @@ public sealed class UpscalingDistributionServiceClaimTests : IAsyncDisposable
         Assert.Equal(StatusCode.InvalidArgument, context.Status.StatusCode);
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task DisconnectWorker_WithLocalWorkerId_ReturnsInvalidArgumentAndLeavesWorkerOnline()
+    {
+        const string localWorkerId = "local-io-0";
+        _scheduler.RegisterWorker(
+            new WorkerRegistration
+            {
+                WorkerId = localWorkerId,
+                GroupId = "local-io",
+                Kind = WorkerKind.Local,
+                DisplayName = "Local IO #1",
+                Capabilities = new HashSet<string>(StringComparer.Ordinal)
+                {
+                    TaskCapabilities.LocalIo,
+                },
+                GroupCapacity = 1,
+                MaxHeavyInGroup = 1,
+                ReservedLightSlotsInGroup = 0,
+                ObeysQuietHours = false,
+                LeaseDuration = TimeSpan.FromMinutes(1),
+            }
+        );
+
+        UpscalingDistributionService service = CreateService();
+        ServerCallContext context = Substitute.For<ServerCallContext>();
+
+        DisconnectWorkerResponse response = await service.DisconnectWorker(
+            new DisconnectWorkerRequest { WorkerId = localWorkerId, Reason = "shutdown" },
+            context
+        );
+
+        Assert.False(response.Acknowledged);
+        Assert.Equal(0, response.ReleasedTasks);
+        Assert.Equal(StatusCode.InvalidArgument, context.Status.StatusCode);
+        Assert.True(_scheduler.IsWorkerOnline(localWorkerId));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task DisconnectWorker_ReleasesMultipleLeasedTasksAndSanitizesReason()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const string workerId = "multi-slot-worker";
+        _scheduler.RegisterWorker(
+            new WorkerRegistration
+            {
+                WorkerId = workerId,
+                GroupId = $"remote:{workerId}",
+                Kind = WorkerKind.Remote,
+                DisplayName = "Multi Slot",
+                Capabilities = new HashSet<string>(StringComparer.Ordinal)
+                {
+                    TaskCapabilities.MlUpscale,
+                },
+                GroupCapacity = 2,
+                MaxHeavyInGroup = 2,
+                ReservedLightSlotsInGroup = 0,
+                ObeysQuietHours = false,
+                LeaseDuration = TimeSpan.FromMinutes(1),
+            }
+        );
+
+        PersistedTask task1 = await _scheduler.EnqueueAsync(
+            new UpscalePagesTask { ChapterId = _chapterId, UpscalerProfileId = 1 },
+            cancellationToken: ct
+        );
+        PersistedTask task2 = await _scheduler.EnqueueAsync(
+            new UpscalePagesTask { ChapterId = _chapterId + 1, UpscalerProfileId = 1 },
+            cancellationToken: ct
+        );
+        Assert.NotNull(await _scheduler.WaitAndClaimForWorkerAsync(workerId, ct));
+        Assert.NotNull(await _scheduler.WaitAndClaimForWorkerAsync(workerId, ct));
+
+        var waitingReasons = new Dictionary<int, string?>();
+        _scheduler.TaskChanged += t =>
+        {
+            waitingReasons[t.Id] = t.WaitingReason;
+            return Task.CompletedTask;
+        };
+
+        UpscalingDistributionService service = CreateService();
+        DisconnectWorkerResponse response = await service.DisconnectWorker(
+            new DisconnectWorkerRequest { WorkerId = workerId, Reason = new string('x', 128) },
+            Substitute.For<ServerCallContext>()
+        );
+
+        Assert.True(response.Acknowledged);
+        Assert.Equal(2, response.ReleasedTasks);
+        Assert.False(_scheduler.IsWorkerOnline(workerId));
+
+        using var scope = _provider.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        List<PersistedTask> rows = await db
+            .PersistedTasks.AsNoTracking()
+            .Where(t => t.Id == task1.Id || t.Id == task2.Id)
+            .ToListAsync(ct);
+        Assert.All(rows, row =>
+        {
+            Assert.Equal(PersistedTaskStatus.Pending, row.Status);
+            Assert.Null(row.AssignedWorkerId);
+            Assert.Equal(0, row.RetryCount);
+        });
+        Assert.Equal("Worker disconnected (disconnect)", waitingReasons[task1.Id]);
+        Assert.Equal("Worker disconnected (disconnect)", waitingReasons[task2.Id]);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task ReleaseTaskForPauseAsync_WithStaleAttempt_DoesNotClobberReregisteredWorkersNewLease()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const string workerId = "reconnecting-worker";
+        WorkerRegistration MakeReg() =>
+            new()
+            {
+                WorkerId = workerId,
+                GroupId = $"remote:{workerId}",
+                Kind = WorkerKind.Remote,
+                DisplayName = "Reconnecting",
+                Capabilities = new HashSet<string>(StringComparer.Ordinal)
+                {
+                    TaskCapabilities.MlUpscale,
+                },
+                GroupCapacity = 1,
+                MaxHeavyInGroup = 1,
+                ReservedLightSlotsInGroup = 0,
+                ObeysQuietHours = false,
+                LeaseDuration = TimeSpan.FromMinutes(1),
+            };
+
+        _scheduler.RegisterWorker(MakeReg());
+        PersistedTask enqueued = await _scheduler.EnqueueAsync(
+            new UpscalePagesTask { ChapterId = _chapterId, UpscalerProfileId = 1 },
+            cancellationToken: ct
+        );
+        ClaimedTaskLease? firstLease = await _scheduler.WaitAndClaimForWorkerAsync(workerId, ct);
+        Assert.NotNull(firstLease);
+        int firstAttempt = firstLease.Task.Attempt;
+
+        IReadOnlyList<int> released = await _scheduler.DisconnectWorkerAsync(
+            workerId,
+            "shutdown",
+            ct
+        );
+        Assert.Equal([enqueued.Id], released);
+
+        // Worker reconnects and re-claims the task at a newer Attempt.
+        _scheduler.RegisterWorker(MakeReg());
+        ClaimedTaskLease? secondLease = await _scheduler.WaitAndClaimForWorkerAsync(workerId, ct);
+        Assert.NotNull(secondLease);
+        Assert.True(secondLease.Task.Attempt > firstAttempt);
+
+        // A delayed release carrying the old Attempt must be ignored.
+        bool staleReleased = await _scheduler.ReleaseTaskForPauseAsync(
+            enqueued.Id,
+            "stale disconnect",
+            ct,
+            expectedWorkerId: workerId,
+            expectedAttempt: firstAttempt
+        );
+        Assert.False(staleReleased);
+        Assert.NotNull(_scheduler.GetActiveLease(enqueued.Id));
+        Assert.Equal(
+            secondLease.Task.Attempt,
+            _scheduler.GetActiveLease(enqueued.Id)!.Task.Attempt
+        );
+
+        using var scope = _provider.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        PersistedTask row = await db
+            .PersistedTasks.AsNoTracking()
+            .SingleAsync(t => t.Id == enqueued.Id, ct);
+        Assert.Equal(PersistedTaskStatus.Processing, row.Status);
+        Assert.Equal(workerId, row.AssignedWorkerId);
+        Assert.Equal(secondLease.Task.Attempt, row.Attempt);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RemoveFromRunningTasks_GuardsByWorkerIdAndAttempt()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await _taskQueue.EnqueueAsync(
+            new UpscalePagesTask { ChapterId = _chapterId, UpscalerProfileId = 1 }
+        );
+        int taskId = _taskQueue.GetUpscaleSnapshot().Single().Id;
+        var serviceCts = new CancellationTokenSource();
+        _scheduler.RegisterWorker(
+            new WorkerRegistration
+            {
+                WorkerId = "worker-new",
+                GroupId = "remote:worker-new",
+                Kind = WorkerKind.Remote,
+                DisplayName = "New",
+                Capabilities = new HashSet<string>(StringComparer.Ordinal)
+                {
+                    TaskCapabilities.MlUpscale,
+                },
+                GroupCapacity = 1,
+                MaxHeavyInGroup = 1,
+                ReservedLightSlotsInGroup = 0,
+                ObeysQuietHours = false,
+                LeaseDuration = TimeSpan.FromMinutes(1),
+            }
+        );
+
+        await _processor.StartAsync(serviceCts.Token);
+        try
+        {
+            PersistedTask? claimed = await _processor.GetTaskForWorkerAsync("worker-new", ct);
+            Assert.NotNull(claimed);
+            Assert.Equal(taskId, claimed.Id);
+
+            Assert.False(_processor.RemoveFromRunningTasks(taskId, "worker-old", claimed.Attempt));
+            Assert.False(
+                _processor.RemoveFromRunningTasks(taskId, "worker-new", claimed.Attempt - 1)
+            );
+            Assert.True(_processor.IsRunningRemotely(taskId));
+
+            Assert.True(_processor.RemoveFromRunningTasks(taskId, "worker-new", claimed.Attempt));
+            Assert.False(_processor.IsRunningRemotely(taskId));
+        }
+        finally
+        {
+            await serviceCts.CancelAsync();
+            await _processor.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task HandleWorkerRemovedAsync_WhenEphemeralWorkerReconnected_PreservesSettingsRow()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var workerSettings = new WorkerSettingsService(
+            _provider.GetRequiredService<IServiceScopeFactory>(),
+            _provider.GetRequiredService<ILogger<WorkerSettingsService>>()
+        );
+        await workerSettings.EnsureLoadedAsync(ct);
+
+        const string workerId = "ephemeral-fast-reconnect";
+        await workerSettings.RecordWorkerHeartbeatAsync(workerId, "Eph", isEphemeral: true, ct);
+
+        await workerSettings.HandleWorkerRemovedAsync(
+            workerId,
+            isEphemeral: true,
+            cancellationToken: ct,
+            isStillOnline: () => true
+        );
+        Assert.NotNull(workerSettings.TryGetWorkerSettings(workerId));
+
+        await workerSettings.HandleWorkerRemovedAsync(
+            workerId,
+            isEphemeral: true,
+            cancellationToken: ct,
+            isStillOnline: () => false
+        );
+        Assert.Null(workerSettings.TryGetWorkerSettings(workerId));
+    }
+
     private UpscalingDistributionService CreateService(
         WorkerSettingsService? workerSettings = null
     ) =>

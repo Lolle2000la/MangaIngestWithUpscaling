@@ -57,7 +57,12 @@ public sealed class LocalWorkerHost(
             scheduler.SetWorkerRemovedCallback(
                 (id, eph) =>
                     _ = Task.Run(() =>
-                        workerSettings.HandleWorkerRemovedAsync(id, eph, CancellationToken.None)
+                        workerSettings.HandleWorkerRemovedAsync(
+                            id,
+                            eph,
+                            CancellationToken.None,
+                            isStillOnline: () => scheduler.IsWorkerOnline(id)
+                        )
                     )
             );
             scheduler.SetGlobalMlPaused(workerSettings.PauseAllMlWorkers);

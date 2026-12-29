@@ -362,20 +362,23 @@ public partial class UpscalingDistributionService(
             return new DisconnectWorkerResponse { Acknowledged = false, ReleasedTasks = 0 };
         }
 
-        string reason =
-            request.HasReason && !string.IsNullOrWhiteSpace(request.Reason)
-                ? request.Reason
-                : "shutdown";
+        string reason = SanitizeDisconnectReason(request.HasReason ? request.Reason : null);
 
-        IReadOnlyList<int> releasedTaskIds = await taskScheduler.DisconnectWorkerAsync(
-            request.WorkerId,
-            $"Worker disconnected ({reason})",
-            context.CancellationToken
-        );
-
-        foreach (int taskId in releasedTaskIds)
+        IReadOnlyList<int> releasedTaskIds;
+        try
         {
-            taskProcessor.RemoveFromRunningTasks(taskId);
+            releasedTaskIds = await taskScheduler.DisconnectWorkerAsync(
+                request.WorkerId,
+                $"Worker disconnected ({reason})",
+                context.CancellationToken,
+                onTaskReleased: (taskId, attempt) =>
+                    taskProcessor.RemoveFromRunningTasks(taskId, request.WorkerId, attempt)
+            );
+        }
+        catch (InvalidOperationException ex)
+        {
+            context.Status = new Status(StatusCode.InvalidArgument, ex.Message);
+            return new DisconnectWorkerResponse { Acknowledged = false, ReleasedTasks = 0 };
         }
 
         _logger.LogInformation(
@@ -391,6 +394,15 @@ public partial class UpscalingDistributionService(
             ReleasedTasks = releasedTaskIds.Count,
         };
     }
+
+    private static string SanitizeDisconnectReason(string? rawReason) =>
+        rawReason?.Trim() switch
+        {
+            "shutdown" => "shutdown",
+            "idle_shutdown" => "idle_shutdown",
+            "disconnect" => "disconnect",
+            _ => "disconnect",
+        };
 
     private static void ApplyWorkerRuntimePolicy(
         UnifiedTaskScheduler scheduler,
