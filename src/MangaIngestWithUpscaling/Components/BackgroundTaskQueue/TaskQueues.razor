@@ -458,6 +458,11 @@
             );
             return new TableData<TaskJob> { Items = items, TotalItems = total };
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // MudTable cancels in-flight ServerData loads on navigation or rapid filter/page changes.
+            return new TableData<TaskJob> { Items = [], TotalItems = 0 };
+        }
         catch (Exception ex)
         {
             Logger.LogError(ex, "Failed to load terminal job history.");
@@ -581,12 +586,16 @@
         }
 
         WorkerSettings? existing = _workerSettings.TryGetWorkerSettings(worker.WorkerId);
+        bool isMlWorker =
+            worker.Kind == WorkerKind.Remote
+            || worker.Capabilities.Any(c => c.StartsWith("ml.", StringComparison.Ordinal));
         var parameters = new DialogParameters<WorkerSettingsDialog>
         {
             { x => x.WorkerId, worker.WorkerId },
             { x => x.Existing, existing },
             { x => x.DefaultDisplayName, worker.DisplayName },
             { x => x.IsEphemeral, worker.IsEphemeral },
+            { x => x.IsMlWorker, isMlWorker },
         };
         var options = new DialogOptions
         {

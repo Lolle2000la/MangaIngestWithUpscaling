@@ -3,7 +3,7 @@ using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers;
 
 /// <summary>Describer for internal workflow DAG step payloads.</summary>
-[RegisterScoped]
+[RegisterScoped(typeof(WorkflowStepTaskDescriber))]
 public sealed class WorkflowStepTaskDescriber : ITaskDescriber<Tasks.BaseTask>
 {
     public Task<string> GetTitleAsync(Tasks.BaseTask task) =>
