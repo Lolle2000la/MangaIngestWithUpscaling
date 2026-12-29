@@ -108,7 +108,8 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
 
     private static RemotePageStreamClient CreatePageStreamClient(
         FakeWorkerClient worker,
-        bool enableAsyncFinalization = false
+        bool enableAsyncFinalization = false,
+        int concurrentUploads = 3
     )
     {
         var services = new ServiceCollection();
@@ -117,6 +118,7 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
                 new remote::MangaIngestWithUpscaling.RemoteWorker.Configuration.WorkerConfig
                 {
                     EnableAsyncFinalization = enableAsyncFinalization,
+                    ConcurrentUploads = concurrentUploads,
                 }
             )
         );
@@ -1073,7 +1075,8 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
 
         var client = new RemoteUpscalingServiceClient(_channel);
         var worker = new FakeWorkerClient();
-        var sut = CreatePageStreamClient(worker);
+        // Force sequential uploads so page 0 commits before page 1's hook moves the source CBZ.
+        var sut = CreatePageStreamClient(worker, concurrentUploads: 1);
 
         await sut.RunAsync(client, _taskId, _profile, ct);
 
@@ -1156,7 +1159,8 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
 
         var client = new RemoteUpscalingServiceClient(_channel);
         var worker = new FakeWorkerClient();
-        var sut = CreatePageStreamClient(worker);
+        // Force sequential uploads so page 0 commits before page 1's hook renames the chapter row.
+        var sut = CreatePageStreamClient(worker, concurrentUploads: 1);
 
         await sut.RunAsync(client, _taskId, _profile, ct);
 
