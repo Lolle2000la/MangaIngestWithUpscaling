@@ -1446,6 +1446,41 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
         Assert.Null(result.Files[0].Metadata);
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task UpscaleCbzAsync_Default_DeletesPublishedAttemptDirectoryImmediately()
+    {
+        string source = CreateImageCbz("inline-delete.cbz", ("1.png", 20, 30));
+        string finalTarget = Path.Combine(_workDir, "inline-delete-final.cbz");
+        string output = Path.Combine(_workDir, "inline-delete-out.cbz");
+        PageUpscaleSpoolContext context = CreateContext(
+            "chapter-inline-delete",
+            source,
+            finalTarget
+        );
+
+        UpscalerConfig config = CreateConfig();
+        var (engine, _) = CreateEngine(config);
+        engine.RetainTerminalAttemptsForTests = false;
+
+        await engine.UpscaleCbzAsync(
+            source,
+            output,
+            2,
+            CompressionFormat.Webp,
+            80,
+            null,
+            context,
+            TestContext.Current.CancellationToken
+        );
+
+        Assert.True(File.Exists(output));
+        string taskDir = Path.Combine(_spoolDir, "k-chapter-inline-delete");
+        Assert.True(
+            !Directory.Exists(taskDir) || Directory.GetDirectories(taskDir, "attempt-*").Length == 0
+        );
+    }
+
     private UpscalerConfig CreateConfig(string? maxSpoolBytesPerTask = null) =>
         new()
         {
@@ -1472,6 +1507,7 @@ public class OnnxUpscaleEngineSpoolTests : IDisposable
         {
             TilerFault = tilerFault,
             OnTilerCall = onTilerCall,
+            RetainTerminalAttemptsForTests = true,
         };
         return (engine, store);
     }

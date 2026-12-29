@@ -1526,7 +1526,10 @@ public class OnnxUpscaleEngine(
                             _pageSpoolStore.CloseAttempt(spoolAttempt, PageSpoolState.Published);
                         }
 
-                        _pageSpoolStore.DeleteAttemptDirectory(spoolAttempt.Directory);
+                        if (!RetainTerminalAttemptsForTests)
+                        {
+                            _pageSpoolStore.DeleteAttemptDirectory(spoolAttempt.Directory);
+                        }
                     }
                     else
                     {
@@ -1535,7 +1538,10 @@ public class OnnxUpscaleEngine(
                             _pageSpoolStore.CloseAttempt(spoolAttempt, failureState);
                         }
 
-                        if (failureState == PageSpoolState.Abandoned)
+                        if (
+                            failureState == PageSpoolState.Abandoned
+                            && !RetainTerminalAttemptsForTests
+                        )
                         {
                             _pageSpoolStore.DeleteAttemptDirectory(spoolAttempt.Directory);
                         }
@@ -5361,4 +5367,10 @@ public class OnnxUpscaleEngine(
                 break;
         }
     }
+
+    /// <summary>
+    ///     Test seam: retains terminal (Published/Abandoned) spool attempt directories on disk
+    ///     after closing so spool-lifecycle tests can inspect STATE and manifest contents.
+    /// </summary>
+    internal bool RetainTerminalAttemptsForTests { get; set; }
 }
