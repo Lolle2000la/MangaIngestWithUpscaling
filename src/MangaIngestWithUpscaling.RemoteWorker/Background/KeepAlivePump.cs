@@ -84,6 +84,15 @@ public sealed class KeepAlivePump(IServiceScopeFactory serviceScopeFactory)
                         await cts.CancelAsync();
                         break;
                     }
+                    catch (OperationCanceledException) when (cts.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                    catch (RpcException ex)
+                        when (cts.IsCancellationRequested && ex.StatusCode == StatusCode.Cancelled)
+                    {
+                        break;
+                    }
                     catch (Exception ex)
                     {
                         // A keep-alive lapse past the server's deadline requeues the task, so this is

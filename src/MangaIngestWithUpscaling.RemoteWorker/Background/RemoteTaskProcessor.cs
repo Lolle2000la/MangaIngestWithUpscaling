@@ -95,7 +95,37 @@ public class RemoteTaskProcessor(
         Task fetchTask = FetchLoop(stoppingToken);
         Task streamingTask = StreamingLoop(stoppingToken);
 
-        await Task.WhenAll(fetchTask, streamingTask);
+        try
+        {
+            await Task.WhenAll(fetchTask, streamingTask);
+        }
+        finally
+        {
+            await NotifyDisconnectAsync(logger);
+        }
+    }
+
+    private async Task NotifyDisconnectAsync(ILogger<RemoteTaskProcessor> logger)
+    {
+        string reason = idleShutdown?.WasTriggered == true ? "idle_shutdown" : "shutdown";
+        try
+        {
+            using var scope = serviceScopeFactory.CreateScope();
+            var claimSource = scope.ServiceProvider.GetService<ITaskClaimSource>();
+            if (claimSource is null)
+            {
+                return;
+            }
+
+            if (await claimSource.DisconnectAsync(reason, CancellationToken.None))
+            {
+                logger.LogInformation("Notified server of worker disconnect ({Reason}).", reason);
+            }
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "Failed to notify server of worker disconnect ({Reason}).", reason);
+        }
     }
 
     private static bool IsTransient(StatusCode code) =>
@@ -558,6 +588,20 @@ public class RemoteTaskProcessor(
                         await dispatcherTimer.WaitForNextTickAsync(stoppingToken);
                         continue;
                     }
+                    catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+                    {
+                        return;
+                    }
+                    catch (RpcException e)
+                        when (stoppingToken.IsCancellationRequested
+                            && e.StatusCode == StatusCode.Cancelled
+                        )
+                    {
+                        logger.LogDebug(
+                            "Task claim cancelled because the worker is shutting down."
+                        );
+                        return;
+                    }
                     catch (Exception e)
                     {
                         logger.LogError(e, "Failed to request upscale task for prefetch.");
@@ -721,6 +765,12 @@ public class RemoteTaskProcessor(
                 }
             }
             catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (RpcException ex)
+                when (stoppingToken.IsCancellationRequested && ex.StatusCode == StatusCode.Cancelled
+                )
             {
                 break;
             }
@@ -966,6 +1016,17 @@ public class RemoteTaskProcessor(
                     // clear the task's counter like the success and terminal paths do; otherwise a task
                     // that was counted and then cancelled keeps its stale count for the process.
                     _softFailures.Reset(item.TaskId);
+                }
+                catch (RpcException ex)
+                    when (stoppingToken.IsCancellationRequested
+                        && ex.StatusCode == StatusCode.Cancelled
+                    )
+                {
+                    _softFailures.Reset(item.TaskId);
+                    logger.LogDebug(
+                        "Streaming task {TaskId} cancelled because the worker is shutting down.",
+                        item.TaskId
+                    );
                 }
                 catch (Exception) when (item.KeepAliveState.TaskGone)
                 {

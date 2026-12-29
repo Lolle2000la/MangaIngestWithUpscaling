@@ -119,8 +119,9 @@ public class UnifiedTaskScheduler : IDisposable
 
     private readonly Dictionary<
         string,
-        (WorkerRegistration Reg, DateTime RegisteredAtUtc)
+        (WorkerRegistration Reg, DateTime RegisteredAtUtc, long Generation)
     > _workers = new(StringComparer.Ordinal);
+    private long _nextWorkerGeneration;
     private readonly Dictionary<string, ProcessorGroupState> _groups = new(StringComparer.Ordinal);
     private readonly Dictionary<int, ClaimedTaskLease> _activeLeases = new();
 
@@ -280,7 +281,8 @@ public class UnifiedTaskScheduler : IDisposable
         ArgumentNullException.ThrowIfNull(registration);
         lock (_stateLock)
         {
-            _workers[registration.WorkerId] = (registration, DateTime.UtcNow);
+            long generation = ++_nextWorkerGeneration;
+            _workers[registration.WorkerId] = (registration, DateTime.UtcNow, generation);
             if (!_groups.ContainsKey(registration.GroupId))
             {
                 _groups[registration.GroupId] = new ProcessorGroupState(
@@ -294,6 +296,14 @@ public class UnifiedTaskScheduler : IDisposable
 
         WorkersChanged?.Invoke();
         SignalWorkAvailable();
+    }
+
+    public bool IsWorkerOnline(string workerId)
+    {
+        lock (_stateLock)
+        {
+            return _workers.ContainsKey(workerId);
+        }
     }
 
     public void UnregisterWorker(string workerId)
@@ -327,6 +337,93 @@ public class UnifiedTaskScheduler : IDisposable
             _workerRemovedCallback?.Invoke(workerId, isEphemeral);
             WorkersChanged?.Invoke();
         }
+    }
+
+    /// <summary>
+    ///     Gracefully disconnects a remote worker: atomically snapshots its active leases,
+    ///     unregisters it so it immediately appears offline (and cannot claim new work), and
+    ///     releases only those snapshotted <c>(TaskId, Attempt)</c> leases back to <c>Pending</c>
+    ///     without consuming their retry budget.
+    /// </summary>
+    public async Task<IReadOnlyList<int>> DisconnectWorkerAsync(
+        string workerId,
+        string reason = "Worker disconnected",
+        CancellationToken cancellationToken = default,
+        Action<int, int>? onTaskReleased = null
+    )
+    {
+        if (string.IsNullOrWhiteSpace(workerId))
+        {
+            return [];
+        }
+
+        List<(int TaskId, int Attempt)> leasedTargets = [];
+        bool removed;
+        bool isEphemeral = false;
+        lock (_stateLock)
+        {
+            if (
+                _workers.TryGetValue(workerId, out var entry)
+                && entry.Reg.Kind != WorkerKind.Remote
+            )
+            {
+                throw new NonRemoteWorkerException(
+                    $"Worker '{workerId}' is not a remote worker and cannot be disconnected."
+                );
+            }
+
+            if (entry.Reg is not null)
+            {
+                isEphemeral = entry.Reg.IsEphemeral;
+            }
+
+            foreach (ClaimedTaskLease lease in _activeLeases.Values)
+            {
+                if (string.Equals(lease.Worker.WorkerId, workerId, StringComparison.Ordinal))
+                {
+                    leasedTargets.Add((lease.Task.Id, lease.Task.Attempt));
+                }
+            }
+
+            removed = _workers.Remove(workerId);
+            if (removed)
+            {
+                var remainingGroups = _workers.Values.Select(w => w.Reg.GroupId).ToHashSet();
+                foreach (string groupId in _groups.Keys.ToList())
+                {
+                    if (!remainingGroups.Contains(groupId))
+                    {
+                        _groups.Remove(groupId);
+                    }
+                }
+            }
+        }
+
+        if (removed)
+        {
+            _workerRemovedCallback?.Invoke(workerId, isEphemeral);
+            WorkersChanged?.Invoke();
+        }
+
+        var releasedTaskIds = new List<int>();
+        foreach ((int taskId, int attempt) in leasedTargets)
+        {
+            bool released = await ReleaseTaskForPauseAsync(
+                    taskId,
+                    reason,
+                    cancellationToken,
+                    expectedWorkerId: workerId,
+                    expectedAttempt: attempt
+                )
+                .ConfigureAwait(false);
+            if (released)
+            {
+                onTaskReleased?.Invoke(taskId, attempt);
+                releasedTaskIds.Add(taskId);
+            }
+        }
+
+        return releasedTaskIds;
     }
 
     /// <summary>
@@ -392,7 +489,7 @@ public class UnifiedTaskScheduler : IDisposable
         lock (_stateLock)
         {
             var result = new List<WorkerStatusSnapshot>(_workers.Count);
-            foreach ((WorkerRegistration reg, DateTime registeredAt) in _workers.Values)
+            foreach ((WorkerRegistration reg, DateTime registeredAt, _) in _workers.Values)
             {
                 int active = _activeLeases.Values.Count(l => l.Worker.WorkerId == reg.WorkerId);
                 ProcessorGroupState? group = _groups.GetValueOrDefault(reg.GroupId);
@@ -944,6 +1041,7 @@ public class UnifiedTaskScheduler : IDisposable
     )
     {
         WorkerRegistration worker;
+        long expectedGeneration;
         lock (_stateLock)
         {
             if (!_workers.TryGetValue(workerId, out var entry))
@@ -952,6 +1050,7 @@ public class UnifiedTaskScheduler : IDisposable
             }
 
             worker = entry.Reg;
+            expectedGeneration = entry.Generation;
         }
 
         if (IsWorkerEffectivelyPaused(worker))
@@ -1119,8 +1218,17 @@ public class UnifiedTaskScheduler : IDisposable
 
                 // 7. Processor group weighted slot check
                 ProcessorGroupState? group;
+                bool workerStillValid;
                 lock (_stateLock)
                 {
+                    workerStillValid =
+                        _workers.TryGetValue(worker.WorkerId, out var currentEntry)
+                        && currentEntry.Generation == expectedGeneration;
+                    if (!workerStillValid)
+                    {
+                        return null;
+                    }
+
                     if (!_groups.TryGetValue(worker.GroupId, out group))
                     {
                         return null;
@@ -1141,6 +1249,27 @@ public class UnifiedTaskScheduler : IDisposable
                     }
 
                     continue;
+                }
+
+                // Re-verify worker registration generation immediately before DB claim so a
+                // concurrent disconnect/re-registration cannot leave a claim assigned to a stale
+                // generation.
+                bool validBeforeClaim;
+                lock (_stateLock)
+                {
+                    validBeforeClaim =
+                        _workers.TryGetValue(worker.WorkerId, out var preClaimEntry)
+                        && preClaimEntry.Generation == expectedGeneration;
+                    if (!validBeforeClaim)
+                    {
+                        group.Release(candidate.Id);
+                    }
+                }
+
+                if (!validBeforeClaim)
+                {
+                    _lockTable.ReleaseTaskLocks(candidate.Id);
+                    return null;
                 }
 
                 // 9. Compare-and-set DB claim
@@ -1166,6 +1295,43 @@ public class UnifiedTaskScheduler : IDisposable
                     }
 
                     continue;
+                }
+
+                bool registeredAfterClaim;
+                lock (_stateLock)
+                {
+                    registeredAfterClaim =
+                        _workers.TryGetValue(worker.WorkerId, out var postClaimEntry)
+                        && postClaimEntry.Generation == expectedGeneration;
+                }
+
+                if (!registeredAfterClaim)
+                {
+                    // Worker disconnected or re-registered while the DB claim was in flight;
+                    // revert the exact claimed attempt back to Pending so it is not stranded.
+                    try
+                    {
+                        await TryRevertClaimedRowAsync(
+                                dbContext,
+                                candidate.Id,
+                                worker.WorkerId,
+                                nextAttempt,
+                                CancellationToken.None
+                            )
+                            .ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        _lockTable.ReleaseTaskLocks(candidate.Id);
+                        lock (_stateLock)
+                        {
+                            group.Release(candidate.Id);
+                        }
+
+                        SignalWorkAvailable();
+                    }
+
+                    return null;
                 }
 
                 if (candidate.JobId.HasValue && candidate.Job is not null)
@@ -1221,9 +1387,44 @@ public class UnifiedTaskScheduler : IDisposable
                     LastHeartbeatUtc = now,
                 };
 
+                bool insertedLease;
                 lock (_stateLock)
                 {
-                    _activeLeases[candidate.Id] = lease;
+                    insertedLease =
+                        _workers.TryGetValue(worker.WorkerId, out var finalEntry)
+                        && finalEntry.Generation == expectedGeneration;
+                    if (insertedLease)
+                    {
+                        _activeLeases[candidate.Id] = lease;
+                    }
+                    else
+                    {
+                        group.Release(candidate.Id);
+                    }
+                }
+
+                if (!insertedLease)
+                {
+                    try
+                    {
+                        await TryRevertClaimedRowAsync(
+                                dbContext,
+                                candidate.Id,
+                                worker.WorkerId,
+                                nextAttempt,
+                                CancellationToken.None
+                            )
+                            .ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        _lockTable.ReleaseTaskLocks(candidate.Id);
+                        lease.Released.TrySetResult();
+                        lease.DisposeCts();
+                        SignalWorkAvailable();
+                    }
+
+                    return null;
                 }
 
                 await NotifyTaskChangedAsync(candidate).ConfigureAwait(false);
@@ -1546,67 +1747,130 @@ public class UnifiedTaskScheduler : IDisposable
         int taskId,
         string reason,
         CancellationToken cancellationToken = default,
-        string? expectedWorkerId = null
+        string? expectedWorkerId = null,
+        int? expectedAttempt = null
     )
     {
         ClaimedTaskLease? lease = GetActiveLease(taskId);
         if (
-            !string.IsNullOrWhiteSpace(expectedWorkerId)
-            && lease is not null
-            && !string.Equals(lease.Worker.WorkerId, expectedWorkerId, StringComparison.Ordinal)
+            lease is not null
+            && (
+                (
+                    !string.IsNullOrWhiteSpace(expectedWorkerId)
+                    && !string.Equals(
+                        lease.Worker.WorkerId,
+                        expectedWorkerId,
+                        StringComparison.Ordinal
+                    )
+                ) || (expectedAttempt.HasValue && lease.Task.Attempt != expectedAttempt.Value)
+            )
         )
         {
             _logger.LogWarning(
-                "Ignoring ReleaseTask for task {TaskId} from stale worker {CallerWorkerId}; active lease belongs to {OwnerWorkerId}.",
+                "Ignoring ReleaseTask for task {TaskId} from stale worker {CallerWorkerId} (attempt {ExpectedAttempt}); active lease belongs to {OwnerWorkerId} (attempt {OwnerAttempt}).",
                 taskId,
                 expectedWorkerId,
-                lease.Worker.WorkerId
+                expectedAttempt,
+                lease.Worker.WorkerId,
+                lease.Task.Attempt
             );
             return false;
         }
 
         int affected;
         bool releaseLease = false;
+        PersistedTask? row = null;
         try
         {
             using IServiceScope scope = _scopeFactory.CreateScope();
             var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-            PersistedTask? row = await dbContext
-                .PersistedTasks.FirstOrDefaultAsync(
-                    t => t.Id == taskId && t.Status == PersistedTaskStatus.Processing,
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
-            if (
-                row is not null
-                && !string.IsNullOrWhiteSpace(expectedWorkerId)
-                && !string.Equals(row.AssignedWorkerId, expectedWorkerId, StringComparison.Ordinal)
-            )
+            if (dbContext.Database.IsRelational())
             {
-                _logger.LogWarning(
-                    "Ignoring ReleaseTask for task {TaskId} from stale worker {CallerWorkerId}; DB row belongs to {OwnerWorkerId}.",
-                    taskId,
-                    expectedWorkerId,
-                    row.AssignedWorkerId
+                IQueryable<PersistedTask> query = dbContext.PersistedTasks.Where(t =>
+                    t.Id == taskId && t.Status == PersistedTaskStatus.Processing
                 );
-                return false;
-            }
+                if (!string.IsNullOrWhiteSpace(expectedWorkerId))
+                {
+                    query = query.Where(t => t.AssignedWorkerId == expectedWorkerId);
+                }
 
-            if (row is not null)
-            {
-                releaseLease = true;
-                row.Status = PersistedTaskStatus.Pending;
-                row.AssignedWorkerId = null;
-                row.LeaseExpiresAtUtc = null;
-                row.NotBeforeUtc = null;
-                row.WaitingReason = reason;
-                row.IsRemote = false;
-                await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-                affected = 1;
+                if (expectedAttempt.HasValue)
+                {
+                    int attempt = expectedAttempt.Value;
+                    query = query.Where(t => t.Attempt == attempt);
+                }
+
+                affected = await query
+                    .ExecuteUpdateAsync(
+                        s =>
+                            s.SetProperty(t => t.Status, PersistedTaskStatus.Pending)
+                                .SetProperty(t => t.AssignedWorkerId, (string?)null)
+                                .SetProperty(t => t.LeaseExpiresAtUtc, (DateTime?)null)
+                                .SetProperty(t => t.NotBeforeUtc, (DateTime?)null),
+                        cancellationToken
+                    )
+                    .ConfigureAwait(false);
+                if (affected > 0)
+                {
+                    releaseLease = true;
+                    if (lease is null)
+                    {
+                        row = await dbContext
+                            .PersistedTasks.AsNoTracking()
+                            .FirstOrDefaultAsync(t => t.Id == taskId, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                }
             }
             else
             {
-                affected = 0;
+                row = await dbContext
+                    .PersistedTasks.FirstOrDefaultAsync(
+                        t => t.Id == taskId && t.Status == PersistedTaskStatus.Processing,
+                        cancellationToken
+                    )
+                    .ConfigureAwait(false);
+                if (
+                    row is not null
+                    && (
+                        (
+                            !string.IsNullOrWhiteSpace(expectedWorkerId)
+                            && !string.Equals(
+                                row.AssignedWorkerId,
+                                expectedWorkerId,
+                                StringComparison.Ordinal
+                            )
+                        ) || (expectedAttempt.HasValue && row.Attempt != expectedAttempt.Value)
+                    )
+                )
+                {
+                    _logger.LogWarning(
+                        "Ignoring ReleaseTask for task {TaskId} from stale worker {CallerWorkerId} (attempt {ExpectedAttempt}); DB row belongs to {OwnerWorkerId} (attempt {OwnerAttempt}).",
+                        taskId,
+                        expectedWorkerId,
+                        expectedAttempt,
+                        row.AssignedWorkerId,
+                        row.Attempt
+                    );
+                    return false;
+                }
+
+                if (row is not null)
+                {
+                    releaseLease = true;
+                    row.Status = PersistedTaskStatus.Pending;
+                    row.AssignedWorkerId = null;
+                    row.LeaseExpiresAtUtc = null;
+                    row.NotBeforeUtc = null;
+                    row.WaitingReason = reason;
+                    row.IsRemote = false;
+                    await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                    affected = 1;
+                }
+                else
+                {
+                    affected = 0;
+                }
             }
 
             if (affected > 0 && lease is not null)
@@ -1619,8 +1883,10 @@ public class UnifiedTaskScheduler : IDisposable
                 lease.Task.IsRemote = false;
                 await NotifyTaskChangedAsync(lease.Task).ConfigureAwait(false);
             }
-            else if (row is not null)
+            else if (affected > 0 && row is not null)
             {
+                row.WaitingReason = reason;
+                row.IsRemote = false;
                 await NotifyTaskChangedAsync(row).ConfigureAwait(false);
             }
         }
@@ -1628,7 +1894,7 @@ public class UnifiedTaskScheduler : IDisposable
         {
             if (releaseLease && lease is not null)
             {
-                ReleaseLease(taskId);
+                ReleaseLease(taskId, lease);
             }
         }
 
@@ -2427,18 +2693,28 @@ public class UnifiedTaskScheduler : IDisposable
         SignalWorkAvailable();
     }
 
-    private void ReleaseLease(int taskId)
+    private void ReleaseLease(int taskId, ClaimedTaskLease? expectedLease = null)
     {
         ClaimedTaskLease? lease = null;
         lock (_stateLock)
         {
-            if (_activeLeases.Remove(taskId, out lease))
+            if (
+                _activeLeases.TryGetValue(taskId, out ClaimedTaskLease? existing)
+                && (expectedLease is null || ReferenceEquals(existing, expectedLease))
+            )
             {
+                _activeLeases.Remove(taskId);
+                lease = existing;
                 if (_groups.TryGetValue(lease.Worker.GroupId, out ProcessorGroupState? group))
                 {
                     group.Release(taskId);
                 }
             }
+        }
+
+        if (lease is null && expectedLease is not null)
+        {
+            return;
         }
 
         _lockTable.ReleaseTaskLocks(taskId);
@@ -2954,6 +3230,57 @@ public class UnifiedTaskScheduler : IDisposable
         }
     }
 
+    private static async Task<int> TryRevertClaimedRowAsync(
+        ApplicationDbContext dbContext,
+        int taskId,
+        string workerId,
+        int attempt,
+        CancellationToken cancellationToken
+    )
+    {
+        if (dbContext.Database.IsRelational())
+        {
+            return await dbContext
+                .PersistedTasks.Where(t =>
+                    t.Id == taskId
+                    && t.Status == PersistedTaskStatus.Processing
+                    && t.AssignedWorkerId == workerId
+                    && t.Attempt == attempt
+                )
+                .ExecuteUpdateAsync(
+                    s =>
+                        s.SetProperty(t => t.Status, PersistedTaskStatus.Pending)
+                            .SetProperty(t => t.AssignedWorkerId, (string?)null)
+                            .SetProperty(t => t.LeaseExpiresAtUtc, (DateTime?)null)
+                            .SetProperty(t => t.NotBeforeUtc, (DateTime?)null),
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
+        }
+
+        PersistedTask? row = await dbContext
+            .PersistedTasks.FirstOrDefaultAsync(
+                t =>
+                    t.Id == taskId
+                    && t.Status == PersistedTaskStatus.Processing
+                    && t.AssignedWorkerId == workerId
+                    && t.Attempt == attempt,
+                cancellationToken
+            )
+            .ConfigureAwait(false);
+        if (row is null)
+        {
+            return 0;
+        }
+
+        row.Status = PersistedTaskStatus.Pending;
+        row.AssignedWorkerId = null;
+        row.LeaseExpiresAtUtc = null;
+        row.NotBeforeUtc = null;
+        await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        return 1;
+    }
+
     private static async Task<int> TryClaimRowAsync(
         ApplicationDbContext dbContext,
         int taskId,
@@ -3185,4 +3512,7 @@ public class UnifiedTaskScheduler : IDisposable
 
         public void Dispose() { }
     }
+
+    internal sealed class NonRemoteWorkerException(string message)
+        : InvalidOperationException(message);
 }

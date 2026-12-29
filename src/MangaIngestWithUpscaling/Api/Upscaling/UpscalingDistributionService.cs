@@ -351,6 +351,59 @@ public partial class UpscalingDistributionService(
         return new Empty();
     }
 
+    public override async Task<DisconnectWorkerResponse> DisconnectWorker(
+        DisconnectWorkerRequest request,
+        ServerCallContext context
+    )
+    {
+        if (string.IsNullOrWhiteSpace(request.WorkerId))
+        {
+            context.Status = new Status(StatusCode.InvalidArgument, "WorkerId is required.");
+            return new DisconnectWorkerResponse { Acknowledged = false, ReleasedTasks = 0 };
+        }
+
+        string reason = SanitizeDisconnectReason(request.HasReason ? request.Reason : null);
+
+        IReadOnlyList<int> releasedTaskIds;
+        try
+        {
+            releasedTaskIds = await taskScheduler.DisconnectWorkerAsync(
+                request.WorkerId,
+                $"Worker disconnected ({reason})",
+                context.CancellationToken,
+                onTaskReleased: (taskId, attempt) =>
+                    taskProcessor.RemoveFromRunningTasks(taskId, request.WorkerId, attempt)
+            );
+        }
+        catch (UnifiedTaskScheduler.NonRemoteWorkerException ex)
+        {
+            context.Status = new Status(StatusCode.InvalidArgument, ex.Message);
+            return new DisconnectWorkerResponse { Acknowledged = false, ReleasedTasks = 0 };
+        }
+
+        _logger.LogInformation(
+            "Worker {WorkerId} disconnected gracefully ({Reason}); released {ReleasedTasks} task(s).",
+            request.WorkerId,
+            reason,
+            releasedTaskIds.Count
+        );
+
+        return new DisconnectWorkerResponse
+        {
+            Acknowledged = true,
+            ReleasedTasks = releasedTaskIds.Count,
+        };
+    }
+
+    private static string SanitizeDisconnectReason(string? rawReason) =>
+        rawReason?.Trim() switch
+        {
+            "shutdown" => "shutdown",
+            "idle_shutdown" => "idle_shutdown",
+            "disconnect" => "disconnect",
+            _ => "disconnect",
+        };
+
     private static void ApplyWorkerRuntimePolicy(
         UnifiedTaskScheduler scheduler,
         string workerId,

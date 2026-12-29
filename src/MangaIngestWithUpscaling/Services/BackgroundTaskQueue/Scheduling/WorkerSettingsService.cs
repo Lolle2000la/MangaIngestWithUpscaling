@@ -493,17 +493,41 @@ public sealed class WorkerSettingsService(
     public async Task HandleWorkerRemovedAsync(
         string workerId,
         bool isEphemeral,
-        CancellationToken cancellationToken = default
+        CancellationToken cancellationToken = default,
+        Func<bool>? isStillOnline = null
     )
     {
-        if (!isEphemeral)
+        if (!isEphemeral || isStillOnline?.Invoke() == true)
         {
             return;
         }
 
         try
         {
-            await RemoveWorkerAsync(workerId, cancellationToken).ConfigureAwait(false);
+            using IServiceScope scope = scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            WorkerSettings? entity = await db
+                .WorkerSettings.FirstOrDefaultAsync(w => w.WorkerId == workerId, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (entity is null || isStillOnline?.Invoke() == true)
+            {
+                return;
+            }
+
+            db.WorkerSettings.Remove(entity);
+            await db.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+
+            bool removed;
+            lock (_lock)
+            {
+                removed = _workers.Remove(workerId);
+            }
+
+            if (removed)
+            {
+                SettingsChanged?.Invoke();
+            }
         }
         catch (Exception ex)
         {

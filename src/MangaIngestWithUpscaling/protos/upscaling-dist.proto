@@ -96,6 +96,16 @@ message ReleaseTaskRequest {
   optional string worker_id = 3;
 }
 
+message DisconnectWorkerRequest {
+  string worker_id = 1;
+  optional string reason = 2;
+}
+
+message DisconnectWorkerResponse {
+  bool acknowledged = 1;
+  int32 released_tasks = 2;
+}
+
 message ReportTaskFailedRequest {
   int32 task_id = 1;
   optional string error_message = 2;
@@ -297,6 +307,7 @@ service UpscalingService {
   rpc CheckConnection(CheckConnectionRequest) returns (CheckConnectionResponse);
   rpc ReportTaskFailed(ReportTaskFailedRequest) returns (google.protobuf.Empty);
   rpc ReleaseTask(ReleaseTaskRequest) returns (google.protobuf.Empty);
+  rpc DisconnectWorker(DisconnectWorkerRequest) returns (DisconnectWorkerResponse);
   // Page streaming: manifest, source pages, and per-page result uploads.
   rpc GetPageManifest(PageManifestRequest) returns (PageManifestResponse);
   rpc GetPages(GetPagesRequest) returns (stream PageChunk);

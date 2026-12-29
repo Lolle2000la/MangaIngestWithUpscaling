@@ -325,6 +325,47 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
         _ = StatusChanged?.Invoke(task);
     }
 
+    internal bool RemoveFromRunningTasks(
+        int taskId,
+        string expectedWorkerId,
+        int? expectedAttempt = null
+    )
+    {
+        if (string.IsNullOrWhiteSpace(expectedWorkerId))
+        {
+            return false;
+        }
+
+        using (_lock.EnterScope())
+        {
+            if (!runningTasks.TryGetValue(taskId, out PersistedTask? tracked))
+            {
+                return false;
+            }
+
+            bool sameOwner =
+                string.Equals(tracked.AssignedWorkerId, expectedWorkerId, StringComparison.Ordinal)
+                && (!expectedAttempt.HasValue || tracked.Attempt == expectedAttempt.Value);
+            // GetTaskForWorkerAsync stores the shared lease.Task reference; ReleaseTaskForPauseAsync
+            // clears AssignedWorkerId and sets Status = Pending before DisconnectWorkerAsync invokes
+            // onTaskReleased. Matching the exact Attempt ensures we only untrack that released task
+            // and never a newer claim (which has Attempt + 1 and a non-null AssignedWorkerId).
+            bool justReleasedSameAttempt =
+                expectedAttempt.HasValue
+                && tracked.Attempt == expectedAttempt.Value
+                && tracked.AssignedWorkerId is null
+                && tracked.Status == PersistedTaskStatus.Pending;
+
+            if (!sameOwner && !justReleasedSameAttempt)
+            {
+                return false;
+            }
+
+            awaitingHandoff.Remove(taskId);
+            return runningTasks.Remove(taskId);
+        }
+    }
+
     private bool RemoveFromRunningTasks(int taskId)
     {
         using (_lock.EnterScope())
