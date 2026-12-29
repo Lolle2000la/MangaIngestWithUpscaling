@@ -409,14 +409,86 @@
                     }
                     else
                     {
-                        <div class="tq-job-list">
-                            @foreach (TaskJob job in filteredJobs)
+                        bool boostConsumers = _spoolPressure == SpoolPressureLevel.HighWater;
+                        var processingJobs = filteredJobs.Where(j => GetJobSortRank(j) == 0).ToList();
+                        var processingOrphans = filteredOrphans.Where(t => GetTaskSortRank(t) == 0).ToList();
+                        var failedJobs = filteredJobs.Where(j => GetJobSortRank(j) == 1).ToList();
+                        var failedOrphans = filteredOrphans.Where(t => GetTaskSortRank(t) == 1).ToList();
+                        var pendingJobs = filteredJobs
+                            .Where(j => GetJobSortRank(j) >= 2)
+                            .OrderByDescending(j => GetEffectiveJobPriority(j, boostConsumers))
+                            .ThenBy(j => j.CreatedAt)
+                            .ThenBy(j => j.Id)
+                            .ToList();
+                        var pendingOrphans = filteredOrphans
+                            .Where(t => GetTaskSortRank(t) >= 2)
+                            .OrderByDescending(t => GetEffectiveTaskPriority(t, boostConsumers))
+                            .ThenBy(t => t.CreatedAt)
+                            .ThenBy(t => t.Id)
+                            .ToList();
+
+                        <div class="tq-job-sections">
+                            @if (processingJobs.Count > 0 || processingOrphans.Count > 0)
                             {
-                                @RenderActiveJobCard(job)
+                                <section class="tq-job-section" data-testid="section-processing">
+                                    <header class="tq-job-section-head tq-job-section-head-processing">
+                                        <MudIcon Icon="@Icons.Material.Filled.PlayCircleOutline" Size="Size.Small" />
+                                        <span>@Loc["JobStatus_Processing"]</span>
+                                        <span class="tq-job-section-count tq-tabular">@(processingJobs.Count + processingOrphans.Count)</span>
+                                    </header>
+                                    <div class="tq-job-list">
+                                        @foreach (TaskJob job in processingJobs)
+                                        {
+                                            @RenderActiveJobCard(job)
+                                        }
+                                        @foreach (PersistedTask orphan in processingOrphans)
+                                        {
+                                            @RenderOrphanTaskCard(orphan)
+                                        }
+                                    </div>
+                                </section>
                             }
-                            @foreach (PersistedTask orphan in filteredOrphans)
+
+                            @if (pendingJobs.Count > 0 || pendingOrphans.Count > 0)
                             {
-                                @RenderOrphanTaskCard(orphan)
+                                <section class="tq-job-section" data-testid="section-pending">
+                                    <header class="tq-job-section-head tq-job-section-head-pending">
+                                        <MudIcon Icon="@Icons.Material.Filled.Schedule" Size="Size.Small" />
+                                        <span>@Loc["JobStatus_Pending"]</span>
+                                        <span class="tq-job-section-count tq-tabular">@(pendingJobs.Count + pendingOrphans.Count)</span>
+                                    </header>
+                                    <div class="tq-job-list">
+                                        @foreach (TaskJob job in pendingJobs)
+                                        {
+                                            @RenderActiveJobCard(job)
+                                        }
+                                        @foreach (PersistedTask orphan in pendingOrphans)
+                                        {
+                                            @RenderOrphanTaskCard(orphan)
+                                        }
+                                    </div>
+                                </section>
+                            }
+
+                            @if (failedJobs.Count > 0 || failedOrphans.Count > 0)
+                            {
+                                <section class="tq-job-section" data-testid="section-failed">
+                                    <header class="tq-job-section-head tq-job-section-head-failed">
+                                        <MudIcon Icon="@Icons.Material.Filled.ErrorOutline" Size="Size.Small" />
+                                        <span>@($"{Loc["JobStatus_Failed"]} / {Loc["JobStatus_Canceled"]}")</span>
+                                        <span class="tq-job-section-count tq-tabular">@(failedJobs.Count + failedOrphans.Count)</span>
+                                    </header>
+                                    <div class="tq-job-list">
+                                        @foreach (TaskJob job in failedJobs)
+                                        {
+                                            @RenderActiveJobCard(job)
+                                        }
+                                        @foreach (PersistedTask orphan in failedOrphans)
+                                        {
+                                            @RenderOrphanTaskCard(orphan)
+                                        }
+                                    </div>
+                                </section>
                             }
                         </div>
                     }
@@ -1080,12 +1152,38 @@
             return 0;
         }
 
-        if (job.Status == TaskJobStatus.Failed || job.Tasks.Any(t => t.Status == PersistedTaskStatus.Failed))
+        if (job.Status is TaskJobStatus.Failed or TaskJobStatus.Canceled || job.Tasks.Any(t => t.Status is PersistedTaskStatus.Failed or PersistedTaskStatus.Canceled))
         {
             return 1;
         }
 
         return job.Status == TaskJobStatus.Pending ? 2 : 3;
+    }
+
+    private static int GetEffectiveTaskPriority(PersistedTask task, bool boostConsumers) =>
+        task.Priority
+        + (
+            boostConsumers && task.SpoolRole == SpoolRole.Consumer
+                ? UnifiedTaskScheduler.SpoolDrainPriorityBoost
+                : 0
+        );
+
+    private static int GetEffectiveJobPriority(TaskJob job, bool boostConsumers)
+    {
+        int best = int.MinValue;
+        foreach (PersistedTask task in job.Tasks)
+        {
+            if (task.Status == PersistedTaskStatus.Pending)
+            {
+                int eff = GetEffectiveTaskPriority(task, boostConsumers);
+                if (eff > best)
+                {
+                    best = eff;
+                }
+            }
+        }
+
+        return best == int.MinValue ? UnifiedTaskScheduler.PriorityNormal : best;
     }
 
     private List<PersistedTask> GetFilteredUnparentedTasks()
@@ -1129,7 +1227,7 @@
         task.Status switch
         {
             PersistedTaskStatus.Processing => 0,
-            PersistedTaskStatus.Failed => 1,
+            PersistedTaskStatus.Failed or PersistedTaskStatus.Canceled => 1,
             PersistedTaskStatus.Pending => 2,
             _ => 3,
         };

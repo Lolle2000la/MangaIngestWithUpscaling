@@ -411,6 +411,56 @@ button.tq-kpi-card {
 }
 
 /* Active Job Cards */
+.tq-job-sections {
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+}
+
+.tq-job-section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.tq-job-section-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-block-end: 6px;
+    border-block-end: 1px solid var(--mud-palette-lines-default);
+    font-size: 0.85rem;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--mud-palette-text-primary);
+}
+
+.tq-job-section-head-processing {
+    color: var(--mud-palette-info);
+}
+
+.tq-job-section-head-pending {
+    color: var(--mud-palette-text-secondary);
+}
+
+.tq-job-section-head-failed {
+    color: var(--mud-palette-error);
+}
+
+.tq-job-section-count {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-inline-size: 20px;
+    block-size: 18px;
+    padding-inline: 6px;
+    border-radius: 999px;
+    font-size: 0.72rem;
+    font-weight: 700;
+    background: color-mix(in srgb, currentColor 14%, transparent);
+    color: currentColor;
+}
+
 .tq-job-list {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr));
