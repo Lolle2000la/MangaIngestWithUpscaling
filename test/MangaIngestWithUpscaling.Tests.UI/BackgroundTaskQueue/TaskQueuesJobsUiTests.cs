@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Bunit;
@@ -216,6 +217,96 @@ public class TaskQueuesJobsUiTests : BunitContext
         cut.WaitForAssertion(() =>
         {
             Assert.Empty(cut.FindAll($"[data-testid='cancel-job-{job.Id}']"));
+        });
+
+        await registry.StopAsync(ct);
+    }
+
+    [Fact]
+    public async Task TaskQueues_DependencyGraph_RendersDependencyAndLockWaitEdgesAndInspector()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        JSInterop.Mode = JSRuntimeMode.Loose;
+
+        string dbName = $"task-queues-ui-graph-{Guid.NewGuid():N}";
+        var dbServices = new ServiceCollection();
+        dbServices.AddDbContext<ApplicationDbContext>(options =>
+            options.UseInMemoryDatabase(dbName)
+        );
+        await using ServiceProvider dbProvider = dbServices.BuildServiceProvider();
+        IServiceScopeFactory scopeFactory = dbProvider.GetRequiredService<IServiceScopeFactory>();
+
+        Services.AddMudServices();
+        Services.AddSingleton<TimeProvider>(TimeProvider.System);
+        Services.AddSingleton(Substitute.For<IQuietHoursGate>());
+        Services.AddSingleton<IStringLocalizer<TaskQueues>>(new MockStringLocalizer<TaskQueues>());
+        Services.AddSingleton<IStringLocalizer<TaskTable>>(new MockStringLocalizer<TaskTable>());
+        Services.AddSingleton(CreateStubDescriberFactory());
+        Services.AddSingleton(Substitute.For<ILogger<TaskQueues>>());
+        Services.AddSingleton(Substitute.For<ILogger<TaskTable>>());
+
+        var spoolAdmission = new SpoolAdmissionController(() => 0, () => 1000);
+        using var scheduler = new UnifiedTaskScheduler(
+            scopeFactory,
+            new TaskDefinitionCatalog(),
+            new TaskHandlerRegistry(),
+            spoolAdmission,
+            NullLogger<UnifiedTaskScheduler>.Instance
+        );
+        var queue = new TaskQueue(scopeFactory, NullLogger<TaskQueue>.Instance, scheduler);
+        var persistence = new TaskPersistenceService(scopeFactory);
+        var dist = new DistributedUpscaleTaskProcessor(
+            queue,
+            scopeFactory,
+            Options.Create(new UpscalerConfig()),
+            NullLogger<DistributedUpscaleTaskProcessor>.Instance,
+            persistence,
+            scheduler
+        );
+        using var registry = new TaskRegistry(
+            scopeFactory,
+            queue,
+            dist,
+            scheduler,
+            NullLogger<TaskRegistry>.Instance
+        );
+        await registry.StartAsync(ct);
+
+        TaskJob job1 = await scheduler.EnqueueUpscaleJobAsync(
+            chapterId: 42,
+            upscalerProfileId: 1,
+            updateIfProfileNew: false,
+            friendlyEntryName: "Chapter 42",
+            cancellationToken: ct
+        );
+        await scheduler.EnqueueUpscaleJobAsync(
+            chapterId: 42,
+            upscalerProfileId: 2,
+            updateIfProfileNew: false,
+            friendlyEntryName: "Chapter 42 Retry",
+            cancellationToken: ct
+        );
+
+        Services.AddSingleton(queue);
+        Services.AddSingleton(dist);
+        Services.AddSingleton(registry);
+
+        Render<MudPopoverProvider>();
+        IRenderedComponent<TaskQueues> cut = Render<TaskQueues>();
+
+        cut.WaitForAssertion(() =>
+        {
+            Assert.Contains("dependency-graph-panel", cut.Markup);
+            Assert.NotEmpty(cut.FindAll(".edge-path-dep"));
+        });
+
+        int firstTaskId = job1.Tasks.OrderBy(t => t.Order).ThenBy(t => t.Id).First().Id;
+        await cut.InvokeAsync(() => cut.Find($"[data-testid='graph-node-{firstTaskId}']").Click());
+
+        cut.WaitForAssertion(() =>
+        {
+            var inspector = cut.Find("[data-testid='graph-inspector']");
+            Assert.Contains($"#{firstTaskId}", inspector.TextContent);
         });
 
         await registry.StopAsync(ct);

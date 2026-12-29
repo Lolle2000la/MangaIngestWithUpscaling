@@ -1,6 +1,7 @@
 ﻿@using MangaIngestWithUpscaling.Data.BackgroundTaskQueue
 @using MangaIngestWithUpscaling.Services.BackgroundTaskQueue
 @using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling
+@using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks
 @using MangaIngestWithUpscaling.Shared.Services.QuietHours
 @using System.Globalization
 @implements IAsyncDisposable
@@ -24,336 +25,489 @@
 
 <PageTitle>@Loc["PageTitle"]</PageTitle>
 
-<MudText Typo="Typo.h4" Class="mb-2">@Loc["Title"]</MudText>
+<div class="tq-page">
+    <header class="tq-header">
+        <div class="tq-header-title">
+            <MudText Typo="Typo.h4">@Loc["Title"]</MudText>
+        </div>
 
-@if (_quietState.IsQuiet || _spoolPressure != SpoolPressureLevel.Normal || _workers.Count > 0 || _workerSettings is not null)
-{
-    <div class="d-flex flex-wrap align-center gap-2 mb-3">
-        @if (_quietState.IsQuiet)
-        {
-            <div data-testid="quiet-hours-badge">
-                <MudChip T="string" Color="Color.Info" Size="Size.Small" Variant="Variant.Outlined">
-                    @QuietHoursBadgeText
+        <div class="tq-header-controls">
+            @if (_quietState.IsQuiet)
+            {
+                <div data-testid="quiet-hours-badge">
+                    <MudChip T="string"
+                             Color="Color.Info"
+                             Size="Size.Small"
+                             Variant="Variant.Outlined"
+                             Icon="@Icons.Material.Filled.Bedtime">
+                        @QuietHoursBadgeText
+                    </MudChip>
+                </div>
+            }
+            @if (_spoolPressure != SpoolPressureLevel.Normal)
+            {
+                <MudChip T="string"
+                         Color="@(_spoolPressure == SpoolPressureLevel.HighWater ? Color.Warning : Color.Info)"
+                         Size="Size.Small"
+                         Variant="Variant.Outlined"
+                         Icon="@Icons.Material.Filled.Storage"
+                         data-testid="spool-pressure-badge">
+                    @(_spoolPressure == SpoolPressureLevel.HighWater ? Loc["Spool_HighWater"] : Loc["Spool_Draining"])
                 </MudChip>
-            </div>
-        }
-        @if (_spoolPressure != SpoolPressureLevel.Normal)
-        {
-            <MudChip T="string"
-                Color="@(_spoolPressure == SpoolPressureLevel.HighWater ? Color.Warning : Color.Info)"
-                Size="Size.Small" Variant="Variant.Outlined" data-testid="spool-pressure-badge">
-                @(_spoolPressure == SpoolPressureLevel.HighWater ? Loc["Spool_HighWater"] : Loc["Spool_Draining"])
-            </MudChip>
-        }
-        @if (_workerSettings is not null)
-        {
-            <MudTooltip Text="@(_globalMlPaused ? Loc["GlobalPause_ResumeTooltip"] : Loc["GlobalPause_PauseTooltip"])">
-                <MudButton Size="Size.Small"
-                           Variant="@(_globalMlPaused ? Variant.Filled : Variant.Outlined)"
-                           Color="@(_globalMlPaused ? Color.Error : Color.Warning)"
-                           StartIcon="@(_globalMlPaused ? Icons.Material.Filled.PlayArrow : Icons.Material.Filled.Pause)"
-                           OnClick="OnToggleGlobalMlPauseAsync"
-                           data-testid="global-ml-pause-toggle">
-                    @(_globalMlPaused ? Loc["GlobalPause_ResumeAll"] : Loc["GlobalPause_PauseAll"])
-                </MudButton>
-            </MudTooltip>
-            <MudSwitch T="bool"
-                       Value="_globalManualBypass"
-                       ValueChanged="OnToggleGlobalManualBypassAsync"
-                       Color="Color.Info"
-                       Size="Size.Small"
-                       Label="@Loc["GlobalManualBypass"]"
-                       data-testid="global-manual-bypass-toggle" />
-        }
-    </div>
+            }
+            @if (_workerSettings is not null)
+            {
+                <MudTooltip Text="@(_globalMlPaused ? Loc["GlobalPause_ResumeTooltip"] : Loc["GlobalPause_PauseTooltip"])">
+                    <MudButton Size="Size.Small"
+                               Variant="@(_globalMlPaused ? Variant.Filled : Variant.Outlined)"
+                               Color="@(_globalMlPaused ? Color.Error : Color.Warning)"
+                               StartIcon="@(_globalMlPaused ? Icons.Material.Filled.PlayArrow : Icons.Material.Filled.Pause)"
+                               OnClick="OnToggleGlobalMlPauseAsync"
+                               data-testid="global-ml-pause-toggle">
+                        @(_globalMlPaused ? Loc["GlobalPause_ResumeAll"] : Loc["GlobalPause_PauseAll"])
+                    </MudButton>
+                </MudTooltip>
+                <MudSwitch T="bool"
+                           Value="_globalManualBypass"
+                           ValueChanged="OnToggleGlobalManualBypassAsync"
+                           Color="Color.Info"
+                           Size="Size.Small"
+                           Label="@Loc["GlobalManualBypass"]"
+                           data-testid="global-manual-bypass-toggle" />
+            }
+        </div>
+    </header>
+
     @if (_workers.Count > 0)
     {
-        <div class="d-flex flex-wrap align-stretch gap-2 mb-3" data-testid="workers-panel">
+        <section class="tq-workers-grid" data-testid="workers-panel" aria-label="@Loc["Workers_Title"]">
             @foreach (WorkerStatusSnapshot w in _workers)
             {
                 bool effectivelyPaused = w.IsPaused || _globalMlPaused;
-                <MudPaper Elevation="1" Outlined="true" Class="px-3 py-2 d-flex flex-wrap align-center gap-2"
-                          data-testid="@($"worker-card-{w.WorkerId}")">
-                    <MudIcon Icon="@Icons.Material.Filled.Circle"
-                             Size="Size.Small"
-                             Color="@(!w.IsOnline ? Color.Error : w.ActiveTasks > 0 ? Color.Success : Color.Default)"
-                             Style="font-size: 0.65rem;" />
-                    <MudText Typo="Typo.body2" Class="font-weight-medium">@w.DisplayName</MudText>
+                int capacity = Math.Max(0, w.GroupCapacity);
+                int used = Math.Clamp(w.GroupUsedSlots, 0, Math.Max(1, capacity));
+                double fillPct = capacity > 0 ? Math.Clamp(used * 100.0 / capacity, 0, 100) : 0;
+                string statusText = !w.IsOnline
+                    ? Loc["Worker_Offline"]
+                    : effectivelyPaused
+                        ? Loc["Worker_Paused"]
+                        : w.ActiveTasks > 0
+                            ? Loc["Worker_Active"]
+                            : Loc["Worker_Online"];
+                string statusClass = !w.IsOnline
+                    ? "offline"
+                    : effectivelyPaused
+                        ? "paused"
+                        : w.ActiveTasks > 0
+                            ? "active"
+                            : "online";
+
+                <article class="tq-worker-card" data-testid="@($"worker-card-{w.WorkerId}")">
+                    <div class="tq-worker-head">
+                        <div class="tq-worker-identity">
+                            <span class="@($"tq-status-dot tq-status-dot-{statusClass}")" aria-hidden="true"></span>
+                            <div class="tq-worker-names">
+                                <span class="tq-worker-name">@w.DisplayName</span>
+                                <span class="tq-worker-id">@w.WorkerId</span>
+                            </div>
+                        </div>
+                        <span class="@($"tq-worker-state tq-worker-state-{statusClass}")">@statusText</span>
+                    </div>
+
                     @if (w.IsOnline)
                     {
-                        <MudText Typo="Typo.caption" Color="Color.Secondary">
-                            @($"({w.GroupUsedSlots}/{w.GroupCapacity})")
-                        </MudText>
+                        <div class="tq-worker-capacity">
+                            <div class="tq-worker-capacity-row">
+                                <span class="tq-muted">@Loc["Worker_Slots"]</span>
+                                <span class="tq-tabular">@($"{w.GroupUsedSlots}/{w.GroupCapacity}")</span>
+                            </div>
+                            <div class="tq-capacity-track" role="progressbar"
+                                 aria-valuenow="@w.GroupUsedSlots"
+                                 aria-valuemin="0"
+                                 aria-valuemax="@capacity">
+                                <div class="@($"tq-capacity-fill tq-capacity-fill-{statusClass}")"
+                                     style="@($"inline-size: {fillPct.ToString("0.#", CultureInfo.InvariantCulture)}%;")"></div>
+                            </div>
+                        </div>
                     }
-                    else
+                    else if (w.LastSeenUtc is DateTime lastSeen)
                     {
-                        <MudChip T="string" Size="Size.Small" Color="Color.Error" Variant="Variant.Outlined">
-                            @Loc["Worker_Offline"]
-                        </MudChip>
-                        @if (w.LastSeenUtc is DateTime lastSeen)
-                        {
-                            <MudText Typo="Typo.caption" Color="Color.Secondary">
-                                @string.Format(Loc["Worker_LastSeen"], lastSeen.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture))
-                            </MudText>
-                        }
+                        <div class="tq-worker-lastseen">
+                            @string.Format(Loc["Worker_LastSeen"], lastSeen.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture))
+                        </div>
                     }
-                    @if (w.IsEphemeral)
-                    {
-                        <MudChip T="string" Size="Size.Small" Color="Color.Secondary" Variant="Variant.Outlined">
-                            @Loc["Worker_Ephemeral"]
-                        </MudChip>
-                    }
-                    @if (effectivelyPaused)
-                    {
-                        <MudChip T="string" Size="Size.Small" Color="Color.Warning" Variant="Variant.Filled">
-                            @Loc["Worker_Paused"]
-                        </MudChip>
-                    }
-                    @if (w.HasQuietHoursOverride)
-                    {
-                        <MudTooltip Text="@Loc["Worker_QuietHoursOverride"]">
-                            <MudChip T="string" Size="Size.Small" Color="Color.Info" Variant="Variant.Outlined"
-                                     Icon="@Icons.Material.Filled.Schedule">
-                                @Loc["Worker_QuietHoursOverrideShort"]
-                            </MudChip>
-                        </MudTooltip>
-                    }
-                    @if (_workerSettings is not null)
-                    {
-                        <div class="d-flex align-center gap-0">
-                            <MudTooltip Text="@(w.IsPaused ? Loc["Worker_Resume"] : Loc["Worker_Pause"])">
-                                <MudIconButton Size="Size.Small"
-                                               Icon="@(w.IsPaused ? Icons.Material.Filled.PlayArrow : Icons.Material.Filled.Pause)"
-                                               Color="@(w.IsPaused ? Color.Success : Color.Warning)"
-                                               OnClick="@(() => OnToggleWorkerPauseAsync(w))"
-                                               data-testid="@($"worker-pause-{w.WorkerId}")" />
-                            </MudTooltip>
-                            <MudTooltip Text="@Loc["Worker_Settings"]">
-                                <MudIconButton Size="Size.Small"
-                                               Icon="@Icons.Material.Filled.Settings"
-                                               OnClick="@(() => OnOpenWorkerSettingsAsync(w))"
-                                               data-testid="@($"worker-settings-{w.WorkerId}")" />
-                            </MudTooltip>
-                            @if (!w.IsOnline && !w.IsEphemeral)
+
+                    <div class="tq-worker-foot">
+                        <div class="tq-worker-chips">
+                            @if (w.IsEphemeral)
                             {
-                                <MudTooltip Text="@Loc["Worker_Remove"]">
-                                    <MudIconButton Size="Size.Small"
-                                                   Icon="@Icons.Material.Filled.DeleteOutline"
-                                                   Color="Color.Error"
-                                                   OnClick="@(() => OnRemoveWorkerAsync(w))"
-                                                   data-testid="@($"worker-remove-{w.WorkerId}")" />
+                                <span class="tq-mini-chip">@Loc["Worker_Ephemeral"]</span>
+                            }
+                            @if (w.HasQuietHoursOverride)
+                            {
+                                <MudTooltip Text="@Loc["Worker_QuietHoursOverride"]">
+                                    <span class="tq-mini-chip tq-mini-chip-info">
+                                        @Loc["Worker_QuietHoursOverrideShort"]
+                                    </span>
                                 </MudTooltip>
                             }
                         </div>
-                    }
-                </MudPaper>
+
+                        @if (_workerSettings is not null)
+                        {
+                            <div class="tq-worker-actions">
+                                <MudTooltip Text="@(w.IsPaused ? Loc["Worker_Resume"] : Loc["Worker_Pause"])">
+                                    <MudIconButton Size="Size.Small"
+                                                   Icon="@(w.IsPaused ? Icons.Material.Filled.PlayArrow : Icons.Material.Filled.Pause)"
+                                                   Color="@(w.IsPaused ? Color.Success : Color.Warning)"
+                                                   OnClick="@(() => OnToggleWorkerPauseAsync(w))"
+                                                   data-testid="@($"worker-pause-{w.WorkerId}")" />
+                                </MudTooltip>
+                                <MudTooltip Text="@Loc["Worker_Settings"]">
+                                    <MudIconButton Size="Size.Small"
+                                                   Icon="@Icons.Material.Filled.Settings"
+                                                   OnClick="@(() => OnOpenWorkerSettingsAsync(w))"
+                                                   data-testid="@($"worker-settings-{w.WorkerId}")" />
+                                </MudTooltip>
+                                @if (!w.IsOnline && !w.IsEphemeral)
+                                {
+                                    <MudTooltip Text="@Loc["Worker_Remove"]">
+                                        <MudIconButton Size="Size.Small"
+                                                       Icon="@Icons.Material.Filled.DeleteOutline"
+                                                       Color="Color.Error"
+                                                       OnClick="@(() => OnRemoveWorkerAsync(w))"
+                                                       data-testid="@($"worker-remove-{w.WorkerId}")" />
+                                    </MudTooltip>
+                                }
+                            </div>
+                        }
+                    </div>
+                </article>
+            }
+        </section>
+    }
+
+    <section class="tq-kpi-strip" aria-label="@Loc["Kpi_Summary"]">
+        <button type="button"
+                class="tq-kpi-card tq-kpi-processing"
+                @onclick="@(() => JumpToActiveFilter("Processing"))">
+            <span class="tq-kpi-label">
+                <MudIcon Icon="@Icons.Material.Filled.Autorenew" Size="Size.Small" />
+                @Loc["Kpi_Processing"]
+            </span>
+            <span class="tq-kpi-value tq-tabular">@_kpiProcessingCount</span>
+        </button>
+
+        <button type="button"
+                class="tq-kpi-card tq-kpi-pending"
+                @onclick="@(() => JumpToActiveFilter("Waiting"))">
+            <span class="tq-kpi-label">
+                <MudIcon Icon="@Icons.Material.Filled.Schedule" Size="Size.Small" />
+                @Loc["Kpi_PendingWaiting"]
+            </span>
+            <span class="tq-kpi-value tq-tabular">@_kpiPendingCount</span>
+            @if (_kpiBlockedCount > 0)
+            {
+                <span class="tq-kpi-sub">@string.Format(Loc["Kpi_BlockedSub"], _kpiBlockedCount)</span>
+            }
+        </button>
+
+        <div class="tq-kpi-card tq-kpi-failed">
+            <button type="button" class="tq-kpi-main-btn" @onclick="@(() => JumpToActiveFilter("Failed"))">
+                <span class="tq-kpi-label">
+                    <MudIcon Icon="@Icons.Material.Filled.ErrorOutline" Size="Size.Small" />
+                    @Loc["Kpi_Failed"]
+                </span>
+                <span class="tq-kpi-value tq-tabular">@_kpiFailedCount</span>
+            </button>
+            @if (_kpiFailedCount > 0)
+            {
+                <MudButton Size="Size.Small"
+                           Variant="Variant.Text"
+                           Color="Color.Error"
+                           OnClick="OnClearAllFailedAsync">
+                    @Loc["Action_ClearFailed"]
+                </MudButton>
             }
         </div>
-    }
-}
 
-@if (standardTasks.Count > 0 || upscaleTasks.Count > 0)
-{
-    <MudGrid>
-        @if (standardTasks.Count > 0)
-        {
-            <MudItem lg="@(upscaleTasks.Count > 0 ? 6 : 12)" xs="12">
-                <TaskTable @key="@("standard-tasks")" Upscale="false" Title="@Loc["StandardTasks"]" OnClearCompleted="OnClearCompletedStandardTasks"
-                    OnClearFailed="OnClearFailedStandardTasks" OnRetryFailed="OnRetryFailed" OnDelete="OnDelete"
-                    OnCancel="OnCancelRunningTask" OnCancelPending="OnCancelPendingTask" OnRunNow="OnRunNow" />
-            </MudItem>
-        }
-        @if (upscaleTasks.Count > 0)
-        {
-            <MudItem lg="@(standardTasks.Count > 0 ? 6 : 12)" xs="12">
-                <TaskTable @key="@("upscale-tasks")" Upscale="true" Title="@Loc["UpscalingTasks"]" OnClearCompleted="OnClearCompletedUpscaleTasks"
-                    OnClearFailed="OnClearFailedUpscaleTasks" OnRetryFailed="OnRetryFailed" OnDelete="OnDelete"
-                    OnCancel="OnCancelRunningTask" OnCancelPending="OnCancelPendingTask" OnRunNow="OnRunNow" />
-            </MudItem>
-        }
-    </MudGrid>
-}
-
-@if (_activeJobs.Count > 0)
-{
-    <MudPaper Elevation="2" Class="pa-3 mt-4" data-testid="active-jobs-panel">
-        <MudText Typo="Typo.h6" Class="mb-2">@Loc["ActiveJobs"]</MudText>
-        <MudSimpleTable Dense="true" Hover="true">
-            <thead>
-                <tr>
-                    <th style="width: 40px;"></th>
-                    <th>@Loc["Col_Job"]</th>
-                    <th>@Loc["Col_Kind"]</th>
-                    <th>@Loc["Col_Status"]</th>
-                    <th>@Loc["Col_Origin"]</th>
-                    <th>@Loc["Col_Steps"]</th>
-                    <th>@Loc["Col_Actions"]</th>
-                </tr>
-            </thead>
-            <tbody>
-                @foreach (TaskJob job in _activeJobs)
-                {
-                    bool expanded = _expandedActiveJobIds.Contains(job.Id);
-                    bool canCancel = HasCancellableSteps(job);
-                    <tr>
-                        <td>
-                            <MudIconButton Size="Size.Small"
-                                Icon="@(expanded ? Icons.Material.Filled.ExpandLess : Icons.Material.Filled.ExpandMore)"
-                                OnClick="@(() => ToggleActiveJob(job.Id))"
-                                title="@(expanded ? Loc["CollapseSteps"] : Loc["ExpandSteps"])"
-                                data-testid="@($"toggle-active-job-{job.Id}")" />
-                        </td>
-                        <td>#@job.Id</td>
-                        <td>
-                            <div>@LocalizeJobKind(job.Kind)</div>
-                            @if (GetRepresentativeStep(job) is { Data: not null } rep)
-                            {
-                                <MudText Typo="Typo.caption" Color="Color.Secondary">
-                                    <TaskTitle Task="@rep.Data" />
-                                </MudText>
-                            }
-                        </td>
-                        <td>@LocalizeJobStatus(job.Status)</td>
-                        <td>@LocalizeOrigin(job.Origin)</td>
-                        <td>
-                            @foreach (PersistedTask step in job.Tasks.OrderBy(t => t.Order).ThenBy(t => t.Id))
-                            {
-                                <div class="d-flex flex-wrap align-center gap-1 my-1">
-                                    <MudChip T="string" Size="Size.Small" Variant="Variant.Outlined">@LocalizeTaskType(step.TaskType)</MudChip>
-                                    <span>@LocalizeStepStatus(step.Status)</span>
-                                    @if (!string.IsNullOrWhiteSpace(step.AssignedWorkerId))
-                                    {
-                                        <MudChip T="string" Size="Size.Small" Color="Color.Info" Variant="Variant.Text">@step.AssignedWorkerId</MudChip>
-                                    }
-                                    @if (!string.IsNullOrWhiteSpace(step.WaitingReason))
-                                    {
-                                        <MudText Typo="Typo.caption" Color="Color.Warning">@step.WaitingReason</MudText>
-                                    }
-                                    @if (!string.IsNullOrWhiteSpace(step.ErrorSummary))
-                                    {
-                                        <MudText Typo="Typo.caption" Color="Color.Error">@step.ErrorSummary</MudText>
-                                    }
-                                </div>
-                            }
-                        </td>
-                        <td>
-                            @if (canCancel)
-                            {
-                                <MudButton Size="Size.Small" Variant="Variant.Outlined" Color="Color.Error"
-                                    OnClick="@(() => OnCancelJobAsync(job.Id))"
-                                    data-testid="@($"cancel-job-{job.Id}")">
-                                    @Loc["CancelJob"]
-                                </MudButton>
-                            }
-                        </td>
-                    </tr>
-                    @if (expanded)
-                    {
-                        <tr>
-                            <td colspan="7" class="pa-2">
-                                @RenderJobSteps(job)
-                            </td>
-                        </tr>
-                    }
-                }
-            </tbody>
-        </MudSimpleTable>
-    </MudPaper>
-}
-
-<MudPaper Elevation="2" Class="pa-3 mt-4" data-testid="job-history-panel">
-    <MudTable T="TaskJob" ServerData="LoadTerminalJobsAsync" RowsPerPage="15" Dense="true" Hover="true" @ref="_historyTable">
-        <ToolBarContent>
-            <MudText Typo="Typo.h6">@Loc["JobHistory"]</MudText>
-            <MudSpacer />
-            <MudSelect T="TaskJobStatus?" Value="_historyStatusFilter" ValueChanged="OnHistoryFilterChanged"
-                Dense="true" Margin="Margin.Dense" Style="max-width: 180px;">
-                <MudSelectItem T="TaskJobStatus?" Value="@((TaskJobStatus?)null)">@Loc["Filter_All"]</MudSelectItem>
-                <MudSelectItem T="TaskJobStatus?" Value="@((TaskJobStatus?)TaskJobStatus.Completed)">@LocalizeJobStatus(TaskJobStatus.Completed)</MudSelectItem>
-                <MudSelectItem T="TaskJobStatus?" Value="@((TaskJobStatus?)TaskJobStatus.Failed)">@LocalizeJobStatus(TaskJobStatus.Failed)</MudSelectItem>
-                <MudSelectItem T="TaskJobStatus?" Value="@((TaskJobStatus?)TaskJobStatus.Canceled)">@LocalizeJobStatus(TaskJobStatus.Canceled)</MudSelectItem>
-            </MudSelect>
-            <MudIconButton Icon="@Icons.Material.Filled.Refresh" Size="Size.Small" OnClick="ReloadHistoryAsync" title="@Loc["Refresh"]" />
-        </ToolBarContent>
-        <HeaderContent>
-            <MudTh style="width: 40px;"></MudTh>
-            <MudTh>@Loc["Col_Job"]</MudTh>
-            <MudTh>@Loc["Col_Kind"]</MudTh>
-            <MudTh>@Loc["Col_Status"]</MudTh>
-            <MudTh>@Loc["Col_Origin"]</MudTh>
-            <MudTh>@Loc["Col_Finished"]</MudTh>
-            <MudTh>@Loc["Col_Steps"]</MudTh>
-        </HeaderContent>
-        <RowTemplate>
-            @{
-                bool expanded = _expandedHistoryJobIds.Contains(context.Id);
-            }
-            <MudTd>
-                <MudIconButton Size="Size.Small"
-                    Icon="@(expanded ? Icons.Material.Filled.ExpandLess : Icons.Material.Filled.ExpandMore)"
-                    OnClick="@(() => ToggleHistoryJob(context.Id))"
-                    title="@(expanded ? Loc["CollapseSteps"] : Loc["ExpandSteps"])"
-                    data-testid="@($"toggle-history-job-{context.Id}")" />
-            </MudTd>
-            <MudTd>#@context.Id</MudTd>
-            <MudTd>
-                <div>@LocalizeJobKind(context.Kind)</div>
-                @if (GetRepresentativeStep(context) is { Data: not null } rep)
-                {
-                    <MudText Typo="Typo.caption" Color="Color.Secondary">
-                        <TaskTitle Task="@rep.Data" />
-                    </MudText>
-                }
-            </MudTd>
-            <MudTd>
-                @LocalizeJobStatus(context.Status)
-                @if (!string.IsNullOrWhiteSpace(context.ErrorSummary))
-                {
-                    <div>
-                        <MudText Typo="Typo.caption" Color="Color.Error">@context.ErrorSummary</MudText>
-                    </div>
-                }
-            </MudTd>
-            <MudTd>@LocalizeOrigin(context.Origin)</MudTd>
-            <MudTd>
-                @if (context.FinishedAt is DateTime finished)
-                {
-                    <LocalTime Value="@finished" />
-                }
-            </MudTd>
-            <MudTd>
-                @foreach (PersistedTask step in context.Tasks.OrderBy(t => t.Order).ThenBy(t => t.Id))
-                {
-                    <MudChip T="string" Size="Size.Small" Variant="Variant.Outlined" Class="mr-1 my-0">
-                        @($"{LocalizeTaskType(step.TaskType)}: {LocalizeStepStatus(step.Status)}")
-                    </MudChip>
-                }
-            </MudTd>
-        </RowTemplate>
-        <ChildRowContent>
-            @if (_expandedHistoryJobIds.Contains(context.Id))
+        <div class="tq-kpi-card tq-kpi-completed">
+            <button type="button" class="tq-kpi-main-btn" @onclick="@(() => _activeTabIndex = 2)">
+                <span class="tq-kpi-label">
+                    <MudIcon Icon="@Icons.Material.Filled.CheckCircleOutline" Size="Size.Small" />
+                    @Loc["Kpi_Completed"]
+                </span>
+                <span class="tq-kpi-value tq-tabular">@_kpiCompletedCount</span>
+            </button>
+            @if (_kpiCompletedCount > 0)
             {
-                <MudTr>
-                    <td colspan="7" class="pa-2">
-                        @RenderJobSteps(context)
-                    </td>
-                </MudTr>
+                <MudButton Size="Size.Small"
+                           Variant="Variant.Text"
+                           Color="Color.Primary"
+                           OnClick="OnClearAllCompletedAsync">
+                    @Loc["Action_ClearCompleted"]
+                </MudButton>
             }
-        </ChildRowContent>
-        <PagerContent>
-            <MudTablePager PageSizeOptions="new int[] { 15, 30, 50 }" />
-        </PagerContent>
-    </MudTable>
-</MudPaper>
+        </div>
+    </section>
+
+    <MudPaper Elevation="2" Class="tq-tabs-surface">
+        <MudTabs @bind-ActivePanelIndex="_activeTabIndex"
+                 KeepPanelsAlive="true"
+                 Rounded="false"
+                 ApplyEffectsToContainer="true"
+                 TabPanelsClass="tq-tab-panel">
+            <MudTabPanel Text="@Loc["Tab_ActiveJobs"]"
+                         Icon="@Icons.Material.Filled.PlaylistPlay"
+                         BadgeData="@(TotalActiveCardsCount > 0 ? TotalActiveCardsCount.ToString(CultureInfo.InvariantCulture) : null)"
+                         BadgeColor="Color.Primary">
+                <div data-testid="active-jobs-panel">
+                    <div class="tq-toolbar">
+                        <MudTextField T="string"
+                                      @bind-Value="_activeSearchText"
+                                      Placeholder="@Loc["Search_Placeholder"]"
+                                      Adornment="Adornment.Start"
+                                      AdornmentIcon="@Icons.Material.Filled.Search"
+                                      Variant="Variant.Outlined"
+                                      Margin="Margin.Dense"
+                                      Immediate="true"
+                                      Clearable="true"
+                                      Class="tq-search" />
+
+                        <div class="tq-filter-group">
+                            @foreach (string kindKey in KindFilterOptions)
+                            {
+                                bool selected = string.Equals(_kindFilter, kindKey, StringComparison.Ordinal);
+                                <button type="button"
+                                        class="@($"tq-filter-chip {(selected ? "tq-filter-chip-active" : string.Empty)}")"
+                                        @onclick="@(() => _kindFilter = kindKey)">
+                                    @LocalizeKindFilter(kindKey)
+                                </button>
+                            }
+                        </div>
+
+                        <div class="tq-filter-group">
+                            @foreach (string statusKey in StatusFilterOptions)
+                            {
+                                bool selected = string.Equals(_statusFilter, statusKey, StringComparison.Ordinal);
+                                <button type="button"
+                                        class="@($"tq-filter-chip {(selected ? "tq-filter-chip-active" : string.Empty)}")"
+                                        @onclick="@(() => _statusFilter = statusKey)">
+                                    @LocalizeStatusFilter(statusKey)
+                                </button>
+                            }
+                        </div>
+
+                        <div class="tq-toolbar-actions">
+                            <MudButton Size="Size.Small"
+                                       Variant="Variant.Outlined"
+                                       Color="Color.Error"
+                                       StartIcon="@Icons.Material.Filled.DeleteSweep"
+                                       Disabled="@(_kpiFailedCount == 0)"
+                                       OnClick="OnClearAllFailedAsync">
+                                @Loc["Action_ClearFailed"]
+                            </MudButton>
+                            <MudButton Size="Size.Small"
+                                       Variant="Variant.Outlined"
+                                       Color="Color.Primary"
+                                       StartIcon="@Icons.Material.Filled.ClearAll"
+                                       Disabled="@(_kpiCompletedCount == 0)"
+                                       OnClick="OnClearAllCompletedAsync">
+                                @Loc["Action_ClearCompleted"]
+                            </MudButton>
+                        </div>
+                    </div>
+
+                    @{
+                        List<TaskJob> filteredJobs = GetFilteredActiveJobs();
+                        List<PersistedTask> filteredOrphans = GetFilteredUnparentedTasks();
+                    }
+
+                    @if (filteredJobs.Count == 0 && filteredOrphans.Count == 0)
+                    {
+                        <div class="tq-empty-state">
+                            <MudIcon Icon="@Icons.Material.Filled.Inbox" Size="Size.Large" Class="tq-muted" />
+                            <MudText Typo="Typo.body1">@Loc["ActiveJobs_Empty"]</MudText>
+                        </div>
+                    }
+                    else
+                    {
+                        <div class="tq-job-list">
+                            @foreach (TaskJob job in filteredJobs)
+                            {
+                                @RenderActiveJobCard(job)
+                            }
+                            @foreach (PersistedTask orphan in filteredOrphans)
+                            {
+                                @RenderOrphanTaskCard(orphan)
+                            }
+                        </div>
+                    }
+                </div>
+            </MudTabPanel>
+
+            <MudTabPanel Text="@Loc["Tab_DependencyGraph"]"
+                         Icon="@Icons.Material.Filled.AccountTree">
+                <TaskJobGraphView ActiveJobs="_activeJobs"
+                                  UnparentedTasks="_unparentedActiveTasks"
+                                  Loc="Loc"
+                                  OnRunNow="OnRunNow"
+                                  OnRetryFailed="OnRetryFailed"
+                                  OnCancelRunning="OnCancelRunningTask"
+                                  OnCancelPending="OnCancelPendingTask" />
+            </MudTabPanel>
+
+            <MudTabPanel Text="@Loc["Tab_History"]"
+                         Icon="@Icons.Material.Filled.History">
+                <div data-testid="job-history-panel">
+                    <MudTable T="TaskJob"
+                              ServerData="LoadTerminalJobsAsync"
+                              RowsPerPage="15"
+                              Dense="true"
+                              Hover="true"
+                              Elevation="0"
+                              @ref="_historyTable">
+                        <ToolBarContent>
+                            <MudText Typo="Typo.h6">@Loc["JobHistory"]</MudText>
+                            <MudSpacer />
+                            <MudSelect T="TaskJobStatus?"
+                                       Value="_historyStatusFilter"
+                                       ValueChanged="OnHistoryFilterChanged"
+                                       Dense="true"
+                                       Margin="Margin.Dense"
+                                       Style="max-width: 180px;">
+                                <MudSelectItem T="TaskJobStatus?" Value="@((TaskJobStatus?)null)">@Loc["Filter_All"]</MudSelectItem>
+                                <MudSelectItem T="TaskJobStatus?" Value="@((TaskJobStatus?)TaskJobStatus.Completed)">@LocalizeJobStatus(TaskJobStatus.Completed)</MudSelectItem>
+                                <MudSelectItem T="TaskJobStatus?" Value="@((TaskJobStatus?)TaskJobStatus.Failed)">@LocalizeJobStatus(TaskJobStatus.Failed)</MudSelectItem>
+                                <MudSelectItem T="TaskJobStatus?" Value="@((TaskJobStatus?)TaskJobStatus.Canceled)">@LocalizeJobStatus(TaskJobStatus.Canceled)</MudSelectItem>
+                            </MudSelect>
+                            <MudIconButton Icon="@Icons.Material.Filled.Refresh"
+                                           Size="Size.Small"
+                                           OnClick="ReloadHistoryAsync"
+                                           title="@Loc["Refresh"]" />
+                        </ToolBarContent>
+                        <HeaderContent>
+                            <MudTh style="width: 40px;"></MudTh>
+                            <MudTh>@Loc["Col_Job"]</MudTh>
+                            <MudTh>@Loc["Col_Kind"]</MudTh>
+                            <MudTh>@Loc["Col_Status"]</MudTh>
+                            <MudTh>@Loc["Col_Origin"]</MudTh>
+                            <MudTh>@Loc["Col_Finished"]</MudTh>
+                            <MudTh>@Loc["Col_Duration"]</MudTh>
+                            <MudTh>@Loc["Col_Steps"]</MudTh>
+                        </HeaderContent>
+                        <RowTemplate>
+                            @{
+                                bool expanded = _expandedHistoryJobIds.Contains(context.Id);
+                                PersistedTask? rep = GetRepresentativeStep(context);
+                            }
+                            <MudTd>
+                                <MudIconButton Size="Size.Small"
+                                               Icon="@(expanded ? Icons.Material.Filled.ExpandLess : Icons.Material.Filled.ExpandMore)"
+                                               OnClick="@(() => ToggleHistoryJob(context.Id))"
+                                               title="@(expanded ? Loc["CollapseSteps"] : Loc["ExpandSteps"])"
+                                               data-testid="@($"toggle-history-job-{context.Id}")" />
+                            </MudTd>
+                            <MudTd>#@context.Id</MudTd>
+                            <MudTd>
+                                <div class="tq-history-kind">@LocalizeJobKind(context.Kind)</div>
+                                @if (rep?.Data is not null)
+                                {
+                                    <div class="tq-history-title">
+                                        <TaskTitle Task="@rep.Data" />
+                                    </div>
+                                }
+                                else
+                                {
+                                    <div class="tq-history-title tq-muted">@Loc["History_NoStepDetails"]</div>
+                                }
+                            </MudTd>
+                            <MudTd>
+                                <MudChip T="string"
+                                         Size="Size.Small"
+                                         Color="@GetJobStatusColor(context.Status)"
+                                         Variant="Variant.Outlined">
+                                    @LocalizeJobStatus(context.Status)
+                                </MudChip>
+                                @if (!string.IsNullOrWhiteSpace(context.ErrorSummary))
+                                {
+                                    <div class="tq-history-error">@context.ErrorSummary</div>
+                                }
+                            </MudTd>
+                            <MudTd>@LocalizeOrigin(context.Origin)</MudTd>
+                            <MudTd>
+                                @if (context.FinishedAt is DateTime finished)
+                                {
+                                    <LocalTime Value="@finished" />
+                                }
+                                else
+                                {
+                                    <span class="tq-muted">—</span>
+                                }
+                            </MudTd>
+                            <MudTd Class="tq-tabular">
+                                @if (context.FinishedAt is DateTime fin)
+                                {
+                                    @FormatDuration(fin - context.CreatedAt)
+                                }
+                                else
+                                {
+                                    <span class="tq-muted">—</span>
+                                }
+                            </MudTd>
+                            <MudTd>
+                                @if (context.Tasks.Count == 0)
+                                {
+                                    <span class="tq-muted">@Loc["History_NoSteps"]</span>
+                                }
+                                else
+                                {
+                                    <div class="tq-history-steps">
+                                        @foreach (PersistedTask step in context.Tasks.OrderBy(t => t.Order).ThenBy(t => t.Id))
+                                        {
+                                            <MudChip T="string"
+                                                     Size="Size.Small"
+                                                     Color="@GetStepStatusColor(step.Status)"
+                                                     Variant="Variant.Outlined"
+                                                     Class="ma-0">
+                                                @($"{LocalizeTaskType(step.TaskType)}: {LocalizeStepStatus(step.Status)}")
+                                            </MudChip>
+                                        }
+                                    </div>
+                                }
+                            </MudTd>
+                        </RowTemplate>
+                        <ChildRowContent>
+                            @if (_expandedHistoryJobIds.Contains(context.Id))
+                            {
+                                <MudTr>
+                                    <td colspan="8" class="pa-2">
+                                        @RenderJobSteps(context)
+                                    </td>
+                                </MudTr>
+                            }
+                        </ChildRowContent>
+                        <PagerContent>
+                            <MudTablePager PageSizeOptions="new int[] { 15, 30, 50 }" />
+                        </PagerContent>
+                    </MudTable>
+                </div>
+            </MudTabPanel>
+        </MudTabs>
+    </MudPaper>
+</div>
 
 @code {
+    private static readonly string[] KindFilterOptions = ["All", "Upscale", "Repair", "Split", "Maintenance"];
+    private static readonly string[] StatusFilterOptions = ["All", "Processing", "Pending", "Waiting", "Failed"];
+
     private readonly CancellationTokenSource _quietHoursRefresh = new();
     private Task? _quietHoursRefreshTask;
 
     // The last quiet-hours state that was rendered. The refresh loop only re-renders when this
-    // changes, because re-rendering the page for nothing costs both task tables and every clock on
-    // them a round of interop. It is also read as a whole, so the flag and the time cannot come from
-    // two different evaluations.
+    // changes, because re-rendering the page for nothing costs every clock on the page a round
+    // of interop. It is also read as a whole, so the flag and the time cannot come from two
+    // different evaluations.
     private QuietHoursState _quietState;
 
     private string QuietHoursBadgeText =>
@@ -361,12 +515,11 @@
             ? Loc["QuietHours_Paused", resume.ToString("HH:mm", CultureInfo.InvariantCulture)]
             : Loc["QuietHours_Paused_NoEnd"];
 
-    // Snapshots are immutable arrays swapped atomically by the registry, so they are safe to
-    // enumerate here while the registry flushes on a background thread.
-    private IReadOnlyList<PersistedTask> standardTasks => TaskRegistry.GetStandardSnapshot();
-    private IReadOnlyList<PersistedTask> upscaleTasks => TaskRegistry.GetUpscaleSnapshot();
-    private IReadOnlyList<TaskJob> _activeJobs = Array.Empty<TaskJob>();
-    private IReadOnlyList<WorkerStatusSnapshot> _workers = Array.Empty<WorkerStatusSnapshot>();
+    private IReadOnlyList<PersistedTask> _standardTasks => TaskRegistry.GetStandardSnapshot();
+    private IReadOnlyList<PersistedTask> _upscaleTasks => TaskRegistry.GetUpscaleSnapshot();
+    private IReadOnlyList<TaskJob> _activeJobs = [];
+    private IReadOnlyList<PersistedTask> _unparentedActiveTasks = [];
+    private IReadOnlyList<WorkerStatusSnapshot> _workers = [];
     private WorkerSettingsService? _workerSettings;
     private UnifiedTaskScheduler? _scheduler;
     private CultureInfo _runTimeCulture = string.IsNullOrEmpty(CultureInfo.CurrentUICulture.Name)
@@ -377,8 +530,20 @@
     private SpoolPressureLevel _spoolPressure = SpoolPressureLevel.Normal;
     private MudTable<TaskJob>? _historyTable;
     private TaskJobStatus? _historyStatusFilter;
+    private int _activeTabIndex;
+    private string? _activeSearchText;
+    private string _kindFilter = "All";
+    private string _statusFilter = "All";
     private readonly HashSet<int> _expandedActiveJobIds = [];
     private readonly HashSet<int> _expandedHistoryJobIds = [];
+
+    private int _kpiProcessingCount;
+    private int _kpiPendingCount;
+    private int _kpiBlockedCount;
+    private int _kpiFailedCount;
+    private int _kpiCompletedCount;
+
+    private int TotalActiveCardsCount => _activeJobs.Count + _unparentedActiveTasks.Count;
 
     private void ToggleActiveJob(int jobId)
     {
@@ -396,6 +561,436 @@
         }
     }
 
+    private void JumpToActiveFilter(string statusFilter)
+    {
+        _activeTabIndex = 0;
+        _statusFilter = statusFilter;
+    }
+
+    private RenderFragment RenderActiveJobCard(TaskJob job) =>
+        @<article class="@($"tq-job-card tq-job-card-{job.Status.ToString().ToLowerInvariant()}")"
+                  data-testid="@($"active-job-card-{job.Id}")">
+            @{
+                bool expanded = _expandedActiveJobIds.Contains(job.Id);
+                bool canCancel = HasCancellableSteps(job);
+                List<PersistedTask> orderedSteps = job.Tasks.OrderBy(t => t.Order).ThenBy(t => t.Id).ToList();
+                PersistedTask? rep = GetRepresentativeStep(job);
+                PersistedTask? firstPending = orderedSteps.FirstOrDefault(t => t.Status == PersistedTaskStatus.Pending);
+                PersistedTask? firstFailed = orderedSteps.FirstOrDefault(t => t.Status is PersistedTaskStatus.Failed or PersistedTaskStatus.Canceled);
+                List<string> warnings = orderedSteps
+                    .Where(t => !string.IsNullOrWhiteSpace(t.WaitingReason))
+                    .Select(t => t.WaitingReason!)
+                    .Distinct(StringComparer.Ordinal)
+                    .ToList();
+                List<string> errors = orderedSteps
+                    .Where(t => !string.IsNullOrWhiteSpace(t.ErrorSummary))
+                    .Select(t => t.ErrorSummary!)
+                    .Distinct(StringComparer.Ordinal)
+                    .ToList();
+            }
+
+            <div class="tq-job-card-head">
+                <div class="tq-job-card-title-group">
+                    <MudIcon Icon="@GetJobStatusIcon(job.Status)"
+                             Color="@GetJobStatusColor(job.Status)"
+                             Size="Size.Small" />
+                    <span class="tq-job-id tq-tabular">#@job.Id</span>
+                    <span class="tq-kind-pill">@LocalizeJobKind(job.Kind)</span>
+                    <span class="tq-job-title">
+                        @if (rep?.Data is not null)
+                        {
+                            <TaskTitle Task="@rep.Data" />
+                        }
+                        else
+                        {
+                            @LocalizeJobKind(job.Kind)
+                        }
+                    </span>
+                </div>
+
+                <div class="tq-job-card-meta">
+                    <MudChip T="string"
+                             Size="Size.Small"
+                             Color="@GetJobStatusColor(job.Status)"
+                             Variant="Variant.Filled"
+                             Class="ma-0">
+                        @LocalizeJobStatus(job.Status)
+                    </MudChip>
+                    <span class="tq-mini-chip">@LocalizeOrigin(job.Origin)</span>
+                    <span class="tq-job-time tq-tabular">
+                        <LocalTime Value="@job.CreatedAt" />
+                    </span>
+                </div>
+            </div>
+
+            <div class="tq-step-pipeline">
+                @for (int i = 0; i < orderedSteps.Count; i++)
+                {
+                    PersistedTask step = orderedSteps[i];
+                    <div class="@($"tq-step-chip tq-step-chip-{step.Status.ToString().ToLowerInvariant()}")">
+                        <div class="tq-step-chip-top">
+                            <MudIcon Icon="@GetStepStatusIcon(step.Status)" Size="Size.Small" />
+                            <span class="tq-step-type">@LocalizeTaskType(step.TaskType)</span>
+                            @if (!string.IsNullOrWhiteSpace(step.AssignedWorkerId))
+                            {
+                                <span class="tq-step-worker">@step.AssignedWorkerId</span>
+                            }
+                        </div>
+                        @if (step.Status == PersistedTaskStatus.Processing && step.Data?.Progress is { } progress)
+                        {
+                            <div class="tq-step-progress">
+                                @if (progress.Total > 0)
+                                {
+                                    double pct = Math.Clamp(progress.Current * 100.0 / progress.Total, 0, 100);
+                                    <MudProgressLinear Color="Color.Info"
+                                                       Value="@pct"
+                                                       Size="Size.Small"
+                                                       Rounded="true" />
+                                }
+                                else
+                                {
+                                    <MudProgressLinear Color="Color.Info"
+                                                       Indeterminate="true"
+                                                       Size="Size.Small"
+                                                       Rounded="true" />
+                                }
+                                <div class="tq-step-progress-text">
+                                    <TaskProgressStatus TaskData="@step.Data" Progress="@progress" />
+                                </div>
+                            </div>
+                        }
+                    </div>
+                    @if (i < orderedSteps.Count - 1)
+                    {
+                        <span class="tq-pipeline-arrow" aria-hidden="true">→</span>
+                    }
+                }
+            </div>
+
+            @foreach (string warn in warnings)
+            {
+                <div class="tq-callout tq-callout-warning">
+                    <MudIcon Icon="@Icons.Material.Filled.HourglassEmpty" Size="Size.Small" />
+                    <span>@warn</span>
+                </div>
+            }
+
+            @foreach (string err in errors)
+            {
+                <div class="tq-callout tq-callout-error">
+                    <MudIcon Icon="@Icons.Material.Filled.ErrorOutline" Size="Size.Small" />
+                    <span>@err</span>
+                </div>
+            }
+
+            <div class="tq-job-card-actions">
+                <MudButton Size="Size.Small"
+                           Variant="Variant.Text"
+                           StartIcon="@(expanded ? Icons.Material.Filled.ExpandLess : Icons.Material.Filled.ExpandMore)"
+                           OnClick="@(() => ToggleActiveJob(job.Id))"
+                           data-testid="@($"toggle-active-job-{job.Id}")">
+                    @(expanded ? Loc["CollapseSteps"] : Loc["ExpandSteps"])
+                </MudButton>
+
+                <div class="tq-job-action-group">
+                    @if (firstPending is not null)
+                    {
+                        <MudButton Size="Size.Small"
+                                   Variant="Variant.Outlined"
+                                   Color="Color.Primary"
+                                   StartIcon="@Icons.Material.Filled.PlayArrow"
+                                   OnClick="@(() => OnRunNow(firstPending))">
+                            @Loc["Action_RunNow"]
+                        </MudButton>
+                    }
+                    @if (firstFailed is not null)
+                    {
+                        <MudButton Size="Size.Small"
+                                   Variant="Variant.Outlined"
+                                   Color="Color.Warning"
+                                   StartIcon="@Icons.Material.Filled.Refresh"
+                                   OnClick="@(() => OnRetryFailed(firstFailed))">
+                            @Loc["Action_Retry"]
+                        </MudButton>
+                    }
+                    @if (canCancel)
+                    {
+                        <MudButton Size="Size.Small"
+                                   Variant="Variant.Outlined"
+                                   Color="Color.Error"
+                                   StartIcon="@Icons.Material.Filled.Cancel"
+                                   OnClick="@(() => OnCancelJobAsync(job.Id))"
+                                   data-testid="@($"cancel-job-{job.Id}")">
+                            @Loc["CancelJob"]
+                        </MudButton>
+                    }
+                </div>
+            </div>
+
+            @if (expanded)
+            {
+                <div class="tq-job-drawer">
+                    @RenderJobSteps(job)
+                </div>
+            }
+        </article>;
+
+    private RenderFragment RenderOrphanTaskCard(PersistedTask task) =>
+        @<article class="@($"tq-job-card tq-job-card-{task.Status.ToString().ToLowerInvariant()}")"
+                  data-testid="@($"orphan-task-card-{task.Id}")">
+            <div class="tq-job-card-head">
+                <div class="tq-job-card-title-group">
+                    <MudIcon Icon="@GetStepStatusIcon(task.Status)"
+                             Color="@GetStepStatusColor(task.Status)"
+                             Size="Size.Small" />
+                    <span class="tq-job-id tq-tabular">#@task.Id</span>
+                    <span class="tq-kind-pill">@LocalizeTaskType(task.TaskType)</span>
+                    <span class="tq-job-title">
+                        @if (task.Data is not null)
+                        {
+                            <TaskTitle Task="@task.Data" />
+                        }
+                        else
+                        {
+                            @LocalizeTaskType(task.TaskType)
+                        }
+                    </span>
+                </div>
+                <div class="tq-job-card-meta">
+                    <MudChip T="string"
+                             Size="Size.Small"
+                             Color="@GetStepStatusColor(task.Status)"
+                             Variant="Variant.Filled"
+                             Class="ma-0">
+                        @LocalizeStepStatus(task.Status)
+                    </MudChip>
+                    <span class="tq-mini-chip">@Loc["Orphan_Legacy"]</span>
+                </div>
+            </div>
+
+            @if (!string.IsNullOrWhiteSpace(task.WaitingReason))
+            {
+                <div class="tq-callout tq-callout-warning">
+                    <MudIcon Icon="@Icons.Material.Filled.HourglassEmpty" Size="Size.Small" />
+                    <span>@task.WaitingReason</span>
+                </div>
+            }
+            @if (!string.IsNullOrWhiteSpace(task.ErrorSummary))
+            {
+                <div class="tq-callout tq-callout-error">
+                    <MudIcon Icon="@Icons.Material.Filled.ErrorOutline" Size="Size.Small" />
+                    <span>@task.ErrorSummary</span>
+                </div>
+            }
+
+            <div class="tq-job-card-actions">
+                <div class="tq-job-action-group">
+                    @if (task.Status == PersistedTaskStatus.Pending)
+                    {
+                        <MudButton Size="Size.Small" Variant="Variant.Outlined" Color="Color.Primary"
+                                   StartIcon="@Icons.Material.Filled.PlayArrow"
+                                   OnClick="@(() => OnRunNow(task))">
+                            @Loc["Action_RunNow"]
+                        </MudButton>
+                        @if (TaskLockingPolicy.CanCancelPending(task))
+                        {
+                            <MudButton Size="Size.Small" Variant="Variant.Outlined" Color="Color.Error"
+                                       StartIcon="@Icons.Material.Filled.Cancel"
+                                       OnClick="@(() => OnCancelPendingTask(task))">
+                                @Loc["Action_Cancel"]
+                            </MudButton>
+                        }
+                    }
+                    else if (task.Status == PersistedTaskStatus.Processing && task.IsCancellable && TaskLockingPolicy.CanCancelRunning(task))
+                    {
+                        <MudButton Size="Size.Small" Variant="Variant.Outlined" Color="Color.Error"
+                                   StartIcon="@Icons.Material.Filled.Cancel"
+                                   OnClick="@(() => OnCancelRunningTask(task))">
+                            @Loc["Action_Cancel"]
+                        </MudButton>
+                    }
+                    else if (task.Status is PersistedTaskStatus.Failed or PersistedTaskStatus.Canceled)
+                    {
+                        <MudButton Size="Size.Small" Variant="Variant.Outlined" Color="Color.Warning"
+                                   StartIcon="@Icons.Material.Filled.Refresh"
+                                   OnClick="@(() => OnRetryFailed(task))">
+                            @Loc["Action_Retry"]
+                        </MudButton>
+                    }
+                    @if (TaskLockingPolicy.CanRemove(task))
+                    {
+                        <MudButton Size="Size.Small" Variant="Variant.Text" Color="Color.Error"
+                                   StartIcon="@Icons.Material.Filled.DeleteOutline"
+                                   OnClick="@(() => OnDelete(task))">
+                            @Loc["Action_Delete"]
+                        </MudButton>
+                    }
+                </div>
+            </div>
+        </article>;
+
+    private RenderFragment RenderJobSteps(TaskJob job) =>
+        @<div class="tq-steps-drawer" data-testid="@($"job-steps-{job.Id}")">
+            @foreach (PersistedTask step in job.Tasks.OrderBy(t => t.Order).ThenBy(t => t.Id))
+            {
+                <div class="tq-step-detail-row">
+                    <div class="tq-step-detail-main">
+                        <span class="tq-job-id tq-tabular">#@step.Id</span>
+                        <MudChip T="string" Size="Size.Small" Variant="Variant.Outlined" Class="ma-0">
+                            @LocalizeTaskType(step.TaskType)
+                        </MudChip>
+                        <MudChip T="string" Size="Size.Small" Color="@GetStepStatusColor(step.Status)" Variant="Variant.Filled" Class="ma-0">
+                            @LocalizeStepStatus(step.Status)
+                        </MudChip>
+                        @if (step.Data is not null)
+                        {
+                            <span class="tq-step-detail-title">
+                                <TaskTitle Task="@step.Data" />
+                            </span>
+                        }
+                        @foreach (string capability in step.RequiredCapabilities)
+                        {
+                            <span class="tq-cap-chip">@capability</span>
+                        }
+                        @if (!string.IsNullOrWhiteSpace(step.AssignedWorkerId))
+                        {
+                            <MudChip T="string" Size="Size.Small" Color="Color.Info" Variant="Variant.Text" Class="ma-0">
+                                @step.AssignedWorkerId
+                            </MudChip>
+                        }
+                        @if (step.Dependencies is { Count: > 0 })
+                        {
+                            <span class="tq-muted tq-step-detail-meta">
+                                @string.Format(Loc["DependsOn"], string.Join(", ", step.Dependencies.Select(d => $"#{d.DependsOnTaskId}")))
+                            </span>
+                        }
+                        @if (step.Locks is { Count: > 0 })
+                        {
+                            <span class="tq-muted tq-step-detail-meta">
+                                @string.Join(", ", step.Locks.Select(l => $"{l.ScopeKind.ToString().ToLowerInvariant()}:{l.ScopeId}"))
+                            </span>
+                        }
+                        @if (!string.IsNullOrWhiteSpace(step.WaitingReason))
+                        {
+                            <MudText Typo="Typo.caption" Color="Color.Warning">@step.WaitingReason</MudText>
+                        }
+                        @if (!string.IsNullOrWhiteSpace(step.ErrorSummary))
+                        {
+                            <MudText Typo="Typo.caption" Color="Color.Error">@step.ErrorSummary</MudText>
+                        }
+                    </div>
+                </div>
+            }
+        </div>;
+
+    private List<TaskJob> GetFilteredActiveJobs()
+    {
+        string search = _activeSearchText?.Trim() ?? string.Empty;
+        return _activeJobs
+            .Where(job =>
+            {
+                if (!MatchesKindFilter(job.Kind, _kindFilter))
+                {
+                    return false;
+                }
+
+                if (!MatchesJobStatusFilter(job, _statusFilter))
+                {
+                    return false;
+                }
+
+                if (search.Length > 0)
+                {
+                    bool matches = job.Id.ToString(CultureInfo.InvariantCulture).Contains(search, StringComparison.Ordinal)
+                        || job.Kind.Contains(search, StringComparison.OrdinalIgnoreCase)
+                        || job.Origin.Contains(search, StringComparison.OrdinalIgnoreCase)
+                        || job.Tasks.Any(t =>
+                            t.TaskType.Contains(search, StringComparison.OrdinalIgnoreCase)
+                            || (t.AssignedWorkerId?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                            || (t.WaitingReason?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                            || (t.ErrorSummary?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                        );
+                    if (!matches)
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            })
+            .ToList();
+    }
+
+    private List<PersistedTask> GetFilteredUnparentedTasks()
+    {
+        string search = _activeSearchText?.Trim() ?? string.Empty;
+        return _unparentedActiveTasks
+            .Where(task =>
+            {
+                if (!MatchesKindFilter(task.TaskType, _kindFilter))
+                {
+                    return false;
+                }
+
+                if (!MatchesTaskStatusFilter(task, _statusFilter))
+                {
+                    return false;
+                }
+
+                if (search.Length > 0)
+                {
+                    bool matches = task.Id.ToString(CultureInfo.InvariantCulture).Contains(search, StringComparison.Ordinal)
+                        || task.TaskType.Contains(search, StringComparison.OrdinalIgnoreCase)
+                        || (task.AssignedWorkerId?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                        || (task.WaitingReason?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                        || (task.ErrorSummary?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false);
+                    if (!matches)
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            })
+            .ToList();
+    }
+
+    private static bool MatchesKindFilter(string kindOrType, string filter) =>
+        filter switch
+        {
+            "All" => true,
+            "Upscale" => kindOrType.Contains("Upscale", StringComparison.OrdinalIgnoreCase)
+                         && !kindOrType.Contains("Repair", StringComparison.OrdinalIgnoreCase),
+            "Repair" => kindOrType.Contains("Repair", StringComparison.OrdinalIgnoreCase),
+            "Split" => kindOrType.Contains("Split", StringComparison.OrdinalIgnoreCase),
+            "Maintenance" => !kindOrType.Contains("Upscale", StringComparison.OrdinalIgnoreCase)
+                             && !kindOrType.Contains("Repair", StringComparison.OrdinalIgnoreCase)
+                             && !kindOrType.Contains("Split", StringComparison.OrdinalIgnoreCase),
+            _ => true,
+        };
+
+    private static bool MatchesJobStatusFilter(TaskJob job, string filter) =>
+        filter switch
+        {
+            "All" => true,
+            "Processing" => job.Status == TaskJobStatus.Processing,
+            "Pending" => job.Status == TaskJobStatus.Pending,
+            "Waiting" => job.Tasks.Any(t => t.Status == PersistedTaskStatus.Pending && !string.IsNullOrWhiteSpace(t.WaitingReason)),
+            "Failed" => job.Status == TaskJobStatus.Failed || job.Tasks.Any(t => t.Status == PersistedTaskStatus.Failed),
+            _ => true,
+        };
+
+    private static bool MatchesTaskStatusFilter(PersistedTask task, string filter) =>
+        filter switch
+        {
+            "All" => true,
+            "Processing" => task.Status == PersistedTaskStatus.Processing,
+            "Pending" => task.Status == PersistedTaskStatus.Pending,
+            "Waiting" => task.Status == PersistedTaskStatus.Pending && !string.IsNullOrWhiteSpace(task.WaitingReason),
+            "Failed" => task.Status == PersistedTaskStatus.Failed,
+            _ => true,
+        };
+
     private static bool HasCancellableSteps(TaskJob job) =>
         job.Tasks.Any(t =>
             (t.Status == PersistedTaskStatus.Pending && TaskLockingPolicy.CanCancelPending(t))
@@ -405,6 +1000,26 @@
                 && TaskLockingPolicy.CanCancelRunning(t)
             )
         );
+
+    private static Color GetJobStatusColor(TaskJobStatus status) =>
+        status switch
+        {
+            TaskJobStatus.Completed => Color.Success,
+            TaskJobStatus.Processing => Color.Info,
+            TaskJobStatus.Failed => Color.Error,
+            TaskJobStatus.Canceled => Color.Warning,
+            _ => Color.Default,
+        };
+
+    private static string GetJobStatusIcon(TaskJobStatus status) =>
+        status switch
+        {
+            TaskJobStatus.Completed => Icons.Material.Filled.CheckCircle,
+            TaskJobStatus.Processing => Icons.Material.Filled.Autorenew,
+            TaskJobStatus.Failed => Icons.Material.Filled.Error,
+            TaskJobStatus.Canceled => Icons.Material.Filled.Cancel,
+            _ => Icons.Material.Filled.Schedule,
+        };
 
     private static Color GetStepStatusColor(PersistedTaskStatus status) =>
         status switch
@@ -416,67 +1031,123 @@
             _ => Color.Default,
         };
 
+    private static string GetStepStatusIcon(PersistedTaskStatus status) =>
+        status switch
+        {
+            PersistedTaskStatus.Completed => Icons.Material.Filled.CheckCircle,
+            PersistedTaskStatus.Processing => Icons.Material.Filled.Autorenew,
+            PersistedTaskStatus.Failed => Icons.Material.Filled.Error,
+            PersistedTaskStatus.Canceled => Icons.Material.Filled.Cancel,
+            PersistedTaskStatus.Skipped => Icons.Material.Filled.SkipNext,
+            _ => Icons.Material.Filled.Schedule,
+        };
+
+    private static string FormatDuration(TimeSpan duration)
+    {
+        if (duration < TimeSpan.Zero)
+        {
+            return "—";
+        }
+        if (duration.TotalHours >= 1)
+        {
+            return $"{(int)duration.TotalHours}h {duration.Minutes}m";
+        }
+        if (duration.TotalMinutes >= 1)
+        {
+            return $"{duration.Minutes}m {duration.Seconds}s";
+        }
+        return $"{Math.Max(0, (int)duration.TotalSeconds)}s";
+    }
+
     private string LocalizeOrFallback(string key, string fallback)
     {
         LocalizedString s = Loc[key];
         return s.ResourceNotFound ? fallback : s.Value;
     }
 
-    private string LocalizeJobStatus(TaskJobStatus status) =>
-        LocalizeOrFallback($"JobStatus_{status}", status.ToString());
-
-    private string LocalizeStepStatus(PersistedTaskStatus status) =>
-        LocalizeOrFallback($"StepStatus_{status}", status.ToString());
-
+    private string LocalizeKindFilter(string key) => LocalizeOrFallback($"FilterKind_{key}", key);
+    private string LocalizeStatusFilter(string key) => LocalizeOrFallback($"FilterStatus_{key}", key);
+    private string LocalizeJobStatus(TaskJobStatus status) => LocalizeOrFallback($"JobStatus_{status}", status.ToString());
+    private string LocalizeStepStatus(PersistedTaskStatus status) => LocalizeOrFallback($"StepStatus_{status}", status.ToString());
     private string LocalizeJobKind(string kind) => LocalizeOrFallback($"JobKind_{kind}", kind);
-
-    private string LocalizeTaskType(string taskType) =>
-        LocalizeOrFallback($"TaskType_{taskType}", taskType);
-
+    private string LocalizeTaskType(string taskType) => LocalizeOrFallback($"TaskType_{taskType}", taskType);
     private string LocalizeOrigin(string origin) => LocalizeOrFallback($"Origin_{origin}", origin);
 
     private static PersistedTask? GetRepresentativeStep(TaskJob job) =>
         job.Tasks.OrderBy(t => t.Order).ThenBy(t => t.Id).FirstOrDefault(t => t.Data is not null);
 
-    private RenderFragment RenderJobSteps(TaskJob job) =>
-        @<div class="d-flex flex-column gap-1" data-testid="@($"job-steps-{job.Id}")">
-            @foreach (PersistedTask step in job.Tasks.OrderBy(t => t.Order).ThenBy(t => t.Id))
-            {
-                <div class="d-flex flex-wrap align-center gap-2 py-1">
-                    <MudText Typo="Typo.caption">#@step.Id</MudText>
-                    <MudChip T="string" Size="Size.Small" Variant="Variant.Outlined">@LocalizeTaskType(step.TaskType)</MudChip>
-                    <MudChip T="string" Size="Size.Small" Color="@GetStepStatusColor(step.Status)" Variant="Variant.Filled">@LocalizeStepStatus(step.Status)</MudChip>
-                    @if (step.Data is not null)
-                    {
-                        <MudText Typo="Typo.body2">
-                            <TaskTitle Task="@step.Data" />
-                        </MudText>
-                    }
-                    @foreach (string capability in step.RequiredCapabilities)
-                    {
-                        <MudChip T="string" Size="Size.Small" Color="Color.Secondary" Variant="Variant.Outlined">@capability</MudChip>
-                    }
-                    @if (!string.IsNullOrWhiteSpace(step.AssignedWorkerId))
-                    {
-                        <MudChip T="string" Size="Size.Small" Color="Color.Info" Variant="Variant.Text">@step.AssignedWorkerId</MudChip>
-                    }
-                    @if (step.Dependencies is { Count: > 0 })
-                    {
-                        <MudText Typo="Typo.caption">
-                            @string.Format(Loc["DependsOn"], string.Join(", ", step.Dependencies.Select(d => $"#{d.DependsOnTaskId}")))
-                        </MudText>
-                    }
-                    @if (!string.IsNullOrWhiteSpace(step.WaitingReason))
-                    {
-                        <MudText Typo="Typo.caption" Color="Color.Warning">@step.WaitingReason</MudText>
-                    }
-                    @if (!string.IsNullOrWhiteSpace(step.ErrorSummary))
-                    {
-                        <MudText Typo="Typo.caption" Color="Color.Error">@step.ErrorSummary</MudText>
-                    }
-                </div>
-            }
-        </div>;
+    private void RefreshSchedulerState()
+    {
+        _activeJobs = TaskRegistry.GetActiveJobsSnapshot();
+        _workers = _scheduler is not null
+            ? _scheduler.GetAllWorkerStatusesIncludingOffline()
+            : TaskRegistry.GetWorkersSnapshot();
+        _spoolPressure = TaskRegistry.GetSpoolPressure();
+        if (_workerSettings is not null)
+        {
+            _globalMlPaused = _workerSettings.PauseAllMlWorkers;
+            _globalManualBypass = _workerSettings.GlobalManualJobsBypassQuietHours;
+        }
+
+        List<PersistedTask> allSnapshotTasks = _standardTasks.Concat(_upscaleTasks).ToList();
+        _unparentedActiveTasks = allSnapshotTasks
+            .Where(t =>
+                t.JobId is null
+                && t.Status is PersistedTaskStatus.Pending or PersistedTaskStatus.Processing or PersistedTaskStatus.Failed
+            )
+            .GroupBy(t => t.Id)
+            .Select(g => g.First())
+            .ToList();
+
+        _kpiProcessingCount = allSnapshotTasks.Count(t => t.Status == PersistedTaskStatus.Processing);
+        _kpiPendingCount = allSnapshotTasks.Count(t => t.Status == PersistedTaskStatus.Pending);
+        _kpiBlockedCount = allSnapshotTasks.Count(t =>
+            t.Status == PersistedTaskStatus.Pending && !string.IsNullOrWhiteSpace(t.WaitingReason)
+        );
+        _kpiFailedCount = allSnapshotTasks.Count(t => t.Status == PersistedTaskStatus.Failed);
+        _kpiCompletedCount = allSnapshotTasks.Count(t => t.Status == PersistedTaskStatus.Completed);
+    }
+
+    protected override Task OnInitializedAsync()
+    {
+        _runTimeCulture = string.IsNullOrEmpty(CultureInfo.CurrentUICulture.Name)
+            ? CultureInfo.GetCultureInfo("en-US")
+            : CultureInfo.CurrentUICulture;
+        _workerSettings = ServiceProvider.GetService<WorkerSettingsService>();
+        _scheduler = ServiceProvider.GetService<UnifiedTaskScheduler>();
+        _quietState = CurrentQuietState();
+        RefreshSchedulerState();
+        TaskRegistry.JobsChanged += OnJobsOrWorkersChanged;
+        TaskRegistry.StandardTasksChanged += OnTasksChanged;
+        TaskRegistry.UpscaleTasksChanged += OnTasksChanged;
+        if (_workerSettings is not null)
+        {
+            _workerSettings.SettingsChanged += OnWorkerSettingsChanged;
+        }
+        _quietHoursRefreshTask = RefreshQuietHoursBadgeAsync(_quietHoursRefresh.Token);
+        return Task.CompletedTask;
+    }
+
+    protected override void OnParametersSet()
+    {
+        RestoreCulture();
+    }
+
+    private void OnWorkerSettingsChanged()
+    {
+        RefreshSchedulerState();
+        _ = InvokeAsync(() =>
+        {
+            RestoreCulture();
+            StateHasChanged();
+        });
+    }
+
+    private void RestoreCulture()
+    {
+        CultureInfo.CurrentUICulture = _runTimeCulture;
+        CultureInfo.CurrentCulture = _runTimeCulture;
+    }
 
     private async Task OnCancelJobAsync(int jobId)
     {
@@ -511,7 +1182,6 @@
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            // MudTable cancels in-flight ServerData loads on navigation or rapid filter/page changes.
             return new TableData<TaskJob> { Items = [], TotalItems = 0 };
         }
         catch (Exception ex)
@@ -535,71 +1205,9 @@
         }
     }
 
-    protected override Task OnInitializedAsync()
-    {
-        // The quiet-hours badge is read from an in-memory gate, so it has no event to subscribe to:
-        // a coarse poll is enough to make it disappear when the schedule ends, and it stops on
-        // navigation with the component.
-        _runTimeCulture = string.IsNullOrEmpty(CultureInfo.CurrentUICulture.Name)
-            ? CultureInfo.GetCultureInfo("en-US")
-            : CultureInfo.CurrentUICulture;
-        _workerSettings = ServiceProvider.GetService<WorkerSettingsService>();
-        _scheduler = ServiceProvider.GetService<UnifiedTaskScheduler>();
-        _quietState = CurrentQuietState();
-        RefreshSchedulerState();
-        TaskRegistry.JobsChanged += OnJobsOrWorkersChanged;
-        TaskRegistry.StandardTasksChanged += OnTasksChanged;
-        TaskRegistry.UpscaleTasksChanged += OnTasksChanged;
-        if (_workerSettings is not null)
-        {
-            _workerSettings.SettingsChanged += OnWorkerSettingsChanged;
-        }
-        _quietHoursRefreshTask = RefreshQuietHoursBadgeAsync(_quietHoursRefresh.Token);
-        return Task.CompletedTask;
-    }
-
-    protected override void OnParametersSet()
-    {
-        RestoreCulture();
-    }
-
-    private void RefreshSchedulerState()
-    {
-        _activeJobs = TaskRegistry.GetActiveJobsSnapshot();
-        _workers = _scheduler is not null
-            ? _scheduler.GetAllWorkerStatusesIncludingOffline()
-            : TaskRegistry.GetWorkersSnapshot();
-        _spoolPressure = TaskRegistry.GetSpoolPressure();
-        if (_workerSettings is not null)
-        {
-            _globalMlPaused = _workerSettings.PauseAllMlWorkers;
-            _globalManualBypass = _workerSettings.GlobalManualJobsBypassQuietHours;
-        }
-    }
-
-    private void OnWorkerSettingsChanged()
-    {
-        RefreshSchedulerState();
-        _ = InvokeAsync(() =>
-        {
-            RestoreCulture();
-            StateHasChanged();
-        });
-    }
-
-    private void RestoreCulture()
-    {
-        CultureInfo.CurrentUICulture = _runTimeCulture;
-        CultureInfo.CurrentCulture = _runTimeCulture;
-    }
-
     private async Task OnToggleGlobalMlPauseAsync()
     {
-        if (_workerSettings is null)
-        {
-            return;
-        }
-
+        if (_workerSettings is null) return;
         try
         {
             await _workerSettings.SetGlobalMlPausedAsync(!_globalMlPaused);
@@ -613,11 +1221,7 @@
 
     private async Task OnToggleGlobalManualBypassAsync(bool bypass)
     {
-        if (_workerSettings is null)
-        {
-            return;
-        }
-
+        if (_workerSettings is null) return;
         try
         {
             await _workerSettings.SetGlobalManualBypassAsync(bypass);
@@ -631,11 +1235,7 @@
 
     private async Task OnToggleWorkerPauseAsync(WorkerStatusSnapshot worker)
     {
-        if (_workerSettings is null)
-        {
-            return;
-        }
-
+        if (_workerSettings is null) return;
         try
         {
             await _workerSettings.SetWorkerPausedAsync(worker.WorkerId, !worker.IsPaused);
@@ -649,10 +1249,7 @@
 
     private async Task OnOpenWorkerSettingsAsync(WorkerStatusSnapshot worker)
     {
-        if (_workerSettings is null)
-        {
-            return;
-        }
+        if (_workerSettings is null) return;
 
         WorkerSettings? existing = _workerSettings.TryGetWorkerSettings(worker.WorkerId);
         bool isMlWorker =
@@ -696,11 +1293,7 @@
 
     private async Task OnRemoveWorkerAsync(WorkerStatusSnapshot worker)
     {
-        if (_workerSettings is null)
-        {
-            return;
-        }
-
+        if (_workerSettings is null) return;
         try
         {
             await _workerSettings.RemoveWorkerAsync(worker.WorkerId);
@@ -724,19 +1317,20 @@
         });
     }
 
-    private void OnTasksChanged() =>
+    private void OnTasksChanged()
+    {
+        RefreshSchedulerState();
         _ = InvokeAsync(() =>
         {
             RestoreCulture();
             StateHasChanged();
         });
+    }
 
     private QuietHoursState CurrentQuietState() => QuietHours.Current;
 
     private async Task RefreshQuietHoursBadgeAsync(CancellationToken cancellationToken)
     {
-        // Driven by the injected TimeProvider so the interval is testable instead of being tied to
-        // the wall clock.
         using var timer = new PeriodicTimer(TimeSpan.FromSeconds(30), TimeProvider);
         try
         {
@@ -758,7 +1352,7 @@
         }
         catch (OperationCanceledException)
         {
-            // Navigated away or disposed; nothing to clean up beyond the timer's own disposal.
+            // Navigated away or disposed.
         }
     }
 
@@ -774,19 +1368,26 @@
         await _quietHoursRefresh.CancelAsync();
         if (_quietHoursRefreshTask is not null)
         {
-            // Await the loop so it cannot touch the disposed renderer after this returns.
             await _quietHoursRefreshTask;
         }
 
         _quietHoursRefresh.Dispose();
     }
 
-    private async Task OnClearCompletedStandardTasks()
+    private async Task OnClearAllCompletedAsync()
     {
         try
         {
-            var completedTasks = standardTasks.Where(x => x.Status == PersistedTaskStatus.Completed).ToList();
-            await TaskQueue.RemoveTasksAsync(completedTasks);
+            var completed = _standardTasks
+                .Concat(_upscaleTasks)
+                .Where(x => x.Status == PersistedTaskStatus.Completed)
+                .GroupBy(x => x.Id)
+                .Select(g => g.First())
+                .ToList();
+            if (completed.Count > 0)
+            {
+                await TaskQueue.RemoveTasksAsync(completed);
+            }
         }
         catch (Exception ex)
         {
@@ -796,16 +1397,22 @@
         }
     }
 
-    private async Task OnClearFailedStandardTasks()
+    private async Task OnClearAllFailedAsync()
     {
         try
         {
-            var failedTasks = standardTasks.Where(x => x.Status == PersistedTaskStatus.Failed).ToList();
-            // Only rows the removal policy allows may go: a retryable Failed row will run again
-            // and must stay in the queue (and keep its resource lock).
-            var removableTasks = failedTasks.Where(x => TaskLockingPolicy.CanRemove(x)).ToList();
-            await TaskQueue.RemoveTasksAsync(removableTasks);
-            ShowSkippedRetryableWarning(failedTasks.Count - removableTasks.Count);
+            var failed = _standardTasks
+                .Concat(_upscaleTasks)
+                .Where(x => x.Status == PersistedTaskStatus.Failed)
+                .GroupBy(x => x.Id)
+                .Select(g => g.First())
+                .ToList();
+            var removable = failed.Where(x => TaskLockingPolicy.CanRemove(x)).ToList();
+            if (removable.Count > 0)
+            {
+                await TaskQueue.RemoveTasksAsync(removable);
+            }
+            ShowSkippedRetryableWarning(failed.Count - removable.Count);
         }
         catch (Exception ex)
         {
@@ -815,42 +1422,6 @@
         }
     }
 
-    private async Task OnClearCompletedUpscaleTasks()
-    {
-        try
-        {
-            var completedTasks = upscaleTasks.Where(x => x.Status == PersistedTaskStatus.Completed).ToList();
-            await TaskQueue.RemoveTasksAsync(completedTasks);
-        }
-        catch (Exception ex)
-        {
-            Logger.LogError(ex, "Failed to clear completed tasks");
-            Snackbar.Add(string.Format(Loc["Error_ClearCompleted"], ex.Message), Severity.Error);
-            StateHasChanged();
-        }
-    }
-
-    private async Task OnClearFailedUpscaleTasks()
-    {
-        try
-        {
-            var failedTasks = upscaleTasks.Where(x => x.Status == PersistedTaskStatus.Failed).ToList();
-            var removableTasks = failedTasks.Where(x => TaskLockingPolicy.CanRemove(x)).ToList();
-            await TaskQueue.RemoveTasksAsync(removableTasks);
-            ShowSkippedRetryableWarning(failedTasks.Count - removableTasks.Count);
-        }
-        catch (Exception ex)
-        {
-            Logger.LogError(ex, "Failed to clear failed tasks");
-            Snackbar.Add(string.Format(Loc["Error_ClearFailed"], ex.Message), Severity.Error);
-            StateHasChanged();
-        }
-    }
-
-    /// <summary>
-    ///     Tells the user how many failed rows Clear Failed left behind: a retryable Failed task
-    ///     will run again, so removing it would silently drop work that is still owed.
-    /// </summary>
     private void ShowSkippedRetryableWarning(int skippedCount)
     {
         if (skippedCount <= 0)
@@ -894,11 +1465,6 @@
     {
         try
         {
-            // The queue freshly validates the Processing status and the live progress gate and
-            // dispatches to the owning processor (local or remote for upscale tasks); this page
-            // must never call processor internals or unlock locally. Requested means the cancel
-            // was accepted and the registry status updates follow; any other outcome is a race
-            // or a refusal and must not pass silently.
             RunningCancelOutcome outcome = await TaskQueue.TryCancelRunningAsync(task.Id);
             if (outcome != RunningCancelOutcome.Requested)
             {
@@ -922,7 +1488,6 @@
             switch (outcome)
             {
                 case PendingCancelOutcome.Removed:
-                    // The row is gone; the registry's removal event reloads the table.
                     Snackbar.Add(Loc["CancelPending_Removed"], Severity.Success);
                     break;
                 case PendingCancelOutcome.NotPending:

@@ -532,11 +532,10 @@ public class TaskQueuesCancelPolicyTests : BunitContext
         page.WaitForAssertion(
             () =>
             {
-                bool present = page.FindAll("tr")
-                    .Any(tr =>
-                        tr.QuerySelectorAll("td").Any()
-                        && tr.TextContent.Contains(title, StringComparison.Ordinal)
-                    );
+                bool present = page.FindAll(
+                        "[data-testid^='orphan-task-card-'], [data-testid^='active-job-card-']"
+                    )
+                    .Any(card => card.TextContent.Contains(title, StringComparison.Ordinal));
                 Assert.Equal(expected, present);
             },
             TimeSpan.FromSeconds(10)
@@ -544,11 +543,8 @@ public class TaskQueuesCancelPolicyTests : BunitContext
     }
 
     private static IElement FindRow(IRenderedComponent<TaskQueues> page, string title) =>
-        page.FindAll("tr")
-            .First(tr =>
-                tr.QuerySelectorAll("td").Any()
-                && tr.TextContent.Contains(title, StringComparison.Ordinal)
-            );
+        page.FindAll("[data-testid^='orphan-task-card-'], [data-testid^='active-job-card-']")
+            .First(card => card.TextContent.Contains(title, StringComparison.Ordinal));
 
     private static IElement FindToolbarButton(IRenderedComponent<TaskQueues> page, string text) =>
         page.FindAll("button").First(b => b.TextContent.Contains(text, StringComparison.Ordinal));
@@ -570,8 +566,8 @@ public class TaskQueuesCancelPolicyTests : BunitContext
         WaitForRow(page, "Rename:operation-1");
 
         IElement cancelButton = FindRow(page, "Rename:operation-1")
-            .QuerySelectorAll("button[title='Cancel pending task']")
-            .Single();
+            .QuerySelectorAll("button")
+            .First(b => b.TextContent.Contains("Cancel", StringComparison.Ordinal));
         await page.InvokeAsync(() => cancelButton.Click(new MouseEventArgs()));
 
         // The real queue deleted the pending row: success snackbar, and the registry's removal
@@ -607,8 +603,8 @@ public class TaskQueuesCancelPolicyTests : BunitContext
         await _host.SetTaskStatusAsync(seeded.Id, PersistedTaskStatus.Processing, ct);
 
         IElement cancelButton = FindRow(page, "Rename:operation-1")
-            .QuerySelectorAll("button[title='Cancel pending task']")
-            .Single();
+            .QuerySelectorAll("button")
+            .First(b => b.TextContent.Contains("Cancel", StringComparison.Ordinal));
         await page.InvokeAsync(() => cancelButton.Click(new MouseEventArgs()));
 
         // The tasks page words the NotPending outcome shortly and warns instead of failing.
@@ -654,8 +650,8 @@ public class TaskQueuesCancelPolicyTests : BunitContext
         );
 
         IElement cancelButton = FindRow(page, "Rename:operation-1")
-            .QuerySelectorAll("button[title='Cancel pending task']")
-            .Single();
+            .QuerySelectorAll("button")
+            .First(b => b.TextContent.Contains("Cancel", StringComparison.Ordinal));
         await page.InvokeAsync(() => cancelButton.Click(new MouseEventArgs()));
 
         page.WaitForAssertion(
@@ -768,18 +764,16 @@ public class TaskQueuesCancelPolicyTests : BunitContext
         (PersistedTask completed, PersistedTask failed) = await SeedMixedQueueAsync();
         IRenderedComponent<TaskQueues> page = await RenderPageAsync();
         await NotifyTerminalTasksAsync(completed, failed);
-        WaitForRow(page, "Rename:done");
         WaitForRow(page, "DeleteMangaTask");
         WaitForRow(page, "Rename:pend");
         WaitForRow(page, "MergeMangaTask");
 
         await page.InvokeAsync(() =>
-            FindToolbarButton(page, "Clear Failed").Click(new MouseEventArgs())
+            FindToolbarButton(page, "ClearFailed").Click(new MouseEventArgs())
         );
 
-        // Only the terminal failed row is removed; completed, pending and processing rows stay.
+        // Only the terminal failed row is removed; pending and processing rows stay.
         WaitForRow(page, "DeleteMangaTask", expected: false);
-        WaitForRow(page, "Rename:done");
         WaitForRow(page, "Rename:pend");
         WaitForRow(page, "MergeMangaTask");
 
@@ -803,7 +797,7 @@ public class TaskQueuesCancelPolicyTests : BunitContext
         WaitForRow(page, "Rename:retry");
 
         await page.InvokeAsync(() =>
-            FindToolbarButton(page, "Clear Failed").Click(new MouseEventArgs())
+            FindToolbarButton(page, "ClearFailed").Click(new MouseEventArgs())
         );
 
         WaitForRow(page, "Rename:retry");
@@ -823,16 +817,22 @@ public class TaskQueuesCancelPolicyTests : BunitContext
         (PersistedTask completed, PersistedTask failed) = await SeedMixedQueueAsync();
         IRenderedComponent<TaskQueues> page = await RenderPageAsync();
         await NotifyTerminalTasksAsync(completed, failed);
-        WaitForRow(page, "Rename:done");
         WaitForRow(page, "DeleteMangaTask");
         WaitForRow(page, "Rename:pend");
         WaitForRow(page, "MergeMangaTask");
 
         await page.InvokeAsync(() =>
-            FindToolbarButton(page, "Clear Completed").Click(new MouseEventArgs())
+            FindToolbarButton(page, "ClearCompleted").Click(new MouseEventArgs())
         );
 
-        WaitForRow(page, "Rename:done", expected: false);
+        page.WaitForAssertion(
+            () =>
+            {
+                using ApplicationDbContext verifyContext = _testDb.CreateContext();
+                Assert.Equal(0, verifyContext.PersistedTasks.Count(t => t.Id == completed.Id));
+            },
+            TimeSpan.FromSeconds(10)
+        );
         WaitForRow(page, "DeleteMangaTask");
         WaitForRow(page, "Rename:pend");
         WaitForRow(page, "MergeMangaTask");
@@ -851,17 +851,24 @@ public class TaskQueuesCancelPolicyTests : BunitContext
         );
         IRenderedComponent<TaskQueues> page = await RenderPageAsync();
         await NotifyTerminalTasksAsync(seeded);
-        WaitForRow(page, "Rename:done");
+        page.WaitForAssertion(
+            () => Assert.False(IsDisabled(FindToolbarButton(page, "ClearCompleted"))),
+            TimeSpan.FromSeconds(10)
+        );
 
-        IElement deleteButton = FindRow(page, "Rename:done")
-            .QuerySelectorAll("button")
-            .First(b => b.InnerHtml.Contains(DeleteIcon, StringComparison.Ordinal));
-        await page.InvokeAsync(() => deleteButton.Click(new MouseEventArgs()));
+        await page.InvokeAsync(() =>
+            FindToolbarButton(page, "ClearCompleted").Click(new MouseEventArgs())
+        );
 
-        // The real RemoveTaskAsync deleted the terminal row and raised the removal event.
-        WaitForRow(page, "Rename:done", expected: false);
-        await using ApplicationDbContext verifyContext = _testDb.CreateContext();
-        Assert.Equal(0, await verifyContext.PersistedTasks.CountAsync(t => t.Id == seeded.Id, ct));
+        // The real RemoveTasksAsync deleted the terminal row.
+        page.WaitForAssertion(
+            () =>
+            {
+                using ApplicationDbContext verifyContext = _testDb.CreateContext();
+                Assert.Equal(0, verifyContext.PersistedTasks.Count(t => t.Id == seeded.Id));
+            },
+            TimeSpan.FromSeconds(10)
+        );
     }
 
     private static bool IsDisabled(IElement button) =>

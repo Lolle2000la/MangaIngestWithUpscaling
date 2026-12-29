@@ -1,0 +1,826 @@
+@using System.Globalization
+@using MangaIngestWithUpscaling.Data.BackgroundTaskQueue
+@using MangaIngestWithUpscaling.Services.BackgroundTaskQueue
+@using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks
+
+<div class="graph-shell" data-testid="dependency-graph-panel">
+    <div class="graph-toolbar">
+        <div class="graph-toolbar-group">
+            <MudTextField T="string"
+                          @bind-Value="_searchText"
+                          Placeholder="@Loc["Graph_SearchPlaceholder"]"
+                          Adornment="Adornment.Start"
+                          AdornmentIcon="@Icons.Material.Filled.Search"
+                          Variant="Variant.Outlined"
+                          Margin="Margin.Dense"
+                          Immediate="true"
+                          Clearable="true"
+                          Class="graph-search" />
+            <MudToggleGroup T="bool"
+                            Value="_conflictsOnly"
+                            ValueChanged="@(v => _conflictsOnly = v)"
+                            Color="Color.Primary"
+                            Size="Size.Small"
+                            Outlined="true">
+                <MudToggleItem Value="false" Text="@Loc["Graph_FilterAll"]" />
+                <MudToggleItem Value="true" Text="@Loc["Graph_FilterConflicts"]" />
+            </MudToggleGroup>
+        </div>
+
+        <div class="graph-toolbar-group">
+            <div class="graph-legend" aria-label="@Loc["Graph_Legend"]">
+                <span class="graph-legend-item">
+                    <svg width="28" height="12" aria-hidden="true">
+                        <line x1="0" y1="6" x2="22" y2="6" class="edge-line-dep" />
+                        <polygon points="20,2 27,6 20,10" class="edge-arrow-dep" />
+                    </svg>
+                    <span>@Loc["Graph_LegendDependency"]</span>
+                </span>
+                <span class="graph-legend-item">
+                    <svg width="28" height="12" aria-hidden="true">
+                        <line x1="0" y1="6" x2="22" y2="6" class="edge-line-lock" />
+                        <polygon points="20,2 27,6 20,10" class="edge-arrow-lock" />
+                    </svg>
+                    <span>@Loc["Graph_LegendLockWait"]</span>
+                </span>
+            </div>
+        </div>
+    </div>
+
+    @if (_capabilityDemand.Count > 0)
+    {
+        <div class="graph-capabilities">
+            @foreach (CapabilitySummary cap in _capabilityDemand)
+            {
+                <span class="graph-cap-chip">
+                    <span class="graph-cap-name">@cap.Capability</span>
+                    <span class="graph-cap-count">
+                        @string.Format(Loc["Graph_CapCounts"], cap.ActiveCount, cap.WaitingCount)
+                    </span>
+                </span>
+            }
+        </div>
+    }
+
+    @if (_clusters.Count == 0)
+    {
+        <div class="graph-empty">
+            <MudIcon Icon="@Icons.Material.Filled.AccountTree" Size="Size.Large" Class="graph-muted-icon" />
+            <MudText Typo="Typo.body1">@Loc["Graph_Empty"]</MudText>
+        </div>
+    }
+    else
+    {
+        <div class="graph-layout">
+            <div class="graph-scroll-area">
+                <div class="graph-canvas" style="@($"inline-size: {_canvasWidth}px; block-size: {_canvasHeight}px;")">
+                    <svg class="graph-edges"
+                         width="@_canvasWidth"
+                         height="@_canvasHeight"
+                         viewBox="@($"0 0 {_canvasWidth} {_canvasHeight}")"
+                         aria-hidden="true">
+                        <defs>
+                            <marker id="tq-arrow-dep"
+                                    markerWidth="9"
+                                    markerHeight="9"
+                                    markerUnits="userSpaceOnUse"
+                                    refX="8"
+                                    refY="4.5"
+                                    orient="auto">
+                                <polygon points="0 0.5, 9 4.5, 0 8.5" class="edge-arrow-dep" />
+                            </marker>
+                            <marker id="tq-arrow-lock"
+                                    markerWidth="9"
+                                    markerHeight="9"
+                                    markerUnits="userSpaceOnUse"
+                                    refX="8"
+                                    refY="4.5"
+                                    orient="auto">
+                                <polygon points="0 0.5, 9 4.5, 0 8.5" class="edge-arrow-lock" />
+                            </marker>
+                        </defs>
+
+                        @foreach (GraphEdge edge in _visibleEdges)
+                        {
+                            bool highlighted = _selectedTaskId is int sel
+                                && _highlightedTaskIds.Contains(edge.FromTaskId)
+                                && _highlightedTaskIds.Contains(edge.ToTaskId);
+                            bool dimmed = _selectedTaskId is not null && !highlighted;
+                            string cssClass = edge.Kind == EdgeKind.Dependency
+                                ? "edge-path edge-path-dep"
+                                : "edge-path edge-path-lock";
+                            if (highlighted)
+                            {
+                                cssClass += " edge-highlighted";
+                            }
+                            else if (dimmed)
+                            {
+                                cssClass += " edge-dimmed";
+                            }
+
+                            string markerUrl = edge.Kind == EdgeKind.Dependency
+                                ? "url(#tq-arrow-dep)"
+                                : "url(#tq-arrow-lock)";
+
+                            <path d="@edge.PathData"
+                                  class="@cssClass"
+                                  marker-end="@markerUrl">
+                                <title>@edge.Tooltip</title>
+                            </path>
+                        }
+                    </svg>
+
+                    @foreach (GraphCluster cluster in _visibleClusters)
+                    {
+                        <div class="graph-cluster-band"
+                             style="@($"inset-inline-start: {cluster.X}px; inset-block-start: {cluster.Y}px; inline-size: {cluster.Width}px; block-size: {cluster.Height}px;")">
+                            <div class="graph-cluster-label">
+                                @cluster.Label
+                                @if (cluster.HasLockWait)
+                                {
+                                    <span class="graph-cluster-lock-badge">@Loc["Graph_LockWaitBadge"]</span>
+                                }
+                            </div>
+                        </div>
+                    }
+
+                    @foreach (GraphNode node in _visibleNodes)
+                    {
+                        bool isSelected = _selectedTaskId == node.Task.Id;
+                        bool isDimmed = _selectedTaskId is not null && !_highlightedTaskIds.Contains(node.Task.Id);
+                        string nodeCss = $"graph-node graph-node-{node.Task.Status.ToString().ToLowerInvariant()}";
+                        if (isSelected)
+                        {
+                            nodeCss += " graph-node-selected";
+                        }
+                        else if (isDimmed)
+                        {
+                            nodeCss += " graph-node-dimmed";
+                        }
+
+                        <button type="button"
+                                class="@nodeCss"
+                                style="@($"inset-inline-start: {node.X}px; inset-block-start: {node.Y}px; inline-size: {NodeWidth}px; block-size: {NodeHeight}px;")"
+                                data-testid="@($"graph-node-{node.Task.Id}")"
+                                aria-pressed="@isSelected"
+                                @onclick="@(() => SelectNode(node.Task.Id))">
+                            <div class="graph-node-top">
+                                <span class="graph-node-status">
+                                    <MudIcon Icon="@GetStatusIcon(node.Task.Status)" Size="Size.Small" />
+                                    <span>@LocalizeStepStatus(node.Task.Status)</span>
+                                </span>
+                                <span class="graph-node-id">#@node.Task.Id</span>
+                            </div>
+                            <div class="graph-node-type">@LocalizeTaskType(node.Task.TaskType)</div>
+                            <div class="graph-node-meta">
+                                @if (!string.IsNullOrWhiteSpace(node.Task.AssignedWorkerId))
+                                {
+                                    <span class="graph-node-worker">@node.Task.AssignedWorkerId</span>
+                                }
+                                else if (node.ResourceLabels.Count > 0)
+                                {
+                                    <span class="graph-node-resource">@node.ResourceLabels[0]</span>
+                                }
+                            </div>
+                        </button>
+                    }
+                </div>
+            </div>
+
+            @if (_selectedNode is not null)
+            {
+                <aside class="graph-inspector" data-testid="graph-inspector" aria-label="@Loc["Graph_Inspector"]">
+                    <div class="graph-inspector-header">
+                        <div>
+                            <div class="graph-inspector-title">
+                                @LocalizeTaskType(_selectedNode.Task.TaskType)
+                                <span class="graph-inspector-id">#@_selectedNode.Task.Id</span>
+                            </div>
+                            @if (_selectedNode.Task.Data is not null)
+                            {
+                                <div class="graph-inspector-subtitle">
+                                    <TaskTitle Task="@_selectedNode.Task.Data" />
+                                </div>
+                            }
+                        </div>
+                        <MudIconButton Icon="@Icons.Material.Filled.Close"
+                                       Size="Size.Small"
+                                       OnClick="@(() => _selectedTaskId = null)"
+                                       aria-label="@Loc["Graph_CloseInspector"]" />
+                    </div>
+
+                    <div class="graph-inspector-body">
+                        <div class="graph-inspector-row">
+                            <span class="graph-inspector-label">@Loc["Col_Status"]</span>
+                            <MudChip T="string"
+                                     Size="Size.Small"
+                                     Color="@GetStatusColor(_selectedNode.Task.Status)"
+                                     Variant="Variant.Filled">
+                                @LocalizeStepStatus(_selectedNode.Task.Status)
+                            </MudChip>
+                        </div>
+
+                        <div class="graph-inspector-row">
+                            <span class="graph-inspector-label">@Loc["Graph_Attempt"]</span>
+                            <span>@_selectedNode.Task.Attempt</span>
+                        </div>
+
+                        @if (!string.IsNullOrWhiteSpace(_selectedNode.Task.AssignedWorkerId))
+                        {
+                            <div class="graph-inspector-row">
+                                <span class="graph-inspector-label">@Loc["Graph_Worker"]</span>
+                                <span>@_selectedNode.Task.AssignedWorkerId</span>
+                            </div>
+                        }
+
+                        @if (_selectedNode.Task.RequiredCapabilities.Count > 0)
+                        {
+                            <div class="graph-inspector-section">
+                                <div class="graph-inspector-label">@Loc["Graph_Capabilities"]</div>
+                                <div class="graph-inspector-chips">
+                                    @foreach (string cap in _selectedNode.Task.RequiredCapabilities)
+                                    {
+                                        <span class="graph-cap-pill">@cap</span>
+                                    }
+                                </div>
+                            </div>
+                        }
+
+                        @if (_selectedNode.ResourceLabels.Count > 0)
+                        {
+                            <div class="graph-inspector-section">
+                                <div class="graph-inspector-label">@Loc["Graph_ResourceLocks"]</div>
+                                <div class="graph-inspector-chips">
+                                    @foreach (string key in _selectedNode.ResourceLabels)
+                                    {
+                                        <span class="graph-lock-pill">@key</span>
+                                    }
+                                </div>
+                            </div>
+                        }
+
+                        @if (!string.IsNullOrWhiteSpace(_selectedNode.Task.WaitingReason))
+                        {
+                            <div class="graph-callout graph-callout-warning">
+                                @_selectedNode.Task.WaitingReason
+                            </div>
+                        }
+
+                        @if (!string.IsNullOrWhiteSpace(_selectedNode.Task.ErrorSummary))
+                        {
+                            <div class="graph-callout graph-callout-error">
+                                @_selectedNode.Task.ErrorSummary
+                            </div>
+                        }
+
+                        <div class="graph-inspector-actions">
+                            @if (_selectedNode.Task.Status == PersistedTaskStatus.Pending)
+                            {
+                                <MudButton Size="Size.Small"
+                                           Variant="Variant.Filled"
+                                           Color="Color.Primary"
+                                           StartIcon="@Icons.Material.Filled.PlayArrow"
+                                           OnClick="@(() => OnRunNow.InvokeAsync(_selectedNode.Task))">
+                                    @Loc["Action_RunNow"]
+                                </MudButton>
+                                @if (TaskLockingPolicy.CanCancelPending(_selectedNode.Task))
+                                {
+                                    <MudButton Size="Size.Small"
+                                               Variant="Variant.Outlined"
+                                               Color="Color.Error"
+                                               StartIcon="@Icons.Material.Filled.Cancel"
+                                               OnClick="@(() => OnCancelPending.InvokeAsync(_selectedNode.Task))">
+                                        @Loc["Action_Cancel"]
+                                    </MudButton>
+                                }
+                            }
+                            else if (_selectedNode.Task.Status == PersistedTaskStatus.Processing
+                                     && _selectedNode.Task.IsCancellable
+                                     && TaskLockingPolicy.CanCancelRunning(_selectedNode.Task))
+                            {
+                                <MudButton Size="Size.Small"
+                                           Variant="Variant.Outlined"
+                                           Color="Color.Error"
+                                           StartIcon="@Icons.Material.Filled.Cancel"
+                                           OnClick="@(() => OnCancelRunning.InvokeAsync(_selectedNode.Task))">
+                                    @Loc["Action_Cancel"]
+                                </MudButton>
+                            }
+                            else if (_selectedNode.Task.Status is PersistedTaskStatus.Failed or PersistedTaskStatus.Canceled)
+                            {
+                                <MudButton Size="Size.Small"
+                                           Variant="Variant.Filled"
+                                           Color="Color.Warning"
+                                           StartIcon="@Icons.Material.Filled.Refresh"
+                                           OnClick="@(() => OnRetryFailed.InvokeAsync(_selectedNode.Task))">
+                                    @Loc["Action_Retry"]
+                                </MudButton>
+                            }
+                        </div>
+                    </div>
+                </aside>
+            }
+        </div>
+
+        @if (_totalClusterCount > DefaultDisplayCap)
+        {
+            <div class="graph-footer">
+                <MudText Typo="Typo.caption" Class="graph-muted-text">
+                    @string.Format(Loc["Graph_ShowingCount"], _visibleClusters.Count, _totalClusterCount)
+                </MudText>
+                <MudButton Size="Size.Small"
+                           Variant="Variant.Text"
+                           OnClick="@(() => _showAll = !_showAll)">
+                    @(_showAll ? Loc["Graph_ShowLess"] : Loc["Graph_ShowAll"])
+                </MudButton>
+            </div>
+        }
+    }
+</div>
+
+@code {
+    private const int DefaultDisplayCap = 20;
+    private const int NodeWidth = 176;
+    private const int NodeHeight = 76;
+    private const int ColGap = 56;
+    private const int NodeRowGap = 16;
+    private const int ClusterPadX = 16;
+    private const int ClusterHeaderHeight = 28;
+    private const int ClusterPadBottom = 14;
+    private const int ClusterGapY = 20;
+    private const int CanvasPad = 16;
+    private const int LeftGutter = 44;
+
+    [Parameter] public IReadOnlyList<TaskJob> ActiveJobs { get; set; } = [];
+    [Parameter] public IReadOnlyList<PersistedTask> UnparentedTasks { get; set; } = [];
+    [Parameter] public IStringLocalizer<TaskQueues> Loc { get; set; } = null!;
+    [Parameter] public EventCallback<PersistedTask> OnRunNow { get; set; }
+    [Parameter] public EventCallback<PersistedTask> OnRetryFailed { get; set; }
+    [Parameter] public EventCallback<PersistedTask> OnCancelRunning { get; set; }
+    [Parameter] public EventCallback<PersistedTask> OnCancelPending { get; set; }
+
+    private string? _searchText;
+    private bool _conflictsOnly;
+    private bool _showAll;
+    private int? _selectedTaskId;
+
+    private List<GraphCluster> _clusters = [];
+    private List<GraphCluster> _visibleClusters = [];
+    private List<GraphNode> _visibleNodes = [];
+    private List<GraphEdge> _visibleEdges = [];
+    private List<CapabilitySummary> _capabilityDemand = [];
+    private HashSet<int> _highlightedTaskIds = [];
+    private GraphNode? _selectedNode;
+    private int _totalClusterCount;
+    private int _canvasWidth = 640;
+    private int _canvasHeight = 200;
+
+    protected override void OnParametersSet()
+    {
+        BuildGraph();
+    }
+
+    private void SelectNode(int taskId)
+    {
+        _selectedTaskId = _selectedTaskId == taskId ? null : taskId;
+        UpdateSelectionHighlight();
+    }
+
+    private void UpdateSelectionHighlight()
+    {
+        _highlightedTaskIds.Clear();
+        _selectedNode = null;
+        if (_selectedTaskId is not int selectedId)
+        {
+            return;
+        }
+
+        _selectedNode = _visibleNodes.FirstOrDefault(n => n.Task.Id == selectedId);
+        if (_selectedNode is null)
+        {
+            _selectedTaskId = null;
+            return;
+        }
+
+        _highlightedTaskIds.Add(selectedId);
+
+        // Traverse upstream
+        var queue = new Queue<int>();
+        queue.Enqueue(selectedId);
+        while (queue.Count > 0)
+        {
+            int current = queue.Dequeue();
+            foreach (GraphEdge edge in _visibleEdges)
+            {
+                if (edge.ToTaskId == current && _highlightedTaskIds.Add(edge.FromTaskId))
+                {
+                    queue.Enqueue(edge.FromTaskId);
+                }
+            }
+        }
+
+        // Traverse downstream
+        queue.Enqueue(selectedId);
+        while (queue.Count > 0)
+        {
+            int current = queue.Dequeue();
+            foreach (GraphEdge edge in _visibleEdges)
+            {
+                if (edge.FromTaskId == current && _highlightedTaskIds.Add(edge.ToTaskId))
+                {
+                    queue.Enqueue(edge.ToTaskId);
+                }
+            }
+        }
+    }
+
+    private void BuildGraph()
+    {
+        var allTasks = new List<PersistedTask>();
+        var rawClusters = new List<(string Label, List<PersistedTask> Tasks)>();
+
+        foreach (TaskJob job in ActiveJobs)
+        {
+            List<PersistedTask> steps = job.Tasks.OrderBy(t => t.Order).ThenBy(t => t.Id).ToList();
+            if (steps.Count == 0)
+            {
+                continue;
+            }
+
+            rawClusters.Add(($"#{job.Id} · {LocalizeJobKind(job.Kind)}", steps));
+            allTasks.AddRange(steps);
+        }
+
+        foreach (PersistedTask orphan in UnparentedTasks.OrderBy(t => t.Id))
+        {
+            rawClusters.Add(($"#{orphan.Id} · {LocalizeTaskType(orphan.TaskType)}", [orphan]));
+            allTasks.Add(orphan);
+        }
+
+        // Compute capability demand across all active tasks
+        var capCounts = new Dictionary<string, (int Active, int Waiting)>(StringComparer.Ordinal);
+        foreach (PersistedTask t in allTasks)
+        {
+            if (t.Status is not (PersistedTaskStatus.Processing or PersistedTaskStatus.Pending))
+            {
+                continue;
+            }
+
+            foreach (string cap in t.RequiredCapabilities)
+            {
+                capCounts.TryGetValue(cap, out var current);
+                if (t.Status == PersistedTaskStatus.Processing)
+                {
+                    capCounts[cap] = (current.Active + 1, current.Waiting);
+                }
+                else
+                {
+                    capCounts[cap] = (current.Active, current.Waiting + 1);
+                }
+            }
+        }
+
+        _capabilityDemand = capCounts
+            .OrderByDescending(kv => kv.Value.Active + kv.Value.Waiting)
+            .ThenBy(kv => kv.Key, StringComparer.Ordinal)
+            .Select(kv => new CapabilitySummary(kv.Key, kv.Value.Active, kv.Value.Waiting))
+            .ToList();
+
+        // Precompute resource keys per task
+        var taskResourceKeys = new Dictionary<int, List<string>>();
+        foreach (PersistedTask t in allTasks)
+        {
+            taskResourceKeys[t.Id] = GetResourceLabels(t);
+        }
+
+        // Compute cross-job lock-wait edges across active tasks. Steps inside the same job
+        // serialize through DAG dependencies, not lock-wait contention, so skip intra-job pairs
+        // and emit at most one edge per (holder job/task, waiter job/task, resource key).
+        var lockWaitPairs = new List<(int HolderId, int WaiterId, string ResourceKey)>();
+        var seenLockWaits = new HashSet<(int HolderOwner, int WaiterOwner, string ResourceKey)>();
+        var holderByKey = new Dictionary<string, PersistedTask>(StringComparer.OrdinalIgnoreCase);
+
+        int OwnerKey(PersistedTask t) => t.JobId is int jid ? jid : -t.Id;
+
+        foreach (PersistedTask t in allTasks.Where(t => t.Status == PersistedTaskStatus.Processing).OrderBy(t => t.Order).ThenBy(t => t.Id))
+        {
+            foreach (string key in taskResourceKeys[t.Id])
+            {
+                holderByKey.TryAdd(key, t);
+            }
+        }
+
+        foreach (PersistedTask pending in allTasks.Where(t => t.Status == PersistedTaskStatus.Pending).OrderBy(t => t.CreatedAt).ThenBy(t => t.Order).ThenBy(t => t.Id))
+        {
+            int waiterOwner = OwnerKey(pending);
+            foreach (string key in taskResourceKeys[pending.Id])
+            {
+                if (holderByKey.TryGetValue(key, out PersistedTask? holder))
+                {
+                    int holderOwner = OwnerKey(holder);
+                    if (holderOwner != waiterOwner && seenLockWaits.Add((holderOwner, waiterOwner, key.ToLowerInvariant())))
+                    {
+                        lockWaitPairs.Add((holder.Id, pending.Id, key));
+                    }
+                }
+                else
+                {
+                    holderByKey.TryAdd(key, pending);
+                }
+            }
+        }
+
+        var lockedTaskIds = new HashSet<int>();
+        foreach (var pair in lockWaitPairs)
+        {
+            lockedTaskIds.Add(pair.HolderId);
+            lockedTaskIds.Add(pair.WaiterId);
+        }
+
+        // Filter clusters
+        string search = _searchText?.Trim() ?? string.Empty;
+        var filteredRaw = rawClusters
+            .Where(c =>
+            {
+                if (_conflictsOnly)
+                {
+                    bool hasConflictOrMulti = c.Tasks.Count > 1
+                        || c.Tasks.Any(t => lockedTaskIds.Contains(t.Id) || !string.IsNullOrWhiteSpace(t.WaitingReason));
+                    if (!hasConflictOrMulti)
+                    {
+                        return false;
+                    }
+                }
+
+                if (search.Length > 0)
+                {
+                    bool matchesLabel = c.Label.Contains(search, StringComparison.OrdinalIgnoreCase);
+                    bool matchesTask = c.Tasks.Any(t =>
+                        t.TaskType.Contains(search, StringComparison.OrdinalIgnoreCase)
+                        || (t.AssignedWorkerId?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                        || (t.WaitingReason?.Contains(search, StringComparison.OrdinalIgnoreCase) ?? false)
+                        || taskResourceKeys[t.Id].Any(k => k.Contains(search, StringComparison.OrdinalIgnoreCase))
+                        || t.Id.ToString(CultureInfo.InvariantCulture).Contains(search, StringComparison.Ordinal)
+                    );
+                    if (!matchesLabel && !matchesTask)
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            })
+            .ToList();
+
+        _totalClusterCount = filteredRaw.Count;
+        var capped = _showAll ? filteredRaw : filteredRaw.Take(DefaultDisplayCap).ToList();
+
+        _clusters = [];
+        _visibleNodes = [];
+        var nodeById = new Dictionary<int, GraphNode>();
+
+        int currentY = CanvasPad;
+        int maxRight = 400;
+
+        foreach (var (label, steps) in capped)
+        {
+            Dictionary<int, int> depthById = ComputeTopologicalDepths(steps);
+            var columns = steps
+                .GroupBy(t => depthById[t.Id])
+                .OrderBy(g => g.Key)
+                .ToList();
+
+            int maxRows = columns.Max(g => g.Count());
+            int colCount = columns.Count;
+            int clusterWidth = ClusterPadX * 2 + colCount * NodeWidth + Math.Max(0, colCount - 1) * ColGap;
+            int clusterHeight = ClusterHeaderHeight + maxRows * NodeHeight + Math.Max(0, maxRows - 1) * NodeRowGap + ClusterPadBottom;
+
+            bool hasLockWait = steps.Any(s => lockedTaskIds.Contains(s.Id));
+            var cluster = new GraphCluster(label, CanvasPad + LeftGutter, currentY, clusterWidth, clusterHeight, hasLockWait);
+            _clusters.Add(cluster);
+
+            foreach (var col in columns)
+            {
+                int colIdx = col.Key;
+                int rowIdx = 0;
+                foreach (PersistedTask step in col.OrderBy(t => t.Order).ThenBy(t => t.Id))
+                {
+                    int x = CanvasPad + LeftGutter + ClusterPadX + colIdx * (NodeWidth + ColGap);
+                    int y = currentY + ClusterHeaderHeight + rowIdx * (NodeHeight + NodeRowGap);
+                    var node = new GraphNode(step, x, y, taskResourceKeys[step.Id]);
+                    _visibleNodes.Add(node);
+                    nodeById[step.Id] = node;
+                    rowIdx++;
+                }
+            }
+
+            maxRight = Math.Max(maxRight, CanvasPad + LeftGutter + clusterWidth + CanvasPad);
+            currentY += clusterHeight + ClusterGapY;
+        }
+
+        _visibleClusters = _clusters;
+        _canvasWidth = maxRight;
+        _canvasHeight = Math.Max(140, currentY);
+
+        _visibleEdges = [];
+        var seenEdges = new HashSet<(int From, int To, EdgeKind Kind)>();
+
+        // Solid dependency edges
+        foreach (GraphNode toNode in _visibleNodes)
+        {
+            if (toNode.Task.Dependencies is null)
+            {
+                continue;
+            }
+
+            foreach (PersistedTaskDependency dep in toNode.Task.Dependencies)
+            {
+                if (!nodeById.TryGetValue(dep.DependsOnTaskId, out GraphNode? fromNode))
+                {
+                    continue;
+                }
+
+                if (!seenEdges.Add((fromNode.Task.Id, toNode.Task.Id, EdgeKind.Dependency)))
+                {
+                    continue;
+                }
+
+                string path = BuildBezierPath(fromNode, toNode, isLockWait: false);
+                string tooltip = $"#{fromNode.Task.Id} → #{toNode.Task.Id} ({dep.Condition})";
+                _visibleEdges.Add(new GraphEdge(fromNode.Task.Id, toNode.Task.Id, EdgeKind.Dependency, path, tooltip));
+            }
+        }
+
+        // Dashed amber lock-wait edges
+        foreach (var (holderId, waiterId, key) in lockWaitPairs)
+        {
+            if (!nodeById.TryGetValue(holderId, out GraphNode? holderNode)
+                || !nodeById.TryGetValue(waiterId, out GraphNode? waiterNode))
+            {
+                continue;
+            }
+
+            if (!seenEdges.Add((holderId, waiterId, EdgeKind.LockWait)))
+            {
+                continue;
+            }
+
+            string path = BuildBezierPath(holderNode, waiterNode, isLockWait: true);
+            string tooltip = $"{key}: #{holderId} → #{waiterId}";
+            _visibleEdges.Add(new GraphEdge(holderId, waiterId, EdgeKind.LockWait, path, tooltip));
+        }
+
+        UpdateSelectionHighlight();
+    }
+
+    private static Dictionary<int, int> ComputeTopologicalDepths(List<PersistedTask> steps)
+    {
+        var ids = steps.Select(s => s.Id).ToHashSet();
+        var depths = new Dictionary<int, int>();
+        var visiting = new HashSet<int>();
+        var byId = steps.ToDictionary(s => s.Id);
+
+        int Resolve(int id)
+        {
+            if (depths.TryGetValue(id, out int cached))
+            {
+                return cached;
+            }
+
+            if (!visiting.Add(id))
+            {
+                return 0; // Guard against unexpected cycles
+            }
+
+            int maxParent = -1;
+            if (byId[id].Dependencies is { Count: > 0 } deps)
+            {
+                foreach (PersistedTaskDependency dep in deps)
+                {
+                    if (ids.Contains(dep.DependsOnTaskId))
+                    {
+                        maxParent = Math.Max(maxParent, Resolve(dep.DependsOnTaskId));
+                    }
+                }
+            }
+
+            visiting.Remove(id);
+            int depth = maxParent + 1;
+            depths[id] = depth;
+            return depth;
+        }
+
+        foreach (PersistedTask step in steps)
+        {
+            Resolve(step.Id);
+        }
+
+        return depths;
+    }
+
+    private static string BuildBezierPath(GraphNode from, GraphNode to, bool isLockWait)
+    {
+        if (!isLockWait || Math.Abs(from.Y - to.Y) < 12)
+        {
+            int x1 = from.X + NodeWidth;
+            int y1 = from.Y + NodeHeight / 2;
+            int x2 = to.X;
+            int y2 = to.Y + NodeHeight / 2;
+            int dx = Math.Max(36, Math.Abs(x2 - x1) / 2);
+            return $"M {x1} {y1} C {x1 + dx} {y1}, {x2 - dx} {y2}, {x2} {y2}";
+        }
+
+        // Cross-cluster lock-wait curve: arc through the unobstructed left gutter when jumping
+        // across intervening rows so the dashed amber arrow never passes behind node cards.
+        int dy = Math.Abs(to.Y - from.Y);
+        if (dy > 140 && Math.Abs(from.X - to.X) < 8)
+        {
+            int sx = from.X;
+            int sy = from.Y + NodeHeight / 2;
+            int ex = to.X;
+            int ey = to.Y + NodeHeight / 2;
+            int arc = Math.Min(LeftGutter + ClusterPadX, 34 + dy / 14);
+            return $"M {sx} {sy} C {sx - arc} {sy}, {ex - arc} {ey}, {ex} {ey}";
+        }
+
+        int cx1 = from.X + NodeWidth / 2;
+        int cy1 = from.Y + NodeHeight;
+        int cx2 = to.X + NodeWidth / 2;
+        int cy2 = to.Y;
+        if (from.Y > to.Y)
+        {
+            cy1 = from.Y;
+            cy2 = to.Y + NodeHeight;
+        }
+
+        int midY = (cy1 + cy2) / 2;
+        return $"M {cx1} {cy1} C {cx1} {midY}, {cx2} {midY}, {cx2} {cy2}";
+    }
+
+    private static List<string> GetResourceLabels(PersistedTask task)
+    {
+        if (task.Locks is { Count: > 0 })
+        {
+            return task.Locks
+                .Select(l => $"{l.ScopeKind.ToString().ToLowerInvariant()}:{l.ScopeId}")
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+        }
+
+        if (task.Data is not null)
+        {
+            IReadOnlyCollection<TaskResourceKey> keys = task.Data.GetResourceKeys();
+            if (keys.Count > 0)
+            {
+                return keys
+                    .Select(k => $"{k.Kind.ToString().ToLowerInvariant()}:{k.Id}")
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+            }
+        }
+
+        return [];
+    }
+
+    private string LocalizeOrFallback(string key, string fallback)
+    {
+        LocalizedString s = Loc[key];
+        return s.ResourceNotFound ? fallback : s.Value;
+    }
+
+    private string LocalizeJobKind(string kind) => LocalizeOrFallback($"JobKind_{kind}", kind);
+    private string LocalizeTaskType(string taskType) => LocalizeOrFallback($"TaskType_{taskType}", taskType);
+    private string LocalizeStepStatus(PersistedTaskStatus status) => LocalizeOrFallback($"StepStatus_{status}", status.ToString());
+
+    private static string GetStatusIcon(PersistedTaskStatus status) =>
+        status switch
+        {
+            PersistedTaskStatus.Completed => Icons.Material.Filled.CheckCircle,
+            PersistedTaskStatus.Processing => Icons.Material.Filled.Autorenew,
+            PersistedTaskStatus.Failed => Icons.Material.Filled.Error,
+            PersistedTaskStatus.Canceled => Icons.Material.Filled.Cancel,
+            PersistedTaskStatus.Skipped => Icons.Material.Filled.SkipNext,
+            _ => Icons.Material.Filled.Schedule,
+        };
+
+    private static Color GetStatusColor(PersistedTaskStatus status) =>
+        status switch
+        {
+            PersistedTaskStatus.Completed => Color.Success,
+            PersistedTaskStatus.Processing => Color.Info,
+            PersistedTaskStatus.Failed => Color.Error,
+            PersistedTaskStatus.Canceled => Color.Warning,
+            _ => Color.Default,
+        };
+
+    private enum EdgeKind
+    {
+        Dependency,
+        LockWait,
+    }
+
+    private sealed record GraphCluster(string Label, int X, int Y, int Width, int Height, bool HasLockWait);
+    private sealed record GraphNode(PersistedTask Task, int X, int Y, List<string> ResourceLabels);
+    private sealed record GraphEdge(int FromTaskId, int ToTaskId, EdgeKind Kind, string PathData, string Tooltip);
+    private sealed record CapabilitySummary(string Capability, int ActiveCount, int WaitingCount);
+}
