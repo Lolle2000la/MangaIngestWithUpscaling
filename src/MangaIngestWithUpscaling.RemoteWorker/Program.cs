@@ -111,7 +111,7 @@ builder.Configuration.GetSection(WorkerConfig.SectionName).Bind(boundWorkerConfi
 string apiUrl = boundWorkerConfig.ApiUrl ?? builder.Configuration["WorkerConfig:ApiUrl"]!;
 string authHeaderValue = $"ApiKey {boundWorkerConfig.ApiKey}";
 
-builder.Services.AddGrpcClient<UpscalingService.UpscalingServiceClient>(o =>
+void ConfigureUpscalingClient(Grpc.Net.ClientFactory.GrpcClientFactoryOptions o)
 {
     // Match the server's per-message receive ceiling (src/MangaIngestWithUpscaling/Program.cs); the
     // 4 MiB gRPC default would reject a manifest for a very large chapter (~40k pages).
@@ -127,7 +127,34 @@ builder.Services.AddGrpcClient<UpscalingService.UpscalingServiceClient>(o =>
     });
 
     o.Address = new Uri(apiUrl);
-});
+}
+
+static SocketsHttpHandler CreateGrpcHttpHandler() =>
+    new()
+    {
+        EnableMultipleHttp2Connections = true,
+        KeepAlivePingPolicy = HttpKeepAlivePingPolicy.Always,
+        KeepAlivePingDelay = TimeSpan.FromSeconds(30),
+        KeepAlivePingTimeout = TimeSpan.FromSeconds(15),
+    };
+
+builder
+    .Services.AddGrpcClient<UpscalingService.UpscalingServiceClient>(ConfigureUpscalingClient)
+    .ConfigurePrimaryHttpMessageHandler(CreateGrpcHttpHandler);
+
+// Dedicated HTTP/2 connection for control RPCs so bulk GetPages / UploadPage transfers cannot
+// head-of-line block keep-alives, task claims, or failure reports on a congested link.
+builder
+    .Services.AddGrpcClient<UpscalingService.UpscalingServiceClient>(
+        "UpscalingControl",
+        ConfigureUpscalingClient
+    )
+    .ConfigurePrimaryHttpMessageHandler(CreateGrpcHttpHandler);
+
+builder.Services.AddTransient<ControlGrpcClient>(sp => new ControlGrpcClient(
+    sp.GetRequiredService<Grpc.Net.ClientFactory.GrpcClientFactory>()
+        .CreateClient<UpscalingService.UpscalingServiceClient>("UpscalingControl")
+));
 
 builder.Services.RegisterRemoteWorkerServices();
 

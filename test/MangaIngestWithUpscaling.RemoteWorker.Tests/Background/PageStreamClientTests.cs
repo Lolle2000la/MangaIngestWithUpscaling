@@ -899,7 +899,16 @@ public class PageStreamClientTests
             var server = new FakePageServer(source, destination);
             var client = server.CreateClient();
             var engineIdentity = new StubEngineIdentityProvider { Upscaler = "engine-A" };
-            var sut = CreateClient(new FakeWorkerClient(), engineIdentity: engineIdentity);
+            var sut = CreateClient(
+                new FakeWorkerClient(),
+                scopeFactory: CreateScopeFactory(
+                    workerConfig: new MangaIngestWithUpscaling.RemoteWorker.Configuration.WorkerConfig
+                    {
+                        ConcurrentUploads = 1,
+                    }
+                ),
+                engineIdentity: engineIdentity
+            );
 
             await sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
 
@@ -949,7 +958,16 @@ public class PageStreamClientTests
             // observes the change; a per-upload read with no comparison would send "engine-B".
             server.OnUploadPage = _ => engineIdentity.Upscaler = "engine-B";
             var client = server.CreateClient();
-            var sut = CreateClient(new FakeWorkerClient(), engineIdentity: engineIdentity);
+            var sut = CreateClient(
+                new FakeWorkerClient(),
+                scopeFactory: CreateScopeFactory(
+                    workerConfig: new MangaIngestWithUpscaling.RemoteWorker.Configuration.WorkerConfig
+                    {
+                        ConcurrentUploads = 1,
+                    }
+                ),
+                engineIdentity: engineIdentity
+            );
 
             var error = await Assert.ThrowsAsync<PageStreamRestartException>(() =>
                 sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken)
@@ -2681,9 +2699,11 @@ public class PageStreamClientTests
                 sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken)
             );
 
-            // Only the first window was fetched; the windows after the failed page were never scheduled.
-            Assert.Single(server.PageRequests);
+            // With overlapped window prefetching, window [2, 3] may already be in flight while
+            // window [0, 1] is processed, but later windows (e.g. [4, 5]) are never scheduled.
+            Assert.InRange(server.PageRequests.Count, 1, 2);
             Assert.Equal(new[] { 0, 1 }, server.PageRequests[0]);
+            Assert.DoesNotContain(server.PageRequests, req => req.Contains(4));
 
             ChapterPage first = Assert.Single(worker.SeenPages);
             string sourceDirectory = Path.GetDirectoryName(first.Path)!;
@@ -2721,8 +2741,9 @@ public class PageStreamClientTests
             );
 
             Assert.True(worker.Canceled);
-            Assert.Single(server.PageRequests);
+            Assert.InRange(server.PageRequests.Count, 1, 2);
             Assert.Equal(new[] { 0, 1 }, server.PageRequests[0]);
+            Assert.DoesNotContain(server.PageRequests, req => req.Contains(4));
 
             ChapterPage first = worker.SeenPages[0];
             string sourceDirectory = Path.GetDirectoryName(first.Path)!;
@@ -2909,11 +2930,22 @@ public class PageStreamClientTests
             Substitute.For<ILogger<PageStreamClient>>()
         );
 
-    private static IServiceScopeFactory CreateScopeFactory(IImageResizeService? resize = null)
+    private static IServiceScopeFactory CreateScopeFactory(
+        IImageResizeService? resize = null,
+        MangaIngestWithUpscaling.RemoteWorker.Configuration.WorkerConfig? workerConfig = null
+    )
     {
         resize ??= Substitute.For<IImageResizeService>();
         var provider = Substitute.For<IServiceProvider>();
         provider.GetService(typeof(IImageResizeService)).Returns(resize);
+        if (workerConfig is not null)
+        {
+            provider
+                .GetService(
+                    typeof(Microsoft.Extensions.Options.IOptions<MangaIngestWithUpscaling.RemoteWorker.Configuration.WorkerConfig>)
+                )
+                .Returns(Options.Create(workerConfig));
+        }
         var scope = Substitute.For<IServiceScope>();
         scope.ServiceProvider.Returns(provider);
         var factory = Substitute.For<IServiceScopeFactory>();
@@ -3226,6 +3258,8 @@ public class PageStreamClientTests
         /// </summary>
         public HashSet<int> RepeatFirstChunkForPage { get; } = new();
         public Dictionary<int, byte[]> Uploaded { get; } = new();
+        private readonly Lock _uploadLock = new();
+        private bool _assembled;
         public bool OmitPagesWhenComplete { get; set; }
         public string PreprocessingJson { get; set; } = string.Empty;
         public TaskType ManifestTaskType { get; set; } = TaskType.Upscale;
@@ -3490,19 +3524,23 @@ public class PageStreamClientTests
                 }
 
                 int pageIndex = chunks[0].PageIndex;
-                UploadEngineIdentities.Add(chunks[0].EngineIdentity);
-                UploadChunkAttemptIds.AddRange(chunks.Select(c => c.AttemptId));
                 // Capture the per-page metadata: the final chunk is the only legitimate carrier.
                 ProtoPageUpscaleMetadata? finalMetadata = chunks[
                     chunks.Count - 1
                 ].PageUpscaleMetadata;
-                if (finalMetadata is not null)
+                int metadataChunkCount = chunks.Count(c => c.PageUpscaleMetadata is not null);
+                lock (_uploadLock)
                 {
-                    UploadMetadataByPage[pageIndex] = finalMetadata;
-                }
+                    UploadEngineIdentities.Add(chunks[0].EngineIdentity);
+                    UploadChunkAttemptIds.AddRange(chunks.Select(c => c.AttemptId));
+                    if (finalMetadata is not null)
+                    {
+                        UploadMetadataByPage[pageIndex] = finalMetadata;
+                    }
 
-                // A message field has no generated Has* property; presence is the null check.
-                ChunksCarryingMetadata += chunks.Count(c => c.PageUpscaleMetadata is not null);
+                    // A message field has no generated Has* property; presence is the null check.
+                    ChunksCarryingMetadata += metadataChunkCount;
+                }
                 OnUploadPage?.Invoke(pageIndex);
                 if (ExpectedUploadAttemptId is string expected && chunks[0].AttemptId != expected)
                 {
@@ -3551,12 +3589,23 @@ public class PageStreamClientTests
                     return;
                 }
 
-                Uploaded[pageIndex] = chunks
+                byte[] pageBytes = chunks
                     .Where(c => !c.Chunk.IsEmpty)
                     .SelectMany(c => c.Chunk.ToByteArray())
                     .ToArray();
-                Completed.Add(pageIndex);
-                if (Completed.Count >= Pages.Count)
+                bool shouldAssemble = false;
+                lock (_uploadLock)
+                {
+                    Uploaded[pageIndex] = pageBytes;
+                    Completed.Add(pageIndex);
+                    if (!_assembled && Completed.Count >= Pages.Count)
+                    {
+                        _assembled = true;
+                        shouldAssemble = true;
+                    }
+                }
+
+                if (shouldAssemble)
                 {
                     Assemble();
                 }

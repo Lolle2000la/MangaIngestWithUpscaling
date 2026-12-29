@@ -106,14 +106,32 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
     private static RemoteEngineIdentityProvider StubEngineIdentity() =>
         new StubEngineIdentityProvider(UpscalerEngineIdentity, DetectorEngineIdentity);
 
-    private static RemotePageStreamClient CreatePageStreamClient(FakeWorkerClient worker) =>
-        new(
+    private static RemotePageStreamClient CreatePageStreamClient(
+        FakeWorkerClient worker,
+        bool enableAsyncFinalization = false
+    )
+    {
+        var services = new ServiceCollection();
+        services.AddSingleton(
+            Options.Create(
+                new remote::MangaIngestWithUpscaling.RemoteWorker.Configuration.WorkerConfig
+                {
+                    EnableAsyncFinalization = enableAsyncFinalization,
+                }
+            )
+        );
+        IServiceScopeFactory scopeFactory = services
+            .BuildServiceProvider()
+            .GetRequiredService<IServiceScopeFactory>();
+
+        return new RemotePageStreamClient(
             worker,
-            Substitute.For<IServiceScopeFactory>(),
+            scopeFactory,
             Options.Create(new UpscalerConfig { ImageFormatConversionRules = [] }),
             StubEngineIdentity(),
             Substitute.For<ILogger<RemotePageStreamClient>>()
         );
+    }
 
     private sealed class StubEngineIdentityProvider(string upscaler, string detector)
         : RemoteEngineIdentityProvider
@@ -402,6 +420,43 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
         Assert.NotEqual(PersistedTaskStatus.Failed, task.Status);
         Chapter chapter = await context.Chapters.FirstAsync(c => c.Id == _chapterId, ct);
         Assert.False(chapter.IsUpscaled);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task StreamsAChapterOverRealGrpc_WithAsyncFinalization_CompletesInBackground()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var client = new RemoteUpscalingServiceClient(_channel);
+        var worker = new FakeWorkerClient();
+        var sut = CreatePageStreamClient(worker, enableAsyncFinalization: true);
+
+        await sut.RunAsync(client, _taskId, _profile, ct);
+        Assert.Equal(2, worker.ProcessedPages);
+
+        // Wait for the background server assembly task to finish and commit DB state.
+        DateTime deadline = DateTime.UtcNow.AddSeconds(15);
+        while (DateTime.UtcNow < deadline)
+        {
+            await using ApplicationDbContext check = await _database.CreateContextAsync(ct);
+            PersistedTask task = await check.PersistedTasks.FirstAsync(t => t.Id == _taskId, ct);
+            if (task.Status == PersistedTaskStatus.Completed && File.Exists(_upscaledPath))
+            {
+                break;
+            }
+
+            await Task.Delay(50, ct);
+        }
+
+        Assert.True(File.Exists(_upscaledPath));
+        await using ApplicationDbContext context = await _database.CreateContextAsync(ct);
+        PersistedTask completedTask = await context.PersistedTasks.FirstAsync(
+            t => t.Id == _taskId,
+            ct
+        );
+        Assert.Equal(PersistedTaskStatus.Completed, completedTask.Status);
+        Chapter chapter = await context.Chapters.FirstAsync(c => c.Id == _chapterId, ct);
+        Assert.True(chapter.IsUpscaled);
     }
 
     [Fact]

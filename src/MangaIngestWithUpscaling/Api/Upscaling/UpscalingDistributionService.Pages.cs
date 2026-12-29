@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO.Compression;
 using System.Text;
 using System.Text.Json;
@@ -6,6 +7,7 @@ using Grpc.Core;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Helpers;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
@@ -393,9 +395,10 @@ public partial class UpscalingDistributionService
             }
 
             bool loggedMissing = false;
-            // One buffer reused across the requested pages: a per-page 1 MiB allocation is churn on a
-            // large fetch.
-            byte[] buffer = new byte[1024 * 1024];
+            // One max-sized buffer reused across the requested pages, sliced to the adaptive chunk
+            // size so there is zero reallocation and zero risk of overflowing the buffer.
+            var chunkSizer = new AdaptiveChunkSizer();
+            byte[] buffer = new byte[AdaptiveChunkSizer.MaxChunkBytes];
             foreach (int pageIndex in request.PageIndexes.Distinct())
             {
                 // Stop early when the client has gone away instead of streaming the rest of the archive.
@@ -451,7 +454,7 @@ public partial class UpscalingDistributionService
                 while (
                     (
                         bytesRead = await input.ReadAsync(
-                            buffer.AsMemory(0, buffer.Length),
+                            buffer.AsMemory(0, chunkSizer.CurrentChunkBytes),
                             context.CancellationToken
                         )
                     ) > 0
@@ -470,6 +473,7 @@ public partial class UpscalingDistributionService
                         return;
                     }
 
+                    var sw = Stopwatch.StartNew();
                     await responseStream.WriteAsync(
                         new PageChunk
                         {
@@ -480,6 +484,8 @@ public partial class UpscalingDistributionService
                             ContentIdentity = pageContext.Identity,
                         }
                     );
+                    sw.Stop();
+                    chunkSizer.RecordTransfer(bytesRead, sw.Elapsed);
                 }
 
                 // Empty terminating chunk so the worker knows the page ended.
@@ -1015,6 +1021,198 @@ public partial class UpscalingDistributionService
                     );
                 }
             }
+        }
+
+        bool asyncFinalizeRequested = context.RequestHeaders.Any(h =>
+            string.Equals(h.Key, "x-async-finalize", StringComparison.OrdinalIgnoreCase)
+            && string.Equals(h.Value, "1", StringComparison.Ordinal)
+        );
+        if (
+            scopeFactory is not null
+            && asyncFinalizeRequested
+            && pageStreamSpool.IsComplete(session)
+        )
+        {
+            if (!pageStreamSpool.TryBeginAssembly(session, pageContext!.Identity))
+            {
+                if (
+                    !string.Equals(session.Identity, pageContext.Identity, StringComparison.Ordinal)
+                )
+                {
+                    return new UploadPageResponse
+                    {
+                        Success = false,
+                        Message = "The chapter or profile changed; restart the chapter",
+                        TaskId = taskId,
+                        PageIndex = pageIndex,
+                        Terminal = PageStreamRejections.ToWireTerminal(PageStreamDisposition.Retry),
+                    };
+                }
+
+                if (pageStreamSpool.IsFinalized(session))
+                {
+                    return new UploadPageResponse
+                    {
+                        Success = false,
+                        Message = "The chapter was finalized while uploading; restart the chapter",
+                        TaskId = taskId,
+                        PageIndex = pageIndex,
+                        Terminal = PageStreamRejections.ToWireTerminal(PageStreamDisposition.Retry),
+                    };
+                }
+
+                return new UploadPageResponse
+                {
+                    Success = true,
+                    Message = "Another worker is assembling the chapter",
+                    TaskId = taskId,
+                    PageIndex = pageIndex,
+                };
+            }
+
+            // Capture only immutable/singleton state; never capture `this`, `dbContext`, or `context`.
+            IServiceScopeFactory factory = scopeFactory;
+            IPageSpoolStore spool = pageStreamSpool;
+            PageStreamSession assemblySession = session;
+            PageContext assemblyContext = pageContext;
+            int assemblyTaskId = taskId;
+            CancellationToken appStopping = hostLifetime?.ApplicationStopping
+                ?? CancellationToken.None;
+
+            // Free the remote worker's GPU slot immediately now that all pages are spooled and
+            // server-side assembly is taking over; the task lease and entity locks stay held until
+            // assembly finishes.
+            taskScheduler.ReleaseWorkerSlot(assemblyTaskId);
+
+            _ = Task.Run(async () =>
+            {
+                using IServiceScope scope = factory.CreateScope();
+                var scopedService = ActivatorUtilities.CreateInstance<UpscalingDistributionService>(
+                    scope.ServiceProvider
+                );
+                var scopedTaskProcessor =
+                    scope.ServiceProvider.GetRequiredService<DistributedUpscaleTaskProcessor>();
+                var scopedScheduler =
+                    scope.ServiceProvider.GetRequiredService<UnifiedTaskScheduler>();
+                var scopedLogger = scope.ServiceProvider.GetRequiredService<
+                    ILogger<UpscalingDistributionService>
+                >();
+
+                using var leaseCts = CancellationTokenSource.CreateLinkedTokenSource(appStopping);
+                Task leaseTask = Task.Run(async () =>
+                {
+                    using var timer = new PeriodicTimer(TimeSpan.FromSeconds(15));
+                    try
+                    {
+                        while (await timer.WaitForNextTickAsync(leaseCts.Token))
+                        {
+                            scopedTaskProcessor.KeepAlive(assemblyTaskId);
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Normal shutdown when assembly completes or host stops.
+                    }
+                });
+
+                try
+                {
+                    await scopedService.AssembleUpscaledChapterAsync(
+                        assemblyContext,
+                        assemblySession,
+                        appStopping
+                    );
+                    scopedService.DropPageSpool(assemblySession, PageSpoolState.Published);
+                }
+                catch (PageStreamRestartException ex)
+                {
+                    scopedLogger.LogWarning(
+                        ex,
+                        "Async assembly restart requested for task {TaskId}.",
+                        assemblyTaskId
+                    );
+                    if (ex.ResetSpool)
+                    {
+                        scopedService.DropPageSpool(assemblySession, PageSpoolState.Abandoned);
+                    }
+                    else
+                    {
+                        spool.ForgetMissingPages(assemblySession);
+                    }
+
+                    bool released = await scopedScheduler.ReleaseTaskForPauseAsync(
+                        assemblyTaskId,
+                        $"Assembly restart requested: {ex.Message}",
+                        CancellationToken.None
+                    );
+                    if (!released)
+                    {
+                        scopedLogger.LogDebug(
+                            "Task {TaskId} was not released for pause after assembly restart.",
+                            assemblyTaskId
+                        );
+                    }
+                }
+                catch (Exception ex)
+                    when (appStopping.IsCancellationRequested
+                        || ex is OperationCanceledException
+                        || PageStreamFinalizer.IsTransientStorageFailure(ex)
+                    )
+                {
+                    scopedLogger.LogWarning(
+                        ex,
+                        "Async assembly interrupted for task {TaskId}; preserving spool and returning to pending.",
+                        assemblyTaskId
+                    );
+                    bool released = await scopedScheduler.ReleaseTaskForPauseAsync(
+                        assemblyTaskId,
+                        "Assembly interrupted; retrying",
+                        CancellationToken.None
+                    );
+                    if (!released)
+                    {
+                        scopedLogger.LogDebug(
+                            "Task {TaskId} was not released for pause after interrupted assembly.",
+                            assemblyTaskId
+                        );
+                    }
+                }
+                catch (Exception ex)
+                {
+                    scopedLogger.LogError(
+                        ex,
+                        "Async assembly failed terminally for task {TaskId}.",
+                        assemblyTaskId
+                    );
+                    await scopedService.MarkTaskFailedQuietlyAsync(
+                        assemblyTaskId,
+                        PageStreamFinalizeTexts.UpscaleAssembly.TerminalTaskFailurePrefix
+                            + ex.Message
+                    );
+                    scopedService.DropPageSpool(assemblySession, PageSpoolState.Abandoned);
+                }
+                finally
+                {
+                    await leaseCts.CancelAsync();
+                    try
+                    {
+                        await leaseTask;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Expected on lease timer cancellation.
+                    }
+                    spool.EndAssembly(assemblySession);
+                }
+            });
+
+            return new UploadPageResponse
+            {
+                Success = true,
+                Message = "Page stored; chapter assembly started",
+                TaskId = taskId,
+                PageIndex = pageIndex,
+            };
         }
 
         PageStreamFinalizeOutcome finalize = await _pageStreamFinalizer.FinalizeAsync(

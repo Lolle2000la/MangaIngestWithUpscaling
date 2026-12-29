@@ -23,6 +23,8 @@ using MangaIngestWithUpscaling.Shared.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Options;
 
 namespace MangaIngestWithUpscaling.Api.Upscaling;
@@ -46,7 +48,9 @@ public partial class UpscalingDistributionService(
     ILogger<UpscalingDistributionService> logger,
     UnifiedTaskScheduler taskScheduler,
     JobStagingStore jobStagingStore,
-    WorkerSettingsService? workerSettings = null
+    WorkerSettingsService? workerSettings = null,
+    IServiceScopeFactory? scopeFactory = null,
+    IHostApplicationLifetime? hostLifetime = null
 ) : UpscalingService.UpscalingServiceBase
 {
     private readonly ILogger<UpscalingDistributionService> _logger = logger;

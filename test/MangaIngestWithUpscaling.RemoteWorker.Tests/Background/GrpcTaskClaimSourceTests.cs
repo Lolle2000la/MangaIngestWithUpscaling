@@ -1,7 +1,9 @@
 using Grpc.Core;
 using MangaIngestWithUpscaling.Api.Upscaling;
 using MangaIngestWithUpscaling.RemoteWorker.Background;
+using MangaIngestWithUpscaling.RemoteWorker.Configuration;
 using MangaIngestWithUpscaling.Shared.Services.Analysis;
+using Microsoft.Extensions.Options;
 using NSubstitute;
 using NSubstitute.ExceptionExtensions;
 using Xunit;
@@ -35,13 +37,53 @@ public class GrpcTaskClaimSourceTests
         Assert.True(captured.Prefetch);
         Assert.False(string.IsNullOrWhiteSpace(captured.WorkerId));
         Assert.Equal($"remote:{Environment.MachineName}", captured.GroupId);
-        Assert.Equal(1, captured.SlotCount);
+        Assert.Equal(2, captured.SlotCount);
         Assert.Contains("ml.upscale", captured.Capabilities);
         Assert.Contains("ml.split-detect", captured.Capabilities);
         Assert.Contains(
             $"detector:v{SplitDetectionService.CURRENT_DETECTOR_VERSION}",
             captured.Capabilities
         );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RequestTaskWithHintAsync_PrefetchDisabled_SendsSingleSlotAndUsesControlClient()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        RequestTaskRequest? captured = null;
+        var dataClient = Substitute.For<UpscalingService.UpscalingServiceClient>();
+        var controlServiceClient = Substitute.For<UpscalingService.UpscalingServiceClient>();
+        controlServiceClient
+            .RequestUpscaleTaskWithHintAsync(
+                Arg.Do<RequestTaskRequest>(r => captured = r),
+                Arg.Any<Metadata>(),
+                Arg.Any<DateTime?>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(_ => Unary(new UpscaleTaskDelegationResponse { TaskId = 11 }));
+
+        var source = new GrpcTaskClaimSource(
+            dataClient,
+            null,
+            Options.Create(new WorkerConfig { EnableCrossChapterPrefetch = false }),
+            null,
+            new ControlGrpcClient(controlServiceClient)
+        );
+
+        UpscaleTaskDelegationResponse response = await source.RequestTaskWithHintAsync(ct);
+
+        Assert.Equal(11, response.TaskId);
+        Assert.NotNull(captured);
+        Assert.Equal(1, captured.SlotCount);
+        _ = dataClient
+            .DidNotReceive()
+            .RequestUpscaleTaskWithHintAsync(
+                Arg.Any<RequestTaskRequest>(),
+                Arg.Any<Metadata>(),
+                Arg.Any<DateTime?>(),
+                Arg.Any<CancellationToken>()
+            );
     }
 
     [Fact]
