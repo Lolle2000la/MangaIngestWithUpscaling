@@ -18,6 +18,7 @@ public sealed class ClaimedTaskLease
 {
     private readonly CancellationTokenSource _cts = new();
     private int _cancelReason;
+    private int _isPrefetch;
 
     public required PersistedTask Task { get; init; }
     public required WorkerRegistration Worker { get; init; }
@@ -27,6 +28,11 @@ public sealed class ClaimedTaskLease
     public DateTime ClaimedAtUtc { get; init; } = DateTime.UtcNow;
     public DateTime LastHeartbeatUtc { get; set; } = DateTime.UtcNow;
     public bool CancelRequested { get; set; }
+    public bool IsPrefetch
+    {
+        get => Volatile.Read(ref _isPrefetch) != 0;
+        internal set => Volatile.Write(ref _isPrefetch, value ? 1 : 0);
+    }
 
     public CancellationToken CancellationToken => _cts.Token;
     public TaskCompletionSource Released { get; } =
@@ -76,7 +82,9 @@ public sealed record WorkerStatusSnapshot(
     DateTime? LastSeenUtc = null,
     IReadOnlyCollection<string>? DisabledCapabilities = null,
     bool HasQuietHoursOverride = false,
-    bool ManualJobsBypassQuietHours = false
+    bool ManualJobsBypassQuietHours = false,
+    int PrefetchUsedSlots = 0,
+    int PrefetchCapacity = 0
 );
 
 /// <summary>
@@ -515,7 +523,9 @@ public class UnifiedTaskScheduler : IDisposable
                         LastSeenUtc: ws?.LastSeenUtc,
                         DisabledCapabilities: reg.DisabledCapabilities.ToArray(),
                         HasQuietHoursOverride: reg.QuietHoursOverride is not null,
-                        ManualJobsBypassQuietHours: reg.ManualJobsBypassQuietHours
+                        ManualJobsBypassQuietHours: reg.ManualJobsBypassQuietHours,
+                        PrefetchUsedSlots: group?.GetPrefetchCountForWorker(reg.WorkerId) ?? 0,
+                        PrefetchCapacity: Math.Max(0, reg.PrefetchCapacity)
                     )
                 );
             }
@@ -574,6 +584,15 @@ public class UnifiedTaskScheduler : IDisposable
         lock (_stateLock)
         {
             return _activeLeases.ContainsKey(taskId);
+        }
+    }
+
+    public bool IsTaskPrefetch(int taskId)
+    {
+        lock (_stateLock)
+        {
+            return _activeLeases.TryGetValue(taskId, out ClaimedTaskLease? lease)
+                && lease.IsPrefetch;
         }
     }
 
@@ -1037,7 +1056,8 @@ public class UnifiedTaskScheduler : IDisposable
 
     public async Task<ClaimedTaskLease?> TryClaimForWorkerAsync(
         string workerId,
-        CancellationToken cancellationToken = default
+        CancellationToken cancellationToken = default,
+        bool allowPrefetch = true
     )
     {
         WorkerRegistration worker;
@@ -1234,83 +1254,96 @@ public class UnifiedTaskScheduler : IDisposable
                         return null;
                     }
 
-                    if (!group.TryAcquire(candidate.Id, candidate.SlotPolicy, candidate.SpoolRole))
+                    if (
+                        !group.TryAcquire(
+                            candidate.Id,
+                            candidate.SlotPolicy,
+                            candidate.SpoolRole,
+                            worker.WorkerId
+                        )
+                    )
+                    {
+                        if (
+                            !allowPrefetch
+                            || worker.PrefetchCapacity <= 0
+                            || !group.TryAcquirePrefetch(
+                                candidate.Id,
+                                worker.WorkerId,
+                                worker.PrefetchCapacity,
+                                candidate.SlotPolicy,
+                                candidate.SpoolRole
+                            )
+                        )
+                        {
+                            continue;
+                        }
+                    }
+                }
+
+                bool locksAcquired = false;
+                bool groupReleased = false;
+                bool leaseCommitted = false;
+                bool rowClaimed = false;
+                int nextAttempt = candidate.Attempt + 1;
+                ClaimedTaskLease lease;
+                try
+                {
+                    // 8. Atomic lock acquisition
+                    if (!_lockTable.TryAcquireTaskLocks(candidate.Id, reqLocks))
                     {
                         continue;
                     }
-                }
 
-                // 8. Atomic lock acquisition
-                if (!_lockTable.TryAcquireTaskLocks(candidate.Id, reqLocks))
-                {
+                    locksAcquired = true;
+
+                    // Re-verify worker registration generation immediately before DB claim so a
+                    // concurrent disconnect/re-registration cannot leave a claim assigned to a stale
+                    // generation.
+                    bool validBeforeClaim;
                     lock (_stateLock)
                     {
-                        group.Release(candidate.Id);
+                        validBeforeClaim =
+                            _workers.TryGetValue(worker.WorkerId, out var preClaimEntry)
+                            && preClaimEntry.Generation == expectedGeneration;
                     }
 
-                    continue;
-                }
-
-                // Re-verify worker registration generation immediately before DB claim so a
-                // concurrent disconnect/re-registration cannot leave a claim assigned to a stale
-                // generation.
-                bool validBeforeClaim;
-                lock (_stateLock)
-                {
-                    validBeforeClaim =
-                        _workers.TryGetValue(worker.WorkerId, out var preClaimEntry)
-                        && preClaimEntry.Generation == expectedGeneration;
                     if (!validBeforeClaim)
                     {
-                        group.Release(candidate.Id);
+                        return null;
                     }
-                }
 
-                if (!validBeforeClaim)
-                {
-                    _lockTable.ReleaseTaskLocks(candidate.Id);
-                    return null;
-                }
+                    // 9. Compare-and-set DB claim
+                    DateTime leaseExpires = now + worker.LeaseDuration;
+                    int affected = await TryClaimRowAsync(
+                            dbContext,
+                            candidate.Id,
+                            worker.WorkerId,
+                            nextAttempt,
+                            now,
+                            leaseExpires,
+                            cancellationToken
+                        )
+                        .ConfigureAwait(false);
 
-                // 9. Compare-and-set DB claim
-                int nextAttempt = candidate.Attempt + 1;
-                DateTime leaseExpires = now + worker.LeaseDuration;
-                int affected = await TryClaimRowAsync(
-                        dbContext,
-                        candidate.Id,
-                        worker.WorkerId,
-                        nextAttempt,
-                        now,
-                        leaseExpires,
-                        cancellationToken
-                    )
-                    .ConfigureAwait(false);
+                    if (affected == 0)
+                    {
+                        continue;
+                    }
 
-                if (affected == 0)
-                {
-                    _lockTable.ReleaseTaskLocks(candidate.Id);
+                    rowClaimed = true;
+
+                    bool registeredAfterClaim;
                     lock (_stateLock)
                     {
-                        group.Release(candidate.Id);
+                        registeredAfterClaim =
+                            _workers.TryGetValue(worker.WorkerId, out var postClaimEntry)
+                            && postClaimEntry.Generation == expectedGeneration;
                     }
 
-                    continue;
-                }
-
-                bool registeredAfterClaim;
-                lock (_stateLock)
-                {
-                    registeredAfterClaim =
-                        _workers.TryGetValue(worker.WorkerId, out var postClaimEntry)
-                        && postClaimEntry.Generation == expectedGeneration;
-                }
-
-                if (!registeredAfterClaim)
-                {
-                    // Worker disconnected or re-registered while the DB claim was in flight;
-                    // revert the exact claimed attempt back to Pending so it is not stranded.
-                    try
+                    if (!registeredAfterClaim)
                     {
+                        // Worker disconnected or re-registered while the DB claim was in flight;
+                        // revert the exact claimed attempt back to Pending so it is not stranded.
                         await TryRevertClaimedRowAsync(
                                 dbContext,
                                 candidate.Id,
@@ -1319,112 +1352,152 @@ public class UnifiedTaskScheduler : IDisposable
                                 CancellationToken.None
                             )
                             .ConfigureAwait(false);
-                    }
-                    finally
-                    {
-                        _lockTable.ReleaseTaskLocks(candidate.Id);
-                        lock (_stateLock)
-                        {
-                            group.Release(candidate.Id);
-                        }
-
+                        rowClaimed = false;
                         SignalWorkAvailable();
+                        return null;
                     }
 
-                    return null;
-                }
-
-                if (candidate.JobId.HasValue && candidate.Job is not null)
-                {
-                    await MarkJobProcessingAsync(dbContext, candidate.Job, cancellationToken)
-                        .ConfigureAwait(false);
-                }
-
-                candidate.Status = PersistedTaskStatus.Processing;
-                candidate.AssignedWorkerId = worker.WorkerId;
-                candidate.Attempt = nextAttempt;
-                candidate.StartedAt = now;
-                candidate.LastHeartbeatUtc = now;
-                candidate.LeaseExpiresAtUtc = leaseExpires;
-                candidate.LastKeepAlive = now;
-                candidate.IsRemote = worker.Kind == WorkerKind.Remote;
-                candidate.WaitingReason = null;
-                candidate.IsCancellable =
-                    _definitions.GetFor(candidate.Data).DefaultIsCancellableRunning
-                    && candidate.Data.CanCancelRunning;
-                candidate.Data.Progress.ResetRuntimeState(candidate.IsCancellable);
-
-                string? stagingKey = candidate.Job?.StagingKey;
-                if (!string.IsNullOrWhiteSpace(stagingKey))
-                {
-                    SpoolAdmission.Pin(stagingKey);
-                }
-
-                int capturedTaskId = candidate.Id;
-                var execScope = new TaskExecutionScope(
-                    capturedTaskId,
-                    candidate.JobId,
-                    nextAttempt,
-                    worker.WorkerId,
-                    stagingKey,
-                    candidate.Data.Progress,
-                    onCancellableChanged: isCancellable =>
-                        _ = PersistCancellableFlagAsync(capturedTaskId, isCancellable),
-                    tryAcquireLease: (scopes, ct) =>
-                        TryAcquireDynamicLeaseAsync(scopes, capturedTaskId, ct),
-                    acquireLease: (scopes, ct) =>
-                        AcquireDynamicLeaseAsync(scopes, capturedTaskId, ct)
-                );
-
-                var lease = new ClaimedTaskLease
-                {
-                    Task = candidate,
-                    Worker = worker,
-                    Locks = reqLocks,
-                    ExecutionScope = execScope,
-                    StagingKey = stagingKey,
-                    ClaimedAtUtc = now,
-                    LastHeartbeatUtc = now,
-                };
-
-                bool insertedLease;
-                lock (_stateLock)
-                {
-                    insertedLease =
-                        _workers.TryGetValue(worker.WorkerId, out var finalEntry)
-                        && finalEntry.Generation == expectedGeneration;
-                    if (insertedLease)
+                    if (candidate.JobId.HasValue && candidate.Job is not null)
                     {
-                        _activeLeases[candidate.Id] = lease;
-                    }
-                    else
-                    {
-                        group.Release(candidate.Id);
-                    }
-                }
-
-                if (!insertedLease)
-                {
-                    try
-                    {
-                        await TryRevertClaimedRowAsync(
-                                dbContext,
-                                candidate.Id,
-                                worker.WorkerId,
-                                nextAttempt,
-                                CancellationToken.None
-                            )
+                        await MarkJobProcessingAsync(dbContext, candidate.Job, cancellationToken)
                             .ConfigureAwait(false);
                     }
-                    finally
+
+                    candidate.Status = PersistedTaskStatus.Processing;
+                    candidate.AssignedWorkerId = worker.WorkerId;
+                    candidate.Attempt = nextAttempt;
+                    candidate.StartedAt = now;
+                    candidate.LastHeartbeatUtc = now;
+                    candidate.LeaseExpiresAtUtc = leaseExpires;
+                    candidate.LastKeepAlive = now;
+                    candidate.IsRemote = worker.Kind == WorkerKind.Remote;
+                    candidate.WaitingReason = null;
+                    candidate.IsCancellable =
+                        _definitions.GetFor(candidate.Data).DefaultIsCancellableRunning
+                        && candidate.Data.CanCancelRunning;
+                    candidate.Data.Progress.ResetRuntimeState(candidate.IsCancellable);
+
+                    string? stagingKey = candidate.Job?.StagingKey;
+                    if (!string.IsNullOrWhiteSpace(stagingKey))
                     {
-                        _lockTable.ReleaseTaskLocks(candidate.Id);
+                        SpoolAdmission.Pin(stagingKey);
+                    }
+
+                    int capturedTaskId = candidate.Id;
+                    var execScope = new TaskExecutionScope(
+                        capturedTaskId,
+                        candidate.JobId,
+                        nextAttempt,
+                        worker.WorkerId,
+                        stagingKey,
+                        candidate.Data.Progress,
+                        onCancellableChanged: isCancellable =>
+                            _ = PersistCancellableFlagAsync(capturedTaskId, isCancellable),
+                        tryAcquireLease: (scopes, ct) =>
+                            TryAcquireDynamicLeaseAsync(scopes, capturedTaskId, ct),
+                        acquireLease: (scopes, ct) =>
+                            AcquireDynamicLeaseAsync(scopes, capturedTaskId, ct)
+                    );
+
+                    lease = new ClaimedTaskLease
+                    {
+                        Task = candidate,
+                        Worker = worker,
+                        Locks = reqLocks,
+                        ExecutionScope = execScope,
+                        StagingKey = stagingKey,
+                        ClaimedAtUtc = now,
+                        LastHeartbeatUtc = now,
+                    };
+
+                    bool insertedLease;
+                    lock (_stateLock)
+                    {
+                        insertedLease =
+                            _workers.TryGetValue(worker.WorkerId, out var finalEntry)
+                            && finalEntry.Generation == expectedGeneration;
+                        if (insertedLease)
+                        {
+                            // Re-read prefetch state under _stateLock in case an active task released
+                            // and promoted this allocation while TryClaimRowAsync was awaiting.
+                            lease.IsPrefetch = group.IsPrefetchAllocation(candidate.Id);
+                            _activeLeases[candidate.Id] = lease;
+                            leaseCommitted = true;
+                        }
+                        else
+                        {
+                            ReleaseGroupAllocationLocked(group, candidate.Id);
+                            groupReleased = true;
+                        }
+                    }
+
+                    if (!insertedLease)
+                    {
                         lease.Released.TrySetResult();
                         lease.DisposeCts();
+                        await TryRevertClaimedRowAsync(
+                                dbContext,
+                                candidate.Id,
+                                worker.WorkerId,
+                                nextAttempt,
+                                CancellationToken.None
+                            )
+                            .ConfigureAwait(false);
+                        rowClaimed = false;
                         SignalWorkAvailable();
+                        return null;
+                    }
+                }
+                catch
+                {
+                    if (rowClaimed)
+                    {
+                        try
+                        {
+                            await TryRevertClaimedRowAsync(
+                                    dbContext,
+                                    candidate.Id,
+                                    worker.WorkerId,
+                                    nextAttempt,
+                                    CancellationToken.None
+                                )
+                                .ConfigureAwait(false);
+                        }
+                        catch (Exception revertEx)
+                        {
+                            _logger.LogWarning(
+                                revertEx,
+                                "Failed to revert claimed task {TaskId} (attempt {Attempt}) during claim unwind.",
+                                candidate.Id,
+                                nextAttempt
+                            );
+                        }
                     }
 
-                    return null;
+                    throw;
+                }
+                finally
+                {
+                    if (!leaseCommitted)
+                    {
+                        if (locksAcquired)
+                        {
+                            _lockTable.ReleaseTaskLocks(candidate.Id);
+                        }
+
+                        if (!groupReleased)
+                        {
+                            lock (_stateLock)
+                            {
+                                ReleaseGroupAllocationLocked(group, candidate.Id);
+                            }
+                        }
+
+                        if (rowClaimed)
+                        {
+                            SignalWorkAvailable();
+                        }
+                    }
                 }
 
                 await NotifyTaskChangedAsync(candidate).ConfigureAwait(false);
@@ -1446,13 +1519,18 @@ public class UnifiedTaskScheduler : IDisposable
 
     public async Task<ClaimedTaskLease?> WaitAndClaimForWorkerAsync(
         string workerId,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        bool allowPrefetch = true
     )
     {
         while (!cancellationToken.IsCancellationRequested)
         {
             long version = CurrentSignalVersion;
-            ClaimedTaskLease? lease = await TryClaimForWorkerAsync(workerId, cancellationToken)
+            ClaimedTaskLease? lease = await TryClaimForWorkerAsync(
+                    workerId,
+                    cancellationToken,
+                    allowPrefetch
+                )
                 .ConfigureAwait(false);
             if (lease is not null)
             {
@@ -2677,6 +2755,18 @@ public class UnifiedTaskScheduler : IDisposable
     ///     <paramref name="taskId" /> while keeping the task's lease and entity locks held until
     ///     server-side assembly finishes. Safe to call before <see cref="ReleaseLease" />.
     /// </summary>
+    private void ReleaseGroupAllocationLocked(ProcessorGroupState group, int taskId)
+    {
+        IReadOnlyList<int> promoted = group.Release(taskId);
+        foreach (int promotedTaskId in promoted)
+        {
+            if (_activeLeases.TryGetValue(promotedTaskId, out ClaimedTaskLease? promotedLease))
+            {
+                promotedLease.IsPrefetch = false;
+            }
+        }
+    }
+
     public void ReleaseWorkerSlot(int taskId)
     {
         lock (_stateLock)
@@ -2686,7 +2776,7 @@ public class UnifiedTaskScheduler : IDisposable
                 && _groups.TryGetValue(lease.Worker.GroupId, out ProcessorGroupState? group)
             )
             {
-                group.Release(taskId);
+                ReleaseGroupAllocationLocked(group, taskId);
             }
         }
 
@@ -2707,7 +2797,7 @@ public class UnifiedTaskScheduler : IDisposable
                 lease = existing;
                 if (_groups.TryGetValue(lease.Worker.GroupId, out ProcessorGroupState? group))
                 {
-                    group.Release(taskId);
+                    ReleaseGroupAllocationLocked(group, taskId);
                 }
             }
         }

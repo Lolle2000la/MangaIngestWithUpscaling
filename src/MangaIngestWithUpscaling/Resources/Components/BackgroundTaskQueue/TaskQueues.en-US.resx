@@ -601,4 +601,16 @@
   <data name="Snackbar_CanceledJobs" xml:space="preserve">
     <value>Canceled {0} job(s).</value>
   </data>
+  <data name="Worker_PrefetchActive" xml:space="preserve">
+    <value>+{0} prefetched</value>
+  </data>
+  <data name="Worker_PrefetchActiveTooltip" xml:space="preserve">
+    <value>{0} of {1} cross-chapter prefetch slot(s) currently buffered ahead.</value>
+  </data>
+  <data name="Worker_PrefetchReady" xml:space="preserve">
+    <value>Prefetch: {0}</value>
+  </data>
+  <data name="Worker_PrefetchReadyTooltip" xml:space="preserve">
+    <value>Up to {0} cross-chapter prefetch slot(s) can be buffered ahead while executing.</value>
+  </data>
 </root>

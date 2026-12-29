@@ -150,6 +150,22 @@
 
                     <div class="tq-worker-foot">
                         <div class="tq-worker-chips">
+                            @if (w.IsOnline && w.PrefetchUsedSlots > 0)
+                            {
+                                <MudTooltip Text="@string.Format(Loc["Worker_PrefetchActiveTooltip"], w.PrefetchUsedSlots, Math.Max(w.PrefetchUsedSlots, w.PrefetchCapacity))">
+                                    <span class="tq-mini-chip tq-mini-chip-info" data-testid="@($"worker-prefetch-{w.WorkerId}")">
+                                        @string.Format(Loc["Worker_PrefetchActive"], w.PrefetchUsedSlots)
+                                    </span>
+                                </MudTooltip>
+                            }
+                            else if (w.IsOnline && w.PrefetchCapacity > 0)
+                            {
+                                <MudTooltip Text="@string.Format(Loc["Worker_PrefetchReadyTooltip"], w.PrefetchCapacity)">
+                                    <span class="tq-mini-chip" data-testid="@($"worker-prefetch-{w.WorkerId}")">
+                                        @string.Format(Loc["Worker_PrefetchReady"], w.PrefetchCapacity)
+                                    </span>
+                                </MudTooltip>
+                            }
                             @if (w.IsEphemeral)
                             {
                                 <span class="tq-mini-chip">@Loc["Worker_Ephemeral"]</span>

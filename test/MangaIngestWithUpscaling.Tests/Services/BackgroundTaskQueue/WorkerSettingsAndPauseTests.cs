@@ -1,3 +1,4 @@
+using System.Data.Common;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
@@ -6,6 +7,7 @@ using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Shared.Services.QuietHours;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using NSubstitute;
@@ -548,6 +550,266 @@ public class WorkerSettingsAndPauseTests
         Assert.NotNull(secondLease);
         Assert.Equal(second.Id, secondLease.Task.Id);
         Assert.Equal("remote-1", scheduler.GetAssignedWorkerId(first.Id));
+    }
+
+    [Fact]
+    public async Task SingleGpuWorker_WithPrefetchCapacity1_AllowsOneActiveAndOnePrefetchAndPromotesOnRelease()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase db = TestDatabaseFactory.Create();
+        (ServiceProvider provider, UnifiedTaskScheduler scheduler, WorkerSettingsService _) =
+            await BuildHarnessAsync(db, ct);
+        await using ServiceProvider _ = provider;
+        using UnifiedTaskScheduler __ = scheduler;
+
+        scheduler.RegisterWorker(
+            new WorkerRegistration
+            {
+                WorkerId = "remote-prefetch",
+                GroupId = "remote:remote-prefetch",
+                Kind = WorkerKind.Remote,
+                Capabilities = new HashSet<string>(StringComparer.Ordinal)
+                {
+                    TaskCapabilities.MlUpscale,
+                },
+                GroupCapacity = 1,
+                MaxHeavyInGroup = 1,
+                ReservedLightSlotsInGroup = 0,
+                PrefetchCapacity = 1,
+            }
+        );
+
+        PersistedTask t1 = MakeTask("Upscale1", TaskCapabilities.MlUpscale, order: 1);
+        PersistedTask t2 = MakeTask("Upscale2", TaskCapabilities.MlUpscale, order: 2);
+        PersistedTask t3 = MakeTask("Upscale3", TaskCapabilities.MlUpscale, order: 3);
+        await using (ApplicationDbContext ctx = await db.CreateContextAsync(ct))
+        {
+            ctx.PersistedTasks.AddRange(t1, t2, t3);
+            await ctx.SaveChangesAsync(ct);
+        }
+
+        ClaimedTaskLease? lease1 = await scheduler.TryClaimForWorkerAsync("remote-prefetch", ct);
+        Assert.NotNull(lease1);
+        Assert.Equal(t1.Id, lease1.Task.Id);
+        Assert.False(lease1.IsPrefetch);
+
+        ClaimedTaskLease? lease2 = await scheduler.TryClaimForWorkerAsync("remote-prefetch", ct);
+        Assert.NotNull(lease2);
+        Assert.Equal(t2.Id, lease2.Task.Id);
+        Assert.True(lease2.IsPrefetch);
+
+        // Third lease must be refused (1 active + 1 prefetch = full).
+        Assert.Null(await scheduler.TryClaimForWorkerAsync("remote-prefetch", ct));
+
+        WorkerStatusSnapshot fullSnap = Assert.Single(scheduler.GetWorkersSnapshot(), w =>
+            w.WorkerId == "remote-prefetch"
+        );
+        Assert.Equal(1, fullSnap.GroupCapacity);
+        Assert.Equal(1, fullSnap.GroupUsedSlots);
+        Assert.Equal(1, fullSnap.PrefetchCapacity);
+        Assert.Equal(1, fullSnap.PrefetchUsedSlots);
+        Assert.Equal(2, fullSnap.ActiveTasks);
+
+        // Releasing the active lease promotes the prefetched lease into the active slot.
+        scheduler.ReleaseWorkerSlot(t1.Id);
+        Assert.False(lease2.IsPrefetch);
+
+        WorkerStatusSnapshot promotedSnap = Assert.Single(scheduler.GetWorkersSnapshot(), w =>
+            w.WorkerId == "remote-prefetch"
+        );
+        Assert.Equal(1, promotedSnap.GroupCapacity);
+        Assert.Equal(1, promotedSnap.GroupUsedSlots);
+        Assert.Equal(1, promotedSnap.PrefetchCapacity);
+        Assert.Equal(0, promotedSnap.PrefetchUsedSlots);
+
+        // Now the worker can prefetch the 3rd task.
+        ClaimedTaskLease? lease3 = await scheduler.TryClaimForWorkerAsync("remote-prefetch", ct);
+        Assert.NotNull(lease3);
+        Assert.Equal(t3.Id, lease3.Task.Id);
+        Assert.True(lease3.IsPrefetch);
+    }
+
+    [Fact]
+    public async Task SingleGpuWorker_WithPrefetchCapacity0_RefusesSecondLease()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase db = TestDatabaseFactory.Create();
+        (ServiceProvider provider, UnifiedTaskScheduler scheduler, WorkerSettingsService _) =
+            await BuildHarnessAsync(db, ct);
+        await using ServiceProvider _ = provider;
+        using UnifiedTaskScheduler __ = scheduler;
+
+        scheduler.RegisterWorker(
+            MakeRemoteWorker("remote-no-prefetch", TaskCapabilities.MlUpscale)
+        );
+
+        PersistedTask t1 = MakeTask("Upscale1", TaskCapabilities.MlUpscale, order: 1);
+        PersistedTask t2 = MakeTask("Upscale2", TaskCapabilities.MlUpscale, order: 2);
+        await using (ApplicationDbContext ctx = await db.CreateContextAsync(ct))
+        {
+            ctx.PersistedTasks.AddRange(t1, t2);
+            await ctx.SaveChangesAsync(ct);
+        }
+
+        ClaimedTaskLease? lease1 = await scheduler.TryClaimForWorkerAsync("remote-no-prefetch", ct);
+        Assert.NotNull(lease1);
+        Assert.False(lease1.IsPrefetch);
+        Assert.Null(await scheduler.TryClaimForWorkerAsync("remote-no-prefetch", ct));
+
+        WorkerStatusSnapshot snap = Assert.Single(scheduler.GetWorkersSnapshot(), w =>
+            w.WorkerId == "remote-no-prefetch"
+        );
+        Assert.Equal(1, snap.GroupCapacity);
+        Assert.Equal(1, snap.GroupUsedSlots);
+        Assert.Equal(0, snap.PrefetchCapacity);
+        Assert.Equal(0, snap.PrefetchUsedSlots);
+    }
+
+    [Fact]
+    public async Task SharedGroup_IdleWorkerCannotPrefetch_ActiveWorkerPrefetchesAndPromotesCleanly()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase db = TestDatabaseFactory.Create();
+        (ServiceProvider provider, UnifiedTaskScheduler scheduler, WorkerSettingsService _) =
+            await BuildHarnessAsync(db, ct);
+        await using ServiceProvider _ = provider;
+        using UnifiedTaskScheduler __ = scheduler;
+
+        static WorkerRegistration MakeSharedWorker(string id) =>
+            new()
+            {
+                WorkerId = id,
+                GroupId = "shared-gpu",
+                Kind = WorkerKind.Remote,
+                Capabilities = new HashSet<string>(StringComparer.Ordinal)
+                {
+                    TaskCapabilities.MlUpscale,
+                },
+                GroupCapacity = 1,
+                MaxHeavyInGroup = 1,
+                ReservedLightSlotsInGroup = 0,
+                PrefetchCapacity = 1,
+            };
+
+        scheduler.RegisterWorker(MakeSharedWorker("worker-a"));
+        scheduler.RegisterWorker(MakeSharedWorker("worker-b"));
+
+        PersistedTask t1 = MakeTask("Upscale1", TaskCapabilities.MlUpscale, order: 1);
+        PersistedTask t2 = MakeTask("Upscale2", TaskCapabilities.MlUpscale, order: 2);
+        await using (ApplicationDbContext ctx = await db.CreateContextAsync(ct))
+        {
+            ctx.PersistedTasks.AddRange(t1, t2);
+            await ctx.SaveChangesAsync(ct);
+        }
+
+        ClaimedTaskLease? lease1 = await scheduler.TryClaimForWorkerAsync("worker-a", ct);
+        Assert.NotNull(lease1);
+        Assert.False(scheduler.IsTaskPrefetch(t1.Id));
+
+        // Idle worker B sharing the group must not be allowed to claim a prefetch lease.
+        Assert.Null(await scheduler.TryClaimForWorkerAsync("worker-b", ct));
+
+        // Active worker A may claim task 2 as its prefetch lease.
+        ClaimedTaskLease? lease2 = await scheduler.TryClaimForWorkerAsync("worker-a", ct);
+        Assert.NotNull(lease2);
+        Assert.Equal(t2.Id, lease2.Task.Id);
+        Assert.True(scheduler.IsTaskPrefetch(t2.Id));
+
+        // Releasing worker A's active task promotes A's prefetch lease cleanly.
+        scheduler.ReleaseWorkerSlot(t1.Id);
+        Assert.False(lease2.IsPrefetch);
+        Assert.False(scheduler.IsTaskPrefetch(t2.Id));
+
+        WorkerStatusSnapshot snapA = Assert.Single(scheduler.GetWorkersSnapshot(), w =>
+            w.WorkerId == "worker-a"
+        );
+        Assert.Equal(1, snapA.GroupCapacity);
+        Assert.Equal(1, snapA.GroupUsedSlots);
+        Assert.Equal(0, snapA.PrefetchUsedSlots);
+    }
+
+    [Fact]
+    public async Task TryClaimForWorkerAsync_ExceptionAfterDbClaim_RevertsRowAndReleasesGroupAllocation()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase db = TestDatabaseFactory.Create();
+        await using (await db.CreateContextAsync(ct)) { }
+
+        var interceptor = new ThrowOnceOnJobUpdateInterceptor();
+        var services = new ServiceCollection();
+        services.AddDbContext<ApplicationDbContext>(options =>
+        {
+            db.Configure(options);
+            options.AddInterceptors(interceptor);
+        });
+        await using ServiceProvider provider = services.BuildServiceProvider();
+        IServiceScopeFactory scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
+
+        using var scheduler = new UnifiedTaskScheduler(
+            scopeFactory,
+            new TaskDefinitionCatalog(),
+            new TaskHandlerRegistry(),
+            new SpoolAdmissionController(() => 0L, () => long.MaxValue),
+            NullLogger<UnifiedTaskScheduler>.Instance
+        );
+        scheduler.RegisterWorker(MakeRemoteWorker("remote-exc", TaskCapabilities.MlUpscale));
+
+        PersistedTask task = MakeTask("UpscaleExc", TaskCapabilities.MlUpscale, order: 1);
+        await using (ApplicationDbContext ctx = await db.CreateContextAsync(ct))
+        {
+            ctx.PersistedTasks.Add(task);
+            await ctx.SaveChangesAsync(ct);
+        }
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            scheduler.TryClaimForWorkerAsync("remote-exc", ct)
+        );
+
+        // Allocation, locks, and claimed DB row must all be rolled back cleanly.
+        WorkerStatusSnapshot afterFailure = Assert.Single(scheduler.GetWorkersSnapshot(), w =>
+            w.WorkerId == "remote-exc"
+        );
+        Assert.Equal(0, afterFailure.GroupUsedSlots);
+        Assert.Equal(0, afterFailure.PrefetchUsedSlots);
+        Assert.False(scheduler.IsTaskRunning(task.Id));
+
+        await using (ApplicationDbContext ctx = await db.CreateContextAsync(ct))
+        {
+            PersistedTask reloaded = await ctx
+                .PersistedTasks.AsNoTracking()
+                .SingleAsync(t => t.Id == task.Id, ct);
+            Assert.Equal(PersistedTaskStatus.Pending, reloaded.Status);
+            Assert.Null(reloaded.AssignedWorkerId);
+        }
+
+        // Subsequent claim must succeed without leaking the slot or lock.
+        ClaimedTaskLease? retryLease = await scheduler.TryClaimForWorkerAsync("remote-exc", ct);
+        Assert.NotNull(retryLease);
+        Assert.Equal(task.Id, retryLease.Task.Id);
+    }
+
+    private sealed class ThrowOnceOnJobUpdateInterceptor : DbCommandInterceptor
+    {
+        private int _thrown;
+
+        public override ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+            DbCommand command,
+            CommandEventData eventData,
+            InterceptionResult<int> result,
+            CancellationToken cancellationToken = default
+        )
+        {
+            if (
+                command.CommandText.Contains("UPDATE", StringComparison.OrdinalIgnoreCase)
+                && command.CommandText.Contains("TaskJobs", StringComparison.OrdinalIgnoreCase)
+                && Interlocked.Exchange(ref _thrown, 1) == 0
+            )
+            {
+                throw new InvalidOperationException("Simulated MarkJobProcessing failure");
+            }
+
+            return base.NonQueryExecutingAsync(command, eventData, result, cancellationToken);
+        }
     }
 
     [Fact]

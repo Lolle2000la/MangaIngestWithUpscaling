@@ -37,7 +37,8 @@ public class GrpcTaskClaimSourceTests
         Assert.True(captured.Prefetch);
         Assert.False(string.IsNullOrWhiteSpace(captured.WorkerId));
         Assert.Equal($"remote:{Environment.MachineName}", captured.GroupId);
-        Assert.Equal(2, captured.SlotCount);
+        Assert.Equal(1, captured.SlotCount);
+        Assert.Equal(1, captured.PrefetchCapacity);
         Assert.Contains("ml.upscale", captured.Capabilities);
         Assert.Contains("ml.split-detect", captured.Capabilities);
         Assert.Contains(
@@ -76,6 +77,7 @@ public class GrpcTaskClaimSourceTests
         Assert.Equal(11, response.TaskId);
         Assert.NotNull(captured);
         Assert.Equal(1, captured.SlotCount);
+        Assert.Equal(0, captured.PrefetchCapacity);
         _ = dataClient
             .DidNotReceive()
             .RequestUpscaleTaskWithHintAsync(

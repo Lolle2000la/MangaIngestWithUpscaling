@@ -171,6 +171,12 @@ public sealed class WorkerRegistration
     public int GroupCapacity { get; init; } = 1;
     public int MaxHeavyInGroup { get; init; } = 1;
     public int ReservedLightSlotsInGroup { get; init; }
+
+    /// <summary>
+    ///     Number of additional prefetch leases this worker may hold beyond its execution slots
+    ///     so the next chapter can be buffered while the current one executes.
+    /// </summary>
+    public int PrefetchCapacity { get; init; }
     public bool ObeysQuietHours { get; init; }
     public string? EngineIdentity { get; init; }
     public TimeSpan LeaseDuration { get; init; } = TimeSpan.FromMinutes(1);
