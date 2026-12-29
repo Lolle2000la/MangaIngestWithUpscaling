@@ -206,7 +206,7 @@ public partial class UpscalingDistributionService(
             return new UpscaleTaskDelegationResponse { TaskId = -1, UpscalerProfile = null };
         }
 
-        bool isPrefetch = taskScheduler.GetActiveLease(task.Id)?.IsPrefetch == true;
+        bool isPrefetch = taskScheduler.IsTaskPrefetch(task.Id);
 
         // Handle UpscalePagesTask and DetectSplitCandidatesTask
         int upscalerProfileId;

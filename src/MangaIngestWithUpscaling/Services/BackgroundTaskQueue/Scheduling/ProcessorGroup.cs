@@ -11,6 +11,8 @@ namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 /// </summary>
 public sealed class ProcessorGroupState
 {
+    private sealed record ActiveAllocation(TaskSlotPolicy Policy, string? WorkerId);
+
     private sealed record PrefetchAllocation(
         int TaskId,
         string WorkerId,
@@ -18,7 +20,7 @@ public sealed class ProcessorGroupState
         SpoolRole SpoolRole
     );
 
-    private readonly Dictionary<int, TaskSlotPolicy> _activeAllocations = new();
+    private readonly Dictionary<int, ActiveAllocation> _activeAllocations = new();
     private readonly List<PrefetchAllocation> _prefetchAllocations = [];
     private int _usedSlots;
     private int _activeHeavy;
@@ -65,6 +67,19 @@ public sealed class ProcessorGroupState
     public bool IsPrefetchAllocation(int taskId) =>
         _prefetchAllocations.Any(p => p.TaskId == taskId);
 
+    private bool HasActiveAllocationForWorker(string workerId)
+    {
+        foreach (ActiveAllocation entry in _activeAllocations.Values)
+        {
+            if (string.Equals(entry.WorkerId, workerId, StringComparison.Ordinal))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     public bool CanAcquire(TaskSlotPolicy policy, SpoolRole spoolRole)
     {
         if (_exclusiveActive)
@@ -95,20 +110,26 @@ public sealed class ProcessorGroupState
         }
     }
 
-    public bool TryAcquire(int taskId, TaskSlotPolicy policy, SpoolRole spoolRole)
+    public bool TryAcquire(
+        int taskId,
+        TaskSlotPolicy policy,
+        SpoolRole spoolRole,
+        string? workerId = null
+    )
     {
         if (!CanAcquire(policy, spoolRole))
         {
             return false;
         }
 
-        RecordActiveAllocation(taskId, policy);
+        RecordActiveAllocation(taskId, policy, workerId);
         return true;
     }
 
     /// <summary>
     ///     Acquires a prefetch lease for <paramref name="workerId" /> without consuming an execution
-    ///     slot. Refused when exclusive work is active, when the candidate requires exclusive access,
+    ///     slot. Refused unless <paramref name="workerId" /> already holds an active allocation in
+    ///     this group, when exclusive work is active, when the candidate requires exclusive access,
     ///     or when the worker already holds <paramref name="prefetchCapacity" /> prefetch leases.
     /// </summary>
     public bool TryAcquirePrefetch(
@@ -125,6 +146,7 @@ public sealed class ProcessorGroupState
             || policy == TaskSlotPolicy.ExclusiveGroup
             || _activeAllocations.ContainsKey(taskId)
             || _prefetchAllocations.Any(p => p.TaskId == taskId)
+            || !HasActiveAllocationForWorker(workerId)
         )
         {
             return false;
@@ -141,12 +163,13 @@ public sealed class ProcessorGroupState
 
     /// <summary>
     ///     Releases an active execution slot or prefetch allocation for <paramref name="taskId" />.
-    ///     When an active slot is released, eligible prefetch allocations are promoted in FIFO order
-    ///     and their task IDs are returned so the scheduler can clear their prefetch flag.
+    ///     When an active slot is released, eligible prefetch allocations belonging to the
+    ///     releasing worker are promoted first in FIFO order, followed by any other eligible
+    ///     prefetch allocations in FIFO order.
     /// </summary>
     public IReadOnlyList<int> Release(int taskId)
     {
-        if (!_activeAllocations.Remove(taskId, out TaskSlotPolicy policy))
+        if (!_activeAllocations.Remove(taskId, out ActiveAllocation? active))
         {
             int prefetchIdx = _prefetchAllocations.FindIndex(p => p.TaskId == taskId);
             if (prefetchIdx >= 0)
@@ -157,7 +180,7 @@ public sealed class ProcessorGroupState
             return [];
         }
 
-        switch (policy)
+        switch (active.Policy)
         {
             case TaskSlotPolicy.ExclusiveGroup:
                 _exclusiveActive = false;
@@ -173,12 +196,12 @@ public sealed class ProcessorGroupState
                 break;
         }
 
-        return PromoteEligiblePrefetches();
+        return PromoteEligiblePrefetches(active.WorkerId);
     }
 
-    private void RecordActiveAllocation(int taskId, TaskSlotPolicy policy)
+    private void RecordActiveAllocation(int taskId, TaskSlotPolicy policy, string? workerId)
     {
-        _activeAllocations[taskId] = policy;
+        _activeAllocations[taskId] = new ActiveAllocation(policy, workerId);
         switch (policy)
         {
             case TaskSlotPolicy.ExclusiveGroup:
@@ -196,7 +219,7 @@ public sealed class ProcessorGroupState
         }
     }
 
-    private List<int> PromoteEligiblePrefetches()
+    private List<int> PromoteEligiblePrefetches(string? releasingWorkerId)
     {
         if (_prefetchAllocations.Count == 0)
         {
@@ -204,13 +227,39 @@ public sealed class ProcessorGroupState
         }
 
         List<int>? promoted = null;
+        if (!string.IsNullOrEmpty(releasingWorkerId))
+        {
+            PromoteMatching(releasingWorkerId, matchReleasingWorker: true, ref promoted);
+        }
+
+        PromoteMatching(releasingWorkerId, matchReleasingWorker: false, ref promoted);
+        return promoted ?? [];
+    }
+
+    private void PromoteMatching(
+        string? releasingWorkerId,
+        bool matchReleasingWorker,
+        ref List<int>? promoted
+    )
+    {
         for (int i = 0; i < _prefetchAllocations.Count; )
         {
             PrefetchAllocation entry = _prefetchAllocations[i];
+            bool isSameWorker = string.Equals(
+                entry.WorkerId,
+                releasingWorkerId,
+                StringComparison.Ordinal
+            );
+            if (isSameWorker != matchReleasingWorker)
+            {
+                i++;
+                continue;
+            }
+
             if (CanAcquire(entry.Policy, entry.SpoolRole))
             {
                 _prefetchAllocations.RemoveAt(i);
-                RecordActiveAllocation(entry.TaskId, entry.Policy);
+                RecordActiveAllocation(entry.TaskId, entry.Policy, entry.WorkerId);
                 promoted ??= [];
                 promoted.Add(entry.TaskId);
             }
@@ -219,7 +268,5 @@ public sealed class ProcessorGroupState
                 i++;
             }
         }
-
-        return promoted ?? [];
     }
 }

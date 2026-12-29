@@ -165,8 +165,8 @@ public class UnifiedTaskSchedulerTests
     {
         var group = new ProcessorGroupState("remote:w1", capacity: 1, maxHeavy: 1);
 
-        Assert.True(group.TryAcquire(1, TaskSlotPolicy.Heavy, SpoolRole.None));
-        Assert.False(group.TryAcquire(2, TaskSlotPolicy.Heavy, SpoolRole.None));
+        Assert.True(group.TryAcquire(1, TaskSlotPolicy.Heavy, SpoolRole.None, "w1"));
+        Assert.False(group.TryAcquire(2, TaskSlotPolicy.Heavy, SpoolRole.None, "w1"));
         Assert.True(
             group.TryAcquirePrefetch(
                 2,
@@ -233,6 +233,56 @@ public class UnifiedTaskSchedulerTests
                 SpoolRole.None
             )
         );
+    }
+
+    [Fact]
+    public void ProcessorGroupState_SharedGroup_RequiresActiveOwnerAndPrefersReleasingWorkerOnPromote()
+    {
+        var group = new ProcessorGroupState("shared", capacity: 2, maxHeavy: 2);
+
+        // Worker A holds task 1; idle worker B cannot claim a prefetch lease.
+        Assert.True(group.TryAcquire(1, TaskSlotPolicy.Heavy, SpoolRole.None, "worker-a"));
+        Assert.False(
+            group.TryAcquirePrefetch(
+                10,
+                "worker-b",
+                prefetchCapacity: 1,
+                TaskSlotPolicy.Heavy,
+                SpoolRole.None
+            )
+        );
+
+        // Worker B acquires task 2; now both A and B can hold prefetch leases.
+        Assert.True(group.TryAcquire(2, TaskSlotPolicy.Heavy, SpoolRole.None, "worker-b"));
+        Assert.True(
+            group.TryAcquirePrefetch(
+                20,
+                "worker-b",
+                prefetchCapacity: 1,
+                TaskSlotPolicy.Heavy,
+                SpoolRole.None
+            )
+        );
+        Assert.True(
+            group.TryAcquirePrefetch(
+                11,
+                "worker-a",
+                prefetchCapacity: 1,
+                TaskSlotPolicy.Heavy,
+                SpoolRole.None
+            )
+        );
+
+        // Even though B's prefetch (20) arrived first, releasing A's task 1 promotes A's own (11).
+        Assert.Equal([11], group.Release(1));
+        Assert.False(group.IsPrefetchAllocation(11));
+        Assert.True(group.IsPrefetchAllocation(20));
+
+        // Releasing A's promoted task 11 when A has no more prefetches falls back to B's (20).
+        Assert.Equal([20], group.Release(11));
+        Assert.False(group.IsPrefetchAllocation(20));
+        Assert.Equal(2, group.UsedSlots);
+        Assert.Equal(0, group.PrefetchUsedSlots);
     }
 
     [Fact]
