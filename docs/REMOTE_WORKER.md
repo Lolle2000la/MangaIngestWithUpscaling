@@ -36,6 +36,32 @@ with per-weekday `Days`, read in `TimeZone` when that is set) while a task it is
 finishes normally. Each worker configures this independently of the server, and the server's own
 quiet hours never prevent this worker from fetching.
 
+### Idle Self-Termination Hook
+
+For ephemeral workers (such as rented GPUs), the worker can automatically invoke an HTTP webhook and/or shell command and shut down gracefully after being truly idle:
+
+- `WorkerConfig:IdleShutdownSeconds` (`Ingest_WorkerConfig__IdleShutdownSeconds`, optional, default unset): Seconds of true idle before triggering callbacks and stopping the worker. `null` or `<= 0` disables idle shutdown.
+- `WorkerConfig:IdleCallbackUrl` (`Ingest_WorkerConfig__IdleCallbackUrl`, optional): HTTP webhook URL called with .NET `HttpClient` (no `curl` required; neither worker Dockerfile installs `curl`). Supports `$VAR` and `${VAR}` environment variable expansion. Unknown variables are left literal.
+- `WorkerConfig:IdleCallbackMethod` (`Ingest_WorkerConfig__IdleCallbackMethod`, optional, default `DELETE`): HTTP method for `IdleCallbackUrl`.
+- `WorkerConfig:IdleCallbackHeaders` (`Ingest_WorkerConfig__IdleCallbackHeaders`, optional): Key/value map of HTTP headers (values support `$VAR` / `${VAR}` expansion and are never logged).
+- `WorkerConfig:IdleCallbackBody` (`Ingest_WorkerConfig__IdleCallbackBody`, optional): Optional JSON request body (supports `$VAR` / `${VAR}` expansion).
+- `WorkerConfig:IdleCallbackCommand` (`Ingest_WorkerConfig__IdleCallbackCommand`, optional): Optional shell command executed after the HTTP callback via `/bin/sh -c` on Linux/macOS (`cmd.exe /c` on Windows), inheriting environment variables.
+- `WorkerConfig:RequireTaskBeforeIdleShutdown` (`Ingest_WorkerConfig__RequireTaskBeforeIdleShutdown`, optional, default `false`): When `true`, the idle timer only starts after at least one task has been claimed.
+- `WorkerConfig:IdleCallbackTimeoutSeconds` (`Ingest_WorkerConfig__IdleCallbackTimeoutSeconds`, optional, default `30`): Per-attempt timeout in seconds for HTTP and shell callbacks.
+- `WorkerConfig:IdleCallbackRetries` (`Ingest_WorkerConfig__IdleCallbackRetries`, optional, default `3`): Maximum attempts per callback with exponential backoff on transient failures, non-2xx responses, or non-zero exit codes.
+
+True idle is measured only when no task is returned, nothing is streaming or prefetched, and the internal stream queue is empty. Quiet hours, server pauses, and transient server unavailability (`StatusCode.Unavailable`) reset the idle clock and do not trigger shutdown. Setting `IdleShutdownSeconds` with neither `IdleCallbackUrl` nor `IdleCallbackCommand` simply triggers graceful shutdown (`StopApplication()`).
+
+Example for vast.ai (destroying the instance after 5 minutes of idle):
+
+```bash
+Ingest_WorkerConfig__IsEphemeral=true
+Ingest_WorkerConfig__IdleShutdownSeconds=300
+Ingest_WorkerConfig__IdleCallbackUrl="https://console.vast.ai/api/v0/instances/$CONTAINER_ID/"
+Ingest_WorkerConfig__IdleCallbackMethod=DELETE
+Ingest_WorkerConfig__IdleCallbackHeaders__Authorization="Bearer $VAST_API_KEY"
+```
+
 ## Communication
 
 The remote worker communicates with the main application over gRPC, which requires HTTP/2. HTTPS is strongly recommended: modern reverse proxies, when configured for HTTPS, will typically use HTTP/2 automatically for clients that support it, so ensure your reverse proxy hosting the main application has HTTPS and HTTP/2 enabled. A plain `http://` URL is also accepted (gRPC h2c), but the worker logs a startup warning that the API key travels in cleartext on such a connection — reserve it for a trusted LAN.

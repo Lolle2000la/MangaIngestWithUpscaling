@@ -23,7 +23,9 @@ namespace MangaIngestWithUpscaling.RemoteWorker.Background;
 public class RemoteTaskProcessor(
     IServiceScopeFactory serviceScopeFactory,
     WorkerRuntimeSettingsState? runtimeSettings = null,
-    IOptions<WorkerConfig>? workerConfig = null
+    IOptions<WorkerConfig>? workerConfig = null,
+    IdleShutdownCoordinator? idleShutdown = null,
+    IHostApplicationLifetime? appLifetime = null
 ) : BackgroundService
 {
     private readonly SoftFailureTracker _softFailures = new();
@@ -390,6 +392,7 @@ public class RemoteTaskProcessor(
             )
         )
         {
+            idleShutdown?.ResetIdle();
             await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
         }
 
@@ -437,6 +440,7 @@ public class RemoteTaskProcessor(
             }
         }
 
+        idleShutdown?.ResetIdle();
         await quietHours.WaitUntilNotQuietAsync(stoppingToken);
     }
 
@@ -500,12 +504,21 @@ public class RemoteTaskProcessor(
                     catch (RpcException e)
                         when (e.StatusCode is StatusCode.NotFound or StatusCode.Unavailable)
                     {
-                        if (!loggedUnavailable && e.StatusCode == StatusCode.Unavailable)
+                        if (e.StatusCode == StatusCode.Unavailable)
                         {
-                            logger.LogWarning(
-                                "Server is currently unavailable; will retry shortly."
-                            );
-                            loggedUnavailable = true;
+                            // A server restart or network blip must not count toward idle shutdown.
+                            idleShutdown?.ResetIdle();
+                            if (!loggedUnavailable)
+                            {
+                                logger.LogWarning(
+                                    "Server is currently unavailable; will retry shortly."
+                                );
+                                loggedUnavailable = true;
+                            }
+                        }
+                        else if (await CheckIdleShutdownAsync(logger, stoppingToken))
+                        {
+                            return;
                         }
 
                         await dispatcherTimer.WaitForNextTickAsync(stoppingToken);
@@ -519,6 +532,7 @@ public class RemoteTaskProcessor(
 
                     if (StreamingTaskId == resp.TaskId || PrefetchedTaskId == resp.TaskId)
                     {
+                        idleShutdown?.ResetIdle();
                         // The server offered the task this worker is already streaming or has
                         // prefetched. Back off on the dispatcher tick, like every other retry path
                         // here: this branch retries an inner loop, so a short fixed delay would hit
@@ -537,12 +551,18 @@ public class RemoteTaskProcessor(
 
                 if (resp is null || resp.TaskId == -1)
                 {
+                    if (await CheckIdleShutdownAsync(logger, stoppingToken))
+                    {
+                        return;
+                    }
+
                     await dispatcherTimer.WaitForNextTickAsync(stoppingToken);
                     _fetchSignals.Writer.TryWrite(true);
                     continue;
                 }
 
                 int taskId = resp.TaskId;
+                idleShutdown?.RecordTaskClaimed();
                 logger.LogInformation(
                     "Received task {TaskId} of type {TaskType} from server.",
                     taskId,
@@ -672,6 +692,7 @@ public class RemoteTaskProcessor(
             }
             catch (Exception ex)
             {
+                idleShutdown?.ResetIdle();
                 _fetchSignals!.Writer.TryWrite(false);
                 // Resolve a logger here: the per-iteration scope logger is declared inside the try and
                 // is not in scope in the catch. Without this the cause of a failing fetch is invisible.
@@ -694,6 +715,40 @@ public class RemoteTaskProcessor(
                 }
             }
         }
+    }
+
+    private async Task<bool> CheckIdleShutdownAsync(
+        ILogger<RemoteTaskProcessor> logger,
+        CancellationToken stoppingToken
+    )
+    {
+        if (idleShutdown is null || _toStream is null)
+        {
+            return false;
+        }
+
+        if (
+            StreamingTaskId is not null
+            || PrefetchedTaskId is not null
+            || _toStream.Reader.Count > 0
+        )
+        {
+            idleShutdown.ResetIdle();
+            return false;
+        }
+
+        if (!idleShutdown.ShouldShutdownOnIdle())
+        {
+            return false;
+        }
+
+        if (await idleShutdown.TryTriggerAsync(stoppingToken))
+        {
+            logger.LogInformation("Requesting application shutdown after idle callback.");
+            appLifetime?.StopApplication();
+        }
+
+        return true;
     }
 
     private async Task StreamingLoop(CancellationToken stoppingToken)
