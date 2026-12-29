@@ -662,8 +662,8 @@
                     .ToList();
             }
 
-            <div class="tq-job-card-head">
-                <div class="tq-job-card-title-group">
+            <header class="tq-job-card-head">
+                <div class="tq-job-card-identity">
                     <MudCheckBox T="bool"
                                  Value="@selected"
                                  ValueChanged="@(v => ToggleJobSelection(job.Id, v))"
@@ -674,162 +674,175 @@
                                  data-testid="@($"select-job-{job.Id}")" />
                     <MudIcon Icon="@GetJobStatusIcon(job.Status)"
                              Color="@GetJobStatusColor(job.Status)"
-                             Size="Size.Small" />
-                    <span class="tq-job-id tq-tabular">#@job.Id</span>
-                    <span class="tq-kind-pill">@LocalizeJobKind(job.Kind)</span>
-                    <span class="tq-job-title">
-                        @if (rep?.Data is not null)
-                        {
-                            <TaskTitle Task="@rep.Data" />
-                        }
-                        else
-                        {
-                            @LocalizeJobKind(job.Kind)
-                        }
-                    </span>
-                </div>
-
-                <div class="tq-job-card-meta">
-                    <MudChip T="string"
                              Size="Size.Small"
-                             Color="@GetJobStatusColor(job.Status)"
-                             Variant="Variant.Filled"
-                             Class="ma-0 tq-compact-chip">
-                        @LocalizeJobStatus(job.Status)
-                    </MudChip>
-                    <span class="tq-mini-chip">@LocalizeOrigin(job.Origin)</span>
-                    <span class="tq-job-time tq-tabular">
-                        <LocalTime Value="@job.CreatedAt" />
-                    </span>
-
-                    <div class="tq-job-action-group">
-                        <MudTooltip Text="@(expanded ? Loc["CollapseSteps"] : Loc["ExpandSteps"])">
-                            <MudIconButton Size="Size.Small"
-                                           Icon="@(expanded ? Icons.Material.Filled.ExpandLess : Icons.Material.Filled.ExpandMore)"
-                                           OnClick="@(() => ToggleActiveJob(job.Id))"
-                                           data-testid="@($"toggle-active-job-{job.Id}")" />
-                        </MudTooltip>
-                        @if (firstPending is not null)
-                        {
-                            <MudButtonGroup Size="Size.Small"
-                                            Variant="Variant.Outlined"
-                                            Color="Color.Primary"
-                                            Class="tq-split-run">
-                                <MudButton Size="Size.Small"
-                                           StartIcon="@Icons.Material.Filled.PlayArrow"
-                                           OnClick="@(() => OnRunNow(firstPending))"
-                                           data-testid="@($"run-now-job-{job.Id}")">
-                                    @Loc["Action_RunNow"]
-                                </MudButton>
-                                <MudMenu Icon="@Icons.Material.Filled.ArrowDropDown"
-                                         Size="Size.Small"
-                                         Dense="true"
-                                         Color="Color.Primary"
-                                         AnchorOrigin="Origin.BottomRight"
-                                         TransformOrigin="Origin.TopRight"
-                                         AriaLabel="@Loc["Action_RunNowMenu"]"
-                                         data-testid="@($"run-now-menu-{job.Id}")">
-                                    <MudMenuItem Icon="@Icons.Material.Filled.PlayArrow"
-                                                 OnClick="@(() => OnRunNow(firstPending))">
-                                        @Loc["Action_RunThisJob"]
-                                    </MudMenuItem>
-                                    @if (jobManga is { } mangaInfo && mangaJobs.Count > 0)
-                                    {
-                                        <MudMenuItem Icon="@Icons.Material.Filled.VerticalAlignTop"
-                                                     OnClick="@(() => OnPromoteMangaJobsAsync(mangaInfo.MangaId, mangaInfo.Title))"
-                                                     data-testid="@($"promote-manga-{job.Id}")">
-                                            @string.Format(Loc["Action_MoveMangaToTop"], mangaJobs.Count, mangaInfo.Title)
-                                        </MudMenuItem>
-                                        <MudMenuItem Icon="@Icons.Material.Filled.Checklist"
-                                                     OnClick="@(() => SelectMangaJobs(mangaInfo.MangaId))">
-                                            @string.Format(Loc["Action_SelectMangaJobs"], mangaJobs.Count, mangaInfo.Title)
-                                        </MudMenuItem>
-                                    }
-                                </MudMenu>
-                            </MudButtonGroup>
-                        }
-                        @if (firstFailed is not null)
-                        {
-                            <MudTooltip Text="@Loc["Action_Retry"]">
-                                <MudIconButton Size="Size.Small"
-                                               Icon="@Icons.Material.Filled.Refresh"
-                                               Color="Color.Warning"
-                                               OnClick="@(() => OnRetryFailed(firstFailed))" />
-                            </MudTooltip>
-                        }
-                        @if (canCancel)
-                        {
-                            <MudTooltip Text="@Loc["CancelJob"]">
-                                <MudIconButton Size="Size.Small"
-                                               Icon="@Icons.Material.Filled.Cancel"
-                                               Color="Color.Error"
-                                               OnClick="@(() => OnCancelJobAsync(job.Id))"
-                                               data-testid="@($"cancel-job-{job.Id}")" />
-                            </MudTooltip>
-                        }
-                    </div>
+                             Class="tq-job-status-icon" />
+                    <span class="tq-job-id tq-tabular">#@job.Id</span>
+                    <span class="tq-kind-pill" title="@LocalizeJobKind(job.Kind)">@LocalizeJobKind(job.Kind)</span>
                 </div>
-            </div>
 
-            <div class="tq-step-pipeline">
-                @for (int i = 0; i < orderedSteps.Count; i++)
+                <span class="@($"tq-job-status-pill tq-job-status-pill-{job.Status.ToString().ToLowerInvariant()}")">
+                    @LocalizeJobStatus(job.Status)
+                </span>
+            </header>
+
+            <div class="tq-job-title">
+                @if (rep?.Data is not null)
                 {
-                    PersistedTask step = orderedSteps[i];
-                    <div class="@($"tq-step-chip tq-step-chip-{step.Status.ToString().ToLowerInvariant()}")">
-                        <div class="tq-step-chip-top">
-                            <MudIcon Icon="@GetStepStatusIcon(step.Status)" Size="Size.Small" />
-                            <span class="tq-step-type">@LocalizeTaskType(step.TaskType)</span>
-                            @if (!string.IsNullOrWhiteSpace(step.AssignedWorkerId))
-                            {
-                                <span class="tq-step-worker">@step.AssignedWorkerId</span>
-                            }
-                        </div>
-                        @if (step.Status == PersistedTaskStatus.Processing && step.Data?.Progress is { } progress)
-                        {
-                            <div class="tq-step-progress">
-                                @if (progress.Total > 0)
-                                {
-                                    double pct = Math.Clamp(progress.Current * 100.0 / progress.Total, 0, 100);
-                                    <MudProgressLinear Color="Color.Info"
-                                                       Value="@pct"
-                                                       Size="Size.Small"
-                                                       Rounded="true" />
-                                }
-                                else
-                                {
-                                    <MudProgressLinear Color="Color.Info"
-                                                       Indeterminate="true"
-                                                       Size="Size.Small"
-                                                       Rounded="true" />
-                                }
-                                <div class="tq-step-progress-text">
-                                    <TaskProgressStatus TaskData="@step.Data" Progress="@progress" />
-                                </div>
-                            </div>
-                        }
-                    </div>
-                    @if (i < orderedSteps.Count - 1)
-                    {
-                        <span class="tq-pipeline-arrow" aria-hidden="true">→</span>
-                    }
+                    <TaskTitle Task="@rep.Data" />
+                }
+                else
+                {
+                    @LocalizeJobKind(job.Kind)
                 }
             </div>
 
-            @foreach (string warn in warnings)
-            {
-                <div class="tq-callout tq-callout-warning">
-                    <MudIcon Icon="@Icons.Material.Filled.HourglassEmpty" Size="Size.Small" />
-                    <span>@warn</span>
+            <div class="tq-job-card-body">
+                <div class="tq-step-pipeline">
+                    @for (int i = 0; i < orderedSteps.Count; i++)
+                    {
+                        PersistedTask step = orderedSteps[i];
+                        <div class="tq-pipeline-segment">
+                            @if (i > 0)
+                            {
+                                <span class="tq-pipeline-arrow" aria-hidden="true">→</span>
+                            }
+                            <div class="@($"tq-step-chip tq-step-chip-{step.Status.ToString().ToLowerInvariant()}")">
+                                <MudIcon Icon="@GetStepStatusIcon(step.Status)" Size="Size.Small" Class="tq-step-icon" />
+                                <span class="tq-step-type">@LocalizeTaskType(step.TaskType)</span>
+                                @if (!string.IsNullOrWhiteSpace(step.AssignedWorkerId))
+                                {
+                                    <span class="tq-step-worker">@step.AssignedWorkerId</span>
+                                }
+                            </div>
+                        </div>
+                    }
                 </div>
-            }
 
-            @foreach (string err in errors)
-            {
-                <div class="tq-callout tq-callout-error">
-                    <MudIcon Icon="@Icons.Material.Filled.ErrorOutline" Size="Size.Small" />
-                    <span>@err</span>
+                @foreach (PersistedTask activeStep in orderedSteps.Where(s => s.Status == PersistedTaskStatus.Processing && s.Data?.Progress is not null))
+                {
+                    var progress = activeStep.Data!.Progress!;
+                    <div class="tq-step-progress">
+                        @if (progress.Total > 0)
+                        {
+                            double pct = Math.Clamp(progress.Current * 100.0 / progress.Total, 0, 100);
+                            <MudProgressLinear Color="Color.Info"
+                                               Value="@pct"
+                                               Size="Size.Small"
+                                               Rounded="true" />
+                        }
+                        else
+                        {
+                            <MudProgressLinear Color="Color.Info"
+                                               Indeterminate="true"
+                                               Size="Size.Small"
+                                               Rounded="true" />
+                        }
+                        <div class="tq-step-progress-text">
+                            <TaskProgressStatus TaskData="@activeStep.Data" Progress="@progress" />
+                        </div>
+                    </div>
+                }
+
+                <div class="tq-job-meta-line">
+                    <span class="tq-job-origin">@LocalizeOrigin(job.Origin)</span>
+                    <span class="tq-meta-sep" aria-hidden="true">·</span>
+                    <span class="tq-job-time tq-tabular">
+                        <LocalTime Value="@job.CreatedAt" />
+                    </span>
                 </div>
-            }
+
+                @foreach (string warn in warnings)
+                {
+                    <div class="tq-callout tq-callout-warning">
+                        <MudIcon Icon="@Icons.Material.Filled.HourglassEmpty" Size="Size.Small" />
+                        <span>@warn</span>
+                    </div>
+                }
+
+                @foreach (string err in errors)
+                {
+                    <div class="tq-callout tq-callout-error">
+                        <MudIcon Icon="@Icons.Material.Filled.ErrorOutline" Size="Size.Small" />
+                        <span>@err</span>
+                    </div>
+                }
+            </div>
+
+            <footer class="tq-job-card-footer">
+                <MudTooltip Text="@(expanded ? Loc["CollapseSteps"] : Loc["ExpandSteps"])">
+                    <MudIconButton Size="Size.Small"
+                                   Icon="@(expanded ? Icons.Material.Filled.ExpandLess : Icons.Material.Filled.ExpandMore)"
+                                   OnClick="@(() => ToggleActiveJob(job.Id))"
+                                   aria-expanded="@expanded"
+                                   aria-label="@(expanded ? Loc["CollapseSteps"] : Loc["ExpandSteps"])"
+                                   Class="tq-expand-btn"
+                                   data-testid="@($"toggle-active-job-{job.Id}")" />
+                </MudTooltip>
+
+                <div class="tq-job-action-group">
+                    @if (firstPending is not null)
+                    {
+                        <MudButtonGroup Size="Size.Small"
+                                        Variant="Variant.Outlined"
+                                        Color="Color.Primary"
+                                        Class="tq-split-run">
+                            <MudButton Size="Size.Small"
+                                       StartIcon="@Icons.Material.Filled.PlayArrow"
+                                       OnClick="@(() => OnRunNow(firstPending))"
+                                       data-testid="@($"run-now-job-{job.Id}")">
+                                @Loc["Action_RunNow"]
+                            </MudButton>
+                            <MudMenu Icon="@Icons.Material.Filled.ArrowDropDown"
+                                     Size="Size.Small"
+                                     Dense="true"
+                                     Color="Color.Primary"
+                                     AnchorOrigin="Origin.BottomRight"
+                                     TransformOrigin="Origin.TopRight"
+                                     AriaLabel="@Loc["Action_RunNowMenu"]"
+                                     data-testid="@($"run-now-menu-{job.Id}")">
+                                <MudMenuItem Icon="@Icons.Material.Filled.PlayArrow"
+                                             OnClick="@(() => OnRunNow(firstPending))">
+                                    @Loc["Action_RunThisJob"]
+                                </MudMenuItem>
+                                @if (jobManga is { } mangaInfo && mangaJobs.Count > 0)
+                                {
+                                    <MudMenuItem Icon="@Icons.Material.Filled.VerticalAlignTop"
+                                                 OnClick="@(() => OnPromoteMangaJobsAsync(mangaInfo.MangaId, mangaInfo.Title))"
+                                                 data-testid="@($"promote-manga-{job.Id}")">
+                                        @string.Format(Loc["Action_MoveMangaToTop"], mangaJobs.Count, mangaInfo.Title)
+                                    </MudMenuItem>
+                                    <MudMenuItem Icon="@Icons.Material.Filled.Checklist"
+                                                 OnClick="@(() => SelectMangaJobs(mangaInfo.MangaId))">
+                                        @string.Format(Loc["Action_SelectMangaJobs"], mangaJobs.Count, mangaInfo.Title)
+                                    </MudMenuItem>
+                                }
+                            </MudMenu>
+                        </MudButtonGroup>
+                    }
+                    @if (firstFailed is not null)
+                    {
+                        <MudTooltip Text="@Loc["Action_Retry"]">
+                            <MudIconButton Size="Size.Small"
+                                           Icon="@Icons.Material.Filled.Refresh"
+                                           Color="Color.Warning"
+                                           aria-label="@Loc["Action_Retry"]"
+                                           OnClick="@(() => OnRetryFailed(firstFailed))" />
+                        </MudTooltip>
+                    }
+                    @if (canCancel)
+                    {
+                        <MudTooltip Text="@Loc["CancelJob"]">
+                            <MudIconButton Size="Size.Small"
+                                           Icon="@Icons.Material.Outlined.Cancel"
+                                           Color="Color.Error"
+                                           aria-label="@Loc["CancelJob"]"
+                                           Class="tq-cancel-btn"
+                                           OnClick="@(() => OnCancelJobAsync(job.Id))"
+                                           data-testid="@($"cancel-job-{job.Id}")" />
+                        </MudTooltip>
+                    }
+                </div>
+            </footer>
 
             @if (expanded)
             {
@@ -842,52 +855,54 @@
     private RenderFragment RenderOrphanTaskCard(PersistedTask task) =>
         @<article class="@($"tq-job-card tq-job-card-{task.Status.ToString().ToLowerInvariant()}")"
                   data-testid="@($"orphan-task-card-{task.Id}")">
-            <div class="tq-job-card-head">
-                <div class="tq-job-card-title-group">
+            <header class="tq-job-card-head">
+                <div class="tq-job-card-identity">
                     <MudIcon Icon="@GetStepStatusIcon(task.Status)"
                              Color="@GetStepStatusColor(task.Status)"
-                             Size="Size.Small" />
-                    <span class="tq-job-id tq-tabular">#@task.Id</span>
-                    <span class="tq-kind-pill">@LocalizeTaskType(task.TaskType)</span>
-                    <span class="tq-job-title">
-                        @if (task.Data is not null)
-                        {
-                            <TaskTitle Task="@task.Data" />
-                        }
-                        else
-                        {
-                            @LocalizeTaskType(task.TaskType)
-                        }
-                    </span>
-                </div>
-                <div class="tq-job-card-meta">
-                    <MudChip T="string"
                              Size="Size.Small"
-                             Color="@GetStepStatusColor(task.Status)"
-                             Variant="Variant.Filled"
-                             Class="ma-0">
-                        @LocalizeStepStatus(task.Status)
-                    </MudChip>
-                    <span class="tq-mini-chip">@Loc["Orphan_Legacy"]</span>
+                             Class="tq-job-status-icon" />
+                    <span class="tq-job-id tq-tabular">#@task.Id</span>
+                    <span class="tq-kind-pill" title="@LocalizeTaskType(task.TaskType)">@LocalizeTaskType(task.TaskType)</span>
                 </div>
+                <span class="@($"tq-job-status-pill tq-job-status-pill-{task.Status.ToString().ToLowerInvariant()}")">
+                    @LocalizeStepStatus(task.Status)
+                </span>
+            </header>
+
+            <div class="tq-job-title">
+                @if (task.Data is not null)
+                {
+                    <TaskTitle Task="@task.Data" />
+                }
+                else
+                {
+                    @LocalizeTaskType(task.TaskType)
+                }
             </div>
 
-            @if (!string.IsNullOrWhiteSpace(task.WaitingReason))
-            {
-                <div class="tq-callout tq-callout-warning">
-                    <MudIcon Icon="@Icons.Material.Filled.HourglassEmpty" Size="Size.Small" />
-                    <span>@task.WaitingReason</span>
+            <div class="tq-job-card-body">
+                <div class="tq-job-meta-line">
+                    <span class="tq-job-origin">@Loc["Orphan_Legacy"]</span>
                 </div>
-            }
-            @if (!string.IsNullOrWhiteSpace(task.ErrorSummary))
-            {
-                <div class="tq-callout tq-callout-error">
-                    <MudIcon Icon="@Icons.Material.Filled.ErrorOutline" Size="Size.Small" />
-                    <span>@task.ErrorSummary</span>
-                </div>
-            }
 
-            <div class="tq-job-card-actions">
+                @if (!string.IsNullOrWhiteSpace(task.WaitingReason))
+                {
+                    <div class="tq-callout tq-callout-warning">
+                        <MudIcon Icon="@Icons.Material.Filled.HourglassEmpty" Size="Size.Small" />
+                        <span>@task.WaitingReason</span>
+                    </div>
+                }
+                @if (!string.IsNullOrWhiteSpace(task.ErrorSummary))
+                {
+                    <div class="tq-callout tq-callout-error">
+                        <MudIcon Icon="@Icons.Material.Filled.ErrorOutline" Size="Size.Small" />
+                        <span>@task.ErrorSummary</span>
+                    </div>
+                }
+            </div>
+
+            <footer class="tq-job-card-footer">
+                <span></span>
                 <div class="tq-job-action-group">
                     @if (task.Status == PersistedTaskStatus.Pending)
                     {
@@ -899,7 +914,8 @@
                         @if (TaskLockingPolicy.CanCancelPending(task))
                         {
                             <MudButton Size="Size.Small" Variant="Variant.Outlined" Color="Color.Error"
-                                       StartIcon="@Icons.Material.Filled.Cancel"
+                                       StartIcon="@Icons.Material.Outlined.Cancel"
+                                       Class="tq-orphan-action-btn"
                                        OnClick="@(() => OnCancelPendingTask(task))">
                                 @Loc["Action_Cancel"]
                             </MudButton>
@@ -908,7 +924,8 @@
                     else if (task.Status == PersistedTaskStatus.Processing && task.IsCancellable && TaskLockingPolicy.CanCancelRunning(task))
                     {
                         <MudButton Size="Size.Small" Variant="Variant.Outlined" Color="Color.Error"
-                                   StartIcon="@Icons.Material.Filled.Cancel"
+                                   StartIcon="@Icons.Material.Outlined.Cancel"
+                                   Class="tq-orphan-action-btn"
                                    OnClick="@(() => OnCancelRunningTask(task))">
                             @Loc["Action_Cancel"]
                         </MudButton>
@@ -917,6 +934,7 @@
                     {
                         <MudButton Size="Size.Small" Variant="Variant.Outlined" Color="Color.Warning"
                                    StartIcon="@Icons.Material.Filled.Refresh"
+                                   Class="tq-orphan-action-btn"
                                    OnClick="@(() => OnRetryFailed(task))">
                             @Loc["Action_Retry"]
                         </MudButton>
@@ -924,13 +942,14 @@
                     @if (TaskLockingPolicy.CanRemove(task))
                     {
                         <MudButton Size="Size.Small" Variant="Variant.Text" Color="Color.Error"
-                                   StartIcon="@Icons.Material.Filled.DeleteOutline"
+                                   StartIcon="@Icons.Material.Outlined.DeleteOutline"
+                                   Class="tq-orphan-action-btn"
                                    OnClick="@(() => OnDelete(task))">
                             @Loc["Action_Delete"]
                         </MudButton>
                     }
                 </div>
-            </div>
+            </footer>
         </article>;
 
     private RenderFragment RenderJobSteps(TaskJob job) =>
