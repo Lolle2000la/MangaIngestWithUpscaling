@@ -1389,6 +1389,22 @@ public class UnifiedTaskScheduler : IDisposable
 
                 if (lease.Task.JobId is int checkJobId)
                 {
+                    if (
+                        lease.Task.Status
+                        is PersistedTaskStatus.Skipped
+                            or PersistedTaskStatus.Canceled
+                    )
+                    {
+                        await PropagateUpstreamTerminalOutcomeAsync(
+                                dbContext,
+                                checkJobId,
+                                taskId,
+                                lease.Task.Status,
+                                cancellationToken
+                            )
+                            .ConfigureAwait(false);
+                    }
+
                     await UpdateJobAggregateStatusAsync(dbContext, checkJobId, cancellationToken)
                         .ConfigureAwait(false);
                 }
@@ -1502,6 +1518,14 @@ public class UnifiedTaskScheduler : IDisposable
 
                 if (row.JobId is int jobId)
                 {
+                    await PropagateUpstreamTerminalOutcomeAsync(
+                            dbContext,
+                            jobId,
+                            row.Id,
+                            PersistedTaskStatus.Failed,
+                            cancellationToken
+                        )
+                        .ConfigureAwait(false);
                     await UpdateJobAggregateStatusAsync(dbContext, jobId, cancellationToken)
                         .ConfigureAwait(false);
                 }
@@ -2400,6 +2424,77 @@ public class UnifiedTaskScheduler : IDisposable
             await NotifyTaskChangedAsync(child).ConfigureAwait(false);
         }
     }
+
+    private async Task PropagateUpstreamTerminalOutcomeAsync(
+        ApplicationDbContext dbContext,
+        int jobId,
+        int upstreamTaskId,
+        PersistedTaskStatus upstreamStatus,
+        CancellationToken cancellationToken
+    )
+    {
+        List<PersistedTask> jobTasks = await dbContext
+            .PersistedTasks.Include(t => t.Dependencies)
+            .Where(t => t.JobId == jobId)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        var queue = new Queue<(int Id, PersistedTaskStatus Status)>();
+        queue.Enqueue((upstreamTaskId, upstreamStatus));
+        var newlyCanceled = new List<PersistedTask>();
+        DateTime now = DateTime.UtcNow;
+
+        while (queue.Count > 0)
+        {
+            (int failedId, PersistedTaskStatus failedStatus) = queue.Dequeue();
+            foreach (PersistedTask candidate in jobTasks)
+            {
+                if (candidate.Status != PersistedTaskStatus.Pending)
+                {
+                    continue;
+                }
+
+                PersistedTaskDependency? brokenDep = candidate.Dependencies.FirstOrDefault(d =>
+                    d.DependsOnTaskId == failedId
+                    && !IsDependencySatisfiable(d.Condition, failedStatus)
+                );
+                if (brokenDep is null)
+                {
+                    continue;
+                }
+
+                candidate.Status = PersistedTaskStatus.Canceled;
+                candidate.ProcessedAt = now;
+                candidate.ErrorSummary = $"Upstream step #{failedId} ended as {failedStatus}.";
+                newlyCanceled.Add(candidate);
+                queue.Enqueue((candidate.Id, PersistedTaskStatus.Canceled));
+            }
+        }
+
+        if (newlyCanceled.Count == 0)
+        {
+            return;
+        }
+
+        await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        foreach (PersistedTask canceled in newlyCanceled)
+        {
+            await NotifyTaskChangedAsync(canceled).ConfigureAwait(false);
+        }
+    }
+
+    private static bool IsDependencySatisfiable(
+        TaskDependencyCondition condition,
+        PersistedTaskStatus upstreamStatus
+    ) =>
+        condition switch
+        {
+            TaskDependencyCondition.OnCompleted => upstreamStatus == PersistedTaskStatus.Completed,
+            TaskDependencyCondition.OnCompletedOrSkipped => upstreamStatus
+                is PersistedTaskStatus.Completed
+                    or PersistedTaskStatus.Skipped,
+            _ => upstreamStatus == PersistedTaskStatus.Completed,
+        };
 
     private async Task UpdateJobAggregateStatusAsync(
         ApplicationDbContext dbContext,

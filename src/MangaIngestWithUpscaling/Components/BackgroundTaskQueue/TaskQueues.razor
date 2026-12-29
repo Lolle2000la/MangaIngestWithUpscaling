@@ -349,6 +349,7 @@
     private IReadOnlyList<WorkerStatusSnapshot> _workers = Array.Empty<WorkerStatusSnapshot>();
     private WorkerSettingsService? _workerSettings;
     private UnifiedTaskScheduler? _scheduler;
+    private CultureInfo _runTimeCulture = CultureInfo.CurrentUICulture;
     private bool _globalMlPaused;
     private bool _globalManualBypass;
     private SpoolPressureLevel _spoolPressure = SpoolPressureLevel.Normal;
@@ -489,6 +490,7 @@
         // The quiet-hours badge is read from an in-memory gate, so it has no event to subscribe to:
         // a coarse poll is enough to make it disappear when the schedule ends, and it stops on
         // navigation with the component.
+        _runTimeCulture = CultureInfo.CurrentUICulture;
         _workerSettings = ServiceProvider.GetService<WorkerSettingsService>();
         _scheduler = ServiceProvider.GetService<UnifiedTaskScheduler>();
         _quietState = CurrentQuietState();
@@ -521,7 +523,17 @@
     private void OnWorkerSettingsChanged()
     {
         RefreshSchedulerState();
-        _ = InvokeAsync(StateHasChanged);
+        _ = InvokeAsync(() =>
+        {
+            RestoreCulture();
+            StateHasChanged();
+        });
+    }
+
+    private void RestoreCulture()
+    {
+        CultureInfo.CurrentUICulture = _runTimeCulture;
+        CultureInfo.CurrentCulture = _runTimeCulture;
     }
 
     private async Task OnToggleGlobalMlPauseAsync()
@@ -649,12 +661,18 @@
         RefreshSchedulerState();
         _ = InvokeAsync(async () =>
         {
+            RestoreCulture();
             StateHasChanged();
             await ReloadHistoryAsync();
         });
     }
 
-    private void OnTasksChanged() => _ = InvokeAsync(StateHasChanged);
+    private void OnTasksChanged() =>
+        _ = InvokeAsync(() =>
+        {
+            RestoreCulture();
+            StateHasChanged();
+        });
 
     private QuietHoursState CurrentQuietState() => QuietHours.Current;
 

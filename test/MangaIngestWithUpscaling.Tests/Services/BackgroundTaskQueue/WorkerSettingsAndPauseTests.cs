@@ -548,4 +548,81 @@ public class WorkerSettingsAndPauseTests
         Assert.Equal(second.Id, secondLease.Task.Id);
         Assert.Equal("remote-1", scheduler.GetAssignedWorkerId(first.Id));
     }
+
+    [Fact]
+    public async Task FailAsync_TerminalUpstream_CancelsDependentPendingStepAndFailsJob()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase db = TestDatabaseFactory.Create();
+        (ServiceProvider provider, UnifiedTaskScheduler scheduler, WorkerSettingsService _) =
+            await BuildHarnessAsync(db, ct);
+        await using ServiceProvider _ = provider;
+        using UnifiedTaskScheduler __ = scheduler;
+
+        int jobId;
+        int upstreamId;
+        int downstreamId;
+        await using (ApplicationDbContext ctx = await db.CreateContextAsync(ct))
+        {
+            var job = new TaskJob
+            {
+                Kind = "Upscale",
+                Origin = "Manual",
+                Status = TaskJobStatus.Processing,
+                CreatedAt = DateTime.UtcNow,
+            };
+            ctx.TaskJobs.Add(job);
+            await ctx.SaveChangesAsync(ct);
+            jobId = job.Id;
+
+            var upstream = new PersistedTask
+            {
+                JobId = jobId,
+                TaskType = "UpscalePagesTask",
+                RequiredCapabilities = [TaskCapabilities.MlUpscale],
+                Status = PersistedTaskStatus.Processing,
+                RetryCount = 3,
+                Data = new LoggingTask { Message = "upstream", RetryFor = 3 },
+                CreatedAt = DateTime.UtcNow,
+            };
+            var downstream = new PersistedTask
+            {
+                JobId = jobId,
+                TaskType = "FinalizeUpscaleTask",
+                RequiredCapabilities = [TaskCapabilities.LocalIo],
+                Status = PersistedTaskStatus.Pending,
+                Data = new LoggingTask { Message = "downstream", RetryFor = 1 },
+                CreatedAt = DateTime.UtcNow,
+            };
+            ctx.PersistedTasks.AddRange(upstream, downstream);
+            await ctx.SaveChangesAsync(ct);
+            upstreamId = upstream.Id;
+            downstreamId = downstream.Id;
+
+            ctx.PersistedTaskDependencies.Add(
+                new PersistedTaskDependency
+                {
+                    TaskId = downstreamId,
+                    DependsOnTaskId = upstreamId,
+                    Condition = TaskDependencyCondition.OnCompleted,
+                }
+            );
+            await ctx.SaveChangesAsync(ct);
+        }
+
+        await scheduler.FailAsync(upstreamId, "Profile missing", cancellationToken: ct);
+
+        await using ApplicationDbContext verify = await db.CreateContextAsync(ct);
+        PersistedTask upRow = await verify.PersistedTasks.SingleAsync(t => t.Id == upstreamId, ct);
+        PersistedTask downRow = await verify.PersistedTasks.SingleAsync(
+            t => t.Id == downstreamId,
+            ct
+        );
+        TaskJob jobRow = await verify.TaskJobs.SingleAsync(j => j.Id == jobId, ct);
+
+        Assert.Equal(PersistedTaskStatus.Failed, upRow.Status);
+        Assert.Equal(PersistedTaskStatus.Canceled, downRow.Status);
+        Assert.Equal(TaskJobStatus.Failed, jobRow.Status);
+        Assert.Equal("Profile missing", jobRow.ErrorSummary);
+    }
 }

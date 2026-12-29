@@ -61,10 +61,12 @@ public partial class IngestProcessor(
         ArgumentNullException.ThrowIfNull(library);
 
         // Every caller (PeriodicIngestWatcher, ScanIngestTask, tests) serializes per library here;
-        // the lease is released on every early return, exception or cancellation.
+        // the lease is released on every early return, exception or cancellation. Pass the ambient
+        // task id so ScanIngestTask (which already holds Ingest(library.Id)) does not self-deadlock.
         using IDisposable lease = await taskScheduler
             .AcquireDynamicLeaseAsync(
                 [TaskLockRequest.Ingest(library.Id)],
+                ownerTaskId: TaskExecutionContext.CurrentTaskId,
                 cancellationToken: cancellationToken
             )
             .ConfigureAwait(false);
