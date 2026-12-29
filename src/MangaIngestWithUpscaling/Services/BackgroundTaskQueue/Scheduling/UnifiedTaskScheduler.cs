@@ -330,6 +330,75 @@ public class UnifiedTaskScheduler : IDisposable
     }
 
     /// <summary>
+    ///     Gracefully disconnects a remote worker: unregisters it so it immediately appears offline
+    ///     (and cannot claim new work) and releases any active or persisted <c>Processing</c> tasks
+    ///     assigned to it back to <c>Pending</c> without consuming their retry budget.
+    /// </summary>
+    public async Task<IReadOnlyList<int>> DisconnectWorkerAsync(
+        string workerId,
+        string reason = "Worker disconnected",
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (string.IsNullOrWhiteSpace(workerId))
+        {
+            return [];
+        }
+
+        // Unregister first so no concurrent claim can re-assign work to this worker while its
+        // leases are being released. Existing WorkerSettings behavior handles ephemeral cleanup
+        // vs preserving LastSeenUtc/DisplayName for persistent workers.
+        var taskIds = new HashSet<int>();
+        lock (_stateLock)
+        {
+            foreach (ClaimedTaskLease lease in _activeLeases.Values)
+            {
+                if (string.Equals(lease.Worker.WorkerId, workerId, StringComparison.Ordinal))
+                {
+                    taskIds.Add(lease.Task.Id);
+                }
+            }
+        }
+
+        UnregisterWorker(workerId);
+
+        using (IServiceScope scope = _scopeFactory.CreateScope())
+        {
+            var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            List<int> persistedTaskIds = await dbContext
+                .PersistedTasks.AsNoTracking()
+                .Where(t =>
+                    t.Status == PersistedTaskStatus.Processing && t.AssignedWorkerId == workerId
+                )
+                .Select(t => t.Id)
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+            foreach (int taskId in persistedTaskIds)
+            {
+                taskIds.Add(taskId);
+            }
+        }
+
+        var releasedTaskIds = new List<int>();
+        foreach (int taskId in taskIds)
+        {
+            bool released = await ReleaseTaskForPauseAsync(
+                    taskId,
+                    reason,
+                    cancellationToken,
+                    expectedWorkerId: workerId
+                )
+                .ConfigureAwait(false);
+            if (released)
+            {
+                releasedTaskIds.Add(taskId);
+            }
+        }
+
+        return releasedTaskIds;
+    }
+
+    /// <summary>
     ///     Unregisters remote workers that have not checked in within <paramref name="maxIdle" />
     ///     and do not hold any active task lease. Local workers are never removed.
     /// </summary>

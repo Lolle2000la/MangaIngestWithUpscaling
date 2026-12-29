@@ -183,7 +183,126 @@ public sealed class UpscalingDistributionServiceClaimTests : IAsyncDisposable
         }
     }
 
-    private UpscalingDistributionService CreateService() =>
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task DisconnectWorker_ReleasesLeasedTaskWithoutRetryPenalty_AndMarksWorkerOffline()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var workerSettings = new WorkerSettingsService(
+            _provider.GetRequiredService<IServiceScopeFactory>(),
+            _provider.GetRequiredService<ILogger<WorkerSettingsService>>()
+        );
+        await workerSettings.EnsureLoadedAsync(ct);
+        _scheduler.SetWorkerSettingsService(workerSettings);
+        _scheduler.SetWorkerRemovedCallback(
+            (id, eph) =>
+                _ = workerSettings.HandleWorkerRemovedAsync(id, eph, CancellationToken.None)
+        );
+
+        const string workerId = "graceful-worker";
+        await workerSettings.RecordWorkerHeartbeatAsync(
+            workerId,
+            displayName: "My GPU Box",
+            isEphemeral: false,
+            ct
+        );
+        DateTime? recordedLastSeen = workerSettings.TryGetWorkerSettings(workerId)?.LastSeenUtc;
+
+        _scheduler.RegisterWorker(
+            new WorkerRegistration
+            {
+                WorkerId = workerId,
+                GroupId = $"remote:{workerId}",
+                Kind = WorkerKind.Remote,
+                DisplayName = "My GPU Box",
+                Capabilities = new HashSet<string>(StringComparer.Ordinal)
+                {
+                    TaskCapabilities.MlUpscale,
+                },
+                GroupCapacity = 1,
+                MaxHeavyInGroup = 1,
+                ReservedLightSlotsInGroup = 0,
+                ObeysQuietHours = false,
+                LeaseDuration = TimeSpan.FromMinutes(1),
+            }
+        );
+
+        PersistedTask enqueued = await _scheduler.EnqueueAsync(
+            new UpscalePagesTask { ChapterId = _chapterId, UpscalerProfileId = 1 },
+            cancellationToken: ct
+        );
+        ClaimedTaskLease? lease = await _scheduler.WaitAndClaimForWorkerAsync(workerId, ct);
+        Assert.NotNull(lease);
+        Assert.Equal(enqueued.Id, lease.Task.Id);
+        Assert.Contains(_scheduler.GetWorkersSnapshot(), w => w.WorkerId == workerId);
+
+        PersistedTask? changedTask = null;
+        _scheduler.TaskChanged += t =>
+        {
+            if (t.Id == enqueued.Id)
+            {
+                changedTask = t;
+            }
+
+            return Task.CompletedTask;
+        };
+
+        UpscalingDistributionService service = CreateService(workerSettings);
+        DisconnectWorkerResponse response = await service.DisconnectWorker(
+            new DisconnectWorkerRequest { WorkerId = workerId, Reason = "shutdown" },
+            Substitute.For<ServerCallContext>()
+        );
+
+        Assert.True(response.Acknowledged);
+        Assert.Equal(1, response.ReleasedTasks);
+
+        using (var scope = _provider.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            PersistedTask task = await db
+                .PersistedTasks.AsNoTracking()
+                .SingleAsync(t => t.Id == enqueued.Id, ct);
+            Assert.Equal(PersistedTaskStatus.Pending, task.Status);
+            Assert.Null(task.AssignedWorkerId);
+            Assert.Null(task.LeaseExpiresAtUtc);
+            Assert.Equal(0, task.RetryCount);
+        }
+
+        Assert.NotNull(changedTask);
+        Assert.Equal(PersistedTaskStatus.Pending, changedTask.Status);
+        Assert.False(changedTask.IsRemote);
+        Assert.Contains("shutdown", changedTask.WaitingReason);
+
+        Assert.DoesNotContain(_scheduler.GetWorkersSnapshot(), w => w.WorkerId == workerId);
+        WorkerStatusSnapshot offline = Assert.Single(
+            _scheduler.GetAllWorkerStatusesIncludingOffline(),
+            w => w.WorkerId == workerId
+        );
+        Assert.False(offline.IsOnline);
+        Assert.Equal("My GPU Box", offline.DisplayName);
+        Assert.Equal(recordedLastSeen, offline.LastSeenUtc);
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task DisconnectWorker_WithEmptyWorkerId_ReturnsInvalidArgument()
+    {
+        UpscalingDistributionService service = CreateService();
+        ServerCallContext context = Substitute.For<ServerCallContext>();
+
+        DisconnectWorkerResponse response = await service.DisconnectWorker(
+            new DisconnectWorkerRequest { WorkerId = "   " },
+            context
+        );
+
+        Assert.False(response.Acknowledged);
+        Assert.Equal(0, response.ReleasedTasks);
+        Assert.Equal(StatusCode.InvalidArgument, context.Status.StatusCode);
+    }
+
+    private UpscalingDistributionService CreateService(
+        WorkerSettingsService? workerSettings = null
+    ) =>
         new(
             _processor,
             _serviceDbContext,
@@ -207,7 +326,8 @@ public sealed class UpscalingDistributionServiceClaimTests : IAsyncDisposable
                     Substitute.For<ILogger<PageSpoolStore>>()
                 ),
                 Substitute.For<ILogger<JobStagingStore>>()
-            )
+            ),
+            workerSettings
         );
 
     private async Task<PersistedTaskStatus?> GetStatusAsync(int id)

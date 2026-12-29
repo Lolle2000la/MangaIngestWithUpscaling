@@ -319,6 +319,8 @@ public sealed class IdleShutdownCoordinator
 
     public bool HasProcessedAnyTask => Volatile.Read(ref _hasProcessedAnyTask) != 0;
 
+    public bool WasTriggered => Volatile.Read(ref _triggered) != 0;
+
     public DateTimeOffset? IdleSinceUtc
     {
         get

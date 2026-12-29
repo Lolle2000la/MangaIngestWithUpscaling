@@ -147,14 +147,15 @@ public class RemoteTaskProcessorLoopTests
 
     private static RemoteTaskProcessor CreateProcessor(
         UpscalingService.UpscalingServiceClient client,
-        ITaskClaimSource? claimSource = null
+        ITaskClaimSource? claimSource = null,
+        ILogger<RemoteTaskProcessor>? logger = null
     )
     {
         var provider = new ServiceCollection()
             .AddSingleton(client)
             .AddSingleton<ITaskClaimSource>(claimSource ?? new FakeTaskClaimSource())
             .AddSingleton(CreatePageStreamClient())
-            .AddSingleton(Substitute.For<ILogger<RemoteTaskProcessor>>())
+            .AddSingleton(logger ?? Substitute.For<ILogger<RemoteTaskProcessor>>())
             // The fetch loop now consults the quiet-hours gate, so the real registration is used here:
             // a disabled config must leave the loop claiming exactly as before.
             .AddSingleton(Options.Create(new QuietHoursConfig()))
@@ -162,6 +163,42 @@ public class RemoteTaskProcessorLoopTests
             .AddSingleton(TimeProvider.System)
             .BuildServiceProvider();
         return new RemoteTaskProcessor(provider.GetRequiredService<IServiceScopeFactory>());
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ExecuteAsync_OnShutdown_CallsDisconnectAndSuppressesCancelledErrorLogs()
+    {
+        var enteredClaim = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var claimSource = new CancellingDisconnectClaimSource(enteredClaim);
+        var logger = new RecordingLogger<RemoteTaskProcessor>();
+        UpscalingService.UpscalingServiceClient client = CreateServer(
+            manifestError: () => new RpcException(new Status(StatusCode.Internal, "unused")),
+            onReported: () => { }
+        );
+
+        RemoteTaskProcessor processor = CreateProcessor(client, claimSource, logger);
+        await processor.StartAsync(TestContext.Current.CancellationToken);
+
+        await enteredClaim.Task.WaitAsync(
+            TimeSpan.FromSeconds(10),
+            TestContext.Current.CancellationToken
+        );
+        await processor.StopAsync(CancellationToken.None);
+
+        Assert.Equal(1, claimSource.DisconnectCalls);
+        Assert.Equal("shutdown", claimSource.LastDisconnectReason);
+        Assert.False(claimSource.DisconnectTokenWasCancelled);
+        Assert.DoesNotContain(logger.Entries, e => e.Level >= LogLevel.Error);
+        Assert.Contains(logger.Entries, e =>
+            e.Level == LogLevel.Information
+            && e.Message.Contains(
+                "Notified server of worker disconnect (shutdown).",
+                StringComparison.Ordinal
+            )
+        );
     }
 
     [Fact]
@@ -200,6 +237,74 @@ public class RemoteTaskProcessorLoopTests
         typeof(RemoteTaskProcessor)
             .GetField("_streamingTaskIdValue", BindingFlags.Instance | BindingFlags.NonPublic)!
             .SetValue(processor, taskId);
+
+    private sealed class CancellingDisconnectClaimSource(TaskCompletionSource enteredClaim)
+        : ITaskClaimSource
+    {
+        public int DisconnectCalls { get; private set; }
+        public string? LastDisconnectReason { get; private set; }
+        public bool DisconnectTokenWasCancelled { get; private set; }
+
+        public async Task<UpscaleTaskDelegationResponse> RequestTaskWithHintAsync(
+            CancellationToken stoppingToken
+        )
+        {
+            enteredClaim.TrySetResult();
+            try
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, stoppingToken);
+            }
+            catch (OperationCanceledException)
+            {
+                throw new RpcException(new Status(StatusCode.Cancelled, "Client cancelled"));
+            }
+
+            return new UpscaleTaskDelegationResponse { TaskId = -1 };
+        }
+
+        public Task<bool> DisconnectAsync(string reason, CancellationToken cancellationToken)
+        {
+            DisconnectCalls++;
+            LastDisconnectReason = reason;
+            DisconnectTokenWasCancelled = cancellationToken.IsCancellationRequested;
+            return Task.FromResult(true);
+        }
+    }
+
+    private sealed class RecordingLogger<T> : ILogger<T>
+    {
+        private readonly List<(LogLevel Level, string Message)> _entries = [];
+
+        public IReadOnlyList<(LogLevel Level, string Message)> Entries
+        {
+            get
+            {
+                lock (_entries)
+                {
+                    return _entries.ToList();
+                }
+            }
+        }
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter
+        )
+        {
+            lock (_entries)
+            {
+                _entries.Add((logLevel, formatter(state, exception)));
+            }
+        }
+    }
 
     /// <summary>Counts claim attempts; always returns the same task so the in-flight branch repeats.</summary>
     private sealed class CountingTaskClaimSource(Action onClaim) : ITaskClaimSource

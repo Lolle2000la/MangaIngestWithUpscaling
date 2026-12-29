@@ -351,6 +351,47 @@ public partial class UpscalingDistributionService(
         return new Empty();
     }
 
+    public override async Task<DisconnectWorkerResponse> DisconnectWorker(
+        DisconnectWorkerRequest request,
+        ServerCallContext context
+    )
+    {
+        if (string.IsNullOrWhiteSpace(request.WorkerId))
+        {
+            context.Status = new Status(StatusCode.InvalidArgument, "WorkerId is required.");
+            return new DisconnectWorkerResponse { Acknowledged = false, ReleasedTasks = 0 };
+        }
+
+        string reason =
+            request.HasReason && !string.IsNullOrWhiteSpace(request.Reason)
+                ? request.Reason
+                : "shutdown";
+
+        IReadOnlyList<int> releasedTaskIds = await taskScheduler.DisconnectWorkerAsync(
+            request.WorkerId,
+            $"Worker disconnected ({reason})",
+            context.CancellationToken
+        );
+
+        foreach (int taskId in releasedTaskIds)
+        {
+            taskProcessor.RemoveFromRunningTasks(taskId);
+        }
+
+        _logger.LogInformation(
+            "Worker {WorkerId} disconnected gracefully ({Reason}); released {ReleasedTasks} task(s).",
+            request.WorkerId,
+            reason,
+            releasedTaskIds.Count
+        );
+
+        return new DisconnectWorkerResponse
+        {
+            Acknowledged = true,
+            ReleasedTasks = releasedTaskIds.Count,
+        };
+    }
+
     private static void ApplyWorkerRuntimePolicy(
         UnifiedTaskScheduler scheduler,
         string workerId,

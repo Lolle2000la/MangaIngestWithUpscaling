@@ -325,7 +325,7 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
         _ = StatusChanged?.Invoke(task);
     }
 
-    private bool RemoveFromRunningTasks(int taskId)
+    internal bool RemoveFromRunningTasks(int taskId)
     {
         using (_lock.EnterScope())
         {
