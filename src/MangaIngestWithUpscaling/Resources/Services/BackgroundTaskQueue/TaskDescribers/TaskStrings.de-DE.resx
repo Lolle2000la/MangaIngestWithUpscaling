@@ -45,11 +45,20 @@
     <data name="Title_UpdatePerceptualHashesTask" xml:space="preserve">
         <value>Aktualisiere Wahrnehmungshashes</value>
     </data>
+    <data name="Title_ChapterOfManga" xml:space="preserve">
+        <value>{0} von {1}</value>
+    </data>
     <data name="Title_DetectSplitCandidatesTask" xml:space="preserve">
         <value>Erkenne Trennungen für Kapitel {0}</value>
     </data>
+    <data name="Title_DetectSplitCandidatesTask_Resolved" xml:space="preserve">
+        <value>Erkenne Trennungen für {0} von {1}</value>
+    </data>
     <data name="Title_ApplySplitsTask" xml:space="preserve">
         <value>Wende Trennungen für Kapitel {0} an</value>
+    </data>
+    <data name="Title_ApplySplitsTask_Resolved" xml:space="preserve">
+        <value>Wende Trennungen für {0} von {1} an</value>
     </data>
     <data name="Title_PrepareRepairTask" xml:space="preserve">
         <value>Reparatur vorbereiten: {0}</value>
