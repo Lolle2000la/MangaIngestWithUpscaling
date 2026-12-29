@@ -12,6 +12,8 @@
 @inject TaskRegistry TaskRegistry
 @inject IQuietHoursGate QuietHours
 @inject TimeProvider TimeProvider
+@inject IDialogService DialogService
+@inject IServiceProvider ServiceProvider
 @inject IStringLocalizer<TaskQueues> Loc
 
 @page "/tasks"
@@ -20,7 +22,7 @@
 
 <MudText Typo="Typo.h4" Class="mb-2">@Loc["Title"]</MudText>
 
-@if (_quietState.IsQuiet || _spoolPressure != SpoolPressureLevel.Normal || _workers.Count > 0)
+@if (_quietState.IsQuiet || _spoolPressure != SpoolPressureLevel.Normal || _workers.Count > 0 || _workerSettings is not null)
 {
     <div class="d-flex flex-wrap align-center gap-2 mb-3">
         @if (_quietState.IsQuiet)
@@ -39,14 +41,111 @@
                 @(_spoolPressure == SpoolPressureLevel.HighWater ? Loc["Spool_HighWater"] : Loc["Spool_Draining"])
             </MudChip>
         }
-        @foreach (WorkerStatusSnapshot w in _workers)
+        @if (_workerSettings is not null)
         {
-            <MudChip T="string" Size="Size.Small" Variant="Variant.Outlined"
-                Color="@(w.ActiveTasks > 0 ? Color.Success : Color.Default)">
-                @($"{w.DisplayName} ({w.GroupUsedSlots}/{w.GroupCapacity}) [{string.Join(", ", w.Capabilities)}]")
-            </MudChip>
+            <MudTooltip Text="@(_globalMlPaused ? Loc["GlobalPause_ResumeTooltip"] : Loc["GlobalPause_PauseTooltip"])">
+                <MudButton Size="Size.Small"
+                           Variant="@(_globalMlPaused ? Variant.Filled : Variant.Outlined)"
+                           Color="@(_globalMlPaused ? Color.Error : Color.Warning)"
+                           StartIcon="@(_globalMlPaused ? Icons.Material.Filled.PlayArrow : Icons.Material.Filled.Pause)"
+                           OnClick="OnToggleGlobalMlPauseAsync"
+                           data-testid="global-ml-pause-toggle">
+                    @(_globalMlPaused ? Loc["GlobalPause_ResumeAll"] : Loc["GlobalPause_PauseAll"])
+                </MudButton>
+            </MudTooltip>
+            <MudSwitch T="bool"
+                       Value="_globalManualBypass"
+                       ValueChanged="OnToggleGlobalManualBypassAsync"
+                       Color="Color.Info"
+                       Size="Size.Small"
+                       Label="@Loc["GlobalManualBypass"]"
+                       data-testid="global-manual-bypass-toggle" />
         }
     </div>
+    @if (_workers.Count > 0)
+    {
+        <div class="d-flex flex-wrap align-stretch gap-2 mb-3" data-testid="workers-panel">
+            @foreach (WorkerStatusSnapshot w in _workers)
+            {
+                bool effectivelyPaused = w.IsPaused || _globalMlPaused;
+                <MudPaper Elevation="1" Outlined="true" Class="px-3 py-2 d-flex flex-wrap align-center gap-2"
+                          data-testid="@($"worker-card-{w.WorkerId}")">
+                    <MudIcon Icon="@Icons.Material.Filled.Circle"
+                             Size="Size.Small"
+                             Color="@(!w.IsOnline ? Color.Error : w.ActiveTasks > 0 ? Color.Success : Color.Default)"
+                             Style="font-size: 0.65rem;" />
+                    <MudText Typo="Typo.body2" Class="font-weight-medium">@w.DisplayName</MudText>
+                    @if (w.IsOnline)
+                    {
+                        <MudText Typo="Typo.caption" Color="Color.Secondary">
+                            @($"({w.GroupUsedSlots}/{w.GroupCapacity})")
+                        </MudText>
+                    }
+                    else
+                    {
+                        <MudChip T="string" Size="Size.Small" Color="Color.Error" Variant="Variant.Outlined">
+                            @Loc["Worker_Offline"]
+                        </MudChip>
+                        @if (w.LastSeenUtc is DateTime lastSeen)
+                        {
+                            <MudText Typo="Typo.caption" Color="Color.Secondary">
+                                @string.Format(Loc["Worker_LastSeen"], lastSeen.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture))
+                            </MudText>
+                        }
+                    }
+                    @if (w.IsEphemeral)
+                    {
+                        <MudChip T="string" Size="Size.Small" Color="Color.Secondary" Variant="Variant.Outlined">
+                            @Loc["Worker_Ephemeral"]
+                        </MudChip>
+                    }
+                    @if (effectivelyPaused)
+                    {
+                        <MudChip T="string" Size="Size.Small" Color="Color.Warning" Variant="Variant.Filled">
+                            @Loc["Worker_Paused"]
+                        </MudChip>
+                    }
+                    @if (w.HasQuietHoursOverride)
+                    {
+                        <MudTooltip Text="@Loc["Worker_QuietHoursOverride"]">
+                            <MudChip T="string" Size="Size.Small" Color="Color.Info" Variant="Variant.Outlined"
+                                     Icon="@Icons.Material.Filled.Schedule">
+                                @Loc["Worker_QuietHoursOverrideShort"]
+                            </MudChip>
+                        </MudTooltip>
+                    }
+                    @if (_workerSettings is not null)
+                    {
+                        <div class="d-flex align-center gap-0">
+                            <MudTooltip Text="@(w.IsPaused ? Loc["Worker_Resume"] : Loc["Worker_Pause"])">
+                                <MudIconButton Size="Size.Small"
+                                               Icon="@(w.IsPaused ? Icons.Material.Filled.PlayArrow : Icons.Material.Filled.Pause)"
+                                               Color="@(w.IsPaused ? Color.Success : Color.Warning)"
+                                               OnClick="@(() => OnToggleWorkerPauseAsync(w))"
+                                               data-testid="@($"worker-pause-{w.WorkerId}")" />
+                            </MudTooltip>
+                            <MudTooltip Text="@Loc["Worker_Settings"]">
+                                <MudIconButton Size="Size.Small"
+                                               Icon="@Icons.Material.Filled.Settings"
+                                               OnClick="@(() => OnOpenWorkerSettingsAsync(w))"
+                                               data-testid="@($"worker-settings-{w.WorkerId}")" />
+                            </MudTooltip>
+                            @if (!w.IsOnline && !w.IsEphemeral)
+                            {
+                                <MudTooltip Text="@Loc["Worker_Remove"]">
+                                    <MudIconButton Size="Size.Small"
+                                                   Icon="@Icons.Material.Filled.DeleteOutline"
+                                                   Color="Color.Error"
+                                                   OnClick="@(() => OnRemoveWorkerAsync(w))"
+                                                   data-testid="@($"worker-remove-{w.WorkerId}")" />
+                                </MudTooltip>
+                            }
+                        </div>
+                    }
+                </MudPaper>
+            }
+        </div>
+    }
 }
 
 @if (standardTasks.Count > 0 || upscaleTasks.Count > 0)
@@ -248,6 +347,10 @@
     private IReadOnlyList<PersistedTask> upscaleTasks => TaskRegistry.GetUpscaleSnapshot();
     private IReadOnlyList<TaskJob> _activeJobs = Array.Empty<TaskJob>();
     private IReadOnlyList<WorkerStatusSnapshot> _workers = Array.Empty<WorkerStatusSnapshot>();
+    private WorkerSettingsService? _workerSettings;
+    private UnifiedTaskScheduler? _scheduler;
+    private bool _globalMlPaused;
+    private bool _globalManualBypass;
     private SpoolPressureLevel _spoolPressure = SpoolPressureLevel.Normal;
     private MudTable<TaskJob>? _historyTable;
     private TaskJobStatus? _historyStatusFilter;
@@ -381,11 +484,17 @@
         // The quiet-hours badge is read from an in-memory gate, so it has no event to subscribe to:
         // a coarse poll is enough to make it disappear when the schedule ends, and it stops on
         // navigation with the component.
+        _workerSettings = ServiceProvider.GetService<WorkerSettingsService>();
+        _scheduler = ServiceProvider.GetService<UnifiedTaskScheduler>();
         _quietState = CurrentQuietState();
         RefreshSchedulerState();
         TaskRegistry.JobsChanged += OnJobsOrWorkersChanged;
         TaskRegistry.StandardTasksChanged += OnTasksChanged;
         TaskRegistry.UpscaleTasksChanged += OnTasksChanged;
+        if (_workerSettings is not null)
+        {
+            _workerSettings.SettingsChanged += OnWorkerSettingsChanged;
+        }
         _quietHoursRefreshTask = RefreshQuietHoursBadgeAsync(_quietHoursRefresh.Token);
         return Task.CompletedTask;
     }
@@ -393,8 +502,137 @@
     private void RefreshSchedulerState()
     {
         _activeJobs = TaskRegistry.GetActiveJobsSnapshot();
-        _workers = TaskRegistry.GetWorkersSnapshot();
+        _workers = _scheduler is not null
+            ? _scheduler.GetAllWorkerStatusesIncludingOffline()
+            : TaskRegistry.GetWorkersSnapshot();
         _spoolPressure = TaskRegistry.GetSpoolPressure();
+        if (_workerSettings is not null)
+        {
+            _globalMlPaused = _workerSettings.PauseAllMlWorkers;
+            _globalManualBypass = _workerSettings.GlobalManualJobsBypassQuietHours;
+        }
+    }
+
+    private void OnWorkerSettingsChanged()
+    {
+        RefreshSchedulerState();
+        _ = InvokeAsync(StateHasChanged);
+    }
+
+    private async Task OnToggleGlobalMlPauseAsync()
+    {
+        if (_workerSettings is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _workerSettings.SetGlobalMlPausedAsync(!_globalMlPaused);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to toggle global ML pause.");
+            Snackbar.Add(string.Format(Loc["Error_WorkerSettings"], ex.Message), Severity.Error);
+        }
+    }
+
+    private async Task OnToggleGlobalManualBypassAsync(bool bypass)
+    {
+        if (_workerSettings is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _workerSettings.SetGlobalManualBypassAsync(bypass);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to toggle global manual quiet-hours bypass.");
+            Snackbar.Add(string.Format(Loc["Error_WorkerSettings"], ex.Message), Severity.Error);
+        }
+    }
+
+    private async Task OnToggleWorkerPauseAsync(WorkerStatusSnapshot worker)
+    {
+        if (_workerSettings is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _workerSettings.SetWorkerPausedAsync(worker.WorkerId, !worker.IsPaused);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to toggle pause for worker {WorkerId}.", worker.WorkerId);
+            Snackbar.Add(string.Format(Loc["Error_WorkerSettings"], ex.Message), Severity.Error);
+        }
+    }
+
+    private async Task OnOpenWorkerSettingsAsync(WorkerStatusSnapshot worker)
+    {
+        if (_workerSettings is null)
+        {
+            return;
+        }
+
+        WorkerSettings? existing = _workerSettings.TryGetWorkerSettings(worker.WorkerId);
+        var parameters = new DialogParameters<WorkerSettingsDialog>
+        {
+            { x => x.WorkerId, worker.WorkerId },
+            { x => x.Existing, existing },
+            { x => x.DefaultDisplayName, worker.DisplayName },
+            { x => x.IsEphemeral, worker.IsEphemeral },
+        };
+        var options = new DialogOptions
+        {
+            MaxWidth = MaxWidth.Small,
+            FullWidth = true,
+            CloseButton = true,
+        };
+
+        IDialogReference dialog = await DialogService.ShowAsync<WorkerSettingsDialog>(
+            Loc["Worker_Settings"],
+            parameters,
+            options
+        );
+        DialogResult? result = await dialog.Result;
+        if (result is { Canceled: false, Data: WorkerSettings updated })
+        {
+            try
+            {
+                await _workerSettings.SaveWorkerSettingsAsync(updated);
+                Snackbar.Add(Loc["Worker_SettingsSaved"], Severity.Success);
+            }
+            catch (Exception ex)
+            {
+                Logger.LogError(ex, "Failed to save settings for worker {WorkerId}.", worker.WorkerId);
+                Snackbar.Add(string.Format(Loc["Error_WorkerSettings"], ex.Message), Severity.Error);
+            }
+        }
+    }
+
+    private async Task OnRemoveWorkerAsync(WorkerStatusSnapshot worker)
+    {
+        if (_workerSettings is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await _workerSettings.RemoveWorkerAsync(worker.WorkerId);
+            Snackbar.Add(Loc["Worker_Removed"], Severity.Info);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to remove worker {WorkerId}.", worker.WorkerId);
+            Snackbar.Add(string.Format(Loc["Error_WorkerSettings"], ex.Message), Severity.Error);
+        }
     }
 
     private void OnJobsOrWorkersChanged()
@@ -441,6 +679,10 @@
         TaskRegistry.JobsChanged -= OnJobsOrWorkersChanged;
         TaskRegistry.StandardTasksChanged -= OnTasksChanged;
         TaskRegistry.UpscaleTasksChanged -= OnTasksChanged;
+        if (_workerSettings is not null)
+        {
+            _workerSettings.SettingsChanged -= OnWorkerSettingsChanged;
+        }
         await _quietHoursRefresh.CancelAsync();
         if (_quietHoursRefreshTask is not null)
         {

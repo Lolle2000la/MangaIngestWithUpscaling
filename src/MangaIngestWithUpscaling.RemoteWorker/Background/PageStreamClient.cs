@@ -27,6 +27,13 @@ using UpscalerProfile = MangaIngestWithUpscaling.Shared.Data.LibraryManagement.U
 namespace MangaIngestWithUpscaling.RemoteWorker.Background;
 
 /// <summary>
+/// Thrown when the server requests a cooperative pause between pages. Any in-flight page upload has
+/// already finished and committed to the server spool, so the caller should release the task back
+/// to the queue rather than reporting a failure.
+/// </summary>
+public sealed class PageStreamPausedException(string message) : OperationCanceledException(message);
+
+/// <summary>
 /// Runs one upscale task as a page stream: fetches the source pages the server is still missing,
 /// feeds them to the local worker as they arrive, and uploads each upscaled page back as soon as it
 /// is written. The server spools the pages and assembles the chapter, so a dropped connection
@@ -150,7 +157,8 @@ public sealed class PageStreamClient(
         UpscalingService.UpscalingServiceClient client,
         int taskId,
         UpscalerProfile profile,
-        CancellationToken stoppingToken
+        CancellationToken stoppingToken,
+        CancellationToken drainToken = default
     )
     {
         // Capture the engine identity once and use it for the whole stream (the manifest and every
@@ -440,6 +448,7 @@ public sealed class PageStreamClient(
             }
 
             Exception? chapterError = null;
+            bool pausedByDrain = false;
             try
             {
                 Task chapterTask = workerClient.RunChapterAsync(
@@ -455,7 +464,8 @@ public sealed class PageStreamClient(
                         sourceDirectory,
                         preprocessing,
                         fetchedPagePaths,
-                        uploadFailureCts.Token
+                        uploadFailureCts.Token,
+                        drainToken
                     ),
                     progressReporter.Progress,
                     OnPageDone,
@@ -463,6 +473,10 @@ public sealed class PageStreamClient(
                     timeout: ChapterInactivityTimeout(manifest.MaxPagePixels)
                 );
                 await chapterTask;
+            }
+            catch (PageStreamPausedException)
+            {
+                pausedByDrain = true;
             }
             catch (Exception ex)
             {
@@ -542,6 +556,13 @@ public sealed class PageStreamClient(
                 ExceptionDispatchInfo.Capture(chapterError).Throw();
             }
 
+            if (pausedByDrain)
+            {
+                throw new PageStreamPausedException(
+                    $"Task {taskId} paused cooperatively between pages."
+                );
+            }
+
             if (!pageErrors.IsEmpty)
             {
                 throw new InvalidOperationException(
@@ -577,7 +598,8 @@ public sealed class PageStreamClient(
     public async Task RunDetectionAsync(
         UpscalingService.UpscalingServiceClient client,
         int taskId,
-        CancellationToken stoppingToken
+        CancellationToken stoppingToken,
+        CancellationToken drainToken = default
     )
     {
         // Capture once, for the same reason as the upscaler: every RPC of this stream must carry the
@@ -662,6 +684,12 @@ public sealed class PageStreamClient(
             )
             {
                 stoppingToken.ThrowIfCancellationRequested();
+                if (drainToken.IsCancellationRequested)
+                {
+                    throw new PageStreamPausedException(
+                        $"Detection task {taskId} paused cooperatively between pages."
+                    );
+                }
 
                 int pageIndex = page.Index;
                 string sourceName = nameByIndex[pageIndex];
@@ -788,7 +816,9 @@ public sealed class PageStreamClient(
         string sourceDirectory,
         ImagePreprocessingOptions preprocessing,
         System.Collections.Concurrent.ConcurrentDictionary<int, string>? fetchedPaths,
-        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken
+        [System.Runtime.CompilerServices.EnumeratorCancellation]
+            CancellationToken cancellationToken,
+        CancellationToken drainToken = default
     )
     {
         int lookahead = upscalerConfig.Value.PageLookahead;
@@ -816,6 +846,13 @@ public sealed class PageStreamClient(
                 )
             )
             {
+                if (drainToken.IsCancellationRequested)
+                {
+                    throw new PageStreamPausedException(
+                        $"Task {taskId} paused cooperatively between pages."
+                    );
+                }
+
                 yield return page;
             }
 
@@ -843,6 +880,12 @@ public sealed class PageStreamClient(
         for (int offset = 0; offset < missingPages.Count; offset += lookahead)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (drainToken.IsCancellationRequested)
+            {
+                throw new PageStreamPausedException(
+                    $"Task {taskId} paused cooperatively between pages."
+                );
+            }
 
             int windowCount = Math.Min(lookahead, missingPages.Count - offset);
             var window = new List<int>(windowCount);

@@ -82,4 +82,49 @@
   <data name="QualityHelper" xml:space="preserve">
     <value>圧縮画像の品質 (1-100)</value>
   </data>
+  <data name="PreprocessingOverridesTitle" xml:space="preserve">
+    <value>パイプラインおよび前処理のオーバーライド</value>
+  </data>
+  <data name="PreprocessingOverridesHelper" xml:space="preserve">
+    <value>空欄または「デフォルト」のままにすると、サーバーのグローバル UpscalerConfig 設定を継承します。</value>
+  </data>
+  <data name="MaxDimensionBeforeUpscaling" xml:space="preserve">
+    <value>アップスケール前の最大寸法</value>
+  </data>
+  <data name="MaxDimensionBeforeUpscalingHelper" xml:space="preserve">
+    <value>アップスケールをスキップする前の最大画像寸法（ピクセル、0 で制限を無効化）</value>
+  </data>
+  <data name="EnableSmartDownscale" xml:space="preserve">
+    <value>スマートダウンスケール</value>
+  </data>
+  <data name="EnableSmartDownscaleHelper" xml:space="preserve">
+    <value>アップスケール前にスマートダウンスケールを適用するかを上書きします</value>
+  </data>
+  <data name="OptionDefault" xml:space="preserve">
+    <value>デフォルト</value>
+  </data>
+  <data name="OptionEnabled" xml:space="preserve">
+    <value>有効</value>
+  </data>
+  <data name="OptionDisabled" xml:space="preserve">
+    <value>無効</value>
+  </data>
+  <data name="SmartDownscaleThreshold" xml:space="preserve">
+    <value>スマートダウンスケールのしきい値</value>
+  </data>
+  <data name="SmartDownscaleThresholdHelper" xml:space="preserve">
+    <value>スマートダウンスケールを開始するしきい値（0 より大きい値）</value>
+  </data>
+  <data name="SmartDownscaleFactor" xml:space="preserve">
+    <value>スマートダウンスケール係数</value>
+  </data>
+  <data name="SmartDownscaleFactorHelper" xml:space="preserve">
+    <value>スマートダウンスケール時に適用される係数（0.01〜0.99）</value>
+  </data>
+  <data name="GrayscaleDetectionThreshold" xml:space="preserve">
+    <value>グレースケール検出しきい値</value>
+  </data>
+  <data name="GrayscaleDetectionThresholdHelper" xml:space="preserve">
+    <value>グレースケール画像を検出するためのしきい値（0-24）</value>
+  </data>
 </root>

@@ -10,6 +10,7 @@ using MangaIngestWithUpscaling.Services.ChapterManagement;
 using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.LibraryIntegrity;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
+using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Helpers;
@@ -21,6 +22,7 @@ using MangaIngestWithUpscaling.Shared.Services.Upscaling;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
+using Microsoft.Extensions.Options;
 
 namespace MangaIngestWithUpscaling.Services.Upscaling;
 
@@ -344,10 +346,100 @@ public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
                 cancellationToken
             );
 
+        if (
+            !evaluation.Succeeded
+            && evaluation.RefusalReason == LibraryMutationStamp.StaleLibraryMutationReason
+        )
+        {
+            // Under active library churn (concurrent ingests, renames, or upscale publishes), the
+            // bounded optimistic preflight can lose 3 races in a row. Take one brief shared read
+            // lease so any in-flight writer finishes before we reload and evaluate.
+            logger.LogWarning(
+                "Optimistic original archive preflight for chapter {ChapterId} saw repeated concurrent library-wide mutations; retrying once under a shared read lease.",
+                chapter.Id
+            );
+            Library? latestLibrary =
+                await OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+                    dbContext,
+                    chapter,
+                    cancellationToken
+                );
+            if (latestLibrary is not null)
+            {
+                string?[] latestRoots = LibraryMutationValidation.ConfiguredRoots(latestLibrary);
+                await using LibraryArchiveMutationLease readLease =
+                    await LibraryArchiveMutationGate.AcquireReadAsync(
+                        latestRoots,
+                        cancellationToken
+                    );
+                Library? leasedLibrary =
+                    await OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
+                        dbContext,
+                        chapter,
+                        cancellationToken
+                    );
+                if (leasedLibrary is not null)
+                {
+                    string?[] leasedRoots = LibraryMutationValidation.ConfiguredRoots(
+                        leasedLibrary
+                    );
+                    LibraryRootSet leasedRootSet = LibraryRootSet.Create(leasedRoots);
+                    if (leasedRootSet.Equals(LibraryRootSet.Create(latestRoots)))
+                    {
+                        OriginalArchiveIndex leasedIndex =
+                            await OriginalArchiveIndex.LoadForLibraryAsync(
+                                dbContext,
+                                leasedLibrary,
+                                cancellationToken
+                            );
+                        if (
+                            LibraryMutationValidation.TryValidateVersionedSnapshot(
+                                leasedIndex,
+                                leasedRootSet,
+                                out string? leasedReason
+                            )
+                        )
+                        {
+                            UpscalePreflightResult leasedPreflight = await EvaluatePreflightAsync(
+                                leasedIndex,
+                                leasedLibrary,
+                                cancellationToken
+                            );
+                            evaluation =
+                                OriginalArchivePreflightEvaluation<UpscalePreflightResult>.Success(
+                                    leasedPreflight,
+                                    new Dictionary<int, OriginalArchiveIndex>
+                                    {
+                                        [leasedLibrary.Id] = leasedIndex,
+                                    }
+                                );
+                        }
+                        else
+                        {
+                            leasedIndex.Invalidate();
+                            evaluation =
+                                OriginalArchivePreflightEvaluation<UpscalePreflightResult>.FailureForLibrary(
+                                    leasedLibrary.Id,
+                                    leasedReason ?? LibraryMutationStamp.StaleLibraryMutationReason
+                                );
+                        }
+                    }
+                }
+            }
+        }
+
         if (!evaluation.Succeeded || evaluation.Index is null)
         {
             string refusalReason = evaluation.RefusalReason
                 ?? OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason;
+            if (refusalReason == LibraryMutationStamp.StaleLibraryMutationReason)
+            {
+                string transientMessage =
+                    $"Deferring upscale for chapter \"{chapter.FileName}\" of {chapter.Manga.PrimaryTitle}: {refusalReason}. The task will be retried.";
+                logger.LogWarning(transientMessage);
+                throw new IOException(transientMessage);
+            }
+
             string message =
                 $"Refusing to upscale chapter \"{chapter.FileName}\" of {chapter.Manga.PrimaryTitle}: the source or upscale target was refused by original archive protection: {refusalReason}. The original archive must not be overwritten.";
             logger.LogError(message);
@@ -754,12 +846,26 @@ public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
                     );
                 }
 
+                string? preprocessingFingerprint = null;
+                if (
+                    services.GetService<IOptions<UpscalerConfig>>() is { Value: { } upscalerConfig }
+                )
+                {
+                    preprocessingFingerprint = ImagePreprocessingFingerprint.Compute(
+                        ImagePreprocessingOptions.FromConfigAndProfile(
+                            upscalerConfig,
+                            upscalerProfile
+                        )
+                    );
+                }
+
                 spoolContext = new PageUpscaleSpoolContext(
                     $"chapter-{chapter.Id}",
                     sourceFingerprint,
                     DestinationIdentity: upscaleTargetPath,
                     PipelineFingerprint: null,
-                    SourcePath: fingerprintSourcePath ?? currentStoragePath
+                    SourcePath: fingerprintSourcePath ?? currentStoragePath,
+                    PreprocessingFingerprint: preprocessingFingerprint
                 );
             }
 

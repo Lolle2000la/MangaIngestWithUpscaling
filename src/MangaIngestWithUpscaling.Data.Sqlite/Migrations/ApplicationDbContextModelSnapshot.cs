@@ -186,6 +186,25 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                     b.ToTable("AspNetUsers", (string)null);
                 });
 
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.BackgroundTaskQueue.GlobalSchedulerSettings", b =>
+                {
+                    b.Property<int>("Id")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("ManualJobsBypassQuietHours")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime>("ModifiedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("PauseAllMlWorkers")
+                        .HasColumnType("INTEGER");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("GlobalSchedulerSettings");
+                });
+
             modelBuilder.Entity("MangaIngestWithUpscaling.Data.BackgroundTaskQueue.PersistedTask", b =>
                 {
                     b.Property<int>("Id")
@@ -384,6 +403,80 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                     b.HasIndex("Status", "FinishedAt", "Id");
 
                     b.ToTable("TaskJobs");
+                });
+
+            modelBuilder.Entity("MangaIngestWithUpscaling.Data.BackgroundTaskQueue.WorkerSettings", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("AvifEncoder")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("AvifGpuChroma")
+                        .HasColumnType("TEXT");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("DisabledCapabilitiesJson")
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("DisplayName")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("IsEphemeral")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("IsPaused")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime?>("LastSeenUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool>("ManualJobsBypassQuietHours")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("MaxCachedSessions")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime>("ModifiedAt")
+                        .HasColumnType("TEXT");
+
+                    b.Property<bool?>("PageGrouping")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int?>("PageLookahead")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("QuietHoursJson")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int?>("TileSize")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool?>("UseFp16")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<double?>("VramUtilizationFraction")
+                        .HasColumnType("REAL");
+
+                    b.Property<string>("WorkerId")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("IsEphemeral");
+
+                    b.HasIndex("WorkerId")
+                        .IsUnique();
+
+                    b.ToTable("WorkerSettings");
                 });
 
             modelBuilder.Entity("MangaIngestWithUpscaling.Data.LibraryManagement.Chapter", b =>
@@ -867,6 +960,15 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                     b.Property<bool>("Deleted")
                         .HasColumnType("INTEGER");
 
+                    b.Property<bool?>("EnableSmartDownscale")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<double?>("GrayscaleDetectionThreshold")
+                        .HasColumnType("REAL");
+
+                    b.Property<int?>("MaxDimensionBeforeUpscaling")
+                        .HasColumnType("INTEGER");
+
                     b.Property<DateTime>("ModifiedAt")
                         .HasColumnType("TEXT");
 
@@ -880,6 +982,12 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                     b.Property<string>("ScalingFactor")
                         .IsRequired()
                         .HasColumnType("TEXT");
+
+                    b.Property<double?>("SmartDownscaleFactor")
+                        .HasColumnType("REAL");
+
+                    b.Property<double?>("SmartDownscaleThreshold")
+                        .HasColumnType("REAL");
 
                     b.Property<string>("UpscalerMethod")
                         .IsRequired()

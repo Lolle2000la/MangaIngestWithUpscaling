@@ -1,5 +1,6 @@
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Shared.Configuration;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 
@@ -174,4 +175,10 @@ public sealed class WorkerRegistration
     public string? EngineIdentity { get; init; }
     public TimeSpan LeaseDuration { get; init; } = TimeSpan.FromMinutes(1);
     public string? DisplayName { get; init; }
+    public bool IsEphemeral { get; init; }
+    public bool IsPaused { get; set; }
+    public IReadOnlySet<string> DisabledCapabilities { get; set; } =
+        new HashSet<string>(StringComparer.Ordinal);
+    public bool ManualJobsBypassQuietHours { get; set; }
+    public QuietHoursConfig? QuietHoursOverride { get; set; }
 }

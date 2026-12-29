@@ -337,6 +337,12 @@ public static class DataMigrator
             target.PersistedTaskDependencies
         );
         Add("ApiKeys", c => c.ApiKeys, target.ApiKeys);
+        Add(
+            "GlobalSchedulerSettings",
+            c => c.GlobalSchedulerSettings,
+            target.GlobalSchedulerSettings
+        );
+        Add("WorkerSettings", c => c.WorkerSettings, target.WorkerSettings);
         Add("DataProtectionKeys", c => c.DataProtectionKeys, target.DataProtectionKeys);
         Add("AspNetRoleClaims", c => c.RoleClaims, target.RoleClaims);
         Add("AspNetUserClaims", c => c.UserClaims, target.UserClaims);
@@ -755,6 +761,7 @@ public static class DataMigrator
         "TaskJobs",
         "UpscaleModelFiles",
         "UpscalerProfiles",
+        "WorkerSettings",
     };
 
     private static async Task ResetPostgresSequencesAsync(

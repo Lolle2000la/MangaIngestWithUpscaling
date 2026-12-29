@@ -538,14 +538,12 @@ public class MangaJaNaiUpscaler(
             throw new FileNotFoundException(localizer["Error_InputFileNotFound"], inputPath);
         }
 
-        if (!ImagePreprocessingOptions.IsEnabled(sharedConfig.Value))
+        ImagePreprocessingOptions preprocessingOptions =
+            ImagePreprocessingOptions.FromConfigAndProfile(sharedConfig.Value, profile);
+        if (!ImagePreprocessingOptions.IsEnabled(preprocessingOptions))
         {
             return new PassThroughPreprocessedInput(inputPath);
         }
-
-        ImagePreprocessingOptions preprocessingOptions = ImagePreprocessingOptions.FromConfig(
-            sharedConfig.Value
-        );
 
         logger.LogInformation(
             "Creating temporary preprocessed CBZ (max dimension: {MaxDimension}, conversion rules: {RuleCount}, smart downscale: {SmartDownscale}) for {InputPath}",

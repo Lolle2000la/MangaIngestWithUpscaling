@@ -1,4 +1,6 @@
 using MangaIngestWithUpscaling.Api.Upscaling;
+using MangaIngestWithUpscaling.RemoteWorker.Configuration;
+using Microsoft.Extensions.Options;
 
 namespace MangaIngestWithUpscaling.RemoteWorker.Background;
 
@@ -21,22 +23,26 @@ public interface ITaskClaimSource
 /// </summary>
 public sealed class GrpcTaskClaimSource(
     UpscalingService.UpscalingServiceClient client,
-    IEngineIdentityProvider? engineIdentityProvider
+    IEngineIdentityProvider? engineIdentityProvider,
+    IOptions<WorkerConfig>? workerConfig = null
 ) : ITaskClaimSource
 {
     public GrpcTaskClaimSource(UpscalingService.UpscalingServiceClient client)
-        : this(client, null) { }
+        : this(client, null, null) { }
 
     public async Task<UpscaleTaskDelegationResponse> RequestTaskWithHintAsync(
         CancellationToken stoppingToken
     )
     {
+        string workerId = workerConfig?.Value.ResolveWorkerId() ?? Environment.MachineName;
         var req = new RequestTaskRequest
         {
             Prefetch = true,
-            WorkerId = Environment.MachineName,
-            GroupId = $"remote:{Environment.MachineName}",
+            WorkerId = workerId,
+            GroupId = $"remote:{workerId}",
             SlotCount = 1,
+            IsEphemeral = workerConfig?.Value.IsEphemeral ?? false,
+            DisplayName = Environment.MachineName,
         };
         if (engineIdentityProvider is not null)
         {

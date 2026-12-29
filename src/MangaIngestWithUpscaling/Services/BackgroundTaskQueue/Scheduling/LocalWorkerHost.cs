@@ -28,7 +28,8 @@ public sealed class LocalWorkerHost(
     IServiceScopeFactory scopeFactory,
     IOptions<UpscalerConfig> upscalerConfig,
     ILogger<LocalWorkerHost> logger,
-    IQuietHoursGate? quietHours = null
+    IQuietHoursGate? quietHours = null,
+    WorkerSettingsService? workerSettings = null
 ) : BackgroundService
 {
     public const string LocalIoGroupId = "server-local";
@@ -36,6 +37,8 @@ public sealed class LocalWorkerHost(
     public const string LocalGpuWorkerId = "local-gpu-0";
 
     private readonly List<WorkerRegistration> _registeredWorkers = [];
+    private CancellationTokenSource? _activeGpuDrainCts;
+    private readonly object _drainLock = new();
 
     /// <summary>Computes a conservative local IO pool size to avoid disk/SQLite thrashing.</summary>
     public static int ResolveLocalIoCapacity(int processorCount) =>
@@ -44,6 +47,20 @@ public sealed class LocalWorkerHost(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await scheduler.ReconcileStartupAsync(stoppingToken).ConfigureAwait(false);
+
+        if (workerSettings is not null)
+        {
+            await workerSettings.EnsureLoadedAsync(stoppingToken).ConfigureAwait(false);
+            scheduler.SetWorkerSettingsService(workerSettings);
+            scheduler.SetWorkerRemovedCallback(
+                (id, eph) =>
+                    _ = Task.Run(() =>
+                        workerSettings.HandleWorkerRemovedAsync(id, eph, CancellationToken.None)
+                    )
+            );
+            scheduler.SetGlobalMlPaused(workerSettings.PauseAllMlWorkers);
+            workerSettings.SettingsChanged += OnWorkerSettingsChanged;
+        }
 
         int ioCapacity = ResolveLocalIoCapacity(Environment.ProcessorCount);
         var loops = new List<Task>();
@@ -95,6 +112,19 @@ public sealed class LocalWorkerHost(
             };
             _registeredWorkers.Add(gpuWorker);
             scheduler.RegisterWorker(gpuWorker);
+            if (workerSettings is not null)
+            {
+                await workerSettings
+                    .RecordWorkerHeartbeatAsync(
+                        LocalGpuWorkerId,
+                        gpuWorker.DisplayName,
+                        isEphemeral: false,
+                        stoppingToken
+                    )
+                    .ConfigureAwait(false);
+                ApplyLocalGpuSettings();
+            }
+
             loops.Add(RunWorkerLoopAsync(gpuWorker, stoppingToken));
         }
 
@@ -107,6 +137,11 @@ public sealed class LocalWorkerHost(
         }
         finally
         {
+            if (workerSettings is not null)
+            {
+                workerSettings.SettingsChanged -= OnWorkerSettingsChanged;
+            }
+
             foreach (WorkerRegistration worker in _registeredWorkers)
             {
                 scheduler.UnregisterWorker(worker.WorkerId);
@@ -176,11 +211,66 @@ public sealed class LocalWorkerHost(
         }
     }
 
+    private void OnWorkerSettingsChanged()
+    {
+        if (workerSettings is null)
+        {
+            return;
+        }
+
+        scheduler.SetGlobalMlPaused(workerSettings.PauseAllMlWorkers);
+        ApplyLocalGpuSettings();
+
+        if (workerSettings.IsPauseRequested(LocalGpuWorkerId))
+        {
+            lock (_drainLock)
+            {
+                try
+                {
+                    _activeGpuDrainCts?.Cancel();
+                }
+                catch (ObjectDisposedException) { }
+            }
+        }
+    }
+
+    private void ApplyLocalGpuSettings()
+    {
+        if (workerSettings is null)
+        {
+            return;
+        }
+
+        WorkerSettings? ws = workerSettings.TryGetWorkerSettings(LocalGpuWorkerId);
+        scheduler.UpdateWorkerRuntimePolicy(
+            LocalGpuWorkerId,
+            isPaused: ws?.IsPaused ?? false,
+            disabledCapabilities: workerSettings.GetDisabledCapabilities(LocalGpuWorkerId),
+            manualJobsBypassQuietHours: ws?.ManualJobsBypassQuietHours ?? false,
+            quietHoursOverride: workerSettings.GetQuietHoursOverride(LocalGpuWorkerId)
+        );
+    }
+
     private async Task ExecuteLeaseAsync(ClaimedTaskLease lease, CancellationToken stoppingToken)
     {
+        bool isLocalGpu = string.Equals(
+            lease.Worker.WorkerId,
+            LocalGpuWorkerId,
+            StringComparison.Ordinal
+        );
+        using var drainCts = new CancellationTokenSource();
+        if (isLocalGpu)
+        {
+            lock (_drainLock)
+            {
+                _activeGpuDrainCts = drainCts;
+            }
+        }
+
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(
             stoppingToken,
-            lease.CancellationToken
+            lease.CancellationToken,
+            drainCts.Token
         );
         using IServiceScope scope = scopeFactory.CreateScope();
         using IDisposable execContext = TaskExecutionContext.Begin(lease.ExecutionScope);
@@ -202,6 +292,24 @@ public sealed class LocalWorkerHost(
         }
         catch (OperationCanceledException)
         {
+            if (drainCts.IsCancellationRequested && !stoppingToken.IsCancellationRequested)
+            {
+                logger.LogInformation(
+                    "Task {TaskId} ({TaskType}) paused cooperatively on {WorkerId}.",
+                    lease.Task.Id,
+                    lease.Task.TaskType,
+                    lease.Worker.WorkerId
+                );
+                await scheduler
+                    .ReleaseTaskForPauseAsync(
+                        lease.Task.Id,
+                        "Paused by user",
+                        CancellationToken.None
+                    )
+                    .ConfigureAwait(false);
+                return;
+            }
+
             bool requeue =
                 stoppingToken.IsCancellationRequested
                 || lease.CancellationReason == TaskCancellationReason.Shutdown
@@ -234,6 +342,19 @@ public sealed class LocalWorkerHost(
                     CancellationToken.None
                 )
                 .ConfigureAwait(false);
+        }
+        finally
+        {
+            if (isLocalGpu)
+            {
+                lock (_drainLock)
+                {
+                    if (ReferenceEquals(_activeGpuDrainCts, drainCts))
+                    {
+                        _activeGpuDrainCts = null;
+                    }
+                }
+            }
         }
     }
 

@@ -45,7 +45,8 @@ public partial class UpscalingDistributionService(
     IChapterUpscaleSyncService chapterUpscaleSyncService,
     ILogger<UpscalingDistributionService> logger,
     UnifiedTaskScheduler taskScheduler,
-    JobStagingStore jobStagingStore
+    JobStagingStore jobStagingStore,
+    WorkerSettingsService? workerSettings = null
 ) : UpscalingService.UpscalingServiceBase
 {
     private readonly ILogger<UpscalingDistributionService> _logger = logger;
@@ -53,7 +54,7 @@ public partial class UpscalingDistributionService(
     private readonly IDeletionMarkerQuery _deletionMarkers = deletionMarkers;
     private readonly PageStreamFinalizer _pageStreamFinalizer = new(pageStreamSpool, logger);
 
-    public override Task<CheckConnectionResponse> CheckConnection(
+    public override async Task<CheckConnectionResponse> CheckConnection(
         CheckConnectionRequest request,
         ServerCallContext context
     )
@@ -80,45 +81,66 @@ public partial class UpscalingDistributionService(
                 StatusCode.FailedPrecondition,
                 $"Incompatible upscaling protocol version {request.ProtocolVersion}; this server supports {UpscalingProtocolVersion.MinSupported}-{UpscalingProtocolVersion.Current}. Upgrade the worker and server together."
             );
-            return Task.FromResult(
-                new CheckConnectionResponse
-                {
-                    Message = "Incompatible upscaling protocol version",
-                    Success = false,
-                    ProtocolVersion = UpscalingProtocolVersion.Current,
-                    MinSupportedProtocolVersion = UpscalingProtocolVersion.MinSupported,
-                    Capabilities = (int)UpscalingCapabilities.Supported,
-                }
-            );
+            return new CheckConnectionResponse
+            {
+                Message = "Incompatible upscaling protocol version",
+                Success = false,
+                ProtocolVersion = UpscalingProtocolVersion.Current,
+                MinSupportedProtocolVersion = UpscalingProtocolVersion.MinSupported,
+                Capabilities = (int)UpscalingCapabilities.Supported,
+            };
         }
+
+        // The worker's request capabilities are informational (0 is a legacy worker that advertises
+        // nothing); the server advertises its own supported set so the worker can use the
+        // intersection. Version compatibility above is unchanged.
+        var response = new CheckConnectionResponse
+        {
+            Message = "Connection established",
+            Success = true,
+            ProtocolVersion = UpscalingProtocolVersion.Current,
+            MinSupportedProtocolVersion = UpscalingProtocolVersion.MinSupported,
+            Capabilities = (int)UpscalingCapabilities.Supported,
+        };
 
         // Register worker metadata & fine-grained capabilities when advertised.
         if (request.HasWorkerId && !string.IsNullOrWhiteSpace(request.WorkerId))
         {
+            bool isEphemeral = request.HasIsEphemeral && request.IsEphemeral;
+            string? displayName = request.HasDisplayName ? request.DisplayName : null;
+
             RegisterRemoteWorker(
                 taskScheduler,
                 request.WorkerId,
                 request.HasGroupId ? request.GroupId : null,
                 request.CapabilityTokens,
                 request.HasEngineIdentity ? request.EngineIdentity : null,
-                request.HasSlotCount ? request.SlotCount : 1
+                request.HasSlotCount ? request.SlotCount : 1,
+                isEphemeral,
+                displayName,
+                workerSettings
             );
+
+            if (workerSettings is not null)
+            {
+                await workerSettings.EnsureLoadedAsync(context.CancellationToken);
+                await workerSettings.RecordWorkerHeartbeatAsync(
+                    request.WorkerId,
+                    displayName,
+                    isEphemeral,
+                    context.CancellationToken
+                );
+                (string json, string hash) = workerSettings.BuildEffectiveSettingsPayload(
+                    request.WorkerId
+                );
+                response.WorkerSettingsJson = json;
+                response.WorkerSettingsHash = hash;
+                ApplyWorkerRuntimePolicy(taskScheduler, request.WorkerId, workerSettings);
+            }
         }
 
-        // The worker's request capabilities are informational (0 is a legacy worker that advertises
-        // nothing); the server advertises its own supported set so the worker can use the
-        // intersection. Version compatibility above is unchanged.
         context.Status = new Status(StatusCode.OK, "Connection established");
-        return Task.FromResult(
-            new CheckConnectionResponse
-            {
-                Message = "Connection established",
-                Success = true,
-                ProtocolVersion = UpscalingProtocolVersion.Current,
-                MinSupportedProtocolVersion = UpscalingProtocolVersion.MinSupported,
-                Capabilities = (int)UpscalingCapabilities.Supported,
-            }
-        );
+        return response;
     }
 
     // New method that accepts hints in the request (e.g., prefetch) without relying on headers
@@ -138,14 +160,32 @@ public partial class UpscalingDistributionService(
             return new UpscaleTaskDelegationResponse { TaskId = -1, UpscalerProfile = null };
         }
 
+        bool isEphemeral = request.HasIsEphemeral && request.IsEphemeral;
+        string? displayName = request.HasDisplayName ? request.DisplayName : null;
+
         RegisterRemoteWorker(
             taskScheduler,
             request.WorkerId,
             request.HasGroupId ? request.GroupId : null,
             request.Capabilities,
             request.HasEngineIdentity ? request.EngineIdentity : null,
-            request.HasSlotCount ? request.SlotCount : 1
+            request.HasSlotCount ? request.SlotCount : 1,
+            isEphemeral,
+            displayName,
+            workerSettings
         );
+
+        if (workerSettings is not null)
+        {
+            await workerSettings.EnsureLoadedAsync(context.CancellationToken);
+            await workerSettings.RecordWorkerHeartbeatAsync(
+                request.WorkerId,
+                displayName,
+                isEphemeral,
+                context.CancellationToken
+            );
+            ApplyWorkerRuntimePolicy(taskScheduler, request.WorkerId, workerSettings);
+        }
 
         PersistedTask? task = await taskProcessor.GetTaskForWorkerAsync(
             request.WorkerId,
@@ -258,7 +298,22 @@ public partial class UpscalingDistributionService(
                 );
             }
 
-            return Task.FromResult(new KeepAliveResponse { IsAlive = true });
+            var response = new KeepAliveResponse { IsAlive = true };
+            if (workerSettings is not null)
+            {
+                string? workerId = taskScheduler.GetAssignedWorkerId(request.TaskId);
+                if (!string.IsNullOrWhiteSpace(workerId))
+                {
+                    response.PauseRequested = workerSettings.IsPauseRequested(workerId);
+                    (string json, string hash) = workerSettings.BuildEffectiveSettingsPayload(
+                        workerId
+                    );
+                    response.WorkerSettingsJson = json;
+                    response.WorkerSettingsHash = hash;
+                }
+            }
+
+            return Task.FromResult(response);
         }
         else
         {
@@ -276,13 +331,52 @@ public partial class UpscalingDistributionService(
         return new Empty();
     }
 
+    public override async Task<Empty> ReleaseTask(
+        ReleaseTaskRequest request,
+        ServerCallContext context
+    )
+    {
+        await taskScheduler.ReleaseTaskForPauseAsync(
+            request.TaskId,
+            request.HasReason ? request.Reason : "Paused by worker",
+            context.CancellationToken
+        );
+        return new Empty();
+    }
+
+    private static void ApplyWorkerRuntimePolicy(
+        UnifiedTaskScheduler scheduler,
+        string workerId,
+        WorkerSettingsService workerSettings
+    )
+    {
+        bool isPaused = workerSettings.IsPauseRequested(workerId);
+        IReadOnlySet<string> disabledCapabilities = workerSettings.GetDisabledCapabilities(
+            workerId
+        );
+        QuietHoursConfig? quietHoursOverride = workerSettings.GetQuietHoursOverride(workerId);
+        bool manualJobsBypassQuietHours =
+            workerSettings.GlobalManualJobsBypassQuietHours
+            || (workerSettings.TryGetWorkerSettings(workerId)?.ManualJobsBypassQuietHours ?? false);
+        scheduler.UpdateWorkerRuntimePolicy(
+            workerId,
+            isPaused,
+            disabledCapabilities: disabledCapabilities,
+            manualJobsBypassQuietHours: manualJobsBypassQuietHours,
+            quietHoursOverride: quietHoursOverride
+        );
+    }
+
     private static void RegisterRemoteWorker(
         UnifiedTaskScheduler scheduler,
         string workerId,
         string? groupId,
         IEnumerable<string> advertisedCapabilities,
         string? engineIdentity,
-        int slotCount
+        int slotCount,
+        bool isEphemeral = false,
+        string? displayName = null,
+        WorkerSettingsService? workerSettings = null
     )
     {
         var caps = new HashSet<string>(
@@ -302,7 +396,9 @@ public partial class UpscalingDistributionService(
                 WorkerId = workerId,
                 GroupId = string.IsNullOrWhiteSpace(groupId) ? $"remote:{workerId}" : groupId,
                 Kind = WorkerKind.Remote,
-                DisplayName = workerId,
+                DisplayName = string.IsNullOrWhiteSpace(displayName) ? workerId : displayName,
+                IsEphemeral = isEphemeral,
+                IsPaused = workerSettings?.IsPauseRequested(workerId) ?? false,
                 Capabilities = caps,
                 GroupCapacity = capacity,
                 MaxHeavyInGroup = capacity,

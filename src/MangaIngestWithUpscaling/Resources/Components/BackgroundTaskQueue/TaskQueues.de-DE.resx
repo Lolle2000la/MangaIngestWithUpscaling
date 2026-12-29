@@ -163,4 +163,58 @@
   <data name="DependsOn" xml:space="preserve">
     <value>Abhängig von: {0}</value>
   </data>
+  <data name="GlobalPause_PauseAll" xml:space="preserve">
+    <value>Alle ML pausieren</value>
+  </data>
+  <data name="GlobalPause_ResumeAll" xml:space="preserve">
+    <value>Alle ML fortsetzen</value>
+  </data>
+  <data name="GlobalPause_PauseTooltip" xml:space="preserve">
+    <value>Alle ML-Worker global pausieren (zusätzlich zu einzelnen Worker-Pausen)</value>
+  </data>
+  <data name="GlobalPause_ResumeTooltip" xml:space="preserve">
+    <value>Alle ML-Worker global fortsetzen (einzeln pausierte Worker bleiben pausiert)</value>
+  </data>
+  <data name="GlobalManualBypass" xml:space="preserve">
+    <value>Manuelle Aufträge umgehen Ruhezeiten</value>
+  </data>
+  <data name="Worker_Offline" xml:space="preserve">
+    <value>Offline</value>
+  </data>
+  <data name="Worker_LastSeen" xml:space="preserve">
+    <value>Zuletzt gesehen {0} UTC</value>
+  </data>
+  <data name="Worker_Ephemeral" xml:space="preserve">
+    <value>Flüchtig</value>
+  </data>
+  <data name="Worker_Paused" xml:space="preserve">
+    <value>Pausiert</value>
+  </data>
+  <data name="Worker_QuietHoursOverride" xml:space="preserve">
+    <value>Dieser Worker hat eine eigene Ruhezeiten-Überschreibung</value>
+  </data>
+  <data name="Worker_QuietHoursOverrideShort" xml:space="preserve">
+    <value>Ruhezeit</value>
+  </data>
+  <data name="Worker_Pause" xml:space="preserve">
+    <value>Worker pausieren</value>
+  </data>
+  <data name="Worker_Resume" xml:space="preserve">
+    <value>Worker fortsetzen</value>
+  </data>
+  <data name="Worker_Settings" xml:space="preserve">
+    <value>Worker-Einstellungen</value>
+  </data>
+  <data name="Worker_SettingsSaved" xml:space="preserve">
+    <value>Worker-Einstellungen gespeichert</value>
+  </data>
+  <data name="Worker_Remove" xml:space="preserve">
+    <value>Offline-Worker entfernen</value>
+  </data>
+  <data name="Worker_Removed" xml:space="preserve">
+    <value>Offline-Worker entfernt</value>
+  </data>
+  <data name="Error_WorkerSettings" xml:space="preserve">
+    <value>Fehler beim Aktualisieren der Worker-Einstellungen: {0}</value>
+  </data>
 </root>

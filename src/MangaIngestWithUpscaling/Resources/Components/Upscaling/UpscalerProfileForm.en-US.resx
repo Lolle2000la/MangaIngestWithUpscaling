@@ -82,4 +82,49 @@
   <data name="QualityHelper" xml:space="preserve">
     <value>The quality of the compressed image (1-100)</value>
   </data>
+  <data name="PreprocessingOverridesTitle" xml:space="preserve">
+    <value>Pipeline &amp; Preprocessing Overrides</value>
+  </data>
+  <data name="PreprocessingOverridesHelper" xml:space="preserve">
+    <value>Leave fields blank or set to "Default" to inherit the server's global UpscalerConfig setting.</value>
+  </data>
+  <data name="MaxDimensionBeforeUpscaling" xml:space="preserve">
+    <value>Max Dimension Before Upscaling</value>
+  </data>
+  <data name="MaxDimensionBeforeUpscalingHelper" xml:space="preserve">
+    <value>Maximum image dimension in pixels before skipping upscaling (0 disables the limit)</value>
+  </data>
+  <data name="EnableSmartDownscale" xml:space="preserve">
+    <value>Smart Downscale</value>
+  </data>
+  <data name="EnableSmartDownscaleHelper" xml:space="preserve">
+    <value>Override whether smart downscaling is applied before upscaling</value>
+  </data>
+  <data name="OptionDefault" xml:space="preserve">
+    <value>Default</value>
+  </data>
+  <data name="OptionEnabled" xml:space="preserve">
+    <value>Enabled</value>
+  </data>
+  <data name="OptionDisabled" xml:space="preserve">
+    <value>Disabled</value>
+  </data>
+  <data name="SmartDownscaleThreshold" xml:space="preserve">
+    <value>Smart Downscale Threshold</value>
+  </data>
+  <data name="SmartDownscaleThresholdHelper" xml:space="preserve">
+    <value>Threshold above which smart downscaling is triggered (must be &gt; 0)</value>
+  </data>
+  <data name="SmartDownscaleFactor" xml:space="preserve">
+    <value>Smart Downscale Factor</value>
+  </data>
+  <data name="SmartDownscaleFactorHelper" xml:space="preserve">
+    <value>Scale factor applied when smart downscaling (between 0.01 and 0.99)</value>
+  </data>
+  <data name="GrayscaleDetectionThreshold" xml:space="preserve">
+    <value>Grayscale Detection Threshold</value>
+  </data>
+  <data name="GrayscaleDetectionThresholdHelper" xml:space="preserve">
+    <value>Threshold for detecting grayscale images (0-24)</value>
+  </data>
 </root>

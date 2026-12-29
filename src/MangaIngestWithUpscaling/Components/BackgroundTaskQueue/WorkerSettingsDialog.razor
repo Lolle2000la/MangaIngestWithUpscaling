@@ -1,0 +1,388 @@
+@using System.Globalization
+@using System.Text.Json
+@using MangaIngestWithUpscaling.Data.BackgroundTaskQueue
+@using MangaIngestWithUpscaling.Shared.Configuration
+@inject IStringLocalizer<WorkerSettingsDialog> Loc
+
+<MudDialog>
+    <TitleContent>
+        <div class="d-flex align-center gap-2">
+            <MudText Typo="Typo.h6">@Loc["Title"]</MudText>
+            @if (IsEphemeral)
+            {
+                <MudChip T="string" Size="Size.Small" Color="Color.Secondary" Variant="Variant.Outlined">
+                    @Loc["Ephemeral"]
+                </MudChip>
+            }
+        </div>
+        <MudText Typo="Typo.caption" Color="Color.Secondary">@WorkerId</MudText>
+    </TitleContent>
+    <DialogContent>
+        @if (!string.IsNullOrEmpty(_validationError))
+        {
+            <MudAlert Severity="Severity.Error" Dense="true" Class="mb-3">@_validationError</MudAlert>
+        }
+
+        <MudStack Spacing="2">
+            <MudTextField @bind-Value="_displayName"
+                          Label="@Loc["DisplayName"]"
+                          Variant="Variant.Outlined"
+                          Margin="Margin.Dense" />
+
+            <div class="d-flex flex-wrap gap-4">
+                <MudSwitch @bind-Value="_isPaused"
+                           Color="Color.Warning"
+                           Label="@Loc["IsPaused"]" />
+                <MudSwitch @bind-Value="_manualJobsBypassQuietHours"
+                           Color="Color.Info"
+                           Label="@Loc["ManualJobsBypassQuietHours"]" />
+            </div>
+
+            <MudDivider Class="my-1" />
+
+            <MudText Typo="Typo.subtitle2">@Loc["Section_QuietHours"]</MudText>
+            <MudSwitch @bind-Value="_overrideQuietHours"
+                       Color="Color.Primary"
+                       Label="@Loc["OverrideQuietHours"]" />
+
+            @if (_overrideQuietHours)
+            {
+                <MudStack Spacing="2" Class="pl-4">
+                    <MudSwitch @bind-Value="_quietHoursEnabled"
+                               Color="Color.Info"
+                               Label="@Loc["QuietHours_Enabled"]" />
+                    <MudTextField @bind-Value="_quietHoursTimeZone"
+                                  Label="@Loc["QuietHours_TimeZone"]"
+                                  Placeholder="Europe/Berlin"
+                                  Variant="Variant.Outlined"
+                                  Margin="Margin.Dense" />
+                    <div class="d-flex gap-2">
+                        <MudTextField @bind-Value="_quietHoursStart"
+                                      Label="@Loc["QuietHours_Start"]"
+                                      Placeholder="22:00"
+                                      Variant="Variant.Outlined"
+                                      Margin="Margin.Dense" />
+                        <MudTextField @bind-Value="_quietHoursEnd"
+                                      Label="@Loc["QuietHours_End"]"
+                                      Placeholder="06:00"
+                                      Variant="Variant.Outlined"
+                                      Margin="Margin.Dense" />
+                    </div>
+                </MudStack>
+            }
+
+            <MudDivider Class="my-1" />
+
+            <MudText Typo="Typo.subtitle2">@Loc["Section_Capabilities"]</MudText>
+            <MudTextField @bind-Value="_disabledCapabilitiesText"
+                          Label="@Loc["DisabledCapabilities"]"
+                          HelperText="@Loc["DisabledCapabilities_Help"]"
+                          Placeholder="model:heavy-arch"
+                          Variant="Variant.Outlined"
+                          Margin="Margin.Dense" />
+
+            <MudDivider Class="my-1" />
+
+            <MudText Typo="Typo.subtitle2">@Loc["Section_RuntimeOverrides"]</MudText>
+            <MudText Typo="Typo.caption" Color="Color.Secondary">@Loc["RuntimeOverrides_Help"]</MudText>
+
+            <MudGrid Spacing="2">
+                <MudItem xs="12" sm="6">
+                    <MudNumericField T="int?" @bind-Value="_pageLookahead"
+                                     Label="@Loc["PageLookahead"]"
+                                     Min="0"
+                                     Variant="Variant.Outlined"
+                                     Margin="Margin.Dense"
+                                     Clearable="true" />
+                </MudItem>
+                <MudItem xs="12" sm="6">
+                    <MudSelect T="bool?" @bind-Value="_pageGrouping"
+                               Label="@Loc["PageGrouping"]"
+                               Variant="Variant.Outlined"
+                               Margin="Margin.Dense">
+                        <MudSelectItem T="bool?" Value="@((bool?)null)">@Loc["TriState_Default"]</MudSelectItem>
+                        <MudSelectItem T="bool?" Value="@((bool?)true)">@Loc["TriState_Enabled"]</MudSelectItem>
+                        <MudSelectItem T="bool?" Value="@((bool?)false)">@Loc["TriState_Disabled"]</MudSelectItem>
+                    </MudSelect>
+                </MudItem>
+                <MudItem xs="12" sm="6">
+                    <MudNumericField T="int?" @bind-Value="_tileSize"
+                                     Label="@Loc["TileSize"]"
+                                     Min="0"
+                                     Variant="Variant.Outlined"
+                                     Margin="Margin.Dense"
+                                     Clearable="true" />
+                </MudItem>
+                <MudItem xs="12" sm="6">
+                    <MudNumericField T="double?" @bind-Value="_vramUtilizationFraction"
+                                     Label="@Loc["VramUtilizationFraction"]"
+                                     Step="0.05"
+                                     Variant="Variant.Outlined"
+                                     Margin="Margin.Dense"
+                                     Clearable="true" />
+                </MudItem>
+                <MudItem xs="12" sm="6">
+                    <MudSelect T="bool?" @bind-Value="_useFp16"
+                               Label="@Loc["UseFp16"]"
+                               Variant="Variant.Outlined"
+                               Margin="Margin.Dense">
+                        <MudSelectItem T="bool?" Value="@((bool?)null)">@Loc["TriState_Default"]</MudSelectItem>
+                        <MudSelectItem T="bool?" Value="@((bool?)true)">@Loc["TriState_Enabled"]</MudSelectItem>
+                        <MudSelectItem T="bool?" Value="@((bool?)false)">@Loc["TriState_Disabled"]</MudSelectItem>
+                    </MudSelect>
+                </MudItem>
+                <MudItem xs="12" sm="6">
+                    <MudNumericField T="int?" @bind-Value="_maxCachedSessions"
+                                     Label="@Loc["MaxCachedSessions"]"
+                                     Min="0"
+                                     Variant="Variant.Outlined"
+                                     Margin="Margin.Dense"
+                                     Clearable="true" />
+                </MudItem>
+                <MudItem xs="12" sm="6">
+                    <MudSelect T="AvifEncoder?" @bind-Value="_avifEncoder"
+                               Label="@Loc["AvifEncoder"]"
+                               Variant="Variant.Outlined"
+                               Margin="Margin.Dense">
+                        <MudSelectItem T="AvifEncoder?" Value="@((AvifEncoder?)null)">@Loc["TriState_Default"]</MudSelectItem>
+                        @foreach (AvifEncoder enc in Enum.GetValues<AvifEncoder>())
+                        {
+                            <MudSelectItem T="AvifEncoder?" Value="@enc">@enc</MudSelectItem>
+                        }
+                    </MudSelect>
+                </MudItem>
+                <MudItem xs="12" sm="6">
+                    <MudSelect T="AvifGpuChroma?" @bind-Value="_avifGpuChroma"
+                               Label="@Loc["AvifGpuChroma"]"
+                               Variant="Variant.Outlined"
+                               Margin="Margin.Dense">
+                        <MudSelectItem T="AvifGpuChroma?" Value="@((AvifGpuChroma?)null)">@Loc["TriState_Default"]</MudSelectItem>
+                        @foreach (AvifGpuChroma chroma in Enum.GetValues<AvifGpuChroma>())
+                        {
+                            <MudSelectItem T="AvifGpuChroma?" Value="@chroma">@chroma</MudSelectItem>
+                        }
+                    </MudSelect>
+                </MudItem>
+            </MudGrid>
+        </MudStack>
+    </DialogContent>
+    <DialogActions>
+        <MudButton OnClick="Cancel">@Loc["Cancel"]</MudButton>
+        <MudButton Color="Color.Primary" Variant="Variant.Filled" OnClick="Save">@Loc["Save"]</MudButton>
+    </DialogActions>
+</MudDialog>
+
+@code {
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true,
+    };
+
+    [CascadingParameter]
+    private IMudDialogInstance MudDialog { get; set; } = default!;
+
+    [Parameter]
+    public string WorkerId { get; set; } = string.Empty;
+
+    [Parameter]
+    public WorkerSettings? Existing { get; set; }
+
+    [Parameter]
+    public string DefaultDisplayName { get; set; } = string.Empty;
+
+    [Parameter]
+    public bool IsEphemeral { get; set; }
+
+    private string _displayName = string.Empty;
+    private bool _isPaused;
+    private bool _manualJobsBypassQuietHours;
+
+    private bool _overrideQuietHours;
+    private bool _quietHoursEnabled;
+    private string _quietHoursTimeZone = string.Empty;
+    private string _quietHoursStart = string.Empty;
+    private string _quietHoursEnd = string.Empty;
+
+    private string _disabledCapabilitiesText = string.Empty;
+
+    private int? _pageLookahead;
+    private bool? _pageGrouping;
+    private int? _tileSize;
+    private double? _vramUtilizationFraction;
+    private bool? _useFp16;
+    private int? _maxCachedSessions;
+    private AvifEncoder? _avifEncoder;
+    private AvifGpuChroma? _avifGpuChroma;
+
+    private string? _validationError;
+
+    protected override void OnInitialized()
+    {
+        _displayName = string.IsNullOrWhiteSpace(Existing?.DisplayName)
+            ? DefaultDisplayName
+            : Existing.DisplayName;
+        _isPaused = Existing?.IsPaused ?? false;
+        _manualJobsBypassQuietHours = Existing?.ManualJobsBypassQuietHours ?? false;
+
+        QuietHoursConfig? qh = ParseQuietHours(Existing?.QuietHoursJson);
+        if (qh is not null)
+        {
+            _overrideQuietHours = true;
+            _quietHoursEnabled = qh.Enabled;
+            _quietHoursTimeZone = qh.TimeZone ?? string.Empty;
+            _quietHoursStart = qh.Start?.ToString(@"hh\:mm", CultureInfo.InvariantCulture) ?? string.Empty;
+            _quietHoursEnd = qh.End?.ToString(@"hh\:mm", CultureInfo.InvariantCulture) ?? string.Empty;
+        }
+
+        List<string> disabledCaps = ParseDisabledCapabilities(Existing?.DisabledCapabilitiesJson);
+        _disabledCapabilitiesText = string.Join(", ", disabledCaps);
+
+        _pageLookahead = Existing?.PageLookahead;
+        _pageGrouping = Existing?.PageGrouping;
+        _tileSize = Existing?.TileSize;
+        _vramUtilizationFraction = Existing?.VramUtilizationFraction;
+        _useFp16 = Existing?.UseFp16;
+        _maxCachedSessions = Existing?.MaxCachedSessions;
+        _avifEncoder = Existing?.AvifEncoder;
+        _avifGpuChroma = Existing?.AvifGpuChroma;
+    }
+
+    private void Cancel() => MudDialog.Cancel();
+
+    private void Save()
+    {
+        _validationError = null;
+
+        if (_pageLookahead is < 0)
+        {
+            _validationError = Loc["Validation_PageLookahead"];
+            return;
+        }
+
+        if (_tileSize is < 0)
+        {
+            _validationError = Loc["Validation_TileSize"];
+            return;
+        }
+
+        if (_maxCachedSessions is < 0)
+        {
+            _validationError = Loc["Validation_MaxCachedSessions"];
+            return;
+        }
+
+        if (_vramUtilizationFraction is double vram && (vram <= 0 || vram > 1.0))
+        {
+            _validationError = Loc["Validation_VramFraction"];
+            return;
+        }
+
+        string? quietHoursJson = null;
+        if (_overrideQuietHours)
+        {
+            TimeSpan? start = null;
+            TimeSpan? end = null;
+
+            if (!string.IsNullOrWhiteSpace(_quietHoursStart))
+            {
+                if (!TimeSpan.TryParseExact(_quietHoursStart.Trim(), @"hh\:mm", CultureInfo.InvariantCulture, out TimeSpan parsedStart))
+                {
+                    _validationError = Loc["Validation_TimeFormat"];
+                    return;
+                }
+                start = parsedStart;
+            }
+
+            if (!string.IsNullOrWhiteSpace(_quietHoursEnd))
+            {
+                if (!TimeSpan.TryParseExact(_quietHoursEnd.Trim(), @"hh\:mm", CultureInfo.InvariantCulture, out TimeSpan parsedEnd))
+                {
+                    _validationError = Loc["Validation_TimeFormat"];
+                    return;
+                }
+                end = parsedEnd;
+            }
+
+            if (_quietHoursEnabled && (start is null || end is null))
+            {
+                _validationError = Loc["Validation_TimeRequired"];
+                return;
+            }
+
+            var config = new QuietHoursConfig
+            {
+                Enabled = _quietHoursEnabled,
+                TimeZone = string.IsNullOrWhiteSpace(_quietHoursTimeZone) ? null : _quietHoursTimeZone.Trim(),
+                Start = start,
+                End = end,
+            };
+            quietHoursJson = JsonSerializer.Serialize(config, JsonOptions);
+        }
+
+        List<string> disabledCaps = _disabledCapabilitiesText
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        string? disabledCapsJson = disabledCaps.Count > 0
+            ? JsonSerializer.Serialize(disabledCaps, JsonOptions)
+            : null;
+
+        var result = new WorkerSettings
+        {
+            Id = Existing?.Id ?? 0,
+            WorkerId = WorkerId,
+            DisplayName = string.IsNullOrWhiteSpace(_displayName) ? DefaultDisplayName : _displayName.Trim(),
+            IsEphemeral = IsEphemeral,
+            IsPaused = _isPaused,
+            ManualJobsBypassQuietHours = _manualJobsBypassQuietHours,
+            QuietHoursJson = quietHoursJson,
+            DisabledCapabilitiesJson = disabledCapsJson,
+            PageLookahead = _pageLookahead,
+            PageGrouping = _pageGrouping,
+            TileSize = _tileSize,
+            VramUtilizationFraction = _vramUtilizationFraction,
+            UseFp16 = _useFp16,
+            MaxCachedSessions = _maxCachedSessions,
+            AvifEncoder = _avifEncoder,
+            AvifGpuChroma = _avifGpuChroma,
+            LastSeenUtc = Existing?.LastSeenUtc,
+        };
+
+        MudDialog.Close(DialogResult.Ok(result));
+    }
+
+    private static QuietHoursConfig? ParseQuietHours(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return null;
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize<QuietHoursConfig>(json, JsonOptions);
+        }
+        catch (JsonException)
+        {
+            return null;
+        }
+    }
+
+    private static List<string> ParseDisabledCapabilities(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            return [];
+        }
+
+        try
+        {
+            return JsonSerializer.Deserialize<List<string>>(json, JsonOptions) ?? [];
+        }
+        catch (JsonException)
+        {
+            return [];
+        }
+    }
+}

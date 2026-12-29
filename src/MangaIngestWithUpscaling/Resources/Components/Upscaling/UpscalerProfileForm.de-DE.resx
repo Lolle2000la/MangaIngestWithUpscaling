@@ -82,4 +82,49 @@
   <data name="QualityHelper" xml:space="preserve">
     <value>Die Qualität des komprimierten Bildes (1-100)</value>
   </data>
+  <data name="PreprocessingOverridesTitle" xml:space="preserve">
+    <value>Pipeline- &amp; Vorverarbeitungs-Überschreibungen</value>
+  </data>
+  <data name="PreprocessingOverridesHelper" xml:space="preserve">
+    <value>Lassen Sie Felder leer oder wählen Sie „Standard“, um die globale UpscalerConfig-Einstellung des Servers zu erben.</value>
+  </data>
+  <data name="MaxDimensionBeforeUpscaling" xml:space="preserve">
+    <value>Maximale Dimension vor dem Hochskalieren</value>
+  </data>
+  <data name="MaxDimensionBeforeUpscalingHelper" xml:space="preserve">
+    <value>Maximale Bilddimension in Pixeln, bevor das Hochskalieren übersprungen wird (0 deaktiviert das Limit)</value>
+  </data>
+  <data name="EnableSmartDownscale" xml:space="preserve">
+    <value>Intelligentes Herunterskalieren</value>
+  </data>
+  <data name="EnableSmartDownscaleHelper" xml:space="preserve">
+    <value>Überschreibt, ob intelligentes Herunterskalieren vor dem Hochskalieren angewendet wird</value>
+  </data>
+  <data name="OptionDefault" xml:space="preserve">
+    <value>Standard</value>
+  </data>
+  <data name="OptionEnabled" xml:space="preserve">
+    <value>Aktiviert</value>
+  </data>
+  <data name="OptionDisabled" xml:space="preserve">
+    <value>Deaktiviert</value>
+  </data>
+  <data name="SmartDownscaleThreshold" xml:space="preserve">
+    <value>Schwellenwert für intelligentes Herunterskalieren</value>
+  </data>
+  <data name="SmartDownscaleThresholdHelper" xml:space="preserve">
+    <value>Schwellenwert, ab dem intelligentes Herunterskalieren ausgelöst wird (muss &gt; 0 sein)</value>
+  </data>
+  <data name="SmartDownscaleFactor" xml:space="preserve">
+    <value>Faktor für intelligentes Herunterskalieren</value>
+  </data>
+  <data name="SmartDownscaleFactorHelper" xml:space="preserve">
+    <value>Skalierungsfaktor beim intelligenten Herunterskalieren (zwischen 0,01 und 0,99)</value>
+  </data>
+  <data name="GrayscaleDetectionThreshold" xml:space="preserve">
+    <value>Schwellenwert für Graustufenerkennung</value>
+  </data>
+  <data name="GrayscaleDetectionThresholdHelper" xml:space="preserve">
+    <value>Schwellenwert zur Erkennung von Graustufenbildern (0-24)</value>
+  </data>
 </root>

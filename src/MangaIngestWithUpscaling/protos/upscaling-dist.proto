@@ -35,6 +35,8 @@ message RequestTaskRequest {
   repeated string capabilities = 4;
   optional string engine_identity = 5;
   optional int32 slot_count = 6;
+  optional bool is_ephemeral = 7;
+  optional string display_name = 8;
 }
 
 message KeepAliveRequest {
@@ -50,6 +52,9 @@ message KeepAliveRequest {
 
 message KeepAliveResponse {
   bool is_alive = 1; // True if the connection is still alive
+  optional bool pause_requested = 2;
+  optional string worker_settings_json = 3;
+  optional string worker_settings_hash = 4;
 }
 
 message CheckConnectionRequest {
@@ -69,6 +74,8 @@ message CheckConnectionRequest {
   repeated string capability_tokens = 8;
   optional string engine_identity = 9;
   optional int32 slot_count = 10;
+  optional bool is_ephemeral = 11;
+  optional string display_name = 12;
 }
 
 message CheckConnectionResponse {
@@ -79,6 +86,14 @@ message CheckConnectionResponse {
   // Bit flags of the optional capabilities this server supports (UpscalingCapabilities), e.g.
   // DurableSpool. A worker may rely only on the intersection with what it advertises itself.
   int32 capabilities = 5;
+  optional string worker_settings_json = 6;
+  optional string worker_settings_hash = 7;
+}
+
+message ReleaseTaskRequest {
+  int32 task_id = 1;
+  optional string reason = 2;
+  optional string worker_id = 3;
 }
 
 message ReportTaskFailedRequest {
@@ -281,6 +296,7 @@ service UpscalingService {
   rpc KeepAlive(KeepAliveRequest) returns (KeepAliveResponse);
   rpc CheckConnection(CheckConnectionRequest) returns (CheckConnectionResponse);
   rpc ReportTaskFailed(ReportTaskFailedRequest) returns (google.protobuf.Empty);
+  rpc ReleaseTask(ReleaseTaskRequest) returns (google.protobuf.Empty);
   // Page streaming: manifest, source pages, and per-page result uploads.
   rpc GetPageManifest(PageManifestRequest) returns (PageManifestResponse);
   rpc GetPages(GetPagesRequest) returns (stream PageChunk);
