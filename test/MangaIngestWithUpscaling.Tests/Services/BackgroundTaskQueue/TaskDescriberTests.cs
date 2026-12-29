@@ -53,6 +53,10 @@ public class TaskDescriberTests : IDisposable
                     "Title_ApplySplitsTask_Resolved" => "Applying splits for {0} of {1}",
                     "Title_ApplySplitsTask" => "Applying Splits for Chapter {0}",
                     "Title_UpscaleTask" => "Upscaling {0} of {1} with {2}",
+                    "Title_RepairUpscaleTask" => "Repairing {0} of {1} with {2}",
+                    "Title_MergeMangaTask" => "Merging {0} into {1}",
+                    "Title_DeleteMangaTask" => "Deleting {0}",
+                    "Title_ScanIngestTask" => "Scanning {0}",
                     "Title_RenameMangaTask" => "Renaming {0} to {1}",
                     "Title_RenameMangaTask_To" => "Rename manga to {0}",
                     _ => key,
@@ -156,7 +160,18 @@ public class TaskDescriberTests : IDisposable
             CompressionFormat = CompressionFormat.Avif,
             Quality = 80,
         };
-        seedDb.UpscalerProfiles.Add(profile);
+        var deletedProfile = new UpscalerProfile
+        {
+            Name = "Deleted2x",
+            UpscalerMethod = UpscalerMethod.MangaJaNai,
+            ScalingFactor = ScaleFactor.TwoX,
+            CompressionFormat = CompressionFormat.Avif,
+            Quality = 80,
+            Deleted = true,
+        };
+        seedDb.UpscalerProfiles.AddRange(profile, deletedProfile);
+        var library = new Library { Name = "MainLib" };
+        seedDb.Libraries.Add(library);
         await seedDb.SaveChangesAsync(ct);
 
         int createCount = 0;
@@ -173,8 +188,13 @@ public class TaskDescriberTests : IDisposable
 
         var workflowDescriber = new WorkflowStepTaskDescriber(_localizer, countingFactory);
         var upscaleDescriber = new UpscaleTaskDescriber(_localizer, countingFactory);
-        var splitDescriber = new DetectSplitCandidatesTaskDescriber(_localizer, countingFactory);
+        var repairDescriber = new RepairUpscaleTaskDescriber(_localizer, countingFactory);
+        var detectDescriber = new DetectSplitCandidatesTaskDescriber(_localizer, countingFactory);
+        var applySplitsDescriber = new ApplySplitsTaskDescriber(_localizer, countingFactory);
         var renameDescriber = new RenameMangaTaskDescriber(_localizer, countingFactory);
+        var mergeDescriber = new MergeMangaTaskDescriber(_localizer, countingFactory);
+        var deleteDescriber = new DeleteMangaTaskDescriber(_localizer, countingFactory);
+        var scanDescriber = new ScanIngestTaskDescriber(_localizer, countingFactory);
 
         ITaskDescriberFactory describerFactory = Substitute.For<ITaskDescriberFactory>();
         describerFactory
@@ -184,15 +204,22 @@ public class TaskDescriberTests : IDisposable
                 {
                     FinalizeUpscaleTask => workflowDescriber,
                     UpscaleTask => upscaleDescriber,
-                    DetectSplitCandidatesTask => splitDescriber,
+                    RepairUpscaleTask => repairDescriber,
+                    DetectSplitCandidatesTask => detectDescriber,
+                    ApplySplitsTask => applySplitsDescriber,
                     RenameMangaTask => renameDescriber,
+                    MergeMangaTask => mergeDescriber,
+                    DeleteMangaTask => deleteDescriber,
+                    ScanIngestTask => scanDescriber,
                     _ => workflowDescriber,
                 }
             );
 
         var t1 = new FinalizeUpscaleTask(chapter1.Id, profile.Id, "fallback1.cbz");
         var t2 = new UpscaleTask(chapter2, profile);
+        var tRepair = new RepairUpscaleTask(chapter2, deletedProfile);
         var t3 = new DetectSplitCandidatesTask(chapter1.Id, detectorVersion: 1);
+        var tApplySplits = new ApplySplitsTask(chapter1.Id, detectorVersion: 1);
         var t4 = new RenameMangaTask(
             chapter1.MangaId,
             "New Name",
@@ -200,10 +227,26 @@ public class TaskDescriberTests : IDisposable
             "reason",
             originalTitle: null
         );
+        var tMerge = new MergeMangaTask(chapter1.Manga, [chapter2.Manga]);
+        var tDelete = new DeleteMangaTask(
+            chapter2.MangaId,
+            deleteOriginalFiles: false,
+            deleteUpscaledFiles: false
+        );
+        var tScan = new ScanIngestTask { LibraryId = library.Id, LibraryName = string.Empty };
         var tMissing = new FinalizeUpscaleTask(chapterId: 99999, profile.Id, "Missing.cbz");
 
         var loader = new TaskTitleBatchLoader(describerFactory, countingFactory);
-        TaskTitleLookupData data = await loader.LoadAsync([t1, t2, t3, t4, tMissing], ct);
+
+        // Empty batch must short-circuit without opening a DbContext.
+        TaskTitleLookupData empty = await loader.LoadAsync([], ct);
+        Assert.Same(TaskTitleLookupData.Empty, empty);
+        Assert.Equal(0, createCount);
+
+        TaskTitleLookupData data = await loader.LoadAsync(
+            [t1, t2, tRepair, t3, tApplySplits, t4, tMerge, tDelete, tScan, tMissing],
+            ct
+        );
 
         Assert.Equal(1, createCount);
         Assert.Equal(
@@ -215,16 +258,28 @@ public class TaskDescriberTests : IDisposable
             upscaleDescriber.TryFormatTitle(t2, data)
         );
         Assert.Equal(
+            "Repairing 第２話.cbz of Beta Manga with Deleted2x",
+            repairDescriber.TryFormatTitle(tRepair, data)
+        );
+        Assert.Equal(
             "Detecting splits for 第１話.cbz of Alpha Manga",
-            splitDescriber.TryFormatTitle(t3, data)
+            detectDescriber.TryFormatTitle(t3, data)
+        );
+        Assert.Equal(
+            "Applying splits for 第１話.cbz of Alpha Manga",
+            applySplitsDescriber.TryFormatTitle(tApplySplits, data)
         );
         Assert.Equal("Renaming Alpha Manga to New Name", renameDescriber.TryFormatTitle(t4, data));
+        Assert.Equal("Merging 1 into Alpha Manga", mergeDescriber.TryFormatTitle(tMerge, data));
+        Assert.Equal("Deleting Beta Manga", deleteDescriber.TryFormatTitle(tDelete, data));
+        Assert.Equal("Scanning MainLib", scanDescriber.TryFormatTitle(tScan, data));
         // Queried-and-missing chapter still formats synchronously without a second DB query.
         Assert.Equal(
             "Finalize upscale: Missing.cbz",
             workflowDescriber.TryFormatTitle(tMissing, data)
         );
         Assert.Equal(1, createCount);
+        Assert.Equal(chapter1.MangaId, data.Chapters[chapter1.Id].MangaId);
     }
 
     [Fact]

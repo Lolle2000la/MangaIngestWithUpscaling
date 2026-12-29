@@ -4,8 +4,8 @@ using Microsoft.EntityFrameworkCore;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers;
 
-/// <summary>Projected chapter display metadata needed to format task titles.</summary>
-public sealed record ChapterTitleInfo(string FileName, string? MangaTitle);
+/// <summary>Projected chapter display metadata needed to format task titles and manga grouping.</summary>
+public sealed record ChapterTitleInfo(string FileName, string? MangaTitle, int MangaId = 0);
 
 /// <summary>
 /// Entity IDs collected across a batch of tasks so <see cref="TaskTitleBatchLoader" /> can load
@@ -23,34 +23,25 @@ public sealed class TaskTitleLookupKeys
         && MangaIds.Count == 0
         && UpscalerProfileIds.Count == 0
         && LibraryIds.Count == 0;
-
-    /// <summary>Copies all IDs from <paramref name="other" /> into this set.</summary>
-    public void MergeFrom(TaskTitleLookupKeys other)
-    {
-        ChapterIds.UnionWith(other.ChapterIds);
-        MangaIds.UnionWith(other.MangaIds);
-        UpscalerProfileIds.UnionWith(other.UpscalerProfileIds);
-        LibraryIds.UnionWith(other.LibraryIds);
-    }
-
-    /// <summary>Returns true when every ID required by <paramref name="required" /> is present.</summary>
-    public bool Covers(TaskTitleLookupKeys required) =>
-        required.ChapterIds.IsSubsetOf(ChapterIds)
-        && required.MangaIds.IsSubsetOf(MangaIds)
-        && required.UpscalerProfileIds.IsSubsetOf(UpscalerProfileIds)
-        && required.LibraryIds.IsSubsetOf(LibraryIds);
 }
 
 /// <summary>
-/// Immutable snapshot of title metadata loaded for a specific set of keys. Keeping
-/// <see cref="LoadedKeys" /> lets formatters distinguish "queried and deleted" from "not yet
-/// loaded in this batch".
+/// Immutable snapshot of title metadata loaded for a specific set of keys. Tracks which IDs were
+/// queried so formatters can distinguish "queried and deleted" from "not yet loaded in this batch".
 /// </summary>
 public sealed class TaskTitleLookupData
 {
+    private readonly HashSet<int> _loadedChapterIds;
+    private readonly HashSet<int> _loadedMangaIds;
+    private readonly HashSet<int> _loadedUpscalerProfileIds;
+    private readonly HashSet<int> _loadedLibraryIds;
+
     public static TaskTitleLookupData Empty { get; } =
         new(
-            new TaskTitleLookupKeys(),
+            [],
+            [],
+            [],
+            [],
             new Dictionary<int, ChapterTitleInfo>(),
             new Dictionary<int, string>(),
             new Dictionary<int, string>(),
@@ -58,34 +49,38 @@ public sealed class TaskTitleLookupData
         );
 
     public TaskTitleLookupData(
-        TaskTitleLookupKeys loadedKeys,
+        IEnumerable<int> loadedChapterIds,
+        IEnumerable<int> loadedMangaIds,
+        IEnumerable<int> loadedUpscalerProfileIds,
+        IEnumerable<int> loadedLibraryIds,
         IReadOnlyDictionary<int, ChapterTitleInfo> chapters,
         IReadOnlyDictionary<int, string> mangaTitles,
         IReadOnlyDictionary<int, string> upscalerProfileNames,
         IReadOnlyDictionary<int, string> libraryNames
     )
     {
-        LoadedKeys = loadedKeys;
+        _loadedChapterIds = [.. loadedChapterIds];
+        _loadedMangaIds = [.. loadedMangaIds];
+        _loadedUpscalerProfileIds = [.. loadedUpscalerProfileIds];
+        _loadedLibraryIds = [.. loadedLibraryIds];
         Chapters = chapters;
         MangaTitles = mangaTitles;
         UpscalerProfileNames = upscalerProfileNames;
         LibraryNames = libraryNames;
     }
 
-    public TaskTitleLookupKeys LoadedKeys { get; }
     public IReadOnlyDictionary<int, ChapterTitleInfo> Chapters { get; }
     public IReadOnlyDictionary<int, string> MangaTitles { get; }
     public IReadOnlyDictionary<int, string> UpscalerProfileNames { get; }
     public IReadOnlyDictionary<int, string> LibraryNames { get; }
 
-    public bool HasChapter(int chapterId) => LoadedKeys.ChapterIds.Contains(chapterId);
+    public bool HasChapter(int chapterId) => _loadedChapterIds.Contains(chapterId);
 
-    public bool HasManga(int mangaId) => LoadedKeys.MangaIds.Contains(mangaId);
+    public bool HasManga(int mangaId) => _loadedMangaIds.Contains(mangaId);
 
-    public bool HasUpscalerProfile(int profileId) =>
-        LoadedKeys.UpscalerProfileIds.Contains(profileId);
+    public bool HasUpscalerProfile(int profileId) => _loadedUpscalerProfileIds.Contains(profileId);
 
-    public bool HasLibrary(int libraryId) => LoadedKeys.LibraryIds.Contains(libraryId);
+    public bool HasLibrary(int libraryId) => _loadedLibraryIds.Contains(libraryId);
 
     public bool TryGetChapter(int chapterId, out ChapterTitleInfo? info) =>
         Chapters.TryGetValue(chapterId, out info);
@@ -130,7 +125,14 @@ public sealed class TaskTitleBatchLoader(
     {
         foreach (BaseTask task in tasks)
         {
-            describerFactory.GetDescriber(task).CollectLookupKeys(task, keys);
+            try
+            {
+                describerFactory.GetDescriber(task).CollectLookupKeys(task, keys);
+            }
+            catch (NotImplementedException)
+            {
+                // Leave unknown task payloads to their own render path rather than failing the batch.
+            }
         }
     }
 
@@ -155,14 +157,19 @@ public sealed class TaskTitleBatchLoader(
             return TaskTitleLookupData.Empty;
         }
 
+        // Snapshot IDs upfront so concurrent caller mutation mid-await cannot skew LoadedKeys.
+        List<int> chapterIds = [.. keys.ChapterIds];
+        List<int> mangaIds = [.. keys.MangaIds];
+        List<int> profileIds = [.. keys.UpscalerProfileIds];
+        List<int> libraryIds = [.. keys.LibraryIds];
+
         await using ApplicationDbContext db = await dbFactory
             .CreateDbContextAsync(cancellationToken)
             .ConfigureAwait(false);
 
         var chapters = new Dictionary<int, ChapterTitleInfo>();
-        if (keys.ChapterIds.Count > 0)
+        if (chapterIds.Count > 0)
         {
-            List<int> chapterIds = [.. keys.ChapterIds];
             var rows = await db
                 .Chapters.AsNoTracking()
                 .Where(c => chapterIds.Contains(c.Id))
@@ -170,6 +177,7 @@ public sealed class TaskTitleBatchLoader(
                 {
                     c.Id,
                     c.FileName,
+                    c.MangaId,
                     MangaTitle = c.Manga.PrimaryTitle,
                 })
                 .ToListAsync(cancellationToken)
@@ -177,14 +185,13 @@ public sealed class TaskTitleBatchLoader(
 
             foreach (var row in rows)
             {
-                chapters[row.Id] = new ChapterTitleInfo(row.FileName, row.MangaTitle);
+                chapters[row.Id] = new ChapterTitleInfo(row.FileName, row.MangaTitle, row.MangaId);
             }
         }
 
         var mangaTitles = new Dictionary<int, string>();
-        if (keys.MangaIds.Count > 0)
+        if (mangaIds.Count > 0)
         {
-            List<int> mangaIds = [.. keys.MangaIds];
             var rows = await db
                 .MangaSeries.AsNoTracking()
                 .Where(m => mangaIds.Contains(m.Id))
@@ -199,9 +206,8 @@ public sealed class TaskTitleBatchLoader(
         }
 
         var profileNames = new Dictionary<int, string>();
-        if (keys.UpscalerProfileIds.Count > 0)
+        if (profileIds.Count > 0)
         {
-            List<int> profileIds = [.. keys.UpscalerProfileIds];
             var rows = await db
                 .UpscalerProfiles.AsNoTracking()
                 .IgnoreQueryFilters()
@@ -217,9 +223,8 @@ public sealed class TaskTitleBatchLoader(
         }
 
         var libraryNames = new Dictionary<int, string>();
-        if (keys.LibraryIds.Count > 0)
+        if (libraryIds.Count > 0)
         {
-            List<int> libraryIds = [.. keys.LibraryIds];
             var rows = await db
                 .Libraries.AsNoTracking()
                 .Where(l => libraryIds.Contains(l.Id))
@@ -233,11 +238,11 @@ public sealed class TaskTitleBatchLoader(
             }
         }
 
-        var loadedKeys = new TaskTitleLookupKeys();
-        loadedKeys.MergeFrom(keys);
-
         return new TaskTitleLookupData(
-            loadedKeys,
+            chapterIds,
+            mangaIds,
+            profileIds,
+            libraryIds,
             chapters,
             mangaTitles,
             profileNames,

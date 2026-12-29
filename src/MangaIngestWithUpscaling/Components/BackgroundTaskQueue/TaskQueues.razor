@@ -1346,11 +1346,17 @@
                     .Where(t => t.Data is not null)
                     .Select(t => t.Data!)
                     .ToList();
-                _historyTitleLookup = await titleLoader.LoadAsync(historyTasks, cancellationToken);
+                var loaded = await titleLoader.LoadAsync(historyTasks, cancellationToken);
+                if (!cancellationToken.IsCancellationRequested)
+                {
+                    _historyTitleLookup = loaded;
+                    await InvokeAsync(StateHasChanged);
+                }
             }
-            else
+            else if (!cancellationToken.IsCancellationRequested)
             {
                 _historyTitleLookup = MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers.TaskTitleLookupData.Empty;
+                await InvokeAsync(StateHasChanged);
             }
             return new TableData<TaskJob> { Items = items, TotalItems = total };
         }
@@ -1483,6 +1489,24 @@
     private void OnJobsOrWorkersChanged()
     {
         RefreshSchedulerState();
+        ScheduleLookupRefresh(reloadHistory: true);
+    }
+
+    private void OnTasksChanged()
+    {
+        RefreshSchedulerState();
+        ScheduleLookupRefresh(reloadHistory: false);
+    }
+
+    private int _historyReloadPending;
+
+    private void ScheduleLookupRefresh(bool reloadHistory)
+    {
+        if (reloadHistory)
+        {
+            Interlocked.Exchange(ref _historyReloadPending, 1);
+        }
+
         Interlocked.Exchange(ref _lookupRefreshPending, 1);
         if (Interlocked.CompareExchange(ref _lookupRefreshRunning, 1, 0) == 1)
         {
@@ -1495,26 +1519,28 @@
             {
                 while (Interlocked.Exchange(ref _lookupRefreshPending, 0) == 1)
                 {
+                    bool shouldReloadHistory =
+                        Interlocked.Exchange(ref _historyReloadPending, 0) == 1;
                     RestoreCulture();
                     await RefreshMangaLookupAsync();
                     StateHasChanged();
-                    await ReloadHistoryAsync();
+                    if (shouldReloadHistory)
+                    {
+                        await ReloadHistoryAsync();
+                    }
                 }
             }
             finally
             {
                 Interlocked.Exchange(ref _lookupRefreshRunning, 0);
             }
-        });
-    }
 
-    private void OnTasksChanged()
-    {
-        RefreshSchedulerState();
-        _ = InvokeAsync(() =>
-        {
-            RestoreCulture();
-            StateHasChanged();
+            // Re-check after clearing the running flag so an event arriving between the loop
+            // exit and finally cannot be stranded.
+            if (Volatile.Read(ref _lookupRefreshPending) == 1)
+            {
+                ScheduleLookupRefresh(reloadHistory: false);
+            }
         });
     }
 
@@ -1914,8 +1940,9 @@
 
     private async Task RefreshMangaLookupAsync()
     {
-        if (_scopeFactory is null || _activeJobs.Count == 0)
+        if (_activeJobs.Count == 0 && _unparentedActiveTasks.Count == 0)
         {
+            _activeTitleLookup = MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers.TaskTitleLookupData.Empty;
             return;
         }
 
@@ -1956,11 +1983,6 @@
             }
         }
 
-        if (chapterIds.Count == 0 && mangaIds.Count == 0 && _activeJobs.Count == 0 && _unparentedActiveTasks.Count == 0)
-        {
-            return;
-        }
-
         try
         {
             var titleLoader = ServiceProvider.GetService<MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers.TaskTitleBatchLoader>();
@@ -1976,13 +1998,34 @@
                 titleLoader.CollectKeys(allActiveTasks, keys);
                 keys.ChapterIds.UnionWith(chapterIds);
                 keys.MangaIds.UnionWith(mangaIds);
-                if (!keys.IsEmpty)
+                if (keys.IsEmpty)
                 {
-                    _activeTitleLookup = await titleLoader.LoadKeysAsync(keys);
+                    _activeTitleLookup = MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers.TaskTitleLookupData.Empty;
+                    return;
                 }
+
+                // Single DbContext populates both title formatting and manga grouping maps.
+                MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers.TaskTitleLookupData loaded =
+                    await titleLoader.LoadKeysAsync(keys);
+                _activeTitleLookup = loaded;
+                foreach (var (chapterId, info) in loaded.Chapters)
+                {
+                    if (info.MangaId > 0 && info.MangaTitle is not null)
+                    {
+                        _mangaByChapterId[chapterId] = (info.MangaId, info.MangaTitle);
+                        _mangaTitlesById[info.MangaId] = info.MangaTitle;
+                    }
+                }
+
+                foreach (var (mangaId, title) in loaded.MangaTitles)
+                {
+                    _mangaTitlesById[mangaId] = title;
+                }
+
+                return;
             }
 
-            if (chapterIds.Count == 0 && mangaIds.Count == 0)
+            if (_scopeFactory is null || (chapterIds.Count == 0 && mangaIds.Count == 0))
             {
                 return;
             }
