@@ -20,6 +20,18 @@ public class LibraryIntegrityCheckTask : BaseTask
 
     public int LibraryId { get; set; }
 
+    /// <summary>
+    ///     Contiguous low-water mark chapter ID: every chapter with an ID less than or equal to
+    ///     this value has completed in an earlier or ongoing run.
+    /// </summary>
+    public int? LastCompletedChapterId { get; set; }
+
+    /// <summary>
+    ///     When <c>true</c>, the chapter verification phase already finished and resumption skips
+    ///     directly to the orphan scan and completion.
+    /// </summary>
+    public bool ChaptersPhaseCompleted { get; set; }
+
     public override async Task ProcessAsync(
         IServiceProvider services,
         CancellationToken cancellationToken
@@ -28,6 +40,8 @@ public class LibraryIntegrityCheckTask : BaseTask
         var integrityChecker = services.GetRequiredService<ILibraryIntegrityChecker>();
         var dbContext = services.GetRequiredService<ApplicationDbContext>();
         var localizer = services.GetRequiredService<IStringLocalizer<LibraryIntegrityCheckTask>>();
+        var taskPersistence = services.GetService<ITaskPersistenceService>();
+        var logger = services.GetService<ILogger<LibraryIntegrityCheckTask>>();
 
         var library = await dbContext
             .Libraries.Include(l => l.MangaSeries)
@@ -55,6 +69,66 @@ public class LibraryIntegrityCheckTask : BaseTask
             }
         });
 
-        await integrityChecker.CheckIntegrity(library, reporter, cancellationToken);
+        var initialCheckpoint = new IntegrityCheckCheckpoint(
+            LastCompletedChapterId,
+            ChaptersPhaseCompleted
+        );
+
+        async Task PersistCheckpointAsync(
+            IntegrityCheckCheckpoint checkpoint,
+            CancellationToken persistCt
+        )
+        {
+            if (TaskExecutionContext.CurrentTaskId is not int taskId || taskPersistence is null)
+            {
+                LastCompletedChapterId = checkpoint.LastCompletedChapterId;
+                ChaptersPhaseCompleted = checkpoint.ChaptersPhaseCompleted;
+                return;
+            }
+
+            try
+            {
+                // Persist a payload copy and update only PersistedTasks.Data on a still-active row
+                // so concurrent status/lease/heartbeat columns are never overwritten.
+                var payloadCopy = new LibraryIntegrityCheckTask
+                {
+                    LibraryId = LibraryId,
+                    LibraryName = LibraryName,
+                    RetryFor = RetryFor,
+                    CanCancelPending = CanCancelPending,
+                    CanCancelRunning = CanCancelRunning,
+                    LastCompletedChapterId = checkpoint.LastCompletedChapterId,
+                    ChaptersPhaseCompleted = checkpoint.ChaptersPhaseCompleted,
+                };
+
+                int affected = await taskPersistence.UpdateTaskDataAsync(
+                    taskId,
+                    payloadCopy,
+                    persistCt
+                );
+                if (affected > 0)
+                {
+                    LastCompletedChapterId = checkpoint.LastCompletedChapterId;
+                    ChaptersPhaseCompleted = checkpoint.ChaptersPhaseCompleted;
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                logger?.LogWarning(
+                    ex,
+                    "Failed to persist integrity check checkpoint for library {LibraryId} (task {TaskId}).",
+                    LibraryId,
+                    taskId
+                );
+            }
+        }
+
+        await integrityChecker.CheckIntegrity(
+            library,
+            reporter,
+            initialCheckpoint,
+            PersistCheckpointAsync,
+            cancellationToken
+        );
     }
 }
