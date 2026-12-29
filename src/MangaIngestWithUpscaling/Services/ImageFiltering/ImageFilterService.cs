@@ -1447,7 +1447,7 @@ public class ImageFilterService : IImageFilterService
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error calculating perceptual hash");
+            _logger.LogDebug(ex, "Error calculating perceptual hash");
             throw;
         }
     }

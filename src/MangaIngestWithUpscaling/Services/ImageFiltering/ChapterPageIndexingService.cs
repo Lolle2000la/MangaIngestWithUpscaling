@@ -100,6 +100,7 @@ public sealed class ChapterPageIndexingService(
             return;
         }
 
+        string? currentEntryName = null;
         try
         {
             var computed =
@@ -126,6 +127,7 @@ public sealed class ChapterPageIndexingService(
                 {
                     cancellationToken.ThrowIfCancellationRequested();
                     ZipArchiveEntry entry = imageEntries[i];
+                    currentEntryName = entry.FullName;
                     ms.SetLength(0);
                     if (
                         entry.Length > 0
@@ -172,9 +174,10 @@ public sealed class ChapterPageIndexingService(
         {
             logger.LogWarning(
                 ex,
-                "Best-effort ChapterPage indexing failed for chapter {ChapterId} ({ArchivePath})",
+                "Best-effort ChapterPage indexing failed for chapter {ChapterId} ({ArchivePath}) at entry {EntryName}",
                 chapterId,
-                originalCbzPath
+                originalCbzPath,
+                currentEntryName ?? "(archive)"
             );
         }
     }
@@ -186,18 +189,23 @@ public sealed class ChapterPageIndexingService(
     {
         async Task<bool> QueryAsync(ApplicationDbContext ctx)
         {
-            var stats = await ctx
+            bool hasAny = await ctx
                 .ChapterPages.AsNoTracking()
-                .Where(p => p.ChapterId == chapterId)
-                .GroupBy(_ => 1)
-                .Select(g => new
-                {
-                    Total = g.Count(),
-                    Missing = g.Count(p => !p.PerceptualHash.HasValue || p.ContentHash == null),
-                })
-                .FirstOrDefaultAsync(cancellationToken);
+                .AnyAsync(p => p.ChapterId == chapterId, cancellationToken);
+            if (!hasAny)
+            {
+                return false;
+            }
 
-            return stats is { Total: > 0, Missing: 0 };
+            bool hasMissing = await ctx
+                .ChapterPages.AsNoTracking()
+                .AnyAsync(
+                    p =>
+                        p.ChapterId == chapterId
+                        && (!p.PerceptualHash.HasValue || p.ContentHash == null),
+                    cancellationToken
+                );
+            return !hasMissing;
         }
 
         if (dbContextFactory is not null)

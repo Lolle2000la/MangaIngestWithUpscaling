@@ -202,7 +202,7 @@ internal static class OriginalArchiveProtectionPreflight
                 index.Invalidate();
                 if (IsStaleMutationReason(preReason) && attempt < MaxLoadAttempts)
                 {
-                    logger.LogWarning(
+                    logger.LogDebug(
                         "Reloading the protected original archive index for library {LibraryId} because a library-wide mutation completed while the preflight index was loading (attempt {Attempt} of {MaxAttempts}).",
                         library.Id,
                         attempt + 1,
@@ -250,7 +250,7 @@ internal static class OriginalArchiveProtectionPreflight
                 index.Invalidate();
                 if (attempt < MaxLoadAttempts)
                 {
-                    logger.LogWarning(
+                    logger.LogDebug(
                         "Reloading the protected original archive index for library {LibraryId} because the library or its configured roots changed between the index load and evaluation (attempt {Attempt} of {MaxAttempts}).",
                         library.Id,
                         attempt + 1,
@@ -323,7 +323,7 @@ internal static class OriginalArchiveProtectionPreflight
 
             if (retry)
             {
-                logger.LogWarning(
+                logger.LogDebug(
                     "Reloading the protected original archive index for library {LibraryId} because a library-wide mutation completed while the preflight was evaluated (attempt {Attempt} of {MaxAttempts}).",
                     library.Id,
                     attempt + 1,
@@ -464,7 +464,7 @@ internal static class OriginalArchiveProtectionPreflight
                 InvalidateAll(indexes);
                 if (staleFailure && attempt < MaxLoadAttempts)
                 {
-                    logger.LogWarning(
+                    logger.LogDebug(
                         "Reloading the protected original archive indexes for {LibraryCount} libraries because a library-wide mutation completed while the preflight indexes were loading (attempt {Attempt} of {MaxAttempts}).",
                         distinctLibraries.Count,
                         attempt + 1,
@@ -523,7 +523,7 @@ internal static class OriginalArchiveProtectionPreflight
                 InvalidateAll(indexes);
                 if (attempt < MaxLoadAttempts)
                 {
-                    logger.LogWarning(
+                    logger.LogDebug(
                         "Reloading the protected original archive indexes for {LibraryCount} libraries because the resolved libraries or their configured roots changed between the index loads and evaluation (attempt {Attempt} of {MaxAttempts}).",
                         distinctLibraries.Count,
                         attempt + 1,
@@ -616,7 +616,7 @@ internal static class OriginalArchiveProtectionPreflight
             retry = postStaleFailure && attempt < MaxLoadAttempts;
             if (retry)
             {
-                logger.LogWarning(
+                logger.LogDebug(
                     "Reloading the protected original archive indexes for {LibraryCount} libraries because a library-wide mutation completed while the preflight was evaluated (attempt {Attempt} of {MaxAttempts}).",
                     distinctLibraries.Count,
                     attempt + 1,
