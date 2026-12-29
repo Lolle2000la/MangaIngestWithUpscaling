@@ -619,6 +619,138 @@ public sealed class UpscalingDistributionServiceClaimTests : IAsyncDisposable
         Assert.Null(workerSettings.TryGetWorkerSettings(workerId));
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RequestUpscaleTaskWithHint_LegacyWorkerWithoutPrefetchCapacity_KeepsSlotCountAsGroupCapacity()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var serviceCts = new CancellationTokenSource();
+        await _processor.StartAsync(serviceCts.Token);
+        try
+        {
+            UpscalingDistributionService service = CreateService();
+            using var callCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            callCts.CancelAfter(TimeSpan.FromMilliseconds(150));
+            ServerCallContext callContext = Substitute.For<ServerCallContext>();
+            callContext.CancellationToken.Returns(callCts.Token);
+
+            UpscaleTaskDelegationResponse response = await service.RequestUpscaleTaskWithHint(
+                new RequestTaskRequest
+                {
+                    WorkerId = "legacy-worker",
+                    GroupId = "remote:legacy-worker",
+                    SlotCount = 2,
+                    Prefetch = true,
+                },
+                callContext
+            );
+
+            Assert.Equal(-1, response.TaskId);
+            WorkerStatusSnapshot snapshot = Assert.Single(_scheduler.GetWorkersSnapshot(), w =>
+                w.WorkerId == "legacy-worker"
+            );
+            Assert.Equal(2, snapshot.GroupCapacity);
+            Assert.Equal(0, snapshot.PrefetchCapacity);
+        }
+        finally
+        {
+            await serviceCts.CancelAsync();
+            await _processor.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RequestUpscaleTaskWithHint_SeparatePrefetchCapacity_SetsIsPrefetchOnSecondLease()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var serviceCts = new CancellationTokenSource();
+        int secondChapterId;
+        await using (ApplicationDbContext ctx = await _database.CreateContextAsync(ct))
+        {
+            Manga manga = await ctx.MangaSeries.FirstAsync(ct);
+            Library library = await ctx.Libraries.FirstAsync(ct);
+            var secondChapter = new Chapter
+            {
+                FileName = "ch2.cbz",
+                RelativePath = "Series/Ch2.cbz",
+                Manga = manga,
+                IsUpscaled = false,
+            };
+            ctx.Chapters.Add(secondChapter);
+            await ctx.SaveChangesAsync(ct);
+            secondChapterId = secondChapter.Id;
+
+            string secondPath = Path.Combine(
+                library.NotUpscaledLibraryPath,
+                secondChapter.RelativePath
+            );
+            Directory.CreateDirectory(Path.GetDirectoryName(secondPath)!);
+            await File.WriteAllTextAsync(secondPath, "source-2", ct);
+        }
+
+        await _taskQueue.EnqueueAsync(
+            new DetectSplitCandidatesTask { ChapterId = _chapterId, DetectorVersion = 1 }
+        );
+        await _taskQueue.EnqueueAsync(
+            new DetectSplitCandidatesTask { ChapterId = secondChapterId, DetectorVersion = 1 }
+        );
+        await _processor.StartAsync(serviceCts.Token);
+        try
+        {
+            UpscalingDistributionService service = CreateService();
+            RequestTaskRequest MakeReq() =>
+                new()
+                {
+                    WorkerId = "modern-worker",
+                    GroupId = "remote:modern-worker",
+                    SlotCount = 1,
+                    PrefetchCapacity = 1,
+                    Prefetch = true,
+                    Capabilities =
+                    {
+                        TaskCapabilities.MlUpscale,
+                        TaskCapabilities.MlSplitDetect,
+                        TaskCapabilities.DetectorVersion(1),
+                    },
+                };
+
+            ServerCallContext MakeContext()
+            {
+                ServerCallContext ctx = Substitute.For<ServerCallContext>();
+                ctx.CancellationToken.Returns(ct);
+                return ctx;
+            }
+
+            UpscaleTaskDelegationResponse first = await service.RequestUpscaleTaskWithHint(
+                MakeReq(),
+                MakeContext()
+            );
+            Assert.True(first.TaskId > 0);
+            Assert.False(first.IsPrefetch);
+
+            UpscaleTaskDelegationResponse second = await service.RequestUpscaleTaskWithHint(
+                MakeReq(),
+                MakeContext()
+            );
+            Assert.True(second.TaskId > 0);
+            Assert.True(second.IsPrefetch);
+
+            WorkerStatusSnapshot snapshot = Assert.Single(_scheduler.GetWorkersSnapshot(), w =>
+                w.WorkerId == "modern-worker"
+            );
+            Assert.Equal(1, snapshot.GroupCapacity);
+            Assert.Equal(1, snapshot.GroupUsedSlots);
+            Assert.Equal(1, snapshot.PrefetchCapacity);
+            Assert.Equal(1, snapshot.PrefetchUsedSlots);
+        }
+        finally
+        {
+            await serviceCts.CancelAsync();
+            await _processor.StopAsync(CancellationToken.None);
+        }
+    }
+
     private UpscalingDistributionService CreateService(
         WorkerSettingsService? workerSettings = null
     ) =>

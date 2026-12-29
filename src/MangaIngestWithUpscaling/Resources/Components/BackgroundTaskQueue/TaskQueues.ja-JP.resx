@@ -601,4 +601,16 @@
   <data name="Snackbar_CanceledJobs" xml:space="preserve">
     <value>{0} 件のジョブをキャンセルしました。</value>
   </data>
+  <data name="Worker_PrefetchActive" xml:space="preserve">
+    <value>+{0} 先読み中</value>
+  </data>
+  <data name="Worker_PrefetchActiveTooltip" xml:space="preserve">
+    <value>次章の先読みスロット {1} 件中 {0} 件が現在バッファされています。</value>
+  </data>
+  <data name="Worker_PrefetchReady" xml:space="preserve">
+    <value>先読み: {0}</value>
+  </data>
+  <data name="Worker_PrefetchReadyTooltip" xml:space="preserve">
+    <value>実行中に次章の先読みスロットを最大 {0} 件までバッファできます。</value>
+  </data>
 </root>

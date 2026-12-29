@@ -10,6 +10,7 @@ message UpscaleTaskDelegationResponse {
   TaskType task_type = 3;
   reserved 4, 5; // removed split_findings_json, input_size_bytes
   reserved "split_findings_json", "input_size_bytes";
+  optional bool is_prefetch = 6; // True when this lease occupies a prefetch buffer slot rather than an execution slot
 }
 
 enum TaskType {
@@ -37,6 +38,7 @@ message RequestTaskRequest {
   optional int32 slot_count = 6;
   optional bool is_ephemeral = 7;
   optional string display_name = 8;
+  optional int32 prefetch_capacity = 9; // Additional cross-chapter prefetch buffer depth beyond slot_count
 }
 
 message KeepAliveRequest {

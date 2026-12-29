@@ -27,6 +27,7 @@ public sealed class ClaimedTaskLease
     public DateTime ClaimedAtUtc { get; init; } = DateTime.UtcNow;
     public DateTime LastHeartbeatUtc { get; set; } = DateTime.UtcNow;
     public bool CancelRequested { get; set; }
+    public bool IsPrefetch { get; internal set; }
 
     public CancellationToken CancellationToken => _cts.Token;
     public TaskCompletionSource Released { get; } =
@@ -76,7 +77,9 @@ public sealed record WorkerStatusSnapshot(
     DateTime? LastSeenUtc = null,
     IReadOnlyCollection<string>? DisabledCapabilities = null,
     bool HasQuietHoursOverride = false,
-    bool ManualJobsBypassQuietHours = false
+    bool ManualJobsBypassQuietHours = false,
+    int PrefetchUsedSlots = 0,
+    int PrefetchCapacity = 0
 );
 
 /// <summary>
@@ -515,7 +518,9 @@ public class UnifiedTaskScheduler : IDisposable
                         LastSeenUtc: ws?.LastSeenUtc,
                         DisabledCapabilities: reg.DisabledCapabilities.ToArray(),
                         HasQuietHoursOverride: reg.QuietHoursOverride is not null,
-                        ManualJobsBypassQuietHours: reg.ManualJobsBypassQuietHours
+                        ManualJobsBypassQuietHours: reg.ManualJobsBypassQuietHours,
+                        PrefetchUsedSlots: group?.GetPrefetchCountForWorker(reg.WorkerId) ?? 0,
+                        PrefetchCapacity: Math.Max(0, reg.PrefetchCapacity)
                     )
                 );
             }
@@ -1037,7 +1042,8 @@ public class UnifiedTaskScheduler : IDisposable
 
     public async Task<ClaimedTaskLease?> TryClaimForWorkerAsync(
         string workerId,
-        CancellationToken cancellationToken = default
+        CancellationToken cancellationToken = default,
+        bool allowPrefetch = true
     )
     {
         WorkerRegistration worker;
@@ -1236,7 +1242,20 @@ public class UnifiedTaskScheduler : IDisposable
 
                     if (!group.TryAcquire(candidate.Id, candidate.SlotPolicy, candidate.SpoolRole))
                     {
-                        continue;
+                        if (
+                            !allowPrefetch
+                            || worker.PrefetchCapacity <= 0
+                            || !group.TryAcquirePrefetch(
+                                candidate.Id,
+                                worker.WorkerId,
+                                worker.PrefetchCapacity,
+                                candidate.SlotPolicy,
+                                candidate.SpoolRole
+                            )
+                        )
+                        {
+                            continue;
+                        }
                     }
                 }
 
@@ -1245,7 +1264,7 @@ public class UnifiedTaskScheduler : IDisposable
                 {
                     lock (_stateLock)
                     {
-                        group.Release(candidate.Id);
+                        ReleaseGroupAllocationLocked(group, candidate.Id);
                     }
 
                     continue;
@@ -1262,7 +1281,7 @@ public class UnifiedTaskScheduler : IDisposable
                         && preClaimEntry.Generation == expectedGeneration;
                     if (!validBeforeClaim)
                     {
-                        group.Release(candidate.Id);
+                        ReleaseGroupAllocationLocked(group, candidate.Id);
                     }
                 }
 
@@ -1291,7 +1310,7 @@ public class UnifiedTaskScheduler : IDisposable
                     _lockTable.ReleaseTaskLocks(candidate.Id);
                     lock (_stateLock)
                     {
-                        group.Release(candidate.Id);
+                        ReleaseGroupAllocationLocked(group, candidate.Id);
                     }
 
                     continue;
@@ -1325,7 +1344,7 @@ public class UnifiedTaskScheduler : IDisposable
                         _lockTable.ReleaseTaskLocks(candidate.Id);
                         lock (_stateLock)
                         {
-                            group.Release(candidate.Id);
+                            ReleaseGroupAllocationLocked(group, candidate.Id);
                         }
 
                         SignalWorkAvailable();
@@ -1395,11 +1414,14 @@ public class UnifiedTaskScheduler : IDisposable
                         && finalEntry.Generation == expectedGeneration;
                     if (insertedLease)
                     {
+                        // Re-read prefetch state under _stateLock in case an active task released
+                        // and promoted this allocation while TryClaimRowAsync was awaiting.
+                        lease.IsPrefetch = group.IsPrefetchAllocation(candidate.Id);
                         _activeLeases[candidate.Id] = lease;
                     }
                     else
                     {
-                        group.Release(candidate.Id);
+                        ReleaseGroupAllocationLocked(group, candidate.Id);
                     }
                 }
 
@@ -1446,13 +1468,18 @@ public class UnifiedTaskScheduler : IDisposable
 
     public async Task<ClaimedTaskLease?> WaitAndClaimForWorkerAsync(
         string workerId,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        bool allowPrefetch = true
     )
     {
         while (!cancellationToken.IsCancellationRequested)
         {
             long version = CurrentSignalVersion;
-            ClaimedTaskLease? lease = await TryClaimForWorkerAsync(workerId, cancellationToken)
+            ClaimedTaskLease? lease = await TryClaimForWorkerAsync(
+                    workerId,
+                    cancellationToken,
+                    allowPrefetch
+                )
                 .ConfigureAwait(false);
             if (lease is not null)
             {
@@ -2677,6 +2704,18 @@ public class UnifiedTaskScheduler : IDisposable
     ///     <paramref name="taskId" /> while keeping the task's lease and entity locks held until
     ///     server-side assembly finishes. Safe to call before <see cref="ReleaseLease" />.
     /// </summary>
+    private void ReleaseGroupAllocationLocked(ProcessorGroupState group, int taskId)
+    {
+        IReadOnlyList<int> promoted = group.Release(taskId);
+        foreach (int promotedTaskId in promoted)
+        {
+            if (_activeLeases.TryGetValue(promotedTaskId, out ClaimedTaskLease? promotedLease))
+            {
+                promotedLease.IsPrefetch = false;
+            }
+        }
+    }
+
     public void ReleaseWorkerSlot(int taskId)
     {
         lock (_stateLock)
@@ -2686,7 +2725,7 @@ public class UnifiedTaskScheduler : IDisposable
                 && _groups.TryGetValue(lease.Worker.GroupId, out ProcessorGroupState? group)
             )
             {
-                group.Release(taskId);
+                ReleaseGroupAllocationLocked(group, taskId);
             }
         }
 
@@ -2707,7 +2746,7 @@ public class UnifiedTaskScheduler : IDisposable
                 lease = existing;
                 if (_groups.TryGetValue(lease.Worker.GroupId, out ProcessorGroupState? group))
                 {
-                    group.Release(taskId);
+                    ReleaseGroupAllocationLocked(group, taskId);
                 }
             }
         }

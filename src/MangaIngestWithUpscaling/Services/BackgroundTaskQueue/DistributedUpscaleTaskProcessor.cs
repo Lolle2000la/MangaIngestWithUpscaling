@@ -542,7 +542,8 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
 
     public async Task<PersistedTask?> GetTaskForWorkerAsync(
         string workerId,
-        CancellationToken stoppingToken
+        CancellationToken stoppingToken,
+        bool allowPrefetch = true
     )
     {
         using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -557,7 +558,8 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
             {
                 ClaimedTaskLease? lease = await scheduler.WaitAndClaimForWorkerAsync(
                     workerId,
-                    linkedCts.Token
+                    linkedCts.Token,
+                    allowPrefetch
                 );
                 if (lease is null)
                 {

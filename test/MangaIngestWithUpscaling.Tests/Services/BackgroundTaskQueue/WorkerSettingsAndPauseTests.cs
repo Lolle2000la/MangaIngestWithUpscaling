@@ -551,6 +551,119 @@ public class WorkerSettingsAndPauseTests
     }
 
     [Fact]
+    public async Task SingleGpuWorker_WithPrefetchCapacity1_AllowsOneActiveAndOnePrefetchAndPromotesOnRelease()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase db = TestDatabaseFactory.Create();
+        (ServiceProvider provider, UnifiedTaskScheduler scheduler, WorkerSettingsService _) =
+            await BuildHarnessAsync(db, ct);
+        await using ServiceProvider _ = provider;
+        using UnifiedTaskScheduler __ = scheduler;
+
+        scheduler.RegisterWorker(
+            new WorkerRegistration
+            {
+                WorkerId = "remote-prefetch",
+                GroupId = "remote:remote-prefetch",
+                Kind = WorkerKind.Remote,
+                Capabilities = new HashSet<string>(StringComparer.Ordinal)
+                {
+                    TaskCapabilities.MlUpscale,
+                },
+                GroupCapacity = 1,
+                MaxHeavyInGroup = 1,
+                ReservedLightSlotsInGroup = 0,
+                PrefetchCapacity = 1,
+            }
+        );
+
+        PersistedTask t1 = MakeTask("Upscale1", TaskCapabilities.MlUpscale, order: 1);
+        PersistedTask t2 = MakeTask("Upscale2", TaskCapabilities.MlUpscale, order: 2);
+        PersistedTask t3 = MakeTask("Upscale3", TaskCapabilities.MlUpscale, order: 3);
+        await using (ApplicationDbContext ctx = await db.CreateContextAsync(ct))
+        {
+            ctx.PersistedTasks.AddRange(t1, t2, t3);
+            await ctx.SaveChangesAsync(ct);
+        }
+
+        ClaimedTaskLease? lease1 = await scheduler.TryClaimForWorkerAsync("remote-prefetch", ct);
+        Assert.NotNull(lease1);
+        Assert.Equal(t1.Id, lease1.Task.Id);
+        Assert.False(lease1.IsPrefetch);
+
+        ClaimedTaskLease? lease2 = await scheduler.TryClaimForWorkerAsync("remote-prefetch", ct);
+        Assert.NotNull(lease2);
+        Assert.Equal(t2.Id, lease2.Task.Id);
+        Assert.True(lease2.IsPrefetch);
+
+        // Third lease must be refused (1 active + 1 prefetch = full).
+        Assert.Null(await scheduler.TryClaimForWorkerAsync("remote-prefetch", ct));
+
+        WorkerStatusSnapshot fullSnap = Assert.Single(scheduler.GetWorkersSnapshot(), w =>
+            w.WorkerId == "remote-prefetch"
+        );
+        Assert.Equal(1, fullSnap.GroupCapacity);
+        Assert.Equal(1, fullSnap.GroupUsedSlots);
+        Assert.Equal(1, fullSnap.PrefetchCapacity);
+        Assert.Equal(1, fullSnap.PrefetchUsedSlots);
+        Assert.Equal(2, fullSnap.ActiveTasks);
+
+        // Releasing the active lease promotes the prefetched lease into the active slot.
+        scheduler.ReleaseWorkerSlot(t1.Id);
+        Assert.False(lease2.IsPrefetch);
+
+        WorkerStatusSnapshot promotedSnap = Assert.Single(scheduler.GetWorkersSnapshot(), w =>
+            w.WorkerId == "remote-prefetch"
+        );
+        Assert.Equal(1, promotedSnap.GroupCapacity);
+        Assert.Equal(1, promotedSnap.GroupUsedSlots);
+        Assert.Equal(1, promotedSnap.PrefetchCapacity);
+        Assert.Equal(0, promotedSnap.PrefetchUsedSlots);
+
+        // Now the worker can prefetch the 3rd task.
+        ClaimedTaskLease? lease3 = await scheduler.TryClaimForWorkerAsync("remote-prefetch", ct);
+        Assert.NotNull(lease3);
+        Assert.Equal(t3.Id, lease3.Task.Id);
+        Assert.True(lease3.IsPrefetch);
+    }
+
+    [Fact]
+    public async Task SingleGpuWorker_WithPrefetchCapacity0_RefusesSecondLease()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase db = TestDatabaseFactory.Create();
+        (ServiceProvider provider, UnifiedTaskScheduler scheduler, WorkerSettingsService _) =
+            await BuildHarnessAsync(db, ct);
+        await using ServiceProvider _ = provider;
+        using UnifiedTaskScheduler __ = scheduler;
+
+        scheduler.RegisterWorker(
+            MakeRemoteWorker("remote-no-prefetch", TaskCapabilities.MlUpscale)
+        );
+
+        PersistedTask t1 = MakeTask("Upscale1", TaskCapabilities.MlUpscale, order: 1);
+        PersistedTask t2 = MakeTask("Upscale2", TaskCapabilities.MlUpscale, order: 2);
+        await using (ApplicationDbContext ctx = await db.CreateContextAsync(ct))
+        {
+            ctx.PersistedTasks.AddRange(t1, t2);
+            await ctx.SaveChangesAsync(ct);
+        }
+
+        ClaimedTaskLease? lease1 = await scheduler.TryClaimForWorkerAsync("remote-no-prefetch", ct);
+        Assert.NotNull(lease1);
+        Assert.False(lease1.IsPrefetch);
+        Assert.Null(await scheduler.TryClaimForWorkerAsync("remote-no-prefetch", ct));
+
+        WorkerStatusSnapshot snap = Assert.Single(scheduler.GetWorkersSnapshot(), w =>
+            w.WorkerId == "remote-no-prefetch"
+        );
+        Assert.Equal(1, snap.GroupCapacity);
+        Assert.Equal(1, snap.GroupUsedSlots);
+        Assert.Equal(0, snap.PrefetchCapacity);
+        Assert.Equal(0, snap.PrefetchUsedSlots);
+    }
+
+    [Fact]
     public async Task FailAsync_TerminalUpstream_CancelsDependentPendingStepAndFailsJob()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

@@ -161,6 +161,81 @@ public class UnifiedTaskSchedulerTests
     }
 
     [Fact]
+    public void ProcessorGroupState_PrefetchTracksSeparatelyAndPromotesFifoOnRelease()
+    {
+        var group = new ProcessorGroupState("remote:w1", capacity: 1, maxHeavy: 1);
+
+        Assert.True(group.TryAcquire(1, TaskSlotPolicy.Heavy, SpoolRole.None));
+        Assert.False(group.TryAcquire(2, TaskSlotPolicy.Heavy, SpoolRole.None));
+        Assert.True(
+            group.TryAcquirePrefetch(
+                2,
+                "w1",
+                prefetchCapacity: 1,
+                TaskSlotPolicy.Heavy,
+                SpoolRole.None
+            )
+        );
+        Assert.False(
+            group.TryAcquirePrefetch(
+                3,
+                "w1",
+                prefetchCapacity: 1,
+                TaskSlotPolicy.Heavy,
+                SpoolRole.None
+            )
+        );
+        Assert.False(
+            group.TryAcquirePrefetch(
+                4,
+                "w1",
+                prefetchCapacity: 2,
+                TaskSlotPolicy.ExclusiveGroup,
+                SpoolRole.None
+            )
+        );
+        Assert.Equal(1, group.UsedSlots);
+        Assert.Equal(1, group.GetPrefetchCountForWorker("w1"));
+        Assert.True(group.IsPrefetchAllocation(2));
+
+        // Releasing the active allocation promotes task 2 into the execution slot.
+        IReadOnlyList<int> promoted = group.Release(1);
+        Assert.Equal([2], promoted);
+        Assert.Equal(1, group.UsedSlots);
+        Assert.Equal(0, group.GetPrefetchCountForWorker("w1"));
+        Assert.False(group.IsPrefetchAllocation(2));
+
+        // Releasing active task 2 promotes task 5 into the execution slot.
+        Assert.True(
+            group.TryAcquirePrefetch(
+                5,
+                "w1",
+                prefetchCapacity: 1,
+                TaskSlotPolicy.Heavy,
+                SpoolRole.None
+            )
+        );
+        Assert.Equal([5], group.Release(2));
+        Assert.Equal(1, group.UsedSlots);
+        Assert.Equal(0, group.GetPrefetchCountForWorker("w1"));
+        Assert.False(group.IsPrefetchAllocation(5));
+        Assert.False(group.TryAcquire(6, TaskSlotPolicy.ExclusiveGroup, SpoolRole.None));
+
+        Assert.Empty(group.Release(5));
+        Assert.Equal(0, group.UsedSlots);
+        Assert.True(group.TryAcquire(6, TaskSlotPolicy.ExclusiveGroup, SpoolRole.None));
+        Assert.False(
+            group.TryAcquirePrefetch(
+                7,
+                "w1",
+                prefetchCapacity: 1,
+                TaskSlotPolicy.Heavy,
+                SpoolRole.None
+            )
+        );
+    }
+
+    [Fact]
     public void SpoolAdmissionController_HysteresisAndResumedProducer()
     {
         long bytes = 0;

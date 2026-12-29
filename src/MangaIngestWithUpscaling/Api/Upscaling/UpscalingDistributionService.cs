@@ -167,6 +167,7 @@ public partial class UpscalingDistributionService(
 
         bool isEphemeral = request.HasIsEphemeral && request.IsEphemeral;
         string? displayName = request.HasDisplayName ? request.DisplayName : null;
+        int prefetchCapacity = request.HasPrefetchCapacity ? request.PrefetchCapacity : 0;
 
         RegisterRemoteWorker(
             taskScheduler,
@@ -177,7 +178,8 @@ public partial class UpscalingDistributionService(
             request.HasSlotCount ? request.SlotCount : 1,
             isEphemeral,
             displayName,
-            workerSettings
+            workerSettings,
+            prefetchCapacity
         );
 
         if (workerSettings is not null)
@@ -192,15 +194,19 @@ public partial class UpscalingDistributionService(
             ApplyWorkerRuntimePolicy(taskScheduler, request.WorkerId, workerSettings);
         }
 
+        bool allowPrefetch = !request.HasPrefetch || request.Prefetch;
         PersistedTask? task = await taskProcessor.GetTaskForWorkerAsync(
             request.WorkerId,
-            context.CancellationToken
+            context.CancellationToken,
+            allowPrefetch
         );
         if (task == null)
         {
             context.Status = new Status(StatusCode.NotFound, "No tasks available");
             return new UpscaleTaskDelegationResponse { TaskId = -1, UpscalerProfile = null };
         }
+
+        bool isPrefetch = taskScheduler.GetActiveLease(task.Id)?.IsPrefetch == true;
 
         // Handle UpscalePagesTask and DetectSplitCandidatesTask
         int upscalerProfileId;
@@ -214,6 +220,7 @@ public partial class UpscalingDistributionService(
             {
                 TaskId = task.Id,
                 TaskType = TaskType.SplitDetection,
+                IsPrefetch = isPrefetch,
             };
         }
         else
@@ -242,6 +249,7 @@ public partial class UpscalingDistributionService(
         {
             TaskId = task.Id,
             UpscalerProfile = ToProtoProfile(upscalerProfile),
+            IsPrefetch = isPrefetch,
         };
 
         return response;
@@ -436,7 +444,8 @@ public partial class UpscalingDistributionService(
         int slotCount,
         bool isEphemeral = false,
         string? displayName = null,
-        WorkerSettingsService? workerSettings = null
+        WorkerSettingsService? workerSettings = null,
+        int prefetchCapacity = 0
     )
     {
         var caps = new HashSet<string>(
@@ -450,6 +459,7 @@ public partial class UpscalingDistributionService(
         }
 
         int capacity = Math.Max(1, slotCount);
+        int normalizedPrefetchCapacity = Math.Max(0, prefetchCapacity);
         scheduler.RegisterWorker(
             new WorkerRegistration
             {
@@ -463,6 +473,7 @@ public partial class UpscalingDistributionService(
                 GroupCapacity = capacity,
                 MaxHeavyInGroup = capacity,
                 ReservedLightSlotsInGroup = 0,
+                PrefetchCapacity = normalizedPrefetchCapacity,
                 ObeysQuietHours = false,
                 EngineIdentity = string.IsNullOrWhiteSpace(engineIdentity) ? null : engineIdentity,
                 LeaseDuration = TimeSpan.FromMinutes(1),

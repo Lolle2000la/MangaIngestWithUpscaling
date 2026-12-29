@@ -55,7 +55,8 @@ public sealed class GrpcTaskClaimSource(
             Prefetch = true,
             WorkerId = workerId,
             GroupId = $"remote:{workerId}",
-            SlotCount = (workerConfig?.Value.EnableCrossChapterPrefetch ?? true) ? 2 : 1,
+            SlotCount = 1,
+            PrefetchCapacity = (workerConfig?.Value.EnableCrossChapterPrefetch ?? true) ? 1 : 0,
             IsEphemeral = workerConfig?.Value.IsEphemeral ?? false,
             DisplayName = Environment.MachineName,
         };

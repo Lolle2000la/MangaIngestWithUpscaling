@@ -11,7 +11,15 @@ namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 /// </summary>
 public sealed class ProcessorGroupState
 {
+    private sealed record PrefetchAllocation(
+        int TaskId,
+        string WorkerId,
+        TaskSlotPolicy Policy,
+        SpoolRole SpoolRole
+    );
+
     private readonly Dictionary<int, TaskSlotPolicy> _activeAllocations = new();
+    private readonly List<PrefetchAllocation> _prefetchAllocations = [];
     private int _usedSlots;
     private int _activeHeavy;
     private bool _exclusiveActive;
@@ -38,6 +46,24 @@ public sealed class ProcessorGroupState
     public int UsedSlots => _usedSlots;
     public int ActiveHeavy => _activeHeavy;
     public bool ExclusiveActive => _exclusiveActive;
+    public int PrefetchUsedSlots => _prefetchAllocations.Count;
+
+    public int GetPrefetchCountForWorker(string workerId)
+    {
+        int count = 0;
+        foreach (PrefetchAllocation entry in _prefetchAllocations)
+        {
+            if (string.Equals(entry.WorkerId, workerId, StringComparison.Ordinal))
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    public bool IsPrefetchAllocation(int taskId) =>
+        _prefetchAllocations.Any(p => p.TaskId == taskId);
 
     public bool CanAcquire(TaskSlotPolicy policy, SpoolRole spoolRole)
     {
@@ -49,7 +75,7 @@ public sealed class ProcessorGroupState
         switch (policy)
         {
             case TaskSlotPolicy.ExclusiveGroup:
-                return _activeAllocations.Count == 0;
+                return _activeAllocations.Count == 0 && _prefetchAllocations.Count == 0;
 
             case TaskSlotPolicy.Heavy:
                 if (_activeHeavy >= MaxHeavy)
@@ -76,31 +102,59 @@ public sealed class ProcessorGroupState
             return false;
         }
 
-        _activeAllocations[taskId] = policy;
-        switch (policy)
-        {
-            case TaskSlotPolicy.ExclusiveGroup:
-                _exclusiveActive = true;
-                _usedSlots = Capacity;
-                break;
-            case TaskSlotPolicy.Heavy:
-                _activeHeavy++;
-                _usedSlots++;
-                break;
-            case TaskSlotPolicy.Light:
-            default:
-                _usedSlots++;
-                break;
-        }
-
+        RecordActiveAllocation(taskId, policy);
         return true;
     }
 
-    public void Release(int taskId)
+    /// <summary>
+    ///     Acquires a prefetch lease for <paramref name="workerId" /> without consuming an execution
+    ///     slot. Refused when exclusive work is active, when the candidate requires exclusive access,
+    ///     or when the worker already holds <paramref name="prefetchCapacity" /> prefetch leases.
+    /// </summary>
+    public bool TryAcquirePrefetch(
+        int taskId,
+        string workerId,
+        int prefetchCapacity,
+        TaskSlotPolicy policy,
+        SpoolRole spoolRole
+    )
+    {
+        if (
+            prefetchCapacity <= 0
+            || _exclusiveActive
+            || policy == TaskSlotPolicy.ExclusiveGroup
+            || _activeAllocations.ContainsKey(taskId)
+            || _prefetchAllocations.Any(p => p.TaskId == taskId)
+        )
+        {
+            return false;
+        }
+
+        if (GetPrefetchCountForWorker(workerId) >= prefetchCapacity)
+        {
+            return false;
+        }
+
+        _prefetchAllocations.Add(new PrefetchAllocation(taskId, workerId, policy, spoolRole));
+        return true;
+    }
+
+    /// <summary>
+    ///     Releases an active execution slot or prefetch allocation for <paramref name="taskId" />.
+    ///     When an active slot is released, eligible prefetch allocations are promoted in FIFO order
+    ///     and their task IDs are returned so the scheduler can clear their prefetch flag.
+    /// </summary>
+    public IReadOnlyList<int> Release(int taskId)
     {
         if (!_activeAllocations.Remove(taskId, out TaskSlotPolicy policy))
         {
-            return;
+            int prefetchIdx = _prefetchAllocations.FindIndex(p => p.TaskId == taskId);
+            if (prefetchIdx >= 0)
+            {
+                _prefetchAllocations.RemoveAt(prefetchIdx);
+            }
+
+            return [];
         }
 
         switch (policy)
@@ -118,5 +172,54 @@ public sealed class ProcessorGroupState
                 _usedSlots = Math.Max(0, _usedSlots - 1);
                 break;
         }
+
+        return PromoteEligiblePrefetches();
+    }
+
+    private void RecordActiveAllocation(int taskId, TaskSlotPolicy policy)
+    {
+        _activeAllocations[taskId] = policy;
+        switch (policy)
+        {
+            case TaskSlotPolicy.ExclusiveGroup:
+                _exclusiveActive = true;
+                _usedSlots = Capacity;
+                break;
+            case TaskSlotPolicy.Heavy:
+                _activeHeavy++;
+                _usedSlots++;
+                break;
+            case TaskSlotPolicy.Light:
+            default:
+                _usedSlots++;
+                break;
+        }
+    }
+
+    private List<int> PromoteEligiblePrefetches()
+    {
+        if (_prefetchAllocations.Count == 0)
+        {
+            return [];
+        }
+
+        List<int>? promoted = null;
+        for (int i = 0; i < _prefetchAllocations.Count; )
+        {
+            PrefetchAllocation entry = _prefetchAllocations[i];
+            if (CanAcquire(entry.Policy, entry.SpoolRole))
+            {
+                _prefetchAllocations.RemoveAt(i);
+                RecordActiveAllocation(entry.TaskId, entry.Policy);
+                promoted ??= [];
+                promoted.Add(entry.TaskId);
+            }
+            else
+            {
+                i++;
+            }
+        }
+
+        return promoted ?? [];
     }
 }
