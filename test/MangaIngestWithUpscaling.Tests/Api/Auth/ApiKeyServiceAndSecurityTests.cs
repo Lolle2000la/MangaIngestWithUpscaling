@@ -438,8 +438,10 @@ public class ApiKeyServiceAndSecurityTests
         );
 
         long genBefore = invalidator.GetGeneration(source.ApiKey.KeyHash!);
+        string cacheKey = $"ApiKeyAuth_{source.ApiKey.KeyHash}";
+        cache.Set(cacheKey, "cached-ticket");
 
-        // 1. Clone only leaves source active and unexpiring.
+        // 1. Clone only leaves source active, unexpiring, and cached.
         CreateApiKeyResult cloned = await service.RotateAsync(
             source.ApiKey.Id,
             "GPU Worker Clone",
@@ -452,10 +454,16 @@ public class ApiKeyServiceAndSecurityTests
             ct
         );
         Assert.NotEqual(source.ApiKey.Id, cloned.ApiKey.Id);
+        Assert.NotEqual(source.ApiKey.KeyHash, cloned.ApiKey.KeyHash);
+        Assert.NotEqual(source.PlaintextKey, cloned.PlaintextKey);
+        Assert.Equal("GPU Worker Clone", cloned.ApiKey.Name);
+        Assert.Equal("Cloned key", cloned.ApiKey.Description);
+        Assert.Equal(ApiKeyScopes.WorkerUpscale, cloned.ApiKey.Scopes);
         Assert.Null((await context.ApiKeys.FindAsync([source.ApiKey.Id], ct))!.ExpiresAtUtc);
         Assert.Equal(genBefore, invalidator.GetGeneration(source.ApiKey.KeyHash!));
+        Assert.True(cache.TryGetValue(cacheKey, out _));
 
-        // 2. Grace-period expiry sets/updates ExpiresAtUtc on source and invalidates cache.
+        // 2. Grace-period expiry sets/updates ExpiresAtUtc on source and evicts cache.
         DateTime grace24h = clock.GetUtcNow().UtcDateTime.AddHours(24);
         await service.RotateAsync(
             source.ApiKey.Id,
@@ -472,12 +480,57 @@ public class ApiKeyServiceAndSecurityTests
         Assert.Equal(grace24h, updatedSource.ExpiresAtUtc);
         Assert.Null(updatedSource.RevokedAtUtc);
         Assert.True(invalidator.GetGeneration(source.ApiKey.KeyHash!) > genBefore);
+        Assert.False(cache.TryGetValue(cacheKey, out _));
 
-        // 3. Past grace expiry is rejected without creating a new key.
+        // 3. Invalid enum / null / equal / past grace expiry are rejected without persisting or staging.
+        int countBeforeFailures = await context.ApiKeys.CountAsync(ct);
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() =>
+            service.RotateAsync(
+                source.ApiKey.Id,
+                "Invalid Mode",
+                null,
+                [ApiKeyScopes.WorkerUpscale],
+                null,
+                (ApiKeyRotationMode)99,
+                null,
+                null,
+                ct
+            )
+        );
+        Assert.DoesNotContain(
+            context.ChangeTracker.Entries<ApiKey>(),
+            e => e.State == EntityState.Added
+        );
         await Assert.ThrowsAsync<ArgumentException>(() =>
             service.RotateAsync(
                 source.ApiKey.Id,
-                "Should Fail",
+                "Should Fail Null",
+                null,
+                [ApiKeyScopes.WorkerUpscale],
+                null,
+                ApiKeyRotationMode.SetSourceExpiry,
+                sourceExpiresAtUtc: null,
+                createdByUserId: null,
+                ct
+            )
+        );
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            service.RotateAsync(
+                source.ApiKey.Id,
+                "Should Fail Now",
+                null,
+                [ApiKeyScopes.WorkerUpscale],
+                null,
+                ApiKeyRotationMode.SetSourceExpiry,
+                sourceExpiresAtUtc: clock.GetUtcNow().UtcDateTime,
+                createdByUserId: null,
+                ct
+            )
+        );
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            service.RotateAsync(
+                source.ApiKey.Id,
+                "Should Fail Past",
                 null,
                 [ApiKeyScopes.WorkerUpscale],
                 null,
@@ -487,8 +540,48 @@ public class ApiKeyServiceAndSecurityTests
                 ct
             )
         );
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.RotateAsync(
+                999999,
+                "Missing Source",
+                null,
+                [ApiKeyScopes.WorkerUpscale],
+                null,
+                ApiKeyRotationMode.None,
+                null,
+                null,
+                ct
+            )
+        );
+        Assert.Equal(countBeforeFailures, await context.ApiKeys.CountAsync(ct));
 
-        // 4. Immediate revoke revokes source and bumps cache generation.
+        // 4. Expired source key cannot be resurrected via SetSourceExpiry.
+        CreateApiKeyResult expSoon = await service.CreateAsync(
+            "Expiring Key",
+            null,
+            [ApiKeyScopes.WorkerUpscale],
+            expiresAtUtc: clock.GetUtcNow().UtcDateTime.AddMinutes(1),
+            createdByUserId: null,
+            ct
+        );
+        expSoon.ApiKey.ExpiresAtUtc = clock.GetUtcNow().UtcDateTime.AddMinutes(-1);
+        await context.SaveChangesAsync(ct);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            service.RotateAsync(
+                expSoon.ApiKey.Id,
+                "No Resurrect",
+                null,
+                [ApiKeyScopes.WorkerUpscale],
+                null,
+                ApiKeyRotationMode.SetSourceExpiry,
+                sourceExpiresAtUtc: clock.GetUtcNow().UtcDateTime.AddHours(24),
+                createdByUserId: null,
+                ct
+            )
+        );
+
+        // 5. Immediate revoke revokes source, bumps cache generation, and evicts cache.
+        cache.Set(cacheKey, "cached-ticket-2");
         long genBeforeRevoke = invalidator.GetGeneration(source.ApiKey.KeyHash!);
         await service.RotateAsync(
             source.ApiKey.Id,
@@ -505,8 +598,9 @@ public class ApiKeyServiceAndSecurityTests
         Assert.NotNull(revokedSource.RevokedAtUtc);
         Assert.False(revokedSource.IsActive);
         Assert.True(invalidator.GetGeneration(source.ApiKey.KeyHash!) > genBeforeRevoke);
+        Assert.False(cache.TryGetValue(cacheKey, out _));
 
-        // 5. Rotating an already-revoked key fails.
+        // 6. Rotating an already-revoked key fails.
         await Assert.ThrowsAsync<InvalidOperationException>(() =>
             service.RotateAsync(
                 source.ApiKey.Id,

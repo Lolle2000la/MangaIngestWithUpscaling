@@ -70,15 +70,28 @@ public sealed class ApiKeyService(
         CancellationToken cancellationToken = default
     )
     {
+        if (
+            rotationMode
+            is not (
+                ApiKeyRotationMode.None
+                or ApiKeyRotationMode.RevokeImmediately
+                or ApiKeyRotationMode.SetSourceExpiry
+            )
+        )
+        {
+            throw new ArgumentOutOfRangeException(nameof(rotationMode), rotationMode, null);
+        }
+
+        DateTime now = _timeProvider.GetUtcNow().UtcDateTime;
         (ApiKey newKey, string plaintext) = BuildValidatedApiKey(
             name,
             description,
             scopes,
             expiresAtUtc,
-            createdByUserId
+            createdByUserId,
+            now
         );
 
-        DateTime now = _timeProvider.GetUtcNow().UtcDateTime;
         DateTime? normalizedSourceExpiry = null;
         if (rotationMode == ApiKeyRotationMode.SetSourceExpiry)
         {
@@ -109,7 +122,16 @@ public sealed class ApiKeyService(
             throw new InvalidOperationException("Cannot rotate an already revoked API key.");
         }
 
-        context.ApiKeys.Add(newKey);
+        if (
+            rotationMode == ApiKeyRotationMode.SetSourceExpiry
+            && sourceKey.ExpiresAtUtc is not null
+            && sourceKey.ExpiresAtUtc <= now
+        )
+        {
+            throw new InvalidOperationException(
+                "Cannot set a grace-period expiration on an already expired API key."
+            );
+        }
 
         switch (rotationMode)
         {
@@ -122,10 +144,9 @@ public sealed class ApiKeyService(
                 break;
             case ApiKeyRotationMode.None:
                 break;
-            default:
-                throw new ArgumentOutOfRangeException(nameof(rotationMode), rotationMode, null);
         }
 
+        context.ApiKeys.Add(newKey);
         await context.SaveChangesAsync(cancellationToken);
 
         if (rotationMode != ApiKeyRotationMode.None)
@@ -145,7 +166,8 @@ public sealed class ApiKeyService(
         string? description,
         IEnumerable<string> scopes,
         DateTime? expiresAtUtc,
-        string? createdByUserId
+        string? createdByUserId,
+        DateTime? nowOverride = null
     )
     {
         string trimmedName = (name ?? string.Empty).Trim();
@@ -187,11 +209,9 @@ public sealed class ApiKeyService(
             }
         }
 
+        DateTime now = nowOverride ?? _timeProvider.GetUtcNow().UtcDateTime;
         DateTime? normalizedExpiry = NormalizeUtc(expiresAtUtc);
-        if (
-            normalizedExpiry.HasValue
-            && normalizedExpiry.Value <= _timeProvider.GetUtcNow().UtcDateTime
-        )
+        if (normalizedExpiry.HasValue && normalizedExpiry.Value <= now)
         {
             throw new ArgumentException(
                 "Expiration date must be in the future.",

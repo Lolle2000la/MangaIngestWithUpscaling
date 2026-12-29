@@ -63,7 +63,7 @@
             {
                 <MudDatePicker @bind-Date="_customDate"
                                Label="@Loc["CustomDateLabel"]"
-                               MinDate="@DateTime.UtcNow.Date.AddDays(1)"
+                               MinDate="@DateTime.UtcNow.Date"
                                Variant="Variant.Outlined"
                                Margin="Margin.Dense" />
             }
@@ -86,7 +86,10 @@
                         <MudRadioGroup T="ApiKeyRotationMode"
                                        @bind-Value="_rotationMode"
                                        Class="d-flex flex-column gap-1">
-                            <MudRadio Value="ApiKeyRotationMode.SetSourceExpiry" Color="Color.Primary" Dense="true">
+                            <MudRadio Value="ApiKeyRotationMode.SetSourceExpiry"
+                                      Color="Color.Primary"
+                                      Dense="true"
+                                      Disabled="@_sourceIsExpired">
                                 @Loc["RotateMode_SetExpiry"]
                             </MudRadio>
                             <MudRadio Value="ApiKeyRotationMode.RevokeImmediately" Color="Color.Warning" Dense="true">
@@ -177,6 +180,7 @@
     private ExpirationPreset _expirationPreset = ExpirationPreset.Never;
     private DateTime? _customDate = DateTime.UtcNow.Date.AddDays(30);
     private bool _rotateSourceKey;
+    private bool _sourceIsExpired;
     private ApiKeyRotationMode _rotationMode = ApiKeyRotationMode.SetSourceExpiry;
     private GracePreset _gracePreset = GracePreset.Hours24;
     private DateTime? _sourceCustomDate = DateTime.UtcNow.Date.AddDays(2);
@@ -202,13 +206,25 @@
             _selectedScopes.Add(ApiKeyScopes.WorkerUpscale);
         }
 
-        if (SourceKey.ExpiresAtUtc is DateTime srcExpiry && srcExpiry > DateTime.UtcNow)
+        DateTime now = DateTime.UtcNow;
+        if (SourceKey.ExpiresAtUtc is DateTime srcExpiry)
         {
-            _expirationPreset = ExpirationPreset.Custom;
-            _customDate = srcExpiry.Date;
+            if (srcExpiry > now)
+            {
+                _expirationPreset = ExpirationPreset.Custom;
+                _customDate = srcExpiry.Date;
+            }
+            else
+            {
+                _sourceIsExpired = true;
+            }
         }
 
-        _rotateSourceKey = true;
+        // Never default an already-expired key to SetSourceExpiry (would silently resurrect it).
+        _rotateSourceKey = !_sourceIsExpired;
+        _rotationMode = _sourceIsExpired
+            ? ApiKeyRotationMode.RevokeImmediately
+            : ApiKeyRotationMode.SetSourceExpiry;
     }
 
     private void ToggleScope(string scope, bool isChecked)
