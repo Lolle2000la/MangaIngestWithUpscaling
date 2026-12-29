@@ -3285,8 +3285,9 @@ public partial class IngestProcessor(
                 {
                     // The verified upscaled archive has already been published under a library root,
                     // so the mutation version must advance while this gate is held even when the
-                    // guarded row update classifies a concurrent delete/rename conflict.
-                    markBatch.MarkMutationStarting();
+                    // guarded row update classifies a concurrent delete/rename conflict. Only
+                    // IsUpscaled/UpscalerProfileId are updated here.
+                    markBatch.MarkNonOriginalMutationStarting();
 
                     if (
                         profileToUse is not null

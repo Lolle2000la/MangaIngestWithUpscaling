@@ -787,6 +787,147 @@ public class LibraryMutationCoordinatorTests : IDisposable
         }
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void NonOriginalOnlyBatch_AdvancesGenerationsWithoutAdvancingOriginalPathGenerations()
+    {
+        string root = CreateRoot("non-original-scope");
+        try
+        {
+            LibraryRootSet rootSet = LibraryRootSet.Create([root]);
+            LibraryMutationStamp before = LibraryMutationCoordinator.CaptureStamp(rootSet);
+            Assert.True(before.IsCurrent);
+            Assert.True(before.IsOriginalPathsCurrent);
+
+            using (
+                LibraryMutationBatch nonOriginal = LibraryArchiveMutationGate.AcquireBatch([root])
+            )
+            {
+                nonOriginal.MarkNonOriginalMutationStarting();
+            }
+
+            Assert.False(before.IsCurrent);
+            Assert.True(before.IsOriginalPathsCurrent);
+            Assert.Null(before.GetOriginalPathsCurrentRefusal(out _));
+            Assert.Equal(
+                LibraryMutationStamp.StaleLibraryMutationReason,
+                before.GetCurrentRefusal(out bool changed)
+            );
+            Assert.True(changed);
+
+            LibraryMutationStamp afterNonOriginal = LibraryMutationCoordinator.CaptureStamp(
+                rootSet
+            );
+            AssertSingleIncrementPerKey(before.Generations, afterNonOriginal.Generations);
+            Assert.Equal(before.OriginalPathGenerations, afterNonOriginal.OriginalPathGenerations);
+
+            // A mixed batch (NonOriginalOnly + OriginalArchivePaths) must advance both maps.
+            using (LibraryMutationBatch mixed = LibraryArchiveMutationGate.AcquireBatch([root]))
+            {
+                mixed.MarkNonOriginalMutationStarting();
+                mixed.MarkMutationStarting();
+            }
+
+            Assert.False(afterNonOriginal.IsCurrent);
+            Assert.False(afterNonOriginal.IsOriginalPathsCurrent);
+            LibraryMutationStamp afterMixed = LibraryMutationCoordinator.CaptureStamp(rootSet);
+            AssertSingleIncrementPerKey(afterNonOriginal.Generations, afterMixed.Generations);
+            AssertSingleIncrementPerKey(
+                afterNonOriginal.OriginalPathGenerations,
+                afterMixed.OriginalPathGenerations
+            );
+
+            // Default parameterless MarkMutationStarting still advances both maps.
+            using (
+                LibraryMutationBatch defaultBatch = LibraryArchiveMutationGate.AcquireBatch([root])
+            )
+            {
+                defaultBatch.MarkMutationStarting();
+            }
+
+            Assert.False(afterMixed.IsCurrent);
+            Assert.False(afterMixed.IsOriginalPathsCurrent);
+
+            // Explicit PublishMutationVersion on an unmarked batch must remain fail-closed and
+            // advance both Generations and OriginalPathGenerations.
+            LibraryMutationStamp beforeUnmarked = LibraryMutationCoordinator.CaptureStamp(rootSet);
+            using (
+                LibraryMutationBatch unmarkedBatch = LibraryArchiveMutationGate.AcquireBatch([root])
+            )
+            {
+                unmarkedBatch.PublishMutationVersion();
+            }
+
+            Assert.False(beforeUnmarked.IsCurrent);
+            Assert.False(beforeUnmarked.IsOriginalPathsCurrent);
+        }
+        finally
+        {
+            DeleteRoot(root);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public void TryMerge_NonOriginalDivergenceProducesOriginalPathOnlyStamp_OriginalDivergenceFails()
+    {
+        string root = CreateRoot("merge-scope");
+        try
+        {
+            LibraryRootSet rootSet = LibraryRootSet.Create([root]);
+            LibraryMutationStamp first = LibraryMutationCoordinator.CaptureStamp(rootSet);
+
+            using (
+                LibraryMutationBatch nonOriginal = LibraryArchiveMutationGate.AcquireBatch([root])
+            )
+            {
+                nonOriginal.MarkNonOriginalMutationStarting();
+            }
+
+            LibraryMutationStamp second = LibraryMutationCoordinator.CaptureStamp(rootSet);
+            Assert.True(
+                LibraryMutationStamp.TryMerge(
+                    first,
+                    second,
+                    rootSet,
+                    out LibraryMutationStamp? mergedNonOriginal,
+                    out string? nonOriginalFailure
+                )
+            );
+            Assert.Null(nonOriginalFailure);
+            Assert.NotNull(mergedNonOriginal);
+            Assert.True(mergedNonOriginal!.IsVersioned);
+            Assert.True(mergedNonOriginal.IsOriginalPathsCurrent);
+            Assert.False(mergedNonOriginal.IsCurrent);
+            Assert.Equal(
+                LibraryMutationStamp.UnversionedSnapshotReason,
+                mergedNonOriginal.GetCurrentRefusal(out _)
+            );
+
+            using (LibraryMutationBatch original = LibraryArchiveMutationGate.AcquireBatch([root]))
+            {
+                original.MarkMutationStarting();
+            }
+
+            LibraryMutationStamp third = LibraryMutationCoordinator.CaptureStamp(rootSet);
+            Assert.False(
+                LibraryMutationStamp.TryMerge(
+                    second,
+                    third,
+                    rootSet,
+                    out LibraryMutationStamp? mergedOriginal,
+                    out string? originalFailure
+                )
+            );
+            Assert.Null(mergedOriginal);
+            Assert.Equal(LibraryMutationStamp.ConflictReason, originalFailure);
+        }
+        finally
+        {
+            DeleteRoot(root);
+        }
+    }
+
     /// <summary>
     ///     The exposed collection must refuse a cast to either mutable storage type: a castable
     ///     <see cref="List{T}" /> or array backing would let a caller mutate the root set through

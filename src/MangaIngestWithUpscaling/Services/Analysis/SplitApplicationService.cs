@@ -28,7 +28,8 @@ public class SplitApplicationService(
     IFileSystem fileSystem,
     ILogger<SplitApplicationService> logger,
     IStringLocalizer<SplitApplicationService> localizer,
-    UnifiedTaskScheduler taskScheduler
+    UnifiedTaskScheduler taskScheduler,
+    IOriginalArchiveIndexCache? originalArchiveIndexCache = null
 ) : ISplitApplicationService
 {
     public async Task ApplySplitsAsync(
@@ -220,11 +221,14 @@ public class SplitApplicationService(
             // disposal remains the publication fallback for failures after the mutation is marked.
             librarySession = await LibraryMutationSession.TryAcquireAsync(
                 libraryRoots,
-                snapshot: null,
+                snapshot: originalArchiveIndexCache?.TryGetCurrent(library),
                 freshOriginalsLoader: ct =>
-                    OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct),
+                    originalArchiveIndexCache is not null
+                        ? originalArchiveIndexCache.GetOrLoadAsync(dbContext, library, ct)
+                        : OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, ct),
                 logger,
-                cancellationToken
+                cancellationToken,
+                reuseValidatedSnapshot: originalArchiveIndexCache is not null
             );
             if (librarySession is null)
             {

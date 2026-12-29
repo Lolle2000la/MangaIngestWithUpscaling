@@ -100,6 +100,7 @@ public sealed class LocalChapterRepairExecutor(IServiceProvider services)
         // gate. The preflight reloads the tracked chapter graph on each attempt and recomputes
         // paths, root/identity checks and protection decisions from those refreshed rows; the
         // refreshed values below are what the rest of the repair uses.
+        IOriginalArchiveIndexCache? indexCache = services.GetService<IOriginalArchiveIndexCache>();
         OriginalArchivePreflightEvaluation<RepairPreflightResult> evaluation =
             await OriginalArchiveProtectionPreflight.EvaluateAsync(
                 dbContext,
@@ -111,7 +112,8 @@ public sealed class LocalChapterRepairExecutor(IServiceProvider services)
                     ),
                 logger,
                 EvaluatePreflightAsync,
-                cancellationToken
+                cancellationToken,
+                indexCache: indexCache
             );
 
         if (!evaluation.Succeeded || evaluation.Index is null)
@@ -300,8 +302,15 @@ public sealed class LocalChapterRepairExecutor(IServiceProvider services)
             Library library = chapter.Manga!.Library;
             string?[] libraryRoots = [library.NotUpscaledLibraryPath, library.UpscaledLibraryPath];
             Func<OriginalArchiveIndex?> freshOriginalsLoader = () =>
-                OriginalArchiveIndex
-                    .LoadForLibraryAsync(dbContext, library, CancellationToken.None)
+                (
+                    indexCache is not null
+                        ? indexCache.GetOrLoadAsync(dbContext, library, CancellationToken.None)
+                        : OriginalArchiveIndex.LoadForLibraryAsync(
+                            dbContext,
+                            library,
+                            CancellationToken.None
+                        )
+                )
                     .GetAwaiter()
                     .GetResult();
             await PerformRepair(

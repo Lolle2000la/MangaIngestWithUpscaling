@@ -537,3 +537,36 @@ stage under the chapter gate only and revalidate under their own library session
   dual-provider passes (SQLite + PostgreSQL via Testcontainers), so a change passing locally on
   SQLite can still fail the PostgreSQL passes. Any local PostgreSQL run is a separate validation
   whose results are not claimed here.
+
+## Original-path generation split & singleton archive-index cache
+
+`LibraryMutationCoordinator` maintains two monotonic per-gate-key generation dictionaries under the
+same `Sync` lock:
+
+- **`Generations`** — advances on every publication (`OriginalArchivePaths` and `NonOriginalOnly`),
+  preserving full mutation visibility for scan source caches, `LibraryIndexWorkspace.SettleAsync`,
+  and existing callers.
+- **`OriginalPathGenerations`** — advances only when a publication has scope
+  `LibraryMutationScope.OriginalArchivePaths` (the fail-closed default for `Publish(rootSet)` and
+  parameterless `MarkMutationStarting()`).
+
+`LibraryMutationBatch.MarkNonOriginalMutationStarting()` (or
+`MarkMutationStarting(LibraryMutationScope.NonOriginalOnly)`) opts in strictly for mutations that
+cannot alter any original archive path, series title, chapter row path, or library root mapping
+(for example staging/publishing strictly under `UpscaledLibraryPath` via
+`ArchivePublishRequest.MutationScope`, or updating only `IsUpscaled`/`UpscalerProfileId`). If any
+call on the same batch marks `OriginalArchivePaths`, that scope wins and advances both maps.
+`LibraryMutationStamp` captures both maps atomically under `Sync`, and `OriginalArchiveIndex`
+validates against `OriginalPathGenerations` (falling back to `Generations` for manually
+constructed 2-arg stamps so they remain fail-closed). `OriginalArchiveIndex.Combine` merges
+`OriginalPathGenerations`, returning an original-path-only stamp when only `Generations` diverged
+due to a concurrent non-original write.
+
+`IOriginalArchiveIndexCache` / `OriginalArchiveIndexCache` is a DI-registered singleton holding at
+most one immutable `OriginalArchiveIndex` snapshot per `library.Id` (never storing
+`PathResolutionContext` or database contexts). Hits matching the exact `LibraryRootSet` and current
+`OriginalPathGenerations` return an isolated O(1) `Clone()` with zero DB queries and zero entry
+path resolutions; concurrent misses share one in-flight load per library, and incomplete, stale,
+root-mismatched, or concurrently invalidated loads are never cached. `OriginalArchiveProtectionPreflight`
+and the high-frequency upscale, repair, rename, split, and deletion callers route through this
+cache while keeping every existing validation and shared-read-lease invariant intact.

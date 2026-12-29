@@ -39,7 +39,8 @@ public sealed class PrepareRepairHandler(
     IMetadataHandlingService metadataHandling,
     IRepairService repairService,
     JobStagingStore stagingStore,
-    ILogger<PrepareRepairHandler> logger
+    ILogger<PrepareRepairHandler> logger,
+    IOriginalArchiveIndexCache? originalArchiveIndexCache = null
 ) : ITaskHandler<PrepareRepairTask>
 {
     public async Task<TaskOutcome> ExecuteAsync(
@@ -131,7 +132,8 @@ public sealed class PrepareRepairHandler(
                             )
                             : src;
                     },
-                    cancellationToken
+                    cancellationToken,
+                    indexCache: originalArchiveIndexCache
                 )
                 .ConfigureAwait(false);
 

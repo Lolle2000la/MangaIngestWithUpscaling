@@ -230,8 +230,11 @@ public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
                 );
             }
 
-            OriginalArchiveIndex protectedOriginals =
-                await OriginalArchiveIndex.LoadForLibraryAsync(
+            IOriginalArchiveIndexCache? indexCache =
+                services.GetService<IOriginalArchiveIndexCache>();
+            OriginalArchiveIndex protectedOriginals = indexCache is not null
+                ? await indexCache.GetOrLoadAsync(dbContext, originalLibrary, cancellationToken)
+                : await OriginalArchiveIndex.LoadForLibraryAsync(
                     dbContext,
                     originalLibrary,
                     cancellationToken
@@ -355,7 +358,8 @@ public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
                     ),
                 logger,
                 EvaluatePreflightAsync,
-                cancellationToken
+                cancellationToken,
+                indexCache: services.GetService<IOriginalArchiveIndexCache>()
             );
 
         if (!evaluation.Succeeded || evaluation.Index is null)
@@ -1295,10 +1299,19 @@ public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
                 currentLibrary.NotUpscaledLibraryPath,
                 currentLibrary.UpscaledLibraryPath
             );
+            IOriginalArchiveIndexCache? indexCache =
+                services.GetService<IOriginalArchiveIndexCache>();
             LibraryMutationSession? session = await LibraryMutationSession.TryAcquireAsync(
                 currentRoots,
                 protectedOriginals,
-                token => OriginalArchiveIndex.LoadForLibraryAsync(dbContext, currentLibrary, token),
+                token =>
+                    indexCache is not null
+                        ? indexCache.GetOrLoadAsync(dbContext, currentLibrary, token)
+                        : OriginalArchiveIndex.LoadForLibraryAsync(
+                            dbContext,
+                            currentLibrary,
+                            token
+                        ),
                 logger,
                 cancellationToken,
                 reuseValidatedSnapshot: true
@@ -1500,10 +1513,19 @@ public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
     )
     {
         string? publishDirectory = Path.GetDirectoryName(publishTarget);
+        bool publishTargetStrictlyUnderUpscaledRoot =
+            !string.IsNullOrWhiteSpace(publishLibrary.UpscaledLibraryPath)
+            && ArchiveFileSafety.IsStrictlyUnderDirectory(
+                publishTarget,
+                publishLibrary.UpscaledLibraryPath
+            );
+        LibraryMutationScope upscaledPublishScope = publishTargetStrictlyUnderUpscaledRoot
+            ? LibraryMutationScope.NonOriginalOnly
+            : LibraryMutationScope.OriginalArchivePaths;
         bool createdPublishDirectory = false;
         if (!string.IsNullOrEmpty(publishDirectory) && !Directory.Exists(publishDirectory))
         {
-            session.MarkMutationStarting();
+            session.MarkMutationStarting(upscaledPublishScope);
             fileSystem.CreateDirectory(publishDirectory);
             createdPublishDirectory = true;
         }
@@ -1622,7 +1644,8 @@ public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
                     publishLibrary.UpscaledLibraryPath!,
                     publishOriginals,
                     chapter.Id,
-                    ClassifyExistingTargetAsync
+                    ClassifyExistingTargetAsync,
+                    MutationScope: upscaledPublishScope
                 ),
                 fileSystem,
                 logger,
@@ -1807,11 +1830,18 @@ public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
                 publishOwnedTitles,
                 publishOriginals,
                 token =>
-                    OriginalArchiveIndex.LoadForLibraryAsync(
-                        dbContext,
-                        chapter.Manga?.Library ?? publishLibrary,
-                        token
-                    ),
+                {
+                    Library reconcileLibrary = chapter.Manga?.Library ?? publishLibrary;
+                    IOriginalArchiveIndexCache? cache =
+                        services.GetService<IOriginalArchiveIndexCache>();
+                    return cache is not null
+                        ? cache.GetOrLoadAsync(dbContext, reconcileLibrary, token)
+                        : OriginalArchiveIndex.LoadForLibraryAsync(
+                            dbContext,
+                            reconcileLibrary,
+                            token
+                        );
+                },
                 null,
                 session.Batch
             );
@@ -1852,7 +1882,7 @@ public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
             // Record the publish mutation on the session before the guarded write so the mutation
             // version is still published while the gate is held, including when the guarded write
             // finds the row was deleted/changed concurrently (files were already published).
-            session.MarkMutationStarting();
+            session.MarkNonOriginalMutationStarting();
             ChapterMarkUpscaledOutcome markOutcome =
                 await ChapterRowWriteGuard.TryMarkUpscaledAsync(
                     dbContext,

@@ -1974,7 +1974,8 @@ public partial class UpscalingDistributionService
                     ),
                 _logger,
                 EvaluateAssemblyPreflightAsync,
-                cancellationToken
+                cancellationToken,
+                indexCache: _originalArchiveIndexCache
             );
 
         if (!evaluation.Succeeded || evaluation.Index is null)
@@ -2208,11 +2209,16 @@ public partial class UpscalingDistributionService
             CancellationToken cancellationToken
         )
         {
-            OriginalArchiveIndex freshOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
-                dbContext,
-                chapter.Manga?.Library ?? library,
-                cancellationToken
-            );
+            Library targetLibrary = chapter.Manga?.Library ?? library;
+            OriginalArchiveIndex freshOriginals =
+                LibraryMutationValidation.TryValidateVersionedSnapshotForExactRootReuse(
+                    protectedOriginals,
+                    LibraryMutationValidation.ConfiguredRoots(targetLibrary),
+                    knownBatch: null,
+                    out _
+                )
+                    ? protectedOriginals
+                    : await LoadOriginalsForLibraryAsync(targetLibrary, cancellationToken);
             (bool verified, string? failureReason) =
                 await UpscaledChapterFileHelper.TryVerifyAdoptableTargetAsync(
                     fileSystem,
@@ -2271,9 +2277,19 @@ public partial class UpscalingDistributionService
                 );
             }
 
+            bool stagingTargetStrictlyUnderUpscaledRoot =
+                !string.IsNullOrWhiteSpace(library.UpscaledLibraryPath)
+                && ArchiveFileSafety.IsStrictlyUnderDirectory(
+                    destination,
+                    library.UpscaledLibraryPath
+                );
+            LibraryMutationScope stagingScope = stagingTargetStrictlyUnderUpscaledRoot
+                ? LibraryMutationScope.NonOriginalOnly
+                : LibraryMutationScope.OriginalArchivePaths;
+
             if (destinationDirectory is not null && !Directory.Exists(destinationDirectory))
             {
-                stagingBatch?.MarkMutationStarting();
+                stagingBatch?.MarkMutationStarting(stagingScope);
                 fileSystem.CreateDirectory(destinationDirectory);
                 createdDestinationDirectory = true;
             }
@@ -2288,7 +2304,7 @@ public partial class UpscalingDistributionService
                 destinationDirectory ?? Path.GetTempPath(),
                 $".upscaled_{pageContext.Task.Id}_{Guid.NewGuid():N}.tmp"
             );
-            stagingBatch?.MarkMutationStarting();
+            stagingBatch?.MarkMutationStarting(stagingScope);
             replacement = AtomicFileReplacement.BeginWithTempPath(destination, tempCbz, _logger);
 
             pageStreamSpool.Assemble(
@@ -2425,6 +2441,12 @@ public partial class UpscalingDistributionService
             // verified targets may be adopted (or replaced with a durable backup for an intentional
             // profile update) while unverified targets are preserved and the new output is staged
             // durably.
+            bool publishTargetStrictlyUnderUpscaledRoot =
+                !string.IsNullOrWhiteSpace(library.UpscaledLibraryPath)
+                && ArchiveFileSafety.IsStrictlyUnderDirectory(
+                    destination,
+                    library.UpscaledLibraryPath
+                );
             var publishRequest = new ArchivePublishRequest(
                 replacement.TempPath,
                 destination,
@@ -2432,8 +2454,10 @@ public partial class UpscalingDistributionService
                 protectedOriginals!,
                 chapter.Id,
                 ClassifyExistingTargetAsync,
-                FreshOriginalsLoader: token =>
-                    OriginalArchiveIndex.LoadForLibraryAsync(dbContext, library, token)
+                FreshOriginalsLoader: token => LoadOriginalsForLibraryAsync(library, token),
+                MutationScope: publishTargetStrictlyUnderUpscaledRoot
+                    ? LibraryMutationScope.NonOriginalOnly
+                    : LibraryMutationScope.OriginalArchivePaths
             );
             UpscaledFileReconciliationResult publishResult =
                 await ArchiveMutationBoundary.PublishStagedArchiveAsync(
@@ -2539,8 +2563,7 @@ public partial class UpscalingDistributionService
                             ownedSeriesTitles,
                             protectedOriginals!,
                             token =>
-                                OriginalArchiveIndex.LoadForLibraryAsync(
-                                    dbContext,
+                                LoadOriginalsForLibraryAsync(
                                     chapter.Manga?.Library ?? library,
                                     token
                                 )
@@ -2573,7 +2596,7 @@ public partial class UpscalingDistributionService
                         );
                     if (markOutcome == ChapterMarkUpscaledOutcome.Updated)
                     {
-                        markBatch.MarkMutationStarting();
+                        markBatch.MarkNonOriginalMutationStarting();
                         markBatch.PublishMutationVersion();
                         // The output is published, reconciled and the row marked: the per-page rows
                         // can now be persisted. Nothing is written on a failed publish/mark — those
@@ -2612,12 +2635,10 @@ public partial class UpscalingDistributionService
                     {
                         try
                         {
-                            OriginalArchiveIndex markOriginals =
-                                await OriginalArchiveIndex.LoadForLibraryAsync(
-                                    dbContext,
-                                    markLibrary,
-                                    CancellationToken.None
-                                );
+                            OriginalArchiveIndex markOriginals = await LoadOriginalsForLibraryAsync(
+                                markLibrary,
+                                CancellationToken.None
+                            );
                             ArchiveDecision deleteDecision =
                                 await ArchiveMutationBoundary.DeleteFileWithHeldLibraryGateAsync(
                                     markBatch,
@@ -3402,7 +3423,8 @@ public partial class UpscalingDistributionService
                     ),
                 _logger,
                 EvaluateRepairAssemblyPreflightAsync,
-                cancellationToken
+                cancellationToken,
+                indexCache: _originalArchiveIndexCache
             );
 
         if (!evaluation.Succeeded || evaluation.Index is null)

@@ -7,6 +7,7 @@ using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.Analysis;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services.Analysis;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
@@ -51,13 +52,24 @@ public partial class UpscalingDistributionService(
     JobStagingStore jobStagingStore,
     WorkerSettingsService? workerSettings = null,
     IServiceScopeFactory? scopeFactory = null,
-    IHostApplicationLifetime? hostLifetime = null
+    IHostApplicationLifetime? hostLifetime = null,
+    IOriginalArchiveIndexCache? originalArchiveIndexCache = null
 ) : UpscalingService.UpscalingServiceBase
 {
     private readonly ILogger<UpscalingDistributionService> _logger = logger;
     private readonly UpscalerConfig _upscalerConfig = upscalerConfig.Value;
     private readonly IDeletionMarkerQuery _deletionMarkers = deletionMarkers;
+    private readonly IOriginalArchiveIndexCache? _originalArchiveIndexCache =
+        originalArchiveIndexCache;
     private readonly PageStreamFinalizer _pageStreamFinalizer = new(pageStreamSpool, logger);
+
+    private Task<OriginalArchiveIndex> LoadOriginalsForLibraryAsync(
+        Library targetLibrary,
+        CancellationToken cancellationToken
+    ) =>
+        _originalArchiveIndexCache is not null
+            ? _originalArchiveIndexCache.GetOrLoadAsync(dbContext, targetLibrary, cancellationToken)
+            : OriginalArchiveIndex.LoadForLibraryAsync(dbContext, targetLibrary, cancellationToken);
 
     public override async Task<CheckConnectionResponse> CheckConnection(
         CheckConnectionRequest request,

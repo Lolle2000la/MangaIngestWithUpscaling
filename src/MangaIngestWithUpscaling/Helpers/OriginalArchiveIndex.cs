@@ -229,7 +229,7 @@ public sealed class OriginalArchiveIndex
             return $"the original archive index is incomplete ({FailureReason ?? "unknown load failure"})";
         }
 
-        string? reason = _stamp.GetCurrentRefusal(out versionChanged);
+        string? reason = _stamp.GetOriginalPathsCurrentRefusal(out versionChanged);
         if (reason is not null && versionChanged)
         {
             Invalidate();
@@ -1376,11 +1376,17 @@ public sealed class OriginalArchiveIndex
             );
         }
 
+        LibraryRootSet combinedRoots = LibraryRootSet.Union(
+            first.MutationStamp.RootSet,
+            second.MutationStamp.RootSet,
+            requiredLibraryRoots
+        );
         if (
-            !LibraryMutationStamp.TryMergeGenerations(
-                first.MutationStamp.Generations,
-                second.MutationStamp.Generations,
-                out IReadOnlyDictionary<string, long>? merged,
+            !LibraryMutationStamp.TryMerge(
+                first.MutationStamp,
+                second.MutationStamp,
+                combinedRoots,
+                out LibraryMutationStamp? combinedStamp,
                 out string? conflictFailure
             )
         )
@@ -1414,13 +1420,7 @@ public sealed class OriginalArchiveIndex
             );
         }
 
-        LibraryRootSet combinedRoots = LibraryRootSet.Union(
-            first.MutationStamp.RootSet,
-            second.MutationStamp.RootSet,
-            requiredLibraryRoots
-        );
-        LibraryMutationStamp combinedStamp = LibraryMutationStamp.Create(combinedRoots, merged!);
-        if (!combinedStamp.Covers(combinedRoots))
+        if (!combinedStamp!.Covers(combinedRoots))
         {
             return Incomplete(UncoveredSnapshotRootReason);
         }

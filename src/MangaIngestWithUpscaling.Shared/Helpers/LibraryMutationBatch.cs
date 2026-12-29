@@ -25,6 +25,7 @@ public sealed class LibraryMutationBatch : IDisposable, IAsyncDisposable
     private readonly object _stateSync = new();
 
     private int _mutationStarted;
+    private int _originalMutationStarted;
     private int _versionPublished;
     private int _disposed;
 
@@ -64,18 +65,43 @@ public sealed class LibraryMutationBatch : IDisposable, IAsyncDisposable
     public bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
     /// <summary>
-    ///     Records that this batch may mutate the library. Idempotent, and does not advance the
-    ///     mutation version yet so nested evaluations under the same held-gate batch still see the
-    ///     versions the batch's index was loaded with. Call immediately before the first destructive
-    ///     filesystem or database write.
+    ///     Records that this batch may mutate the library with default
+    ///     <see cref="LibraryMutationScope.OriginalArchivePaths" /> scope. Idempotent, and does not
+    ///     advance the mutation version yet so nested evaluations under the same held-gate batch
+    ///     still see the versions the batch's index was loaded with. Call immediately before the
+    ///     first destructive filesystem or database write.
     /// </summary>
     /// <exception cref="ObjectDisposedException">The batch has been disposed.</exception>
-    public void MarkMutationStarting()
+    public void MarkMutationStarting() =>
+        MarkMutationStarting(LibraryMutationScope.OriginalArchivePaths);
+
+    /// <summary>
+    ///     Records that this batch may mutate the library, but strictly outside any original
+    ///     archive path, series title, chapter row path or library root mapping. Disposal advances
+    ///     <c>Generations</c> while leaving <c>OriginalPathGenerations</c> untouched unless another
+    ///     call in this batch marks <see cref="LibraryMutationScope.OriginalArchivePaths" />.
+    /// </summary>
+    /// <exception cref="ObjectDisposedException">The batch has been disposed.</exception>
+    public void MarkNonOriginalMutationStarting() =>
+        MarkMutationStarting(LibraryMutationScope.NonOriginalOnly);
+
+    /// <summary>
+    ///     Records that this batch may mutate the library with the specified <paramref name="scope" />.
+    ///     If both <see cref="LibraryMutationScope.NonOriginalOnly" /> and
+    ///     <see cref="LibraryMutationScope.OriginalArchivePaths" /> are marked on the same batch,
+    ///     <see cref="LibraryMutationScope.OriginalArchivePaths" /> wins on publication.
+    /// </summary>
+    /// <exception cref="ObjectDisposedException">The batch has been disposed.</exception>
+    public void MarkMutationStarting(LibraryMutationScope scope)
     {
         lock (_stateSync)
         {
             ObjectDisposedException.ThrowIf(_disposed != 0, this);
             _mutationStarted = 1;
+            if (scope == LibraryMutationScope.OriginalArchivePaths)
+            {
+                _originalMutationStarted = 1;
+            }
         }
     }
 
@@ -239,7 +265,14 @@ public sealed class LibraryMutationBatch : IDisposable, IAsyncDisposable
         // whole root set advancing together while the held gate blocks competing writers. The flag
         // is only set after publication succeeds, so a throwing publish stays retryable by an
         // explicit caller (disposal still releases the lease either way).
-        LibraryMutationCoordinator.Publish(_rootSet);
+        // Only publish NonOriginalOnly when the batch explicitly opted into it (and never also
+        // marked OriginalArchivePaths). Direct PublishMutationVersion() calls on an unmarked
+        // batch must remain fail-closed as OriginalArchivePaths.
+        LibraryMutationScope scope =
+            _mutationStarted != 0 && _originalMutationStarted == 0
+                ? LibraryMutationScope.NonOriginalOnly
+                : LibraryMutationScope.OriginalArchivePaths;
+        LibraryMutationCoordinator.Publish(_rootSet, scope);
         _versionPublished = 1;
     }
 }

@@ -70,6 +70,7 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
         >();
         var fileSystem = services.GetRequiredService<IFileSystem>();
         IDeletionMarkerQuery deletionMarkers = services.GetRequiredService<IDeletionMarkerQuery>();
+        IOriginalArchiveIndexCache? indexCache = services.GetService<IOriginalArchiveIndexCache>();
 
         var dbContext = services.GetRequiredService<ApplicationDbContext>();
         Chapter? chapter;
@@ -270,7 +271,8 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
 
                     return Task.FromResult(new SeriesTaskPreflightValue(combinedOriginals, null));
                 },
-                cancellationToken
+                cancellationToken,
+                indexCache: indexCache
             );
         }
 
@@ -318,11 +320,17 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
                         ApplicationDbContext currentLoadContext = CreateFreshContext(dbContext)
                     )
                     {
-                        currentOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
-                            currentLoadContext,
-                            currentLibrary,
-                            ct
-                        );
+                        currentOriginals = indexCache is not null
+                            ? await indexCache.GetOrLoadAsync(
+                                currentLoadContext,
+                                currentLibrary,
+                                ct
+                            )
+                            : await OriginalArchiveIndex.LoadForLibraryAsync(
+                                currentLoadContext,
+                                currentLibrary,
+                                ct
+                            );
                     }
 
                     if (sourceLibrary is null)
@@ -335,11 +343,17 @@ public class RenameUpscaledChaptersSeriesTask : BaseTask, IChapterTask
                         ApplicationDbContext sourceLoadContext = CreateFreshContext(dbContext)
                     )
                     {
-                        sourceOriginals = await OriginalArchiveIndex.LoadForLibraryAsync(
-                            sourceLoadContext,
-                            sourceLibrary.Library,
-                            ct
-                        );
+                        sourceOriginals = indexCache is not null
+                            ? await indexCache.GetOrLoadAsync(
+                                sourceLoadContext,
+                                sourceLibrary.Library,
+                                ct
+                            )
+                            : await OriginalArchiveIndex.LoadForLibraryAsync(
+                                sourceLoadContext,
+                                sourceLibrary.Library,
+                                ct
+                            );
                     }
 
                     string?[] combinedRoots = LibraryMutationValidation
