@@ -176,12 +176,14 @@ public class IdleShutdownTests
     }
 
     [Fact]
-    public async Task Processor_UnavailableAndBusyStreaming_DoNotTriggerIdleShutdown()
+    public async Task Processor_Unavailable_WhenPauseOptInEnabled_DoesNotTriggerIdleShutdown()
     {
         var clock = new ManualTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
         var runner = Substitute.For<IIdleCallbackRunner>();
         var lifetime = Substitute.For<IHostApplicationLifetime>();
-        var config = Options.Create(new WorkerConfig { IdleShutdownSeconds = 1 });
+        var config = Options.Create(
+            new WorkerConfig { IdleShutdownSeconds = 1, PauseIdleTimerOnUnavailable = true }
+        );
         var coordinator = new IdleShutdownCoordinator(
             config,
             runner,
@@ -211,6 +213,65 @@ public class IdleShutdownTests
             Assert.Null(coordinator.IdleSinceUtc);
             lifetime.DidNotReceive().StopApplication();
             await runner.DidNotReceiveWithAnyArgs().RunAsync(default!, CancellationToken.None);
+        }
+        finally
+        {
+            await processor.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    public async Task Processor_Unavailable_ByDefault_TriggersIdleShutdown()
+    {
+        var clock = new ManualTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        var triggered = new TaskCompletionSource(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var runner = Substitute.For<IIdleCallbackRunner>();
+        runner
+            .RunAsync(Arg.Any<WorkerConfig>(), Arg.Any<CancellationToken>())
+            .Returns(_ =>
+            {
+                triggered.TrySetResult();
+                return Task.CompletedTask;
+            });
+        var lifetime = Substitute.For<IHostApplicationLifetime>();
+        var config = Options.Create(new WorkerConfig { IdleShutdownSeconds = 10 });
+        var coordinator = new IdleShutdownCoordinator(
+            config,
+            runner,
+            Substitute.For<ILogger<IdleShutdownCoordinator>>(),
+            clock
+        );
+
+        var unavailableClaim = new FuncTaskClaimSource(_ =>
+            throw new RpcException(new Status(StatusCode.Unavailable, "server restarting"))
+        );
+
+        RemoteTaskProcessor processor = CreateProcessor(
+            unavailableClaim,
+            coordinator,
+            lifetime,
+            config
+        );
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        await processor.StartAsync(cts.Token);
+        try
+        {
+            for (int i = 0; i < 40 && coordinator.IdleSinceUtc is null; i++)
+            {
+                await Task.Delay(50, TestContext.Current.CancellationToken);
+            }
+
+            Assert.NotNull(coordinator.IdleSinceUtc);
+            clock.Advance(TimeSpan.FromSeconds(11));
+
+            await triggered.Task.WaitAsync(
+                TimeSpan.FromSeconds(10),
+                TestContext.Current.CancellationToken
+            );
+            lifetime.Received(1).StopApplication();
         }
         finally
         {

@@ -47,10 +47,13 @@ For ephemeral workers (such as rented GPUs), the worker can automatically invoke
 - `WorkerConfig:IdleCallbackBody` (`Ingest_WorkerConfig__IdleCallbackBody`, optional): Optional JSON request body (supports `$VAR` / `${VAR}` expansion).
 - `WorkerConfig:IdleCallbackCommand` (`Ingest_WorkerConfig__IdleCallbackCommand`, optional): Optional shell command executed after the HTTP callback via `/bin/sh -c` on Linux/macOS (`cmd.exe /c` on Windows), inheriting environment variables.
 - `WorkerConfig:RequireTaskBeforeIdleShutdown` (`Ingest_WorkerConfig__RequireTaskBeforeIdleShutdown`, optional, default `false`): When `true`, the idle timer only starts after at least one task has been claimed.
+- `WorkerConfig:PauseIdleTimerDuringQuietHours` (`Ingest_WorkerConfig__PauseIdleTimerDuringQuietHours`, optional, default `false`): When `true`, pauses/resets the idle timer during quiet hours. Left `false` by default so rented GPU instances do not stay billed across quiet windows.
+- `WorkerConfig:PauseIdleTimerWhenServerPaused` (`Ingest_WorkerConfig__PauseIdleTimerWhenServerPaused`, optional, default `false`): When `true`, pauses/resets the idle timer while paused from the server UI.
+- `WorkerConfig:PauseIdleTimerOnUnavailable` (`Ingest_WorkerConfig__PauseIdleTimerOnUnavailable`, optional, default `false`): When `true`, pauses/resets the idle timer on transient server unavailability (`StatusCode.Unavailable`) or fetch errors.
 - `WorkerConfig:IdleCallbackTimeoutSeconds` (`Ingest_WorkerConfig__IdleCallbackTimeoutSeconds`, optional, default `30`): Per-attempt timeout in seconds for HTTP and shell callbacks.
 - `WorkerConfig:IdleCallbackRetries` (`Ingest_WorkerConfig__IdleCallbackRetries`, optional, default `3`): Maximum attempts per callback with exponential backoff on transient failures, non-2xx responses, or non-zero exit codes.
 
-True idle is measured only when no task is returned, nothing is streaming or prefetched, and the internal stream queue is empty. Quiet hours, server pauses, and transient server unavailability (`StatusCode.Unavailable`) reset the idle clock and do not trigger shutdown. Setting `IdleShutdownSeconds` with neither `IdleCallbackUrl` nor `IdleCallbackCommand` simply triggers graceful shutdown (`StopApplication()`).
+True idle is measured only when no task is returned, nothing is streaming or prefetched, and the internal stream queue is empty. By default, quiet hours, server-side worker pauses, and transient server unavailability (`StatusCode.Unavailable`) **continue** counting toward idle shutdown to avoid unexpected billing on rented GPUs; enable the `PauseIdleTimer*` options above if you want to opt in to pausing the timer for those conditions. Setting `IdleShutdownSeconds` with neither `IdleCallbackUrl` nor `IdleCallbackCommand` simply triggers graceful shutdown (`StopApplication()`).
 
 Example for vast.ai (destroying the instance after 5 minutes of idle):
 

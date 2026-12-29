@@ -373,26 +373,37 @@ public class RemoteTaskProcessor(
     ///     gRPC client it holds) alive for the whole window; only singletons are resolved from it.
     ///     </para>
     /// </summary>
-    private async Task WaitForQuietHoursAsync(CancellationToken stoppingToken)
+    private async Task<bool> WaitForQuietHoursAsync(CancellationToken stoppingToken)
     {
         using var scope = serviceScopeFactory.CreateScope();
         var quietHours = scope.ServiceProvider.GetRequiredService<IQuietHoursGate>();
         var quietHoursOptions = scope.ServiceProvider.GetService<IOptions<QuietHoursConfig>>();
+        var logger = scope.ServiceProvider.GetRequiredService<ILogger<RemoteTaskProcessor>>();
 
-        while (
-            runtimeSettings is not null
-            && (
-                runtimeSettings.IsPauseRequested
-                || (
-                    runtimeSettings.Current?.ManualJobsBypassQuietHours != true
-                    && runtimeSettings.IsQuietNow(
-                        quietHoursOptions?.Value ?? new QuietHoursConfig()
-                    )
-                )
-            )
-        )
+        while (runtimeSettings is not null)
         {
-            idleShutdown?.ResetIdle();
+            bool serverPaused = runtimeSettings.IsPauseRequested;
+            bool runtimeQuiet =
+                !serverPaused
+                && runtimeSettings.Current?.ManualJobsBypassQuietHours != true
+                && runtimeSettings.IsQuietNow(quietHoursOptions?.Value ?? new QuietHoursConfig());
+            if (!serverPaused && !runtimeQuiet)
+            {
+                break;
+            }
+
+            bool pauseIdle = serverPaused
+                ? workerConfig?.Value.PauseIdleTimerWhenServerPaused == true
+                : workerConfig?.Value.PauseIdleTimerDuringQuietHours == true;
+            if (pauseIdle)
+            {
+                idleShutdown?.ResetIdle();
+            }
+            else if (await CheckIdleShutdownAsync(logger, stoppingToken))
+            {
+                return true;
+            }
+
             await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
         }
 
@@ -400,7 +411,7 @@ public class RemoteTaskProcessor(
         // the server gates non-manual jobs per worker and returns only Manual jobs.
         if (runtimeSettings?.Current?.ManualJobsBypassQuietHours == true)
         {
-            return;
+            return false;
         }
 
         // One value: the flag and the resume time come from the same clock read, so the log cannot
@@ -412,20 +423,15 @@ public class RemoteTaskProcessor(
             if (_quietHoursPaused)
             {
                 _quietHoursPaused = false;
-                scope
-                    .ServiceProvider.GetRequiredService<ILogger<RemoteTaskProcessor>>()
-                    .LogInformation("Task claiming resumed");
+                logger.LogInformation("Task claiming resumed");
             }
 
-            return;
+            return false;
         }
 
         if (!_quietHoursPaused)
         {
             _quietHoursPaused = true;
-            ILogger<RemoteTaskProcessor> logger = scope.ServiceProvider.GetRequiredService<
-                ILogger<RemoteTaskProcessor>
-            >();
             if (state.ResumeAtLocal is TimeOnly resume)
             {
                 logger.LogInformation(
@@ -440,8 +446,26 @@ public class RemoteTaskProcessor(
             }
         }
 
-        idleShutdown?.ResetIdle();
-        await quietHours.WaitUntilNotQuietAsync(stoppingToken);
+        if (workerConfig?.Value.PauseIdleTimerDuringQuietHours == true)
+        {
+            idleShutdown?.ResetIdle();
+            await quietHours.WaitUntilNotQuietAsync(stoppingToken);
+            return false;
+        }
+
+        // Check idle shutdown periodically while waiting out quiet hours so rented instances
+        // do not keep billing for the entire quiet window unless explicitly opted in.
+        while (quietHours.Current.IsQuiet)
+        {
+            if (await CheckIdleShutdownAsync(logger, stoppingToken))
+            {
+                return true;
+            }
+
+            await Task.Delay(TimeSpan.FromSeconds(5), stoppingToken);
+        }
+
+        return false;
     }
 
     /// <summary>
@@ -476,7 +500,10 @@ public class RemoteTaskProcessor(
                 // straight on to the claim in this same iteration, and nothing would re-signal the
                 // loop. The wait sits before the per-fetch scope so a multi-hour pause does not keep
                 // that scope (and its gRPC client) alive.
-                await WaitForQuietHoursAsync(stoppingToken);
+                if (await WaitForQuietHoursAsync(stoppingToken))
+                {
+                    return;
+                }
 
                 using var scope = serviceScopeFactory.CreateScope();
                 var logger = scope.ServiceProvider.GetRequiredService<
@@ -506,8 +533,15 @@ public class RemoteTaskProcessor(
                     {
                         if (e.StatusCode == StatusCode.Unavailable)
                         {
-                            // A server restart or network blip must not count toward idle shutdown.
-                            idleShutdown?.ResetIdle();
+                            if (workerConfig?.Value.PauseIdleTimerOnUnavailable == true)
+                            {
+                                idleShutdown?.ResetIdle();
+                            }
+                            else if (await CheckIdleShutdownAsync(logger, stoppingToken))
+                            {
+                                return;
+                            }
+
                             if (!loggedUnavailable)
                             {
                                 logger.LogWarning(
@@ -692,16 +726,33 @@ public class RemoteTaskProcessor(
             }
             catch (Exception ex)
             {
-                idleShutdown?.ResetIdle();
                 _fetchSignals!.Writer.TryWrite(false);
                 // Resolve a logger here: the per-iteration scope logger is declared inside the try and
                 // is not in scope in the catch. Without this the cause of a failing fetch is invisible.
+                bool shouldStop = false;
                 using (var scope = serviceScopeFactory.CreateScope())
                 {
                     var logger = scope.ServiceProvider.GetRequiredService<
                         ILogger<RemoteTaskProcessor>
                     >();
-                    logger.LogError(ex, "Failed to fetch a task; will retry.");
+                    if (workerConfig?.Value.PauseIdleTimerOnUnavailable == true)
+                    {
+                        idleShutdown?.ResetIdle();
+                    }
+                    else
+                    {
+                        shouldStop = await CheckIdleShutdownAsync(logger, stoppingToken);
+                    }
+
+                    if (!shouldStop)
+                    {
+                        logger.LogError(ex, "Failed to fetch a task; will retry.");
+                    }
+                }
+
+                if (shouldStop)
+                {
+                    return;
                 }
 
                 // Soft failure; wait a bit before next signal consumption

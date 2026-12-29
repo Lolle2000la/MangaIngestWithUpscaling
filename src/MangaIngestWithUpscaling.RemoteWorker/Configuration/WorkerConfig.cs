@@ -52,6 +52,24 @@ public class WorkerConfig
     /// <summary>When true, the idle shutdown timer only arms after at least one task has been claimed.</summary>
     public bool RequireTaskBeforeIdleShutdown { get; set; }
 
+    /// <summary>
+    ///     When true, pauses/resets the idle shutdown timer while the worker is paused by quiet hours.
+    ///     Defaults to <see langword="false"/> so rented GPU instances do not stay billed during quiet windows.
+    /// </summary>
+    public bool PauseIdleTimerDuringQuietHours { get; set; }
+
+    /// <summary>
+    ///     When true, pauses/resets the idle shutdown timer while the worker is paused from the server UI.
+    ///     Defaults to <see langword="false"/> so rented GPU instances do not stay billed if left paused.
+    /// </summary>
+    public bool PauseIdleTimerWhenServerPaused { get; set; }
+
+    /// <summary>
+    ///     When true, pauses/resets the idle shutdown timer on transient server unavailability or fetch errors.
+    ///     Defaults to <see langword="false"/> so rented GPU instances terminate instead of idling on outages.
+    /// </summary>
+    public bool PauseIdleTimerOnUnavailable { get; set; }
+
     /// <summary>Per-attempt timeout in seconds for idle callbacks.</summary>
     public int IdleCallbackTimeoutSeconds { get; set; } = 30;
 
