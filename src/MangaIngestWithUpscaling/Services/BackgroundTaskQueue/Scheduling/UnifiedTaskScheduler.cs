@@ -367,7 +367,7 @@ public class UnifiedTaskScheduler : IDisposable
                 && entry.Reg.Kind != WorkerKind.Remote
             )
             {
-                throw new InvalidOperationException(
+                throw new NonRemoteWorkerException(
                     $"Worker '{workerId}' is not a remote worker and cannot be disconnected."
                 );
             }
@@ -1309,21 +1309,28 @@ public class UnifiedTaskScheduler : IDisposable
                 {
                     // Worker disconnected or re-registered while the DB claim was in flight;
                     // revert the exact claimed attempt back to Pending so it is not stranded.
-                    await TryRevertClaimedRowAsync(
-                            dbContext,
-                            candidate.Id,
-                            worker.WorkerId,
-                            nextAttempt,
-                            CancellationToken.None
-                        )
-                        .ConfigureAwait(false);
-                    _lockTable.ReleaseTaskLocks(candidate.Id);
-                    lock (_stateLock)
+                    try
                     {
-                        group.Release(candidate.Id);
+                        await TryRevertClaimedRowAsync(
+                                dbContext,
+                                candidate.Id,
+                                worker.WorkerId,
+                                nextAttempt,
+                                CancellationToken.None
+                            )
+                            .ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        _lockTable.ReleaseTaskLocks(candidate.Id);
+                        lock (_stateLock)
+                        {
+                            group.Release(candidate.Id);
+                        }
+
+                        SignalWorkAvailable();
                     }
 
-                    SignalWorkAvailable();
                     return null;
                 }
 
@@ -1398,18 +1405,25 @@ public class UnifiedTaskScheduler : IDisposable
 
                 if (!insertedLease)
                 {
-                    await TryRevertClaimedRowAsync(
-                            dbContext,
-                            candidate.Id,
-                            worker.WorkerId,
-                            nextAttempt,
-                            CancellationToken.None
-                        )
-                        .ConfigureAwait(false);
-                    _lockTable.ReleaseTaskLocks(candidate.Id);
-                    lease.Released.TrySetResult();
-                    lease.DisposeCts();
-                    SignalWorkAvailable();
+                    try
+                    {
+                        await TryRevertClaimedRowAsync(
+                                dbContext,
+                                candidate.Id,
+                                worker.WorkerId,
+                                nextAttempt,
+                                CancellationToken.None
+                            )
+                            .ConfigureAwait(false);
+                    }
+                    finally
+                    {
+                        _lockTable.ReleaseTaskLocks(candidate.Id);
+                        lease.Released.TrySetResult();
+                        lease.DisposeCts();
+                        SignalWorkAvailable();
+                    }
+
                     return null;
                 }
 
@@ -3444,4 +3458,7 @@ public class UnifiedTaskScheduler : IDisposable
 
         public void Dispose() { }
     }
+
+    internal sealed class NonRemoteWorkerException(string message)
+        : InvalidOperationException(message);
 }

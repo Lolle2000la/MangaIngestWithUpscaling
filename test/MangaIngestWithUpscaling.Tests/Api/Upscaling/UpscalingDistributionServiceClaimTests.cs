@@ -480,6 +480,64 @@ public sealed class UpscalingDistributionServiceClaimTests : IAsyncDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task DisconnectWorker_AfterGetTaskForWorkerAsync_UntracksReleasedTaskFromProcessor()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        const string workerId = "tracked-remote-worker";
+        await _taskQueue.EnqueueAsync(
+            new UpscalePagesTask { ChapterId = _chapterId, UpscalerProfileId = 1 }
+        );
+        int taskId = _taskQueue.GetUpscaleSnapshot().Single().Id;
+        var serviceCts = new CancellationTokenSource();
+
+        _scheduler.RegisterWorker(
+            new WorkerRegistration
+            {
+                WorkerId = workerId,
+                GroupId = $"remote:{workerId}",
+                Kind = WorkerKind.Remote,
+                DisplayName = "Tracked Remote",
+                Capabilities = new HashSet<string>(StringComparer.Ordinal)
+                {
+                    TaskCapabilities.MlUpscale,
+                },
+                GroupCapacity = 1,
+                MaxHeavyInGroup = 1,
+                ReservedLightSlotsInGroup = 0,
+                ObeysQuietHours = false,
+                LeaseDuration = TimeSpan.FromMinutes(1),
+            }
+        );
+
+        await _processor.StartAsync(serviceCts.Token);
+        try
+        {
+            PersistedTask? claimed = await _processor.GetTaskForWorkerAsync(workerId, ct);
+            Assert.NotNull(claimed);
+            Assert.Equal(taskId, claimed.Id);
+            Assert.True(_processor.IsRunningRemotely(taskId));
+
+            UpscalingDistributionService service = CreateService();
+            DisconnectWorkerResponse response = await service.DisconnectWorker(
+                new DisconnectWorkerRequest { WorkerId = workerId, Reason = "shutdown" },
+                Substitute.For<ServerCallContext>()
+            );
+
+            Assert.True(response.Acknowledged);
+            Assert.Equal(1, response.ReleasedTasks);
+            Assert.False(_processor.IsRunningRemotely(taskId));
+            Assert.False(_scheduler.IsWorkerOnline(workerId));
+            Assert.Equal(PersistedTaskStatus.Pending, await GetStatusAsync(taskId));
+        }
+        finally
+        {
+            await serviceCts.CancelAsync();
+            await _processor.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task RemoveFromRunningTasks_GuardsByWorkerIdAndAttempt()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

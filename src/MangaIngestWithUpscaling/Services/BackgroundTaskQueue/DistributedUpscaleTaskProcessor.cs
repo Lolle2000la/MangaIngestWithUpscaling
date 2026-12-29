@@ -338,15 +338,25 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
 
         using (_lock.EnterScope())
         {
-            if (
-                !runningTasks.TryGetValue(taskId, out PersistedTask? tracked)
-                || !string.Equals(
-                    tracked.AssignedWorkerId,
-                    expectedWorkerId,
-                    StringComparison.Ordinal
-                )
-                || (expectedAttempt.HasValue && tracked.Attempt != expectedAttempt.Value)
-            )
+            if (!runningTasks.TryGetValue(taskId, out PersistedTask? tracked))
+            {
+                return false;
+            }
+
+            bool sameOwner =
+                string.Equals(tracked.AssignedWorkerId, expectedWorkerId, StringComparison.Ordinal)
+                && (!expectedAttempt.HasValue || tracked.Attempt == expectedAttempt.Value);
+            // GetTaskForWorkerAsync stores the shared lease.Task reference; ReleaseTaskForPauseAsync
+            // clears AssignedWorkerId and sets Status = Pending before DisconnectWorkerAsync invokes
+            // onTaskReleased. Matching the exact Attempt ensures we only untrack that released task
+            // and never a newer claim (which has Attempt + 1 and a non-null AssignedWorkerId).
+            bool justReleasedSameAttempt =
+                expectedAttempt.HasValue
+                && tracked.Attempt == expectedAttempt.Value
+                && tracked.AssignedWorkerId is null
+                && tracked.Status == PersistedTaskStatus.Pending;
+
+            if (!sameOwner && !justReleasedSameAttempt)
             {
                 return false;
             }

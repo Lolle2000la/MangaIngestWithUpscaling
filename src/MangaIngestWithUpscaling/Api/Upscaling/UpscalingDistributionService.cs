@@ -375,7 +375,7 @@ public partial class UpscalingDistributionService(
                     taskProcessor.RemoveFromRunningTasks(taskId, request.WorkerId, attempt)
             );
         }
-        catch (InvalidOperationException ex)
+        catch (UnifiedTaskScheduler.NonRemoteWorkerException ex)
         {
             context.Status = new Status(StatusCode.InvalidArgument, ex.Message);
             return new DisconnectWorkerResponse { Acknowledged = false, ReleasedTasks = 0 };
