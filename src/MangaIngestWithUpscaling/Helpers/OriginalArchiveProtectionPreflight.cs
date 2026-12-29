@@ -101,6 +101,12 @@ internal static class OriginalArchiveProtectionPreflight
     internal const int MaxLoadAttempts = 3;
 
     /// <summary>
+    ///     Maximum number of shared-read-lease fallback attempts when library roots or ids keep
+    ///     changing while the fallback waits for or holds the read lease.
+    /// </summary>
+    internal const int MaxLeasedAttempts = 3;
+
+    /// <summary>
     ///     Refusal reason used when the protected original archive index could not be loaded and
     ///     validated as current under the library mutation gate.
     /// </summary>
@@ -200,15 +206,20 @@ internal static class OriginalArchiveProtectionPreflight
             )
             {
                 index.Invalidate();
-                if (IsStaleMutationReason(preReason) && attempt < MaxLoadAttempts)
+                if (IsStaleMutationReason(preReason))
                 {
-                    logger.LogDebug(
-                        "Reloading the protected original archive index for library {LibraryId} because a library-wide mutation completed while the preflight index was loading (attempt {Attempt} of {MaxAttempts}).",
-                        library.Id,
-                        attempt + 1,
-                        MaxLoadAttempts
-                    );
-                    continue;
+                    if (attempt < MaxLoadAttempts)
+                    {
+                        logger.LogDebug(
+                            "Reloading the protected original archive index for library {LibraryId} because a library-wide mutation completed while the preflight index was loading (attempt {Attempt} of {MaxAttempts}).",
+                            library.Id,
+                            attempt + 1,
+                            MaxLoadAttempts
+                        );
+                        continue;
+                    }
+
+                    break;
                 }
 
                 string failureReason = CanonicalRefusalReason(preReason);
@@ -259,18 +270,7 @@ internal static class OriginalArchiveProtectionPreflight
                     continue;
                 }
 
-                string staleReason = CanonicalRefusalReason(
-                    LibraryMutationStamp.StaleLibraryMutationReason
-                );
-                logger.LogWarning(
-                    "Refusing the protected original archive index for library {LibraryId} because it could not be validated as current for the library-wide mutation preflight: {Reason}.",
-                    refreshedLibrary.Id,
-                    staleReason
-                );
-                return OriginalArchivePreflightEvaluation<T>.FailureForLibrary(
-                    refreshedLibrary.Id,
-                    staleReason
-                );
+                break;
             }
 
             library = refreshedLibrary;
@@ -318,18 +318,23 @@ internal static class OriginalArchiveProtectionPreflight
                 }
 
                 index.Invalidate();
-                retry = IsStaleMutationReason(postReason) && attempt < MaxLoadAttempts;
+                retry = IsStaleMutationReason(postReason);
             }
 
             if (retry)
             {
-                logger.LogDebug(
-                    "Reloading the protected original archive index for library {LibraryId} because a library-wide mutation completed while the preflight was evaluated (attempt {Attempt} of {MaxAttempts}).",
-                    library.Id,
-                    attempt + 1,
-                    MaxLoadAttempts
-                );
-                continue;
+                if (attempt < MaxLoadAttempts)
+                {
+                    logger.LogDebug(
+                        "Reloading the protected original archive index for library {LibraryId} because a library-wide mutation completed while the preflight was evaluated (attempt {Attempt} of {MaxAttempts}).",
+                        library.Id,
+                        attempt + 1,
+                        MaxLoadAttempts
+                    );
+                    continue;
+                }
+
+                break;
             }
 
             string finalReason = CanonicalRefusalReason(postReason);
@@ -341,7 +346,14 @@ internal static class OriginalArchiveProtectionPreflight
             return OriginalArchivePreflightEvaluation<T>.FailureForLibrary(library.Id, finalReason);
         }
 
-        return OriginalArchivePreflightEvaluation<T>.Failure(SessionUnavailableRefusalReason);
+        return await EvaluateUnderReadLeaseAsync(
+                dbContext,
+                resolveLibraryAsync,
+                logger,
+                evaluateAsync,
+                cancellationToken
+            )
+            .ConfigureAwait(false);
     }
 
     /// <summary>
@@ -462,15 +474,20 @@ internal static class OriginalArchiveProtectionPreflight
             if (firstFailureReason is not null)
             {
                 InvalidateAll(indexes);
-                if (staleFailure && attempt < MaxLoadAttempts)
+                if (staleFailure)
                 {
-                    logger.LogDebug(
-                        "Reloading the protected original archive indexes for {LibraryCount} libraries because a library-wide mutation completed while the preflight indexes were loading (attempt {Attempt} of {MaxAttempts}).",
-                        distinctLibraries.Count,
-                        attempt + 1,
-                        MaxLoadAttempts
-                    );
-                    continue;
+                    if (attempt < MaxLoadAttempts)
+                    {
+                        logger.LogDebug(
+                            "Reloading the protected original archive indexes for {LibraryCount} libraries because a library-wide mutation completed while the preflight indexes were loading (attempt {Attempt} of {MaxAttempts}).",
+                            distinctLibraries.Count,
+                            attempt + 1,
+                            MaxLoadAttempts
+                        );
+                        continue;
+                    }
+
+                    break;
                 }
 
                 logger.LogWarning(
@@ -532,21 +549,7 @@ internal static class OriginalArchiveProtectionPreflight
                     continue;
                 }
 
-                string staleReason = CanonicalRefusalReason(
-                    LibraryMutationStamp.StaleLibraryMutationReason
-                );
-                var refreshFailures = new Dictionary<int, string>(distinctLibraries.Count);
-                foreach (Library library in distinctLibraries)
-                {
-                    refreshFailures[library.Id] = staleReason;
-                }
-
-                logger.LogWarning(
-                    "Refusing the protected original archive indexes for {LibraryCount} libraries because they could not be validated as current for the library-wide mutation preflight: {Reason}.",
-                    distinctLibraries.Count,
-                    staleReason
-                );
-                return OriginalArchivePreflightEvaluation<T>.Failure(staleReason, refreshFailures);
+                break;
             }
 
             distinctLibraries = refreshedDistinctLibraries!;
@@ -613,16 +616,21 @@ internal static class OriginalArchiveProtectionPreflight
             }
 
             InvalidateAll(indexes);
-            retry = postStaleFailure && attempt < MaxLoadAttempts;
+            retry = postStaleFailure;
             if (retry)
             {
-                logger.LogDebug(
-                    "Reloading the protected original archive indexes for {LibraryCount} libraries because a library-wide mutation completed while the preflight was evaluated (attempt {Attempt} of {MaxAttempts}).",
-                    distinctLibraries.Count,
-                    attempt + 1,
-                    MaxLoadAttempts
-                );
-                continue;
+                if (attempt < MaxLoadAttempts)
+                {
+                    logger.LogDebug(
+                        "Reloading the protected original archive indexes for {LibraryCount} libraries because a library-wide mutation completed while the preflight was evaluated (attempt {Attempt} of {MaxAttempts}).",
+                        distinctLibraries.Count,
+                        attempt + 1,
+                        MaxLoadAttempts
+                    );
+                    continue;
+                }
+
+                break;
             }
 
             string finalReason = CanonicalRefusalReason(postFailureReason);
@@ -633,6 +641,470 @@ internal static class OriginalArchiveProtectionPreflight
             );
             return OriginalArchivePreflightEvaluation<T>.Failure(
                 finalReason,
+                postValidationFailures
+            );
+        }
+
+        return await EvaluateManyUnderReadLeaseAsync(
+                dbContext,
+                resolveLibrariesAsync,
+                logger,
+                evaluateAsync,
+                cancellationToken
+            )
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     Contention fallback for <see cref="EvaluateAsync{T}" />: acquires a shared read lease
+    ///     over the library's configured roots so no gated writer can advance the mutation stamp
+    ///     while the library row is re-resolved, the index is loaded, and the caller's evaluation
+    ///     runs. Retries up to <see cref="MaxLeasedAttempts" /> only if the library id or its
+    ///     configured roots change without a gated mutation; an ungated stamp advance still fails
+    ///     closed immediately with the canonical stale reason.
+    /// </summary>
+    private static async Task<OriginalArchivePreflightEvaluation<T>> EvaluateUnderReadLeaseAsync<T>(
+        ApplicationDbContext dbContext,
+        Func<CancellationToken, Task<Library?>> resolveLibraryAsync,
+        ILogger logger,
+        Func<OriginalArchiveIndex, Library, CancellationToken, Task<T>> evaluateAsync,
+        CancellationToken cancellationToken
+    )
+    {
+        for (int leasedAttempt = 1; leasedAttempt <= MaxLeasedAttempts; leasedAttempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Library? candidateLibrary = await resolveLibraryAsync(cancellationToken)
+                .ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (candidateLibrary is null)
+            {
+                return OriginalArchivePreflightEvaluation<T>.Failure(
+                    SessionUnavailableRefusalReason
+                );
+            }
+
+            string?[] candidateRoots = LibraryMutationValidation.ConfiguredRoots(candidateLibrary);
+            LibraryRootSet candidateRootSet = LibraryRootSet.Create(candidateRoots);
+            logger.LogDebug(
+                "Optimistic original archive preflight for library {LibraryId} saw repeated concurrent library-wide mutations; evaluating under a shared read lease (attempt {Attempt} of {MaxAttempts}).",
+                candidateLibrary.Id,
+                leasedAttempt,
+                MaxLeasedAttempts
+            );
+
+            await using LibraryArchiveMutationLease readLease = await LibraryArchiveMutationGate
+                .AcquireReadAsync(candidateRoots, cancellationToken)
+                .ConfigureAwait(false);
+            Library? leasedLibrary = await resolveLibraryAsync(cancellationToken)
+                .ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (leasedLibrary is null)
+            {
+                return OriginalArchivePreflightEvaluation<T>.Failure(
+                    SessionUnavailableRefusalReason
+                );
+            }
+
+            string?[] leasedRoots = LibraryMutationValidation.ConfiguredRoots(leasedLibrary);
+            LibraryRootSet leasedRootSet = LibraryRootSet.Create(leasedRoots);
+            if (leasedLibrary.Id != candidateLibrary.Id || !leasedRootSet.Equals(candidateRootSet))
+            {
+                if (leasedAttempt < MaxLeasedAttempts)
+                {
+                    continue;
+                }
+
+                string staleReason = CanonicalRefusalReason(
+                    LibraryMutationStamp.StaleLibraryMutationReason
+                );
+                logger.LogWarning(
+                    "Refusing the protected original archive index for library {LibraryId} because it could not be validated as current for the library-wide mutation preflight: {Reason}.",
+                    leasedLibrary.Id,
+                    staleReason
+                );
+                return OriginalArchivePreflightEvaluation<T>.FailureForLibrary(
+                    leasedLibrary.Id,
+                    staleReason
+                );
+            }
+
+            OriginalArchiveIndex index = await OriginalArchiveIndex
+                .LoadForLibraryAsync(dbContext, leasedLibrary, cancellationToken)
+                .ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (
+                !LibraryMutationValidation.TryValidateVersionedSnapshot(
+                    index,
+                    leasedRootSet,
+                    out string? preReason
+                )
+            )
+            {
+                index.Invalidate();
+                string failureReason = CanonicalRefusalReason(preReason);
+                logger.LogWarning(
+                    "Refusing the protected original archive index for library {LibraryId} because it could not be validated as current for the library-wide mutation preflight: {Reason}.",
+                    leasedLibrary.Id,
+                    failureReason
+                );
+                return OriginalArchivePreflightEvaluation<T>.FailureForLibrary(
+                    leasedLibrary.Id,
+                    failureReason
+                );
+            }
+
+            if (
+                await LibraryRootsChangedAsync(
+                        dbContext,
+                        leasedLibrary,
+                        leasedRootSet,
+                        cancellationToken
+                    )
+                    .ConfigureAwait(false)
+            )
+            {
+                index.Invalidate();
+                if (leasedAttempt < MaxLeasedAttempts)
+                {
+                    continue;
+                }
+
+                string staleReason = CanonicalRefusalReason(
+                    LibraryMutationStamp.StaleLibraryMutationReason
+                );
+                logger.LogWarning(
+                    "Refusing the protected original archive index for library {LibraryId} because it could not be validated as current for the library-wide mutation preflight: {Reason}.",
+                    leasedLibrary.Id,
+                    staleReason
+                );
+                return OriginalArchivePreflightEvaluation<T>.FailureForLibrary(
+                    leasedLibrary.Id,
+                    staleReason
+                );
+            }
+
+            T value = await evaluateAsync(index, leasedLibrary, cancellationToken)
+                .ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            if (
+                !LibraryMutationValidation.TryValidateVersionedSnapshot(
+                    index,
+                    leasedRootSet,
+                    out string? postReason
+                )
+            )
+            {
+                index.Invalidate();
+                string failureReason = CanonicalRefusalReason(postReason);
+                logger.LogWarning(
+                    "Refusing the protected original archive index for library {LibraryId} because it could not be validated as current for the library-wide mutation preflight: {Reason}.",
+                    leasedLibrary.Id,
+                    failureReason
+                );
+                return OriginalArchivePreflightEvaluation<T>.FailureForLibrary(
+                    leasedLibrary.Id,
+                    failureReason
+                );
+            }
+
+            if (
+                await LibraryRootsChangedAsync(
+                        dbContext,
+                        leasedLibrary,
+                        leasedRootSet,
+                        cancellationToken
+                    )
+                    .ConfigureAwait(false)
+            )
+            {
+                index.Invalidate();
+                if (leasedAttempt < MaxLeasedAttempts)
+                {
+                    continue;
+                }
+
+                string staleReason = CanonicalRefusalReason(
+                    LibraryMutationStamp.StaleLibraryMutationReason
+                );
+                logger.LogWarning(
+                    "Refusing the protected original archive index for library {LibraryId} because it could not be validated as current for the library-wide mutation preflight: {Reason}.",
+                    leasedLibrary.Id,
+                    staleReason
+                );
+                return OriginalArchivePreflightEvaluation<T>.FailureForLibrary(
+                    leasedLibrary.Id,
+                    staleReason
+                );
+            }
+
+            var indexes = new ReadOnlyDictionary<int, OriginalArchiveIndex>(
+                new Dictionary<int, OriginalArchiveIndex> { [leasedLibrary.Id] = index }
+            );
+            return OriginalArchivePreflightEvaluation<T>.Success(value, indexes);
+        }
+
+        return OriginalArchivePreflightEvaluation<T>.Failure(SessionUnavailableRefusalReason);
+    }
+
+    /// <summary>
+    ///     Multi-library contention fallback for <see cref="EvaluateManyAsync{T}" />: acquires one
+    ///     shared read lease over the union of every resolved library's configured roots so no
+    ///     gated writer can advance any covered stamp while the libraries are re-resolved, their
+    ///     indexes are loaded, and the caller's evaluation runs.
+    /// </summary>
+    private static async Task<
+        OriginalArchivePreflightEvaluation<T>
+    > EvaluateManyUnderReadLeaseAsync<T>(
+        ApplicationDbContext dbContext,
+        Func<CancellationToken, Task<IReadOnlyCollection<Library>>> resolveLibrariesAsync,
+        ILogger logger,
+        Func<
+            IReadOnlyDictionary<int, OriginalArchiveIndex>,
+            CancellationToken,
+            Task<T>
+        > evaluateAsync,
+        CancellationToken cancellationToken
+    )
+    {
+        for (int leasedAttempt = 1; leasedAttempt <= MaxLeasedAttempts; leasedAttempt++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            IReadOnlyCollection<Library>? candidateLibraries = await resolveLibrariesAsync(
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            List<Library>? distinctCandidates = BuildDistinctLibraries(candidateLibraries);
+            if (distinctCandidates is null)
+            {
+                return OriginalArchivePreflightEvaluation<T>.Failure(
+                    SessionUnavailableRefusalReason
+                );
+            }
+
+            var requiredRootsByLibrary = new Dictionary<int, LibraryRootSet>(
+                distinctCandidates.Count
+            );
+            foreach (Library library in distinctCandidates)
+            {
+                requiredRootsByLibrary[library.Id] = LibraryRootSet.Create(
+                    LibraryMutationValidation.ConfiguredRoots(library)
+                );
+            }
+
+            string?[] allCandidateRoots = distinctCandidates
+                .SelectMany(LibraryMutationValidation.ConfiguredRoots)
+                .ToArray();
+            logger.LogDebug(
+                "Optimistic original archive preflight for {LibraryCount} libraries saw repeated concurrent library-wide mutations; evaluating under a shared read lease (attempt {Attempt} of {MaxAttempts}).",
+                distinctCandidates.Count,
+                leasedAttempt,
+                MaxLeasedAttempts
+            );
+
+            await using LibraryArchiveMutationLease readLease = await LibraryArchiveMutationGate
+                .AcquireReadAsync(allCandidateRoots, cancellationToken)
+                .ConfigureAwait(false);
+            IReadOnlyCollection<Library>? leasedLibraries = await resolveLibrariesAsync(
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            List<Library>? distinctLeased = BuildDistinctLibraries(leasedLibraries);
+            bool refreshMatches =
+                distinctLeased is not null && distinctLeased.Count == distinctCandidates.Count;
+            if (refreshMatches)
+            {
+                foreach (Library leasedLibrary in distinctLeased!)
+                {
+                    if (
+                        !requiredRootsByLibrary.TryGetValue(
+                            leasedLibrary.Id,
+                            out LibraryRootSet? requiredRootsForLibrary
+                        )
+                        || !LibraryRootSet
+                            .Create(LibraryMutationValidation.ConfiguredRoots(leasedLibrary))
+                            .Equals(requiredRootsForLibrary)
+                    )
+                    {
+                        refreshMatches = false;
+                        break;
+                    }
+                }
+            }
+
+            if (!refreshMatches)
+            {
+                if (leasedAttempt < MaxLeasedAttempts)
+                {
+                    continue;
+                }
+
+                string staleReason = CanonicalRefusalReason(
+                    LibraryMutationStamp.StaleLibraryMutationReason
+                );
+                var refreshFailures = new Dictionary<int, string>(distinctCandidates.Count);
+                foreach (Library library in distinctCandidates)
+                {
+                    refreshFailures[library.Id] = staleReason;
+                }
+
+                logger.LogWarning(
+                    "Refusing the protected original archive indexes for {LibraryCount} libraries because they could not be validated as current for the library-wide mutation preflight: {Reason}.",
+                    distinctCandidates.Count,
+                    staleReason
+                );
+                return OriginalArchivePreflightEvaluation<T>.Failure(staleReason, refreshFailures);
+            }
+
+            var indexes = new Dictionary<int, OriginalArchiveIndex>(distinctLeased!.Count);
+            string? firstFailureReason = null;
+            var validationFailures = new Dictionary<int, string>();
+            foreach (Library library in distinctLeased)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                OriginalArchiveIndex index = await OriginalArchiveIndex
+                    .LoadForLibraryAsync(dbContext, library, cancellationToken)
+                    .ConfigureAwait(false);
+                cancellationToken.ThrowIfCancellationRequested();
+                indexes[library.Id] = index;
+
+                if (
+                    !LibraryMutationValidation.TryValidateVersionedSnapshot(
+                        index,
+                        requiredRootsByLibrary[library.Id],
+                        out string? reason
+                    )
+                )
+                {
+                    index.Invalidate();
+                    string failureReason = CanonicalRefusalReason(reason);
+                    validationFailures[library.Id] = failureReason;
+                    firstFailureReason ??= failureReason;
+                }
+            }
+
+            if (firstFailureReason is not null)
+            {
+                InvalidateAll(indexes);
+                logger.LogWarning(
+                    "Refusing the protected original archive indexes for {LibraryCount} libraries because they could not be validated as current for the library-wide mutation preflight: {Reason}.",
+                    distinctLeased.Count,
+                    firstFailureReason
+                );
+                return OriginalArchivePreflightEvaluation<T>.Failure(
+                    firstFailureReason,
+                    validationFailures
+                );
+            }
+
+            bool preRootsChanged = false;
+            var preRootFailures = new Dictionary<int, string>();
+            foreach (Library library in distinctLeased)
+            {
+                if (
+                    await LibraryRootsChangedAsync(
+                            dbContext,
+                            library,
+                            requiredRootsByLibrary[library.Id],
+                            cancellationToken
+                        )
+                        .ConfigureAwait(false)
+                )
+                {
+                    preRootsChanged = true;
+                }
+            }
+
+            if (preRootsChanged)
+            {
+                InvalidateAll(indexes);
+                if (leasedAttempt < MaxLeasedAttempts)
+                {
+                    continue;
+                }
+
+                string staleReason = CanonicalRefusalReason(
+                    LibraryMutationStamp.StaleLibraryMutationReason
+                );
+                foreach (Library library in distinctLeased)
+                {
+                    preRootFailures[library.Id] = staleReason;
+                }
+
+                logger.LogWarning(
+                    "Refusing the protected original archive indexes for {LibraryCount} libraries because they could not be validated as current for the library-wide mutation preflight: {Reason}.",
+                    distinctLeased.Count,
+                    staleReason
+                );
+                return OriginalArchivePreflightEvaluation<T>.Failure(staleReason, preRootFailures);
+            }
+
+            var readOnlyIndexes = new ReadOnlyDictionary<int, OriginalArchiveIndex>(indexes);
+            T value = await evaluateAsync(readOnlyIndexes, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+
+            string? postFailureReason = null;
+            bool versionFailed = false;
+            bool rootsChanged = false;
+            var postValidationFailures = new Dictionary<int, string>();
+            foreach (Library library in distinctLeased)
+            {
+                OriginalArchiveIndex index = indexes[library.Id];
+                if (
+                    !LibraryMutationValidation.TryValidateVersionedSnapshot(
+                        index,
+                        requiredRootsByLibrary[library.Id],
+                        out string? reason
+                    )
+                )
+                {
+                    index.Invalidate();
+                    versionFailed = true;
+                    string postReason = CanonicalRefusalReason(reason);
+                    postValidationFailures[library.Id] = postReason;
+                    postFailureReason ??= postReason;
+                }
+                else if (
+                    await LibraryRootsChangedAsync(
+                            dbContext,
+                            library,
+                            requiredRootsByLibrary[library.Id],
+                            cancellationToken
+                        )
+                        .ConfigureAwait(false)
+                )
+                {
+                    index.Invalidate();
+                    rootsChanged = true;
+                    string postReason = CanonicalRefusalReason(
+                        LibraryMutationStamp.StaleLibraryMutationReason
+                    );
+                    postValidationFailures[library.Id] = postReason;
+                    postFailureReason ??= postReason;
+                }
+            }
+
+            if (postFailureReason is null)
+            {
+                return OriginalArchivePreflightEvaluation<T>.Success(value, readOnlyIndexes);
+            }
+
+            InvalidateAll(indexes);
+            if (!versionFailed && rootsChanged && leasedAttempt < MaxLeasedAttempts)
+            {
+                continue;
+            }
+
+            logger.LogWarning(
+                "Refusing the protected original archive indexes for {LibraryCount} libraries because they could not be validated as current for the library-wide mutation preflight: {Reason}.",
+                distinctLeased.Count,
+                postFailureReason
+            );
+            return OriginalArchivePreflightEvaluation<T>.Failure(
+                postFailureReason,
                 postValidationFailures
             );
         }

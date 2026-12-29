@@ -1981,6 +1981,14 @@ public partial class UpscalingDistributionService
         {
             string refusalReason = evaluation.RefusalReason
                 ?? OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason;
+            if (refusalReason == LibraryMutationStamp.StaleLibraryMutationReason)
+            {
+                string transientMessage =
+                    $"Deferring assembly of upscaled output for task {pageContext.Task.Id}: {refusalReason}. The spool is kept for retry.";
+                _logger.LogWarning(transientMessage);
+                throw new IOException(transientMessage);
+            }
+
             string message =
                 $"Refusing to assemble upscaled output for task {pageContext.Task.Id}: destination {chapter.UpscaledFullPath ?? "(none)"} was refused by the original archive protection: {refusalReason}. The original archives were preserved.";
             _logger.LogError(message);
@@ -3401,6 +3409,14 @@ public partial class UpscalingDistributionService
         {
             string refusalReason = evaluation.RefusalReason
                 ?? OriginalArchiveProtectionPreflight.SessionUnavailableRefusalReason;
+            if (refusalReason == LibraryMutationStamp.StaleLibraryMutationReason)
+            {
+                string transientMessage =
+                    $"Deferring assembly of repaired output for task {pageContext.Task.Id}: {refusalReason}. The spool is kept for retry.";
+                _logger.LogWarning(transientMessage);
+                throw new IOException(transientMessage);
+            }
+
             string message =
                 $"Refusing to assemble repaired output for task {pageContext.Task.Id}: destination {destination} was refused by the original archive protection: {refusalReason}. All files were preserved.";
             _logger.LogError(message);

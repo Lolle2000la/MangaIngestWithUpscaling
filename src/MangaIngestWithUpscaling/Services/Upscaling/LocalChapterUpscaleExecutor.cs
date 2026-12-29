@@ -358,88 +358,6 @@ public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
                 cancellationToken
             );
 
-        if (
-            !evaluation.Succeeded
-            && evaluation.RefusalReason == LibraryMutationStamp.StaleLibraryMutationReason
-        )
-        {
-            // Under active library churn (concurrent ingests, renames, or upscale publishes), the
-            // bounded optimistic preflight can lose 3 races in a row. Take one brief shared read
-            // lease so any in-flight writer finishes before we reload and evaluate.
-            logger.LogWarning(
-                "Optimistic original archive preflight for chapter {ChapterId} saw repeated concurrent library-wide mutations; retrying once under a shared read lease.",
-                chapter.Id
-            );
-            Library? latestLibrary =
-                await OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
-                    dbContext,
-                    chapter,
-                    cancellationToken
-                );
-            if (latestLibrary is not null)
-            {
-                string?[] latestRoots = LibraryMutationValidation.ConfiguredRoots(latestLibrary);
-                await using LibraryArchiveMutationLease readLease =
-                    await LibraryArchiveMutationGate.AcquireReadAsync(
-                        latestRoots,
-                        cancellationToken
-                    );
-                Library? leasedLibrary =
-                    await OriginalArchiveProtectionPreflight.ReloadChapterGraphAsync(
-                        dbContext,
-                        chapter,
-                        cancellationToken
-                    );
-                if (leasedLibrary is not null)
-                {
-                    string?[] leasedRoots = LibraryMutationValidation.ConfiguredRoots(
-                        leasedLibrary
-                    );
-                    LibraryRootSet leasedRootSet = LibraryRootSet.Create(leasedRoots);
-                    if (leasedRootSet.Equals(LibraryRootSet.Create(latestRoots)))
-                    {
-                        OriginalArchiveIndex leasedIndex =
-                            await OriginalArchiveIndex.LoadForLibraryAsync(
-                                dbContext,
-                                leasedLibrary,
-                                cancellationToken
-                            );
-                        if (
-                            LibraryMutationValidation.TryValidateVersionedSnapshot(
-                                leasedIndex,
-                                leasedRootSet,
-                                out string? leasedReason
-                            )
-                        )
-                        {
-                            UpscalePreflightResult leasedPreflight = await EvaluatePreflightAsync(
-                                leasedIndex,
-                                leasedLibrary,
-                                cancellationToken
-                            );
-                            evaluation =
-                                OriginalArchivePreflightEvaluation<UpscalePreflightResult>.Success(
-                                    leasedPreflight,
-                                    new Dictionary<int, OriginalArchiveIndex>
-                                    {
-                                        [leasedLibrary.Id] = leasedIndex,
-                                    }
-                                );
-                        }
-                        else
-                        {
-                            leasedIndex.Invalidate();
-                            evaluation =
-                                OriginalArchivePreflightEvaluation<UpscalePreflightResult>.FailureForLibrary(
-                                    leasedLibrary.Id,
-                                    leasedReason ?? LibraryMutationStamp.StaleLibraryMutationReason
-                                );
-                        }
-                    }
-                }
-            }
-        }
-
         if (!evaluation.Succeeded || evaluation.Index is null)
         {
             string refusalReason = evaluation.RefusalReason
@@ -2189,23 +2107,12 @@ public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
             LibraryMutationSession? readLease = await LibraryMutationSession.TryAcquireAsync(
                 libraryRoots,
                 protectedOriginals,
-                freshOriginalsLoader: null,
+                token =>
+                    OriginalArchiveIndex.LoadForLibraryAsync(dbContext, snapshotLibrary, token),
                 logger,
-                cancellationToken
+                cancellationToken,
+                reuseValidatedSnapshot: true
             );
-            if (readLease is null)
-            {
-                // Another mutation completed since the pre-validation snapshot was loaded; reload a
-                // fresh versioned index under the gate and re-run the protection checks.
-                readLease = await LibraryMutationSession.TryAcquireAsync(
-                    libraryRoots,
-                    null,
-                    token =>
-                        OriginalArchiveIndex.LoadForLibraryAsync(dbContext, snapshotLibrary, token),
-                    logger,
-                    cancellationToken
-                );
-            }
 
             if (readLease is null)
             {
@@ -2410,23 +2317,12 @@ public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
             LibraryMutationSession? readLease = await LibraryMutationSession.TryAcquireAsync(
                 libraryRoots,
                 protectedOriginals,
-                freshOriginalsLoader: null,
+                token =>
+                    OriginalArchiveIndex.LoadForLibraryAsync(dbContext, snapshotLibrary, token),
                 logger,
-                cancellationToken
+                cancellationToken,
+                reuseValidatedSnapshot: true
             );
-            if (readLease is null)
-            {
-                // Another mutation completed since the pre-validation snapshot was loaded; reload
-                // a fresh versioned index under the gate and re-run the protection checks.
-                readLease = await LibraryMutationSession.TryAcquireAsync(
-                    libraryRoots,
-                    null,
-                    token =>
-                        OriginalArchiveIndex.LoadForLibraryAsync(dbContext, snapshotLibrary, token),
-                    logger,
-                    cancellationToken
-                );
-            }
 
             if (readLease is null)
             {

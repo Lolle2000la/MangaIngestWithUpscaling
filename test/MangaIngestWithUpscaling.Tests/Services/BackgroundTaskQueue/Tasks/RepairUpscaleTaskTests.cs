@@ -1093,7 +1093,10 @@ public class RepairUpscaleTaskTests : IAsyncDisposable
 
                 Assert.Contains("original archive protection", exception.Message);
                 Assert.Contains(LibraryMutationStamp.StaleLibraryMutationReason, exception.Message);
-                Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts, _indexLoads.Count);
+                Assert.Equal(
+                    OriginalArchiveProtectionPreflight.MaxLoadAttempts + 1,
+                    _indexLoads.Count
+                );
                 Assert.Equal(originalFileBytes, await File.ReadAllBytesAsync(originalPath, ct));
                 Assert.Equal(upscaledFileBytes, await File.ReadAllBytesAsync(upscaledPath, ct));
                 await _metadataChanger

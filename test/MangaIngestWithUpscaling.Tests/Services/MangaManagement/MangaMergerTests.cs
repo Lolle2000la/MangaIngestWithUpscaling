@@ -866,10 +866,20 @@ public class MangaMergerTests : IAsyncDisposable
         Library library = CreateTestLibrary();
         string?[] roots = [library.NotUpscaledLibraryPath, library.UpscaledLibraryPath];
         bool competingBatchAcquired = true;
+        bool fallbackBlockedWriter = false;
+        int interceptorCalls = 0;
         var interceptor = new IndexLoadCountInterceptor(() =>
         {
+            int call = Interlocked.Increment(ref interceptorCalls);
             LibraryMutationBatch? competing = LibraryArchiveMutationGate.TryAcquireBatch(roots);
-            competingBatchAcquired &= competing is not null;
+            if (call <= OriginalArchiveProtectionPreflight.MaxLoadAttempts)
+            {
+                competingBatchAcquired &= competing is not null;
+            }
+            else
+            {
+                fallbackBlockedWriter = competing is null;
+            }
             competing?.Dispose();
             LibraryArchiveMutationGate.MarkLibraryMutated(roots);
         });
@@ -910,10 +920,14 @@ public class MangaMergerTests : IAsyncDisposable
         interceptor.Enabled = true;
         await merger.MergeAsync(primaryManga, [mergedManga], ct);
 
-        Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts, interceptor.Count);
+        Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts + 1, interceptor.Count);
         Assert.True(
             competingBatchAcquired,
-            "every planning index load retry must run outside the exclusive library mutation gate so a concurrent gated writer is not blocked"
+            "every optimistic planning index load retry must run outside the exclusive library mutation gate so a concurrent gated writer is not blocked"
+        );
+        Assert.True(
+            fallbackBlockedWriter,
+            "the shared read-lease fallback must block gated writers while reloading the index"
         );
         Assert.True(File.Exists(sourcePath));
         Assert.False(File.Exists(targetPath));
@@ -921,11 +935,11 @@ public class MangaMergerTests : IAsyncDisposable
         Assert.Equal(mergedManga.Id, chapter.MangaId);
         Assert.Equal(Path.Combine("Merged Manga", "chapter1.cbz"), chapter.RelativePath);
         Assert.Equal(
-            beforeNotUpscaled + OriginalArchiveProtectionPreflight.MaxLoadAttempts,
+            beforeNotUpscaled + OriginalArchiveProtectionPreflight.MaxLoadAttempts + 1,
             MutationGateTestSupport.Version(library.NotUpscaledLibraryPath)
         );
         Assert.Equal(
-            beforeUpscaled + OriginalArchiveProtectionPreflight.MaxLoadAttempts,
+            beforeUpscaled + OriginalArchiveProtectionPreflight.MaxLoadAttempts + 1,
             MutationGateTestSupport.Version(library.UpscaledLibraryPath)
         );
         _mockLogger
@@ -1218,7 +1232,7 @@ public class MangaMergerTests : IAsyncDisposable
         interceptor.Enabled = true;
         await merger.MergeAsync(primaryManga, [healthySource, badSource], ct);
 
-        Assert.Equal(7, indexLoads);
+        Assert.Equal((OriginalArchiveProtectionPreflight.MaxLoadAttempts + 1) * 2 + 1, indexLoads);
         Assert.False(File.Exists(healthySourcePath));
         Assert.True(File.Exists(targetPath));
         Assert.Equal(primaryManga.Id, healthyChapter.MangaId);

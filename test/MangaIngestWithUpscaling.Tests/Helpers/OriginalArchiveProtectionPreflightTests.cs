@@ -305,7 +305,7 @@ public class OriginalArchiveProtectionPreflightTests : IAsyncDisposable
 
             Assert.False(evaluation.Succeeded);
             Assert.Equal(LibraryMutationStamp.StaleLibraryMutationReason, evaluation.RefusalReason);
-            Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts, hookCalls);
+            Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts + 1, hookCalls);
             Assert.Equal(0, evaluateCalls);
             Assert.Empty(evaluation.Indexes);
             Assert.Null(evaluation.Index);
@@ -347,8 +347,8 @@ public class OriginalArchiveProtectionPreflightTests : IAsyncDisposable
 
             Assert.False(evaluation.Succeeded);
             Assert.Equal(LibraryMutationStamp.StaleLibraryMutationReason, evaluation.RefusalReason);
-            Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts, evaluateCalls);
-            Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts, hookCalls);
+            Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts + 1, evaluateCalls);
+            Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts + 1, hookCalls);
             Assert.Empty(evaluation.Indexes);
             Assert.False(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
         }
@@ -593,7 +593,7 @@ public class OriginalArchiveProtectionPreflightTests : IAsyncDisposable
             Assert.Equal(LibraryMutationStamp.StaleLibraryMutationReason, evaluation.RefusalReason);
             Assert.Equal(0, evaluateCalls);
             Assert.Equal(
-                OriginalArchiveProtectionPreflight.MaxLoadAttempts * libraries.Length,
+                (OriginalArchiveProtectionPreflight.MaxLoadAttempts + 1) * libraries.Length,
                 hookCalls
             );
             Assert.Empty(evaluation.Indexes);
@@ -645,9 +645,9 @@ public class OriginalArchiveProtectionPreflightTests : IAsyncDisposable
 
             Assert.False(evaluation.Succeeded);
             Assert.Equal(LibraryMutationStamp.StaleLibraryMutationReason, evaluation.RefusalReason);
-            Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts, evaluateCalls);
+            Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts + 1, evaluateCalls);
             Assert.Equal(
-                OriginalArchiveProtectionPreflight.MaxLoadAttempts * libraries.Length,
+                (OriginalArchiveProtectionPreflight.MaxLoadAttempts + 1) * libraries.Length,
                 hookCalls
             );
             Assert.Empty(evaluation.Indexes);
@@ -1091,7 +1091,11 @@ public class OriginalArchiveProtectionPreflightTests : IAsyncDisposable
 
         Assert.False(evaluation.Succeeded);
         Assert.Equal(LibraryMutationStamp.StaleLibraryMutationReason, evaluation.RefusalReason);
-        Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts, evaluateCalls);
+        Assert.Equal(
+            OriginalArchiveProtectionPreflight.MaxLoadAttempts
+                + OriginalArchiveProtectionPreflight.MaxLeasedAttempts,
+            evaluateCalls
+        );
         Assert.Empty(evaluation.Indexes);
         Assert.Null(evaluation.Index);
     }
@@ -1285,8 +1289,18 @@ public class OriginalArchiveProtectionPreflightTests : IAsyncDisposable
 
             Assert.False(evaluation.Succeeded);
             Assert.Equal(LibraryMutationStamp.StaleLibraryMutationReason, evaluation.RefusalReason);
-            Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts, hookCalls);
-            Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts * 2, resolveCalls);
+            Assert.Equal(
+                OriginalArchiveProtectionPreflight.MaxLoadAttempts
+                    + OriginalArchiveProtectionPreflight.MaxLeasedAttempts,
+                hookCalls
+            );
+            Assert.Equal(
+                (
+                    OriginalArchiveProtectionPreflight.MaxLoadAttempts
+                    + OriginalArchiveProtectionPreflight.MaxLeasedAttempts
+                ) * 2,
+                resolveCalls
+            );
             Assert.Equal(0, evaluateCalls);
             Assert.Empty(evaluation.Indexes);
             Assert.Null(evaluation.Index);
@@ -1377,7 +1391,13 @@ public class OriginalArchiveProtectionPreflightTests : IAsyncDisposable
 
         Assert.False(evaluation.Succeeded);
         Assert.Equal(LibraryMutationStamp.StaleLibraryMutationReason, evaluation.RefusalReason);
-        Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts * 2, resolveCalls);
+        Assert.Equal(
+            (
+                OriginalArchiveProtectionPreflight.MaxLoadAttempts
+                + OriginalArchiveProtectionPreflight.MaxLeasedAttempts
+            ) * 2,
+            resolveCalls
+        );
         Assert.Equal(0, evaluateCalls);
         Assert.Empty(evaluation.Indexes);
         Assert.Null(evaluation.Index);
@@ -1558,8 +1578,20 @@ public class OriginalArchiveProtectionPreflightTests : IAsyncDisposable
 
             Assert.False(evaluation.Succeeded);
             Assert.Equal(LibraryMutationStamp.StaleLibraryMutationReason, evaluation.RefusalReason);
-            Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts * 2, hookCalls);
-            Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts * 2, resolveCalls);
+            Assert.Equal(
+                (
+                    OriginalArchiveProtectionPreflight.MaxLoadAttempts
+                    + OriginalArchiveProtectionPreflight.MaxLeasedAttempts
+                ) * 2,
+                hookCalls
+            );
+            Assert.Equal(
+                (
+                    OriginalArchiveProtectionPreflight.MaxLoadAttempts
+                    + OriginalArchiveProtectionPreflight.MaxLeasedAttempts
+                ) * 2,
+                resolveCalls
+            );
             Assert.Equal(0, evaluateCalls);
             Assert.Empty(evaluation.Indexes);
             Assert.Null(evaluation.Index);
@@ -1657,7 +1689,13 @@ public class OriginalArchiveProtectionPreflightTests : IAsyncDisposable
 
         Assert.False(evaluation.Succeeded);
         Assert.Equal(LibraryMutationStamp.StaleLibraryMutationReason, evaluation.RefusalReason);
-        Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts * 2, resolveCalls);
+        Assert.Equal(
+            (
+                OriginalArchiveProtectionPreflight.MaxLoadAttempts
+                + OriginalArchiveProtectionPreflight.MaxLeasedAttempts
+            ) * 2,
+            resolveCalls
+        );
         Assert.Equal(0, evaluateCalls);
         Assert.Empty(evaluation.Indexes);
         Assert.Null(evaluation.Index);
@@ -1670,6 +1708,133 @@ public class OriginalArchiveProtectionPreflightTests : IAsyncDisposable
             LibraryMutationStamp.StaleLibraryMutationReason,
             evaluation.FailedLibraries[library2.Id]
         );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task EvaluateAsync_WhenOptimisticAttemptsLoseToGatedMutations_FallsBackToSharedReadLeaseAndSucceeds()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library, _, _, _, string?[] roots) = await SeedAsync(ct);
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        int hookCalls = 0;
+        int evaluateCalls = 0;
+        bool writerBlockedDuringFallback = false;
+        OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, () =>
+        {
+            int call = Interlocked.Increment(ref hookCalls);
+            using LibraryMutationBatch? batch = LibraryArchiveMutationGate.TryAcquireBatch(roots);
+            if (call <= OriginalArchiveProtectionPreflight.MaxLoadAttempts)
+            {
+                Assert.NotNull(batch);
+                batch!.MarkMutationStarting();
+            }
+            else
+            {
+                writerBlockedDuringFallback = batch is null;
+            }
+        });
+        try
+        {
+            OriginalArchivePreflightEvaluation<int> evaluation =
+                await OriginalArchiveProtectionPreflight.EvaluateAsync(
+                    db,
+                    _ => Task.FromResult<Library?>(library),
+                    NullLogger.Instance,
+                    (index, _, _) =>
+                    {
+                        Assert.Null(index.GetMutationStaleReason());
+                        return Task.FromResult(Interlocked.Increment(ref evaluateCalls));
+                    },
+                    ct
+                );
+
+            Assert.True(evaluation.Succeeded, evaluation.RefusalReason);
+            Assert.Equal(1, evaluation.Value);
+            Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts + 1, hookCalls);
+            Assert.Equal(1, evaluateCalls);
+            Assert.True(
+                writerBlockedDuringFallback,
+                "shared read-lease fallback must block gated writers while loading the index"
+            );
+            Assert.False(LibraryArchiveMutationGate.IsTracked(library.NotUpscaledLibraryPath));
+            Assert.False(LibraryArchiveMutationGate.IsTracked(library.UpscaledLibraryPath));
+        }
+        finally
+        {
+            OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, null);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task EvaluateManyAsync_WhenOptimisticAttemptsLoseToGatedMutations_FallsBackToSharedReadLeaseAndSucceeds()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (Library library1, _, _, _, string?[] roots1) = await SeedAsync(ct);
+        (Library library2, _, _, _, string?[] roots2) = await SeedAdditionalLibraryAsync(
+            "many-leased-fallback",
+            ct
+        );
+        string?[] allRoots = [.. roots1, .. roots2];
+        await using ApplicationDbContext db = await _database.CreateContextAsync(ct);
+        Library[] libraries = [library1, library2];
+        int hookCalls = 0;
+        int evaluateCalls = 0;
+        bool writerBlockedDuringFallback = false;
+        OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, () =>
+        {
+            int call = Interlocked.Increment(ref hookCalls);
+            using LibraryMutationBatch? batch = LibraryArchiveMutationGate.TryAcquireBatch(
+                allRoots
+            );
+            if (call <= OriginalArchiveProtectionPreflight.MaxLoadAttempts * libraries.Length)
+            {
+                if (batch is not null)
+                {
+                    batch.MarkMutationStarting();
+                }
+            }
+            else
+            {
+                writerBlockedDuringFallback = batch is null;
+            }
+        });
+        try
+        {
+            OriginalArchivePreflightEvaluation<int> evaluation =
+                await OriginalArchiveProtectionPreflight.EvaluateManyAsync(
+                    db,
+                    _ => Task.FromResult<IReadOnlyCollection<Library>>(libraries),
+                    NullLogger.Instance,
+                    (indexes, _) =>
+                    {
+                        Assert.Equal(2, indexes.Count);
+                        Assert.Null(indexes[library1.Id].GetMutationStaleReason());
+                        Assert.Null(indexes[library2.Id].GetMutationStaleReason());
+                        return Task.FromResult(Interlocked.Increment(ref evaluateCalls));
+                    },
+                    ct
+                );
+
+            Assert.True(evaluation.Succeeded, evaluation.RefusalReason);
+            Assert.Equal(1, evaluation.Value);
+            Assert.Equal(
+                (OriginalArchiveProtectionPreflight.MaxLoadAttempts + 1) * libraries.Length,
+                hookCalls
+            );
+            Assert.Equal(1, evaluateCalls);
+            Assert.True(
+                writerBlockedDuringFallback,
+                "shared read-lease fallback must block gated writers while loading the indexes"
+            );
+            Assert.False(LibraryArchiveMutationGate.IsTracked(library1.NotUpscaledLibraryPath));
+            Assert.False(LibraryArchiveMutationGate.IsTracked(library2.UpscaledLibraryPath));
+        }
+        finally
+        {
+            OriginalArchiveIndex.SetAfterMutationStampCapturedHookForTests(db, null);
+        }
     }
 
     private async Task<(

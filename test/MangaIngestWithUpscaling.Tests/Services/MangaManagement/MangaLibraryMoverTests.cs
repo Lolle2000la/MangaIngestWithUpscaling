@@ -949,10 +949,20 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             targetLibrary.UpscaledLibraryPath,
         ];
         bool competingBatchAcquired = true;
+        bool fallbackBlockedWriter = false;
+        int interceptorCalls = 0;
         var interceptor = new IndexLoadCountInterceptor(() =>
         {
+            int call = Interlocked.Increment(ref interceptorCalls);
             LibraryMutationBatch? competing = LibraryArchiveMutationGate.TryAcquireBatch(roots);
-            competingBatchAcquired &= competing is not null;
+            if (call <= OriginalArchiveProtectionPreflight.MaxLoadAttempts * 2)
+            {
+                competingBatchAcquired &= competing is not null;
+            }
+            else
+            {
+                fallbackBlockedWriter = competing is null;
+            }
             competing?.Dispose();
             LibraryArchiveMutationGate.MarkLibraryMutated(sourceRoots);
         });
@@ -1009,10 +1019,17 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             mover.MoveMangaAsync(manga, targetLibrary, ct)
         );
 
-        Assert.Equal(OriginalArchiveProtectionPreflight.MaxLoadAttempts * 2, interceptor.Count);
+        Assert.Equal(
+            (OriginalArchiveProtectionPreflight.MaxLoadAttempts + 1) * 2,
+            interceptor.Count
+        );
         Assert.True(
             competingBatchAcquired,
-            "every planning index load retry must run outside the exclusive library mutation gate so a concurrent gated writer is not blocked"
+            "every optimistic planning index load retry must run outside the exclusive library mutation gate so a concurrent gated writer is not blocked"
+        );
+        Assert.True(
+            fallbackBlockedWriter,
+            "the shared read-lease fallback must block gated writers while reloading the indexes"
         );
         Assert.Equal(sourceLibrary.Id, manga.LibraryId);
         Assert.Equal(Path.Combine("Test Manga", "chapter1.cbz"), chapter.RelativePath);
@@ -1020,11 +1037,11 @@ public class MangaLibraryMoverTests : IAsyncDisposable
         Assert.False(Directory.Exists(targetSeriesDirectory));
         Assert.False(Directory.Exists(targetUpscaledSeriesDirectory));
         Assert.Equal(
-            beforeSourceNot + OriginalArchiveProtectionPreflight.MaxLoadAttempts * 2,
+            beforeSourceNot + (OriginalArchiveProtectionPreflight.MaxLoadAttempts + 1) * 2,
             MutationGateTestSupport.Version(sourceLibrary.NotUpscaledLibraryPath)
         );
         Assert.Equal(
-            beforeSourceUpscaled + OriginalArchiveProtectionPreflight.MaxLoadAttempts * 2,
+            beforeSourceUpscaled + (OriginalArchiveProtectionPreflight.MaxLoadAttempts + 1) * 2,
             MutationGateTestSupport.Version(sourceLibrary.UpscaledLibraryPath)
         );
         Assert.Equal(
