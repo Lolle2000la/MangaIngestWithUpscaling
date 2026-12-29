@@ -1346,7 +1346,19 @@
     private string LocalizeStatusFilter(string key) => LocalizeOrFallback($"FilterStatus_{key}", key);
     private string LocalizeJobStatus(TaskJobStatus status) => LocalizeOrFallback($"JobStatus_{status}", status.ToString());
     private string LocalizeStepStatus(PersistedTaskStatus status) => LocalizeOrFallback($"StepStatus_{status}", status.ToString());
-    private string LocalizeJobKind(string kind) => LocalizeOrFallback($"JobKind_{kind}", kind);
+    private string LocalizeJobKind(string kind)
+    {
+        LocalizedString jobKind = Loc[$"JobKind_{kind}"];
+        if (!jobKind.ResourceNotFound)
+        {
+            return jobKind.Value;
+        }
+
+        // Single-task jobs created via EnqueueSingleTaskAsync store the concrete task type name
+        // (e.g. "RenameMangaTask"), which is already localized under TaskType_*.
+        LocalizedString taskType = Loc[$"TaskType_{kind}"];
+        return !taskType.ResourceNotFound ? taskType.Value : kind;
+    }
     private string LocalizeTaskType(string taskType) => LocalizeOrFallback($"TaskType_{taskType}", taskType);
     private string LocalizeOrigin(string origin) => LocalizeOrFallback($"Origin_{origin}", origin);
 

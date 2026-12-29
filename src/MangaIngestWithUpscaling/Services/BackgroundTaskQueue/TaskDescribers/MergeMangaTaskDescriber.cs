@@ -34,7 +34,7 @@ public class MergeMangaTaskDescriber(
         string title =
             data.TryGetMangaTitle(t.IntoMangaId, out string? mangaTitle) && mangaTitle is not null
                 ? mangaTitle
-                : "Unknown Manga";
+                : localizer["Unknown_Manga"].Value;
         return localizer["Title_MergeMangaTask", t.ToMerge?.Count ?? 0, title].Value;
     }
 
@@ -51,7 +51,7 @@ public class MergeMangaTaskDescriber(
         string title =
             data.TryGetMangaTitle(t.IntoMangaId, out string? mangaTitle) && mangaTitle is not null
                 ? mangaTitle
-                : "Unknown Manga";
+                : localizer["Unknown_Manga"].Value;
         return localizer["Title_MergeMangaTask", t.ToMerge?.Count ?? 0, title].Value;
     }
 

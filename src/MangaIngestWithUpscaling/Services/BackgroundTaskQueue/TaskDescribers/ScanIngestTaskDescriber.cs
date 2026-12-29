@@ -39,7 +39,7 @@ public class ScanIngestTaskDescriber(
         string name =
             data.TryGetLibraryName(t.LibraryId, out string? libraryName) && libraryName is not null
                 ? libraryName
-                : "Unknown Library";
+                : localizer["Unknown_Library"].Value;
         return localizer["Title_ScanIngestTask", name].Value;
     }
 
@@ -61,7 +61,7 @@ public class ScanIngestTaskDescriber(
         string name =
             data.TryGetLibraryName(t.LibraryId, out string? libraryName) && libraryName is not null
                 ? libraryName
-                : "Unknown Library";
+                : localizer["Unknown_Library"].Value;
         return localizer["Title_ScanIngestTask", name].Value;
     }
 

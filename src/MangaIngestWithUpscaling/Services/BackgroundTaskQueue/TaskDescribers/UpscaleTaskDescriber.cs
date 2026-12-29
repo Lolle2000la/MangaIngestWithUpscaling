@@ -59,7 +59,7 @@ public class UpscaleTaskDescriber(
             data.TryGetUpscalerProfileName(t.UpscalerProfileId, out string? name)
             && name is not null
                 ? name
-                : "Unknown Profile";
+                : localizer["Unknown_Profile"].Value;
 
         return localizer[
             "Title_UpscaleTask",

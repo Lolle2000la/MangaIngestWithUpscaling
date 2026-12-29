@@ -788,7 +788,17 @@
         return s.ResourceNotFound ? fallback : s.Value;
     }
 
-    private string LocalizeJobKind(string kind) => LocalizeOrFallback($"JobKind_{kind}", kind);
+    private string LocalizeJobKind(string kind)
+    {
+        LocalizedString jobKind = Loc[$"JobKind_{kind}"];
+        if (!jobKind.ResourceNotFound)
+        {
+            return jobKind.Value;
+        }
+
+        LocalizedString taskType = Loc[$"TaskType_{kind}"];
+        return !taskType.ResourceNotFound ? taskType.Value : kind;
+    }
     private string LocalizeTaskType(string taskType) => LocalizeOrFallback($"TaskType_{taskType}", taskType);
     private string LocalizeStepStatus(PersistedTaskStatus status) => LocalizeOrFallback($"StepStatus_{status}", status.ToString());
 

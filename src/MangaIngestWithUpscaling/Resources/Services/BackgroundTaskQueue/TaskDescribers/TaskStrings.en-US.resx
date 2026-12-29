@@ -138,4 +138,13 @@
     <data name="Progress_UpdatePerceptualHashesTask_Indeterminate" xml:space="preserve">
         <value>Hashed {0} images</value>
     </data>
+  <data name="Unknown_Manga" xml:space="preserve">
+    <value>Unknown Manga</value>
+  </data>
+  <data name="Unknown_Profile" xml:space="preserve">
+    <value>Unknown Profile</value>
+  </data>
+  <data name="Unknown_Library" xml:space="preserve">
+    <value>Unknown Library</value>
+  </data>
 </root>

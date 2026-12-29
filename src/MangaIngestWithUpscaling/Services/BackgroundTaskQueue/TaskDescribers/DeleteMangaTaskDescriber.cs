@@ -34,7 +34,7 @@ public class DeleteMangaTaskDescriber(
         string title =
             data.TryGetMangaTitle(t.MangaId, out string? mangaTitle) && mangaTitle is not null
                 ? mangaTitle
-                : "Unknown Manga";
+                : localizer["Unknown_Manga"].Value;
         return localizer["Title_DeleteMangaTask", title].Value;
     }
 
@@ -51,7 +51,7 @@ public class DeleteMangaTaskDescriber(
         string title =
             data.TryGetMangaTitle(t.MangaId, out string? mangaTitle) && mangaTitle is not null
                 ? mangaTitle
-                : "Unknown Manga";
+                : localizer["Unknown_Manga"].Value;
         return localizer["Title_DeleteMangaTask", title].Value;
     }
 }
