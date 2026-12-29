@@ -1067,7 +1067,25 @@
 
                 return true;
             })
+            .OrderBy(GetJobSortRank)
+            .ThenBy(j => j.CreatedAt)
+            .ThenBy(j => j.Id)
             .ToList();
+    }
+
+    private static int GetJobSortRank(TaskJob job)
+    {
+        if (job.Status == TaskJobStatus.Processing || job.Tasks.Any(t => t.Status == PersistedTaskStatus.Processing))
+        {
+            return 0;
+        }
+
+        if (job.Status == TaskJobStatus.Failed || job.Tasks.Any(t => t.Status == PersistedTaskStatus.Failed))
+        {
+            return 1;
+        }
+
+        return job.Status == TaskJobStatus.Pending ? 2 : 3;
     }
 
     private List<PersistedTask> GetFilteredUnparentedTasks()
@@ -1101,8 +1119,20 @@
 
                 return true;
             })
+            .OrderBy(GetTaskSortRank)
+            .ThenBy(t => t.CreatedAt)
+            .ThenBy(t => t.Id)
             .ToList();
     }
+
+    private static int GetTaskSortRank(PersistedTask task) =>
+        task.Status switch
+        {
+            PersistedTaskStatus.Processing => 0,
+            PersistedTaskStatus.Failed => 1,
+            PersistedTaskStatus.Pending => 2,
+            _ => 3,
+        };
 
     private static bool MatchesKindFilter(string kindOrType, string filter) =>
         filter switch
