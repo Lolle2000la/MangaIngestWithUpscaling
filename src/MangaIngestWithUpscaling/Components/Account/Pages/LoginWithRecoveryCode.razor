@@ -6,6 +6,7 @@
 @inject UserManager<ApplicationUser> UserManager
 @inject IdentityRedirectManager RedirectManager
 @inject ILogger<LoginWithRecoveryCode> Logger
+@inject IConfiguration Configuration
 
 <PageTitle>Recovery code verification</PageTitle>
 
@@ -43,6 +44,12 @@
 
     protected override async Task OnInitializedAsync()
     {
+        if (Configuration.GetValue<bool>("OIDC:Enabled"))
+        {
+            RedirectManager.RedirectTo("/");
+            return;
+        }
+
         Input ??= new InputModel();
 
         // Ensure the user has gone through the username & password screen first

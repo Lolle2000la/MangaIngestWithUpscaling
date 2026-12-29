@@ -8,6 +8,7 @@
 @inject IdentityUserAccessor UserAccessor
 @inject IdentityRedirectManager RedirectManager
 @inject ILogger<GenerateRecoveryCodes> Logger
+@inject IConfiguration Configuration
 @inject IStringLocalizer<GenerateRecoveryCodes> Loc
 
 <PageTitle>@Loc["PageTitle"]</PageTitle>
@@ -49,6 +50,12 @@ else
 
     protected override async Task OnInitializedAsync()
     {
+        if (Configuration.GetValue<bool>("OIDC:Enabled"))
+        {
+            RedirectManager.RedirectTo("/");
+            return;
+        }
+
         user = await UserAccessor.GetRequiredUserAsync(HttpContext);
 
         var isTwoFactorEnabled = await UserManager.GetTwoFactorEnabledAsync(user);

@@ -58,25 +58,25 @@
   <resheader name="writer">
     <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
   </resheader>
-  <data name="PageTitle" xml:space="preserve">
-    <value>Delete Personal Data</value>
+  <data name="OneTimeWarning" xml:space="preserve">
+    <value>Copy this API key now. For security reasons it will never be shown again.</value>
   </data>
-  <data name="Header" xml:space="preserve">
-    <value>Delete Personal Data</value>
+  <data name="KeyNameLabel" xml:space="preserve">
+    <value>Key name</value>
   </data>
-  <data name="Warning" xml:space="preserve">
-    <value>Deleting this data will permanently remove your account, and this cannot be recovered.</value>
+  <data name="ApiKeyLabel" xml:space="preserve">
+    <value>API Key</value>
   </data>
-  <data name="Password" xml:space="preserve">
-    <value>Password</value>
+  <data name="Copy" xml:space="preserve">
+    <value>Copy</value>
   </data>
-  <data name="PasswordPlaceholder" xml:space="preserve">
-    <value>Please enter your password.</value>
+  <data name="Copied" xml:space="preserve">
+    <value>Copied API key to clipboard.</value>
   </data>
-  <data name="DeleteButton" xml:space="preserve">
-    <value>Delete data and close my account</value>
+  <data name="CopyFailed" xml:space="preserve">
+    <value>Could not copy automatically. Please copy the key manually.</value>
   </data>
-  <data name="ErrorIncorrectPassword" xml:space="preserve">
-    <value>Error: Incorrect password.</value>
+  <data name="Done" xml:space="preserve">
+    <value>Done</value>
   </data>
 </root>

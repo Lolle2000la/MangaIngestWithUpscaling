@@ -1,6 +1,4 @@
-﻿@using Microsoft.AspNetCore.Identity
-@using Microsoft.Extensions.Localization
-@inject SignInManager<ApplicationUser> SignInManager
+﻿@using Microsoft.Extensions.Localization
 @inject IConfiguration Configuration
 @inject IStringLocalizer<ManageNavMenu> Loc
 
@@ -11,35 +9,10 @@
     @if (!Configuration.GetValue<bool>("OIDC:Enabled"))
     {
         <li class="nav-item">
-            <NavLink class="nav-link" href="Account/Manage/Email">@Loc["Email"]</NavLink>
-        </li>
-        <li class="nav-item">
             <NavLink class="nav-link" href="Account/Manage/ChangePassword">@Loc["Password"]</NavLink>
         </li>
-    }
-    <li class="nav-item">
-        <NavLink class="nav-link" href="Account/Manage/ApiKeys">@Loc["ApiKey"]</NavLink>
-    </li>
-    @if (hasExternalLogins)
-    {
         <li class="nav-item">
-            <NavLink class="nav-link" href="Account/Manage/ExternalLogins">@Loc["ExternalLogins"]</NavLink>
+            <NavLink class="nav-link" href="Account/Manage/TwoFactorAuthentication">@Loc["TwoFactorAuthentication"]</NavLink>
         </li>
     }
-    <li class="nav-item">
-        <NavLink class="nav-link" href="Account/Manage/TwoFactorAuthentication">@Loc["TwoFactorAuthentication"]
-        </NavLink>
-    </li>
-    <li class="nav-item">
-        <NavLink class="nav-link" href="Account/Manage/PersonalData">@Loc["PersonalData"]</NavLink>
-    </li>
 </ul>
-
-@code {
-    private bool hasExternalLogins;
-
-    protected override async Task OnInitializedAsync()
-    {
-        hasExternalLogins = (await SignInManager.GetExternalAuthenticationSchemesAsync()).Any();
-    }
-}

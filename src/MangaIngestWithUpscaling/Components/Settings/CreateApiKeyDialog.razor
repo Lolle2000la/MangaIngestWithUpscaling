@@ -1,0 +1,162 @@
+@using MangaIngestWithUpscaling.Shared.Auth
+@using Microsoft.Extensions.Localization
+@inject IStringLocalizer<CreateApiKeyDialog> Loc
+
+<MudDialog>
+    <DialogContent>
+        @if (!string.IsNullOrEmpty(_validationError))
+        {
+            <MudAlert Severity="Severity.Error" Dense="true" Class="mb-3">@_validationError</MudAlert>
+        }
+
+        <MudStack Spacing="2">
+            <MudTextField @bind-Value="_name"
+                          Label="@Loc["NameLabel"]"
+                          Placeholder="@Loc["NamePlaceholder"]"
+                          MaxLength="100"
+                          Required="true"
+                          Variant="Variant.Outlined"
+                          Margin="Margin.Dense" />
+
+            <MudTextField @bind-Value="_description"
+                          Label="@Loc["DescriptionLabel"]"
+                          Placeholder="@Loc["DescriptionPlaceholder"]"
+                          MaxLength="500"
+                          Lines="2"
+                          Variant="Variant.Outlined"
+                          Margin="Margin.Dense" />
+
+            <MudDivider Class="my-1" />
+
+            <MudText Typo="Typo.subtitle2">@Loc["ScopesHeader"]</MudText>
+            @foreach (ApiKeyScopeDefinition scope in ApiKeyScopes.All)
+            {
+                <MudCheckBox T="bool"
+                             Value="@_selectedScopes.Contains(scope.Value)"
+                             ValueChanged="@(isChecked => ToggleScope(scope.Value, isChecked))"
+                             Color="Color.Primary"
+                             Dense="true">
+                    <div>
+                        <MudText Typo="Typo.body2">@scope.Value</MudText>
+                        <MudText Typo="Typo.caption" Color="Color.Secondary">@scope.Description</MudText>
+                    </div>
+                </MudCheckBox>
+            }
+
+            <MudDivider Class="my-1" />
+
+            <MudSelect T="ExpirationPreset"
+                       @bind-Value="_expirationPreset"
+                       Label="@Loc["ExpirationLabel"]"
+                       Variant="Variant.Outlined"
+                       Margin="Margin.Dense">
+                <MudSelectItem Value="ExpirationPreset.Never">@Loc["Expire_Never"]</MudSelectItem>
+                <MudSelectItem Value="ExpirationPreset.Days30">@Loc["Expire_30Days"]</MudSelectItem>
+                <MudSelectItem Value="ExpirationPreset.Days90">@Loc["Expire_90Days"]</MudSelectItem>
+                <MudSelectItem Value="ExpirationPreset.Year1">@Loc["Expire_1Year"]</MudSelectItem>
+                <MudSelectItem Value="ExpirationPreset.Custom">@Loc["Expire_Custom"]</MudSelectItem>
+            </MudSelect>
+
+            @if (_expirationPreset == ExpirationPreset.Custom)
+            {
+                <MudDatePicker @bind-Date="_customDate"
+                               Label="@Loc["CustomDateLabel"]"
+                               MinDate="@DateTime.UtcNow.Date.AddDays(1)"
+                               Variant="Variant.Outlined"
+                               Margin="Margin.Dense" />
+            }
+        </MudStack>
+    </DialogContent>
+    <DialogActions>
+        <MudButton OnClick="Cancel">@Loc["Cancel"]</MudButton>
+        <MudButton Color="Color.Primary" Variant="Variant.Filled" OnClick="Submit">@Loc["Create"]</MudButton>
+    </DialogActions>
+</MudDialog>
+
+@code {
+    public sealed record CreateApiKeyInput(
+        string Name,
+        string? Description,
+        IReadOnlyList<string> Scopes,
+        DateTime? ExpiresAtUtc
+    );
+
+    private enum ExpirationPreset
+    {
+        Never,
+        Days30,
+        Days90,
+        Year1,
+        Custom,
+    }
+
+    [CascadingParameter]
+    private IMudDialogInstance MudDialog { get; set; } = default!;
+
+    private string _name = string.Empty;
+    private string? _description;
+    private readonly HashSet<string> _selectedScopes = new([ApiKeyScopes.WorkerUpscale], StringComparer.Ordinal);
+    private ExpirationPreset _expirationPreset = ExpirationPreset.Never;
+    private DateTime? _customDate = DateTime.UtcNow.Date.AddDays(30);
+    private string? _validationError;
+
+    private void ToggleScope(string scope, bool isChecked)
+    {
+        if (isChecked)
+        {
+            _selectedScopes.Add(scope);
+        }
+        else
+        {
+            _selectedScopes.Remove(scope);
+        }
+    }
+
+    private void Cancel() => MudDialog.Cancel();
+
+    private void Submit()
+    {
+        _validationError = null;
+
+        string trimmedName = _name.Trim();
+        if (trimmedName.Length == 0)
+        {
+            _validationError = Loc["Validation_NameRequired"];
+            return;
+        }
+
+        if (_selectedScopes.Count == 0)
+        {
+            _validationError = Loc["Validation_ScopeRequired"];
+            return;
+        }
+
+        DateTime? expiresAtUtc = _expirationPreset switch
+        {
+            ExpirationPreset.Never => null,
+            ExpirationPreset.Days30 => DateTime.UtcNow.AddDays(30),
+            ExpirationPreset.Days90 => DateTime.UtcNow.AddDays(90),
+            ExpirationPreset.Year1 => DateTime.UtcNow.AddYears(1),
+            ExpirationPreset.Custom when _customDate.HasValue =>
+                DateTime.SpecifyKind(_customDate.Value.Date.AddDays(1).AddTicks(-1), DateTimeKind.Utc),
+            _ => null,
+        };
+
+        if (_expirationPreset == ExpirationPreset.Custom && (!_customDate.HasValue || expiresAtUtc <= DateTime.UtcNow))
+        {
+            _validationError = Loc["Validation_FutureDate"];
+            return;
+        }
+
+        MudDialog.Close(
+            DialogResult.Ok(
+                new CreateApiKeyInput(
+                    trimmedName,
+                    string.IsNullOrWhiteSpace(_description) ? null : _description.Trim(),
+                    _selectedScopes.ToArray(),
+                    expiresAtUtc
+                )
+            )
+        );
+    }
+}

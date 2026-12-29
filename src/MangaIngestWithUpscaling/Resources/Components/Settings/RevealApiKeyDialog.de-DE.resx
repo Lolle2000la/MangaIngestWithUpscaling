@@ -58,19 +58,25 @@
   <resheader name="writer">
     <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
   </resheader>
-  <data name="PageTitle" xml:space="preserve">
+  <data name="OneTimeWarning" xml:space="preserve">
+    <value>Kopieren Sie diesen API-Schlüssel jetzt. Aus Sicherheitsgründen wird er nie wieder angezeigt.</value>
+  </data>
+  <data name="KeyNameLabel" xml:space="preserve">
+    <value>Schlüsselname</value>
+  </data>
+  <data name="ApiKeyLabel" xml:space="preserve">
     <value>API-Schlüssel</value>
   </data>
-  <data name="Header" xml:space="preserve">
-    <value>Verwalten Sie Ihren API-Schlüssel</value>
+  <data name="Copy" xml:space="preserve">
+    <value>Kopieren</value>
   </data>
-  <data name="Placeholder" xml:space="preserve">
-    <value>Ihr API-Schlüssel</value>
+  <data name="Copied" xml:space="preserve">
+    <value>API-Schlüssel in die Zwischenablage kopiert.</value>
   </data>
-  <data name="Label" xml:space="preserve">
-    <value>API-Schlüssel</value>
+  <data name="CopyFailed" xml:space="preserve">
+    <value>Automatisches Kopieren fehlgeschlagen. Bitte kopieren Sie den Schlüssel manuell.</value>
   </data>
-  <data name="RegenerateButton" xml:space="preserve">
-    <value>API-Schlüssel neu generieren</value>
+  <data name="Done" xml:space="preserve">
+    <value>Fertig</value>
   </data>
 </root>

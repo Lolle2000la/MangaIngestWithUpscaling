@@ -58,37 +58,10 @@
   <resheader name="writer">
     <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
   </resheader>
-  <data name="PageTitle" xml:space="preserve">
-    <value>外部ログインの管理</value>
+  <data name="Header" xml:space="preserve">
+    <value>Konto verwalten</value>
   </data>
-  <data name="RegisteredLogins" xml:space="preserve">
-    <value>登録済みのログイン</value>
-  </data>
-  <data name="Remove" xml:space="preserve">
-    <value>削除</value>
-  </data>
-  <data name="RemoveLoginTitle" xml:space="preserve">
-    <value>アカウントからこの {0} ログインを削除する</value>
-  </data>
-  <data name="AddAnotherService" xml:space="preserve">
-    <value>ログインする別のサービスを追加する。</value>
-  </data>
-  <data name="LoginUsingTitle" xml:space="preserve">
-    <value>{0} アカウントを使用してログインする</value>
-  </data>
-  <data name="LoginRemoved" xml:space="preserve">
-    <value>外部ログインが削除されました。</value>
-  </data>
-  <data name="LoginAdded" xml:space="preserve">
-    <value>外部ログインが追加されました。</value>
-  </data>
-  <data name="ErrorLoginNotRemoved" xml:space="preserve">
-    <value>エラー: 外部ログインは削除されませんでした。</value>
-  </data>
-  <data name="ErrorLoginInfoNotLoaded" xml:space="preserve">
-    <value>エラー: 外部ログイン情報を読み込めませんでした。</value>
-  </data>
-  <data name="ErrorLoginNotAdded" xml:space="preserve">
-    <value>エラー: 外部ログインは追加されませんでした。外部ログインは1つのアカウントにのみ関連付けることができます。</value>
+  <data name="Subheader" xml:space="preserve">
+    <value>Kontoeinstellungen ändern</value>
   </data>
 </root>

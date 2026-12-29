@@ -12,6 +12,7 @@
 @inject UrlEncoder UrlEncoder
 @inject IdentityRedirectManager RedirectManager
 @inject ILogger<EnableAuthenticator> Logger
+@inject IConfiguration Configuration
 @inject IStringLocalizer<EnableAuthenticator> Loc
 
 <PageTitle>@Loc["PageTitle"]</PageTitle>
@@ -78,6 +79,12 @@ else
 
     protected override async Task OnInitializedAsync()
     {
+        if (Configuration.GetValue<bool>("OIDC:Enabled"))
+        {
+            RedirectManager.RedirectTo("/");
+            return;
+        }
+
         Input ??= new InputModel();
 
         user = await UserAccessor.GetRequiredUserAsync(HttpContext);

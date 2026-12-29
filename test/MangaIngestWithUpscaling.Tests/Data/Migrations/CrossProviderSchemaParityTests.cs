@@ -49,7 +49,11 @@ public class CrossProviderSchemaParityTests
     private static readonly string[] KnownTypeOrDefaultDivergences =
     [
         // SQLite stores DateTime as TEXT; PostgreSQL uses timestamptz.
+        "ApiKeys.CreatedAt: sqlite=text|False, postgres=datetime|True",
         "ApiKeys.Expiration: sqlite=text|False, postgres=datetime|False",
+        "ApiKeys.ExpiresAtUtc: sqlite=text|False, postgres=datetime|False",
+        "ApiKeys.LastUsedAtUtc: sqlite=text|False, postgres=datetime|False",
+        "ApiKeys.RevokedAtUtc: sqlite=text|False, postgres=datetime|False",
         "AspNetUsers.LockoutEnd: sqlite=text|False, postgres=datetime|False",
         "ChapterPageUpscales.UpscaledAtUtc: sqlite=text|False, postgres=datetime|False",
         "ChapterSplitProcessingStates.ModifiedAt: sqlite=text|False, postgres=datetime|False",
@@ -108,6 +112,11 @@ public class CrossProviderSchemaParityTests
         // ulong (PerceptualHash) maps to INTEGER on SQLite and numeric(20,0) on PostgreSQL.
         "ChapterPages.PerceptualHash: sqlite=integer|False, postgres=numeric|False",
         "FilteredImages.PerceptualHash: sqlite=integer|False, postgres=numeric|False",
+        // Added by UpgradeApiKeysToServerGlobal: SQLite's FK table rebuild drops AddColumn
+        // defaults while PostgreSQL retains them.
+        "ApiKeys.KeyPrefix: sqlite=text|False, postgres=text|True",
+        "ApiKeys.Name: sqlite=text|False, postgres=text|True",
+        "ApiKeys.Scopes: sqlite=text|False, postgres=text|True",
         // Added by UnifiedTaskScheduler: SQLite's FK table rebuild drops AddColumn defaults
         // (including the historical PersistedTasks.Order default) while PostgreSQL retains them.
         "PersistedTasks.Attempt: sqlite=integer|False, postgres=integer|True",

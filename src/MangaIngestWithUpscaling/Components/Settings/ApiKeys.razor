@@ -1,0 +1,310 @@
+@page "/settings/api-keys"
+@attribute [Microsoft.AspNetCore.Authorization.Authorize]
+@using System.Security.Claims
+@using MangaIngestWithUpscaling.Components
+@using MangaIngestWithUpscaling.Data
+@using MangaIngestWithUpscaling.Services.Auth
+@using MangaIngestWithUpscaling.Shared.Auth
+@using Microsoft.AspNetCore.Components.Authorization
+@using Microsoft.Extensions.Localization
+
+@inject IApiKeyService ApiKeyService
+@inject IDialogService DialogService
+@inject ISnackbar Snackbar
+@inject AuthenticationStateProvider AuthStateProvider
+@inject IStringLocalizer<ApiKeys> Loc
+
+<PageTitle>@Loc["PageTitle"]</PageTitle>
+
+<div class="d-flex flex-wrap align-center justify-space-between gap-2 mb-4">
+    <div>
+        <MudText Typo="Typo.h4">@Loc["Header"]</MudText>
+        <MudText Typo="Typo.body2" Color="Color.Secondary">@Loc["Subtitle"]</MudText>
+    </div>
+    <MudButton Variant="Variant.Filled"
+               Color="Color.Primary"
+               StartIcon="@Icons.Material.Filled.Add"
+               OnClick="OpenCreateDialogAsync">
+        @Loc["CreateButton"]
+    </MudButton>
+</div>
+
+<MudTable Items="@_keys"
+          Loading="@_loading"
+          Hover="true"
+          Dense="true"
+          Elevation="1"
+          Striped="true">
+    <HeaderContent>
+        <MudTh>@Loc["Col_Name"]</MudTh>
+        <MudTh>@Loc["Col_Description"]</MudTh>
+        <MudTh>@Loc["Col_Prefix"]</MudTh>
+        <MudTh>@Loc["Col_Scopes"]</MudTh>
+        <MudTh>@Loc["Col_Status"]</MudTh>
+        <MudTh>@Loc["Col_Created"]</MudTh>
+        <MudTh>@Loc["Col_Expires"]</MudTh>
+        <MudTh>@Loc["Col_LastUsed"]</MudTh>
+        <MudTh Style="text-align:right">@Loc["Col_Actions"]</MudTh>
+    </HeaderContent>
+    <RowTemplate>
+        <MudTd DataLabel="@Loc["Col_Name"]">@context.Name</MudTd>
+        <MudTd DataLabel="@Loc["Col_Description"]">
+            @if (!string.IsNullOrWhiteSpace(context.Description))
+            {
+                @context.Description
+            }
+            else
+            {
+                <MudText Typo="Typo.caption" Color="Color.Secondary">—</MudText>
+            }
+        </MudTd>
+        <MudTd DataLabel="@Loc["Col_Prefix"]">
+            <code>@context.KeyPrefix…</code>
+        </MudTd>
+        <MudTd DataLabel="@Loc["Col_Scopes"]">
+            <div class="d-flex flex-wrap gap-1">
+                @foreach (string scope in ApiKeyScopes.ParseScopes(context.Scopes))
+                {
+                    <MudChip T="string" Size="Size.Small" Variant="Variant.Outlined">@scope</MudChip>
+                }
+            </div>
+        </MudTd>
+        <MudTd DataLabel="@Loc["Col_Status"]">
+            @{
+                var (statusText, statusColor) = GetStatus(context);
+            }
+            <MudChip T="string" Size="Size.Small" Color="@statusColor" Variant="Variant.Filled">
+                @statusText
+            </MudChip>
+        </MudTd>
+        <MudTd DataLabel="@Loc["Col_Created"]">
+            <LocalTime Value="@context.CreatedAt" />
+        </MudTd>
+        <MudTd DataLabel="@Loc["Col_Expires"]">
+            @if (context.ExpiresAtUtc.HasValue)
+            {
+                <LocalTime Value="@context.ExpiresAtUtc.Value" />
+            }
+            else
+            {
+                <span>@Loc["Never"]</span>
+            }
+        </MudTd>
+        <MudTd DataLabel="@Loc["Col_LastUsed"]">
+            @if (context.LastUsedAtUtc.HasValue)
+            {
+                <LocalTime Value="@context.LastUsedAtUtc.Value" />
+            }
+            else
+            {
+                <span>@Loc["Never"]</span>
+            }
+        </MudTd>
+        <MudTd DataLabel="@Loc["Col_Actions"]" Style="text-align:right; white-space:nowrap;">
+            <MudTooltip Text="@Loc["Action_Rename"]">
+                <MudIconButton Icon="@Icons.Material.Filled.Edit"
+                               Size="Size.Small"
+                               aria-label="@Loc["Action_Rename"]"
+                               OnClick="@(() => OpenRenameDialogAsync(context))" />
+            </MudTooltip>
+            @if (context.RevokedAtUtc is null)
+            {
+                <MudTooltip Text="@Loc["Action_Revoke"]">
+                    <MudIconButton Icon="@Icons.Material.Filled.Block"
+                                   Size="Size.Small"
+                                   Color="Color.Warning"
+                                   aria-label="@Loc["Action_Revoke"]"
+                                   OnClick="@(() => ConfirmRevokeAsync(context))" />
+                </MudTooltip>
+            }
+            <MudTooltip Text="@Loc["Action_Delete"]">
+                <MudIconButton Icon="@Icons.Material.Filled.Delete"
+                               Size="Size.Small"
+                               Color="Color.Error"
+                               aria-label="@Loc["Action_Delete"]"
+                               OnClick="@(() => ConfirmDeleteAsync(context))" />
+            </MudTooltip>
+        </MudTd>
+    </RowTemplate>
+    <NoRecordsContent>
+        <MudText Typo="Typo.body2" Class="pa-4">@Loc["NoKeys"]</MudText>
+    </NoRecordsContent>
+</MudTable>
+
+@code {
+    private List<ApiKey> _keys = [];
+    private bool _loading = true;
+    private string? _currentUserId;
+
+    protected override async Task OnInitializedAsync()
+    {
+        AuthenticationState authState = await AuthStateProvider.GetAuthenticationStateAsync();
+        _currentUserId = authState.User.FindFirstValue(ClaimTypes.NameIdentifier);
+        await LoadKeysAsync();
+    }
+
+    private async Task LoadKeysAsync()
+    {
+        _loading = true;
+        try
+        {
+            _keys = await ApiKeyService.ListAsync();
+        }
+        finally
+        {
+            _loading = false;
+        }
+    }
+
+    private (string Label, Color Color) GetStatus(ApiKey key)
+    {
+        if (key.RevokedAtUtc is not null)
+        {
+            return (Loc["Status_Revoked"], Color.Error);
+        }
+
+        if (key.ExpiresAtUtc is not null && key.ExpiresAtUtc <= DateTime.UtcNow)
+        {
+            return (Loc["Status_Expired"], Color.Warning);
+        }
+
+        return (Loc["Status_Active"], Color.Success);
+    }
+
+    private async Task OpenCreateDialogAsync()
+    {
+        var options = new DialogOptions
+        {
+            MaxWidth = MaxWidth.Small,
+            FullWidth = true,
+            CloseButton = true,
+        };
+        IDialogReference dialog = await DialogService.ShowAsync<CreateApiKeyDialog>(
+            Loc["CreateDialogTitle"],
+            options
+        );
+        DialogResult? result = await dialog.Result;
+
+        if (result is null || result.Canceled || result.Data is not CreateApiKeyDialog.CreateApiKeyInput input)
+        {
+            return;
+        }
+
+        try
+        {
+            CreateApiKeyResult created = await ApiKeyService.CreateAsync(
+                input.Name,
+                input.Description,
+                input.Scopes,
+                input.ExpiresAtUtc,
+                _currentUserId
+            );
+
+            await LoadKeysAsync();
+
+            var revealParams = new DialogParameters<RevealApiKeyDialog>
+            {
+                { x => x.KeyName, created.ApiKey.Name },
+                { x => x.PlaintextKey, created.PlaintextKey },
+            };
+            await DialogService.ShowAsync<RevealApiKeyDialog>(
+                Loc["RevealDialogTitle"],
+                revealParams,
+                NonDismissibleDialogOptions.Create() with { MaxWidth = MaxWidth.Small, FullWidth = true }
+            );
+        }
+        catch (ArgumentException ex)
+        {
+            Snackbar.Add(ex.Message, Severity.Error);
+        }
+    }
+
+    private async Task OpenRenameDialogAsync(ApiKey key)
+    {
+        var parameters = new DialogParameters<EditApiKeyDialog>
+        {
+            { x => x.InitialName, key.Name },
+            { x => x.InitialDescription, key.Description },
+        };
+        var options = new DialogOptions
+        {
+            MaxWidth = MaxWidth.Small,
+            FullWidth = true,
+            CloseButton = true,
+        };
+        IDialogReference dialog = await DialogService.ShowAsync<EditApiKeyDialog>(
+            Loc["EditDialogTitle"],
+            parameters,
+            options
+        );
+        DialogResult? result = await dialog.Result;
+
+        if (result is null || result.Canceled || result.Data is not EditApiKeyDialog.EditApiKeyInput input)
+        {
+            return;
+        }
+
+        try
+        {
+            bool updated = await ApiKeyService.UpdateMetadataAsync(
+                key.Id,
+                input.Name,
+                input.Description
+            );
+            if (updated)
+            {
+                Snackbar.Add(Loc["Snackbar_Updated"], Severity.Success);
+            }
+
+            await LoadKeysAsync();
+        }
+        catch (ArgumentException ex)
+        {
+            Snackbar.Add(ex.Message, Severity.Error);
+        }
+    }
+
+    private async Task ConfirmRevokeAsync(ApiKey key)
+    {
+        bool? confirmed = await DialogService.ShowMessageBoxAsync(
+            Loc["ConfirmRevoke_Title"],
+            string.Format(Loc["ConfirmRevoke_Message"], key.Name),
+            yesText: Loc["Action_Revoke"],
+            cancelText: Loc["Cancel"]
+        );
+
+        if (confirmed != true)
+        {
+            return;
+        }
+
+        if (await ApiKeyService.RevokeAsync(key.Id))
+        {
+            Snackbar.Add(Loc["Snackbar_Revoked"], Severity.Warning);
+        }
+
+        await LoadKeysAsync();
+    }
+
+    private async Task ConfirmDeleteAsync(ApiKey key)
+    {
+        bool? confirmed = await DialogService.ShowMessageBoxAsync(
+            Loc["ConfirmDelete_Title"],
+            string.Format(Loc["ConfirmDelete_Message"], key.Name),
+            yesText: Loc["Action_Delete"],
+            cancelText: Loc["Cancel"]
+        );
+
+        if (confirmed != true)
+        {
+            return;
+        }
+
+        if (await ApiKeyService.DeleteAsync(key.Id))
+        {
+            Snackbar.Add(Loc["Snackbar_Deleted"], Severity.Success);
+        }
+
+        await LoadKeysAsync();
+    }
+}

@@ -1,10 +1,12 @@
 ﻿@inherits LayoutComponentBase
 @layout MangaIngestWithUpscaling.Components.Layout.MainLayout
+@using Microsoft.Extensions.Localization
+@inject IStringLocalizer<ManageLayout> Loc
 
-<h1>Manage your account</h1>
+<h1>@Loc["Header"]</h1>
 
 <div>
-    <h2>Change your account settings</h2>
+    <h2>@Loc["Subheader"]</h2>
     <hr />
     <div class="row">
         <div class="col-lg-3">

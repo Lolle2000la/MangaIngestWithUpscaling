@@ -6,8 +6,10 @@ using MangaIngestWithUpscaling.Components.Account;
 using MangaIngestWithUpscaling.Configuration;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Services;
+using MangaIngestWithUpscaling.Services.Auth;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers;
 using MangaIngestWithUpscaling.Services.ChapterManagement;
+using MangaIngestWithUpscaling.Shared.Auth;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Services.Inference;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling;
@@ -134,6 +136,7 @@ builder.Services.Configure<ForwardedHeadersOptions>(options =>
 builder.Services.AddControllers();
 builder.Services.AddRazorComponents().AddInteractiveServerComponents();
 builder.Services.AddMemoryCache();
+builder.Services.AddHttpContextAccessor();
 
 // A global per-message receive ceiling for every gRPC method. The handlers bound their own inputs
 // (per-page, per-task and detection caps), so this is only the outer ceiling; whole-CBZ transfers are
@@ -336,6 +339,13 @@ builder.Services.AddSingleton<IEmailSender<ApplicationUser>, IdentityNoOpEmailSe
 
 builder.Services.AddAuthorization(options =>
 {
+    options.AddPolicy(ApiKeyPolicies.WorkerUpscale, policy =>
+        policy
+            .AddAuthenticationSchemes("ApiKey")
+            .RequireAuthenticatedUser()
+            .RequireClaim("scope", ApiKeyScopes.WorkerUpscale)
+    );
+
     if (builder.Configuration.GetValue<bool>("OIDC:Enabled"))
     {
         options.FallbackPolicy = new AuthorizationPolicyBuilder()
@@ -381,6 +391,11 @@ using (var scope = app.Services.CreateScope())
         scope.ServiceProvider,
         databaseConfiguration,
         app.Environment,
+        logger
+    );
+
+    await ApiKeyMigration.BackfillLegacyKeysAsync(
+        scope.ServiceProvider.GetRequiredService<ApplicationDbContext>(),
         logger
     );
 
@@ -468,9 +483,28 @@ if (!app.Configuration.GetValue<bool>("OIDC:Enabled"))
     app.MapAdditionalIdentityEndpoints();
 }
 
-// Add OIDC Logout Endpoint if OIDC is enabled
+// Redirect legacy per-user API keys URL to the server-global settings page.
+app.MapGet("/Account/Manage/ApiKeys", () => Results.Redirect("/settings/api-keys"))
+    .RequireAuthorization();
+
+// Add OIDC Login/Logout Endpoints if OIDC is enabled
 if (app.Configuration.GetValue<bool>("OIDC:Enabled"))
 {
+    app.MapGet("/Account/LoginOidc", (string? returnUrl) =>
+        {
+            string target =
+                !string.IsNullOrEmpty(returnUrl)
+                && returnUrl.StartsWith('/')
+                && !returnUrl.StartsWith("//")
+                    ? returnUrl
+                    : "/";
+            return Results.Challenge(
+                new AuthenticationProperties { RedirectUri = target },
+                [OpenIdConnectDefaults.AuthenticationScheme]
+            );
+        })
+        .AllowAnonymous();
+
     app.MapPost(
             "/Account/LogoutOidc",
             async (

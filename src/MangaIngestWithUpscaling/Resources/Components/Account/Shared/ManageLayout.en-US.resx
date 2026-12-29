@@ -58,19 +58,10 @@
   <resheader name="writer">
     <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
   </resheader>
-  <data name="PageTitle" xml:space="preserve">
-    <value>Personal Data</value>
-  </data>
   <data name="Header" xml:space="preserve">
-    <value>Personal Data</value>
+    <value>Manage your account</value>
   </data>
-  <data name="Description" xml:space="preserve">
-    <value>Your account contains personal data that you have given us. This page allows you to download or delete that data.</value>
-  </data>
-  <data name="Warning" xml:space="preserve">
-    <value>Deleting this data will permanently remove your account, and this cannot be recovered.</value>
-  </data>
-  <data name="Download" xml:space="preserve">
-    <value>Download</value>
+  <data name="Subheader" xml:space="preserve">
+    <value>Change your account settings</value>
   </data>
 </root>

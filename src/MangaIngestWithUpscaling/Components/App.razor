@@ -7,6 +7,60 @@
 <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <script>
+        (function () {
+            var COOKIE_NAME = "miwu-theme";
+            var mq = window.matchMedia("(prefers-color-scheme: dark)");
+
+            function readCookie() {
+                var match = document.cookie.match(/(?:^|;\s*)miwu-theme=(light|dark|system)(?:;|$)/);
+                return match ? match[1] : null;
+            }
+
+            function getPref() {
+                var fromCookie = readCookie();
+                if (fromCookie) return fromCookie;
+                try {
+                    var fromStorage = localStorage.getItem(COOKIE_NAME);
+                    if (fromStorage === "light" || fromStorage === "dark" || fromStorage === "system") {
+                        return fromStorage;
+                    }
+                } catch (e) { }
+                return "system";
+            }
+
+            function applyTheme(pref) {
+                var normalized = (pref === "light" || pref === "dark") ? pref : "system";
+                var isDark = normalized === "dark" || (normalized === "system" && mq.matches);
+                var root = document.documentElement;
+                root.dataset.themePref = normalized;
+                root.dataset.theme = isDark ? "dark" : "light";
+                root.dataset.bsTheme = isDark ? "dark" : "light";
+                var meta = document.querySelector('meta[name="color-scheme"]');
+                if (meta) {
+                    meta.setAttribute("content", normalized === "system" ? "light dark" : normalized);
+                }
+                return isDark;
+            }
+
+            applyTheme(getPref());
+
+            if (mq.addEventListener) {
+                mq.addEventListener("change", function () {
+                    if (document.documentElement.dataset.themePref === "system") {
+                        applyTheme("system");
+                    }
+                });
+            }
+
+            window.miwuTheme = {
+                getPref: getPref,
+                isDark: function () { return document.documentElement.dataset.theme === "dark"; },
+                apply: applyTheme
+            };
+        })();
+    </script>
     <base href="/" />
     @if (NavigationManager.Uri.Contains("/Account"))
     {
@@ -14,7 +68,7 @@
     }
     <link rel="stylesheet" href="@Assets["app.css"]" />
     <link rel="stylesheet" href="@Assets["MangaIngestWithUpscaling.styles.css"]" />
-    <link rel="stylesheet" href="fonts/roboto/roboto.css"/>
+    <link rel="stylesheet" href="fonts/roboto/roboto.css" />
     <link href="_content/MudBlazor/MudBlazor.min.css" rel="stylesheet" />
     <ImportMap />
     <link rel="icon" type="image/png" href="favicon.png" />
@@ -29,7 +83,6 @@
 </body>
 
 </html>
-
 
 @code {
     [CascadingParameter]

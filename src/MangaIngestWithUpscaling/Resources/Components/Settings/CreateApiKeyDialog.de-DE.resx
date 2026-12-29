@@ -58,37 +58,55 @@
   <resheader name="writer">
     <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
   </resheader>
-  <data name="PageTitle" xml:space="preserve">
-    <value>Externe Logins verwalten</value>
+  <data name="NameLabel" xml:space="preserve">
+    <value>Name</value>
   </data>
-  <data name="RegisteredLogins" xml:space="preserve">
-    <value>Registrierte Logins</value>
+  <data name="NamePlaceholder" xml:space="preserve">
+    <value>z. B. Heim-GPU-Worker</value>
   </data>
-  <data name="Remove" xml:space="preserve">
-    <value>Entfernen</value>
+  <data name="DescriptionLabel" xml:space="preserve">
+    <value>Beschreibung (optional)</value>
   </data>
-  <data name="RemoveLoginTitle" xml:space="preserve">
-    <value>Diesen {0}-Login von Ihrem Konto entfernen</value>
+  <data name="DescriptionPlaceholder" xml:space="preserve">
+    <value>Wofür dieser Schlüssel verwendet wird</value>
   </data>
-  <data name="AddAnotherService" xml:space="preserve">
-    <value>Einen weiteren Dienst zum Anmelden hinzufügen.</value>
+  <data name="ScopesHeader" xml:space="preserve">
+    <value>Berechtigungen</value>
   </data>
-  <data name="LoginUsingTitle" xml:space="preserve">
-    <value>Mit Ihrem {0}-Konto anmelden</value>
+  <data name="ExpirationLabel" xml:space="preserve">
+    <value>Ablauf</value>
   </data>
-  <data name="LoginRemoved" xml:space="preserve">
-    <value>Der externe Login wurde entfernt.</value>
+  <data name="Expire_Never" xml:space="preserve">
+    <value>Nie</value>
   </data>
-  <data name="LoginAdded" xml:space="preserve">
-    <value>Der externe Login wurde hinzugefügt.</value>
+  <data name="Expire_30Days" xml:space="preserve">
+    <value>30 Tage</value>
   </data>
-  <data name="ErrorLoginNotRemoved" xml:space="preserve">
-    <value>Fehler: Der externe Login wurde nicht entfernt.</value>
+  <data name="Expire_90Days" xml:space="preserve">
+    <value>90 Tage</value>
   </data>
-  <data name="ErrorLoginInfoNotLoaded" xml:space="preserve">
-    <value>Fehler: Externe Login-Informationen konnten nicht geladen werden.</value>
+  <data name="Expire_1Year" xml:space="preserve">
+    <value>1 Jahr</value>
   </data>
-  <data name="ErrorLoginNotAdded" xml:space="preserve">
-    <value>Fehler: Der externe Login wurde nicht hinzugefügt. Externe Logins können nur mit einem Konto verknüpft werden.</value>
+  <data name="Expire_Custom" xml:space="preserve">
+    <value>Benutzerdefiniertes Datum</value>
+  </data>
+  <data name="CustomDateLabel" xml:space="preserve">
+    <value>Ablaufdatum (UTC)</value>
+  </data>
+  <data name="Cancel" xml:space="preserve">
+    <value>Abbrechen</value>
+  </data>
+  <data name="Create" xml:space="preserve">
+    <value>Erstellen</value>
+  </data>
+  <data name="Validation_NameRequired" xml:space="preserve">
+    <value>Ein Name ist erforderlich.</value>
+  </data>
+  <data name="Validation_ScopeRequired" xml:space="preserve">
+    <value>Wählen Sie mindestens eine Berechtigung aus.</value>
+  </data>
+  <data name="Validation_FutureDate" xml:space="preserve">
+    <value>Wählen Sie ein zukünftiges Ablaufdatum.</value>
   </data>
 </root>

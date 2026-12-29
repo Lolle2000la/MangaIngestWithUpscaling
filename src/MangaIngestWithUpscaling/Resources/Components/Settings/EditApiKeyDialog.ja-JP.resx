@@ -58,25 +58,19 @@
   <resheader name="writer">
     <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
   </resheader>
-  <data name="PageTitle" xml:space="preserve">
-    <value>個人データの削除</value>
+  <data name="NameLabel" xml:space="preserve">
+    <value>名前</value>
   </data>
-  <data name="Header" xml:space="preserve">
-    <value>個人データの削除</value>
+  <data name="DescriptionLabel" xml:space="preserve">
+    <value>説明（任意）</value>
   </data>
-  <data name="Warning" xml:space="preserve">
-    <value>このデータを削除すると、アカウントは完全に削除され、復元することはできません。</value>
+  <data name="Cancel" xml:space="preserve">
+    <value>キャンセル</value>
   </data>
-  <data name="Password" xml:space="preserve">
-    <value>パスワード</value>
+  <data name="Save" xml:space="preserve">
+    <value>保存</value>
   </data>
-  <data name="PasswordPlaceholder" xml:space="preserve">
-    <value>パスワードを入力してください。</value>
-  </data>
-  <data name="DeleteButton" xml:space="preserve">
-    <value>データを削除してアカウントを閉鎖する</value>
-  </data>
-  <data name="ErrorIncorrectPassword" xml:space="preserve">
-    <value>エラー: パスワードが正しくありません。</value>
+  <data name="Validation_NameRequired" xml:space="preserve">
+    <value>名前は必須です。</value>
   </data>
 </root>

@@ -12,6 +12,7 @@
 @inject SignInManager<ApplicationUser> SignInManager
 @inject IdentityUserAccessor UserAccessor
 @inject IdentityRedirectManager RedirectManager
+@inject IConfiguration Configuration
 @inject IStringLocalizer<TwoFactorAuthentication> Loc
 
 <PageTitle>@Loc["PageTitle"]</PageTitle>
@@ -88,6 +89,12 @@ else
 
     protected override async Task OnInitializedAsync()
     {
+        if (Configuration.GetValue<bool>("OIDC:Enabled"))
+        {
+            RedirectManager.RedirectTo("/");
+            return;
+        }
+
         var user = await UserAccessor.GetRequiredUserAsync(HttpContext);
         canTrack = HttpContext.Features.Get<ITrackingConsentFeature>()?.CanTrack ?? true;
         hasAuthenticator = await UserManager.GetAuthenticatorKeyAsync(user) is not null;

@@ -1,0 +1,157 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <xsd:schema id="root" xmlns="" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:msdata="urn:schemas-microsoft-com:xml-msdata">
+    <xsd:import namespace="http://www.w3.org/XML/1998/namespace" />
+    <xsd:element name="root" msdata:IsDataSet="true">
+      <xsd:complexType>
+        <xsd:choice maxOccurs="unbounded">
+          <xsd:element name="metadata">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" />
+              </xsd:sequence>
+              <xsd:attribute name="name" use="required" type="xsd:string" />
+              <xsd:attribute name="type" type="xsd:string" />
+              <xsd:attribute name="mimetype" type="xsd:string" />
+              <xsd:attribute ref="xml:space" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="assembly">
+            <xsd:complexType>
+              <xsd:attribute name="alias" type="xsd:string" />
+              <xsd:attribute name="name" type="xsd:string" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="data">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" msdata:Ordinal="1" />
+                <xsd:element name="comment" type="xsd:string" minOccurs="0" msdata:Ordinal="2" />
+              </xsd:sequence>
+              <xsd:attribute name="name" type="xsd:string" use="required" msdata:Ordinal="1" />
+              <xsd:attribute name="type" type="xsd:string" msdata:Ordinal="3" />
+              <xsd:attribute name="mimetype" type="xsd:string" msdata:Ordinal="4" />
+              <xsd:attribute ref="xml:space" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="resheader">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" msdata:Ordinal="1" />
+              </xsd:sequence>
+              <xsd:attribute name="name" type="xsd:string" use="required" />
+            </xsd:complexType>
+          </xsd:element>
+        </xsd:choice>
+      </xsd:complexType>
+    </xsd:element>
+  </xsd:schema>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>2.0</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <data name="PageTitle" xml:space="preserve">
+    <value>APIキー</value>
+  </data>
+  <data name="Header" xml:space="preserve">
+    <value>APIキー</value>
+  </data>
+  <data name="Subtitle" xml:space="preserve">
+    <value>リモートワーカーおよび外部連携用のサーバー共通APIキーです。</value>
+  </data>
+  <data name="CreateButton" xml:space="preserve">
+    <value>APIキーを作成</value>
+  </data>
+  <data name="CreateDialogTitle" xml:space="preserve">
+    <value>APIキーを作成</value>
+  </data>
+  <data name="EditDialogTitle" xml:space="preserve">
+    <value>APIキーを編集</value>
+  </data>
+  <data name="RevealDialogTitle" xml:space="preserve">
+    <value>APIキーを作成しました</value>
+  </data>
+  <data name="Col_Name" xml:space="preserve">
+    <value>名前</value>
+  </data>
+  <data name="Col_Description" xml:space="preserve">
+    <value>説明</value>
+  </data>
+  <data name="Col_Prefix" xml:space="preserve">
+    <value>プレフィックス</value>
+  </data>
+  <data name="Col_Scopes" xml:space="preserve">
+    <value>スコープ</value>
+  </data>
+  <data name="Col_Status" xml:space="preserve">
+    <value>ステータス</value>
+  </data>
+  <data name="Col_Created" xml:space="preserve">
+    <value>作成日時</value>
+  </data>
+  <data name="Col_Expires" xml:space="preserve">
+    <value>有効期限</value>
+  </data>
+  <data name="Col_LastUsed" xml:space="preserve">
+    <value>最終使用</value>
+  </data>
+  <data name="Col_Actions" xml:space="preserve">
+    <value>操作</value>
+  </data>
+  <data name="Status_Active" xml:space="preserve">
+    <value>有効</value>
+  </data>
+  <data name="Status_Expired" xml:space="preserve">
+    <value>期限切れ</value>
+  </data>
+  <data name="Status_Revoked" xml:space="preserve">
+    <value>失効済み</value>
+  </data>
+  <data name="Never" xml:space="preserve">
+    <value>なし</value>
+  </data>
+  <data name="Action_Rename" xml:space="preserve">
+    <value>名前を変更</value>
+  </data>
+  <data name="Action_Revoke" xml:space="preserve">
+    <value>失効</value>
+  </data>
+  <data name="Action_Delete" xml:space="preserve">
+    <value>削除</value>
+  </data>
+  <data name="Cancel" xml:space="preserve">
+    <value>キャンセル</value>
+  </data>
+  <data name="NoKeys" xml:space="preserve">
+    <value>APIキーはまだ作成されていません。</value>
+  </data>
+  <data name="ConfirmRevoke_Title" xml:space="preserve">
+    <value>APIキーを失効</value>
+  </data>
+  <data name="ConfirmRevoke_Message" xml:space="preserve">
+    <value>APIキー「{0}」を失効させますか？使用中のワーカーは直ちにアクセスできなくなります。</value>
+  </data>
+  <data name="ConfirmDelete_Title" xml:space="preserve">
+    <value>APIキーを削除</value>
+  </data>
+  <data name="ConfirmDelete_Message" xml:space="preserve">
+    <value>APIキー「{0}」を完全に削除しますか？この操作は元に戻せません。</value>
+  </data>
+  <data name="Snackbar_Updated" xml:space="preserve">
+    <value>APIキーを更新しました。</value>
+  </data>
+  <data name="Snackbar_Revoked" xml:space="preserve">
+    <value>APIキーを失効させました。</value>
+  </data>
+  <data name="Snackbar_Deleted" xml:space="preserve">
+    <value>APIキーを削除しました。</value>
+  </data>
+</root>

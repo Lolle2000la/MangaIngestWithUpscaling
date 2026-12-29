@@ -58,19 +58,19 @@
   <resheader name="writer">
     <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
   </resheader>
-  <data name="PageTitle" xml:space="preserve">
-    <value>個人データ</value>
+  <data name="NameLabel" xml:space="preserve">
+    <value>Name</value>
   </data>
-  <data name="Header" xml:space="preserve">
-    <value>個人データ</value>
+  <data name="DescriptionLabel" xml:space="preserve">
+    <value>Description (optional)</value>
   </data>
-  <data name="Description" xml:space="preserve">
-    <value>あなたのアカウントには、あなたが提供した個人データが含まれています。このページでは、そのデータをダウンロードまたは削除できます。</value>
+  <data name="Cancel" xml:space="preserve">
+    <value>Cancel</value>
   </data>
-  <data name="Warning" xml:space="preserve">
-    <value>このデータを削除すると、アカウントは完全に削除され、復元することはできません。</value>
+  <data name="Save" xml:space="preserve">
+    <value>Save</value>
   </data>
-  <data name="Download" xml:space="preserve">
-    <value>ダウンロード</value>
+  <data name="Validation_NameRequired" xml:space="preserve">
+    <value>Name is required.</value>
   </data>
 </root>

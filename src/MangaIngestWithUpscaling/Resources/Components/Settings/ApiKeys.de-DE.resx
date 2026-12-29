@@ -1,0 +1,157 @@
+<?xml version="1.0" encoding="utf-8"?>
+<root>
+  <xsd:schema id="root" xmlns="" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:msdata="urn:schemas-microsoft-com:xml-msdata">
+    <xsd:import namespace="http://www.w3.org/XML/1998/namespace" />
+    <xsd:element name="root" msdata:IsDataSet="true">
+      <xsd:complexType>
+        <xsd:choice maxOccurs="unbounded">
+          <xsd:element name="metadata">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" />
+              </xsd:sequence>
+              <xsd:attribute name="name" use="required" type="xsd:string" />
+              <xsd:attribute name="type" type="xsd:string" />
+              <xsd:attribute name="mimetype" type="xsd:string" />
+              <xsd:attribute ref="xml:space" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="assembly">
+            <xsd:complexType>
+              <xsd:attribute name="alias" type="xsd:string" />
+              <xsd:attribute name="name" type="xsd:string" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="data">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" msdata:Ordinal="1" />
+                <xsd:element name="comment" type="xsd:string" minOccurs="0" msdata:Ordinal="2" />
+              </xsd:sequence>
+              <xsd:attribute name="name" type="xsd:string" use="required" msdata:Ordinal="1" />
+              <xsd:attribute name="type" type="xsd:string" msdata:Ordinal="3" />
+              <xsd:attribute name="mimetype" type="xsd:string" msdata:Ordinal="4" />
+              <xsd:attribute ref="xml:space" />
+            </xsd:complexType>
+          </xsd:element>
+          <xsd:element name="resheader">
+            <xsd:complexType>
+              <xsd:sequence>
+                <xsd:element name="value" type="xsd:string" minOccurs="0" msdata:Ordinal="1" />
+              </xsd:sequence>
+              <xsd:attribute name="name" type="xsd:string" use="required" />
+            </xsd:complexType>
+          </xsd:element>
+        </xsd:choice>
+      </xsd:complexType>
+    </xsd:element>
+  </xsd:schema>
+  <resheader name="resmimetype">
+    <value>text/microsoft-resx</value>
+  </resheader>
+  <resheader name="version">
+    <value>2.0</value>
+  </resheader>
+  <resheader name="reader">
+    <value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <resheader name="writer">
+    <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
+  </resheader>
+  <data name="PageTitle" xml:space="preserve">
+    <value>API-Schlüssel</value>
+  </data>
+  <data name="Header" xml:space="preserve">
+    <value>API-Schlüssel</value>
+  </data>
+  <data name="Subtitle" xml:space="preserve">
+    <value>Serverweite API-Schlüssel für Remote-Worker und Integrationen.</value>
+  </data>
+  <data name="CreateButton" xml:space="preserve">
+    <value>API-Schlüssel erstellen</value>
+  </data>
+  <data name="CreateDialogTitle" xml:space="preserve">
+    <value>API-Schlüssel erstellen</value>
+  </data>
+  <data name="EditDialogTitle" xml:space="preserve">
+    <value>API-Schlüssel bearbeiten</value>
+  </data>
+  <data name="RevealDialogTitle" xml:space="preserve">
+    <value>API-Schlüssel erstellt</value>
+  </data>
+  <data name="Col_Name" xml:space="preserve">
+    <value>Name</value>
+  </data>
+  <data name="Col_Description" xml:space="preserve">
+    <value>Beschreibung</value>
+  </data>
+  <data name="Col_Prefix" xml:space="preserve">
+    <value>Präfix</value>
+  </data>
+  <data name="Col_Scopes" xml:space="preserve">
+    <value>Berechtigungen</value>
+  </data>
+  <data name="Col_Status" xml:space="preserve">
+    <value>Status</value>
+  </data>
+  <data name="Col_Created" xml:space="preserve">
+    <value>Erstellt</value>
+  </data>
+  <data name="Col_Expires" xml:space="preserve">
+    <value>Läuft ab</value>
+  </data>
+  <data name="Col_LastUsed" xml:space="preserve">
+    <value>Zuletzt verwendet</value>
+  </data>
+  <data name="Col_Actions" xml:space="preserve">
+    <value>Aktionen</value>
+  </data>
+  <data name="Status_Active" xml:space="preserve">
+    <value>Aktiv</value>
+  </data>
+  <data name="Status_Expired" xml:space="preserve">
+    <value>Abgelaufen</value>
+  </data>
+  <data name="Status_Revoked" xml:space="preserve">
+    <value>Widerrufen</value>
+  </data>
+  <data name="Never" xml:space="preserve">
+    <value>Nie</value>
+  </data>
+  <data name="Action_Rename" xml:space="preserve">
+    <value>Umbenennen</value>
+  </data>
+  <data name="Action_Revoke" xml:space="preserve">
+    <value>Widerrufen</value>
+  </data>
+  <data name="Action_Delete" xml:space="preserve">
+    <value>Löschen</value>
+  </data>
+  <data name="Cancel" xml:space="preserve">
+    <value>Abbrechen</value>
+  </data>
+  <data name="NoKeys" xml:space="preserve">
+    <value>Es wurden noch keine API-Schlüssel erstellt.</value>
+  </data>
+  <data name="ConfirmRevoke_Title" xml:space="preserve">
+    <value>API-Schlüssel widerrufen</value>
+  </data>
+  <data name="ConfirmRevoke_Message" xml:space="preserve">
+    <value>API-Schlüssel „{0}“ widerrufen? Jeder Worker, der ihn verwendet, verliert sofort den Zugriff.</value>
+  </data>
+  <data name="ConfirmDelete_Title" xml:space="preserve">
+    <value>API-Schlüssel löschen</value>
+  </data>
+  <data name="ConfirmDelete_Message" xml:space="preserve">
+    <value>API-Schlüssel „{0}“ dauerhaft löschen? Diese Aktion kann nicht rückgängig gemacht werden.</value>
+  </data>
+  <data name="Snackbar_Updated" xml:space="preserve">
+    <value>API-Schlüssel aktualisiert.</value>
+  </data>
+  <data name="Snackbar_Revoked" xml:space="preserve">
+    <value>API-Schlüssel widerrufen.</value>
+  </data>
+  <data name="Snackbar_Deleted" xml:space="preserve">
+    <value>API-Schlüssel gelöscht.</value>
+  </data>
+</root>

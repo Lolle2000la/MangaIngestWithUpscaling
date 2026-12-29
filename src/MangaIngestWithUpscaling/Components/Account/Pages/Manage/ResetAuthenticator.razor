@@ -9,6 +9,7 @@
 @inject IdentityUserAccessor UserAccessor
 @inject IdentityRedirectManager RedirectManager
 @inject ILogger<ResetAuthenticator> Logger
+@inject IConfiguration Configuration
 @inject IStringLocalizer<ResetAuthenticator> Loc
 
 <PageTitle>@Loc["PageTitle"]</PageTitle>
@@ -34,6 +35,14 @@
 @code {
     [CascadingParameter]
     private HttpContext HttpContext { get; set; } = default!;
+
+    protected override void OnInitialized()
+    {
+        if (Configuration.GetValue<bool>("OIDC:Enabled"))
+        {
+            RedirectManager.RedirectTo("/");
+        }
+    }
 
     private async Task OnSubmitAsync()
     {

@@ -6,15 +6,15 @@
 
 @inject SignInManager<ApplicationUser> SignInManager
 @inject ILogger<Login> Logger
-@inject NavigationManager NavigationManager
 @inject IdentityRedirectManager RedirectManager
+@inject IConfiguration Configuration
 @inject IStringLocalizer<Login> Loc
 
 <PageTitle>@Loc["PageTitle"]</PageTitle>
 
 <h1>@Loc["Header"]</h1>
 <div class="row">
-    <div class="col-lg-6">
+    <div class="@(hasExternalLogins ? "col-lg-6" : "col-lg-6 col-xl-5")">
         <section>
             <StatusMessage Message="@errorMessage" />
             <EditForm Model="Input" method="post" OnValidSubmit="LoginUser" FormName="login">
@@ -45,32 +45,32 @@
                 <div>
                     <button type="submit" class="w-100 btn btn-lg btn-primary">@Loc["LoginButton"]</button>
                 </div>
-                <div>
-                    <p>
-                        <a href="Account/ForgotPassword">@Loc["ForgotPasswordLink"]</a>
-                    </p>
+                <div class="mt-3">
                     <p>
                         <a
                             href="@(NavigationManager.GetUriWithQueryParameters("Account/Register", new Dictionary<string, object?> { ["ReturnUrl"] = ReturnUrl }))">@Loc["RegisterLink"]</a>
-                    </p>
-                    <p>
-                        <a href="Account/ResendEmailConfirmation">@Loc["ResendConfirmationLink"]</a>
                     </p>
                 </div>
             </EditForm>
         </section>
     </div>
-    <div class="col-lg-4 col-lg-offset-2">
-        <section>
-            <h3>@Loc["ExternalLoginHeader"]</h3>
-            <hr />
-            <ExternalLoginPicker />
-        </section>
-    </div>
+    @if (hasExternalLogins)
+    {
+        <div class="col-lg-4 col-lg-offset-2">
+            <section>
+                <h3>@Loc["ExternalLoginHeader"]</h3>
+                <hr />
+                <ExternalLoginPicker />
+            </section>
+        </div>
+    }
 </div>
+
+@inject NavigationManager NavigationManager
 
 @code {
     private string? errorMessage;
+    private bool hasExternalLogins;
 
     [CascadingParameter]
     private HttpContext HttpContext { get; set; } = default!;
@@ -82,7 +82,14 @@
 
     protected override async Task OnInitializedAsync()
     {
+        if (Configuration.GetValue<bool>("OIDC:Enabled"))
+        {
+            RedirectManager.RedirectTo("/");
+            return;
+        }
+
         Input ??= new InputModel();
+        hasExternalLogins = (await SignInManager.GetExternalAuthenticationSchemesAsync()).Any();
 
         if (HttpMethods.IsGet(HttpContext.Request.Method))
         {
@@ -93,6 +100,12 @@
 
     public async Task LoginUser()
     {
+        if (Configuration.GetValue<bool>("OIDC:Enabled"))
+        {
+            RedirectManager.RedirectTo("/");
+            return;
+        }
+
         // This doesn't count login failures towards account lockout
         // To enable password failures to trigger account lockout, set lockoutOnFailure: true
         var result = await SignInManager.PasswordSignInAsync(Input!.Email, Input.Password, Input.RememberMe, false);
@@ -104,8 +117,9 @@
         else if (result.RequiresTwoFactor)
         {
             RedirectManager.RedirectTo(
-            "Account/LoginWith2fa",
-            new Dictionary<string, object?> { ["returnUrl"] = ReturnUrl, ["rememberMe"] = Input.RememberMe });
+                "Account/LoginWith2fa",
+                new Dictionary<string, object?> { ["returnUrl"] = ReturnUrl, ["rememberMe"] = Input.RememberMe }
+            );
         }
         else if (result.IsLockedOut)
         {

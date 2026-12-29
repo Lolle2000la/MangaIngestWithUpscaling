@@ -58,19 +58,25 @@
   <resheader name="writer">
     <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
   </resheader>
-  <data name="PageTitle" xml:space="preserve">
-    <value>API キー</value>
+  <data name="OneTimeWarning" xml:space="preserve">
+    <value>このAPIキーを今すぐコピーしてください。セキュリティ上の理由から、二度と表示されません。</value>
   </data>
-  <data name="Header" xml:space="preserve">
-    <value>API キーの管理</value>
+  <data name="KeyNameLabel" xml:space="preserve">
+    <value>キー名</value>
   </data>
-  <data name="Placeholder" xml:space="preserve">
-    <value>あなたの API キー</value>
+  <data name="ApiKeyLabel" xml:space="preserve">
+    <value>APIキー</value>
   </data>
-  <data name="Label" xml:space="preserve">
-    <value>API キー</value>
+  <data name="Copy" xml:space="preserve">
+    <value>コピー</value>
   </data>
-  <data name="RegenerateButton" xml:space="preserve">
-    <value>API キーを再生成</value>
+  <data name="Copied" xml:space="preserve">
+    <value>APIキーをクリップボードにコピーしました。</value>
+  </data>
+  <data name="CopyFailed" xml:space="preserve">
+    <value>自動コピーに失敗しました。手動でコピーしてください。</value>
+  </data>
+  <data name="Done" xml:space="preserve">
+    <value>完了</value>
   </data>
 </root>

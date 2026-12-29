@@ -5,7 +5,6 @@
 @inject NavigationManager NavigationManager
 @inject IConfiguration Configuration
 
-
 <MudNavMenu>
     <MudNavLink Href="" Match="NavLinkMatch.All" Icon="@Icons.Material.Filled.Home">
         @Loc["Home"]
@@ -27,13 +26,15 @@
     </MudNavLink>
     <AuthorizeView>
         <Authorized>
+            <MudNavLink Href="settings/api-keys" Icon="@Icons.Material.Filled.VpnKey">
+                @Loc["ApiKeys"]
+            </MudNavLink>
+            <MudNavLink Href="Account/Manage" Icon="@Icons.Material.Filled.ManageAccounts">
+                @context.User.Identity?.Name
+            </MudNavLink>
             @if (Configuration.GetValue<bool>("OIDC:Enabled"))
             {
-                // When OIDC is enabled, show user email and a logout button that redirects to OIDC logout
-                <MudNavLink Href="Account/Manage" Icon="@Icons.Material.Filled.ManageAccounts">
-                    @context.User.Identity?.Name
-                </MudNavLink>
-                <form action="/Account/LogoutOidc" method="post"> @* Changed action for OIDC logout *@
+                <form action="/Account/LogoutOidc" method="post">
                     <AntiforgeryToken />
                     <input type="hidden" name="ReturnUrl" value="@currentUrl" />
                     <button type="submit" class="mud-nav-link mud-ripple">
@@ -46,10 +47,6 @@
             }
             else
             {
-                // non-OIDC authorized view
-                <MudNavLink Href="Account/Manage" Icon="@Icons.Material.Filled.ManageAccounts">
-                    @context.User.Identity?.Name
-                </MudNavLink>
                 <form action="Account/Logout" method="post">
                     <AntiforgeryToken />
                     <input type="hidden" name="ReturnUrl" value="@currentUrl" />
@@ -63,19 +60,20 @@
             }
         </Authorized>
         <NotAuthorized>
-            @if (!Configuration.GetValue<bool>("OIDC:Enabled")) // Only show Register/Login if OIDC is NOT enabled
+            @if (!Configuration.GetValue<bool>("OIDC:Enabled"))
             {
-                <MudNavLink Href="Account/Register">
-                    <MudIcon Icon="bi bi-person-nav-menu" /><span>Register</span>
+                <MudNavLink Href="Account/Register" Icon="@Icons.Material.Filled.PersonAdd">
+                    @Loc["Register"]
                 </MudNavLink>
-                <MudNavLink Href="Account/Login">
-                    <MudIcon Icon="@Icons.Material.Filled.Login" /><span>Login</span>
+                <MudNavLink Href="Account/Login" Icon="@Icons.Material.Filled.Login">
+                    @Loc["Login"]
                 </MudNavLink>
             }
             else
             {
-                // Optionally, show a login button that triggers OIDC challenge if OIDC is enabled and user is not authorized
-                <MudNavLink Href="/Account/LoginOidc" Icon="@Icons.Material.Filled.Login"> Login with OIDC</MudNavLink>
+                <MudNavLink Href="/Account/LoginOidc" Icon="@Icons.Material.Filled.Login">
+                    @Loc["LoginWithOidc"]
+                </MudNavLink>
             }
         </NotAuthorized>
     </AuthorizeView>
@@ -94,11 +92,6 @@
     {
         currentUrl = NavigationManager.ToBaseRelativePath(e.Location);
         StateHasChanged();
-    }
-
-    private void Logout()
-    {
-        NavigationManager.NavigateTo("Account/Logout", true);
     }
 
     public void Dispose()

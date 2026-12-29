@@ -6,6 +6,7 @@
 @inject UserManager<ApplicationUser> UserManager
 @inject IdentityRedirectManager RedirectManager
 @inject ILogger<LoginWith2fa> Logger
+@inject IConfiguration Configuration
 
 <PageTitle>Two-factor authentication</PageTitle>
 
@@ -57,6 +58,12 @@
 
     protected override async Task OnInitializedAsync()
     {
+        if (Configuration.GetValue<bool>("OIDC:Enabled"))
+        {
+            RedirectManager.RedirectTo("/");
+            return;
+        }
+
         Input ??= new InputModel();
 
         // Ensure the user has gone through the username & password screen first

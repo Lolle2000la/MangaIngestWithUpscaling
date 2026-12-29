@@ -58,28 +58,55 @@
   <resheader name="writer">
     <value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value>
   </resheader>
-  <data name="PageTitle" xml:space="preserve">
-    <value>E-Mail verwalten</value>
+  <data name="NameLabel" xml:space="preserve">
+    <value>Name</value>
   </data>
-  <data name="Header" xml:space="preserve">
-    <value>E-Mail verwalten</value>
+  <data name="NamePlaceholder" xml:space="preserve">
+    <value>e.g. Home GPU Worker</value>
   </data>
-  <data name="EmailPlaceholder" xml:space="preserve">
-    <value>Geben Sie Ihre E-Mail ein</value>
+  <data name="DescriptionLabel" xml:space="preserve">
+    <value>Description (optional)</value>
   </data>
-  <data name="EmailLabel" xml:space="preserve">
-    <value>E-Mail</value>
+  <data name="DescriptionPlaceholder" xml:space="preserve">
+    <value>Where this key is used</value>
   </data>
-  <data name="SendVerificationEmail" xml:space="preserve">
-    <value>Bestätigungs-E-Mail senden</value>
+  <data name="ScopesHeader" xml:space="preserve">
+    <value>Scopes</value>
   </data>
-  <data name="NewEmailPlaceholder" xml:space="preserve">
-    <value>Neue E-Mail eingeben</value>
+  <data name="ExpirationLabel" xml:space="preserve">
+    <value>Expiration</value>
   </data>
-  <data name="NewEmailLabel" xml:space="preserve">
-    <value>Neue E-Mail</value>
+  <data name="Expire_Never" xml:space="preserve">
+    <value>Never</value>
   </data>
-  <data name="ChangeEmail" xml:space="preserve">
-    <value>E-Mail ändern</value>
+  <data name="Expire_30Days" xml:space="preserve">
+    <value>30 days</value>
+  </data>
+  <data name="Expire_90Days" xml:space="preserve">
+    <value>90 days</value>
+  </data>
+  <data name="Expire_1Year" xml:space="preserve">
+    <value>1 year</value>
+  </data>
+  <data name="Expire_Custom" xml:space="preserve">
+    <value>Custom date</value>
+  </data>
+  <data name="CustomDateLabel" xml:space="preserve">
+    <value>Expiration Date (UTC)</value>
+  </data>
+  <data name="Cancel" xml:space="preserve">
+    <value>Cancel</value>
+  </data>
+  <data name="Create" xml:space="preserve">
+    <value>Create</value>
+  </data>
+  <data name="Validation_NameRequired" xml:space="preserve">
+    <value>Name is required.</value>
+  </data>
+  <data name="Validation_ScopeRequired" xml:space="preserve">
+    <value>Select at least one scope.</value>
+  </data>
+  <data name="Validation_FutureDate" xml:space="preserve">
+    <value>Choose a future expiration date.</value>
   </data>
 </root>

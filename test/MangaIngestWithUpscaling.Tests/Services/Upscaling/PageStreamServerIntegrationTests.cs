@@ -24,6 +24,7 @@ using MangaIngestWithUpscaling.Services.Integrations;
 using MangaIngestWithUpscaling.Services.MetadataHandling;
 using MangaIngestWithUpscaling.Services.RepairServices;
 using MangaIngestWithUpscaling.Services.Upscaling;
+using MangaIngestWithUpscaling.Shared.Auth;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Helpers;
@@ -286,12 +287,20 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
             sp.GetRequiredService<DeletionMarkerService>()
         );
 
-        // The distribution service is [Authorize(AuthenticationSchemes = "ApiKey")]; the test
-        // authenticates every request so the transport, not auth, is under test.
+        // The distribution service requires ApiKeyPolicies.WorkerUpscale; the test
+        // authenticates every request with that scope so the transport, not auth, is under test.
         builder
             .Services.AddAuthentication("ApiKey")
             .AddScheme<AuthenticationSchemeOptions, TestApiKeyHandler>("ApiKey", null);
-        builder.Services.AddAuthorization();
+        builder.Services.AddAuthorization(options =>
+        {
+            options.AddPolicy(ApiKeyPolicies.WorkerUpscale, policy =>
+                policy
+                    .AddAuthenticationSchemes("ApiKey")
+                    .RequireAuthenticatedUser()
+                    .RequireClaim("scope", ApiKeyScopes.WorkerUpscale)
+            );
+        });
 
         WebApplication app = builder.Build();
         app.UseAuthentication();
@@ -3852,7 +3861,11 @@ public sealed class PageStreamServerIntegrationTests : IAsyncLifetime
 
         protected override Task<AuthenticateResult> HandleAuthenticateAsync()
         {
-            var principal = new ClaimsPrincipal(new ClaimsIdentity("Test"));
+            var identity = new ClaimsIdentity(
+                [new Claim("scope", ApiKeyScopes.WorkerUpscale)],
+                "Test"
+            );
+            var principal = new ClaimsPrincipal(identity);
             return Task.FromResult(
                 AuthenticateResult.Success(new AuthenticationTicket(principal, Scheme.Name))
             );
