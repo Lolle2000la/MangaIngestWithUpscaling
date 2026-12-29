@@ -145,7 +145,8 @@ internal static class OriginalArchiveProtectionPreflight
         ILogger logger,
         Func<OriginalArchiveIndex, Library, CancellationToken, Task<T>> evaluateAsync,
         CancellationToken cancellationToken,
-        OriginalArchiveIndex? reusableSnapshot = null
+        OriginalArchiveIndex? reusableSnapshot = null,
+        IOriginalArchiveIndexCache? indexCache = null
     )
     {
         ArgumentNullException.ThrowIfNull(dbContext);
@@ -191,9 +192,13 @@ internal static class OriginalArchiveProtectionPreflight
 
             if (index is null)
             {
-                index = await OriginalArchiveIndex
-                    .LoadForLibraryAsync(dbContext, library, cancellationToken)
-                    .ConfigureAwait(false);
+                index = indexCache is not null
+                    ? await indexCache
+                        .GetOrLoadAsync(dbContext, library, cancellationToken)
+                        .ConfigureAwait(false)
+                    : await OriginalArchiveIndex
+                        .LoadForLibraryAsync(dbContext, library, cancellationToken)
+                        .ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
             }
 
@@ -351,7 +356,8 @@ internal static class OriginalArchiveProtectionPreflight
                 resolveLibraryAsync,
                 logger,
                 evaluateAsync,
-                cancellationToken
+                cancellationToken,
+                indexCache
             )
             .ConfigureAwait(false);
     }
@@ -385,7 +391,8 @@ internal static class OriginalArchiveProtectionPreflight
             CancellationToken,
             Task<T>
         > evaluateAsync,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        IOriginalArchiveIndexCache? indexCache = null
     )
     {
         ArgumentNullException.ThrowIfNull(dbContext);
@@ -446,9 +453,13 @@ internal static class OriginalArchiveProtectionPreflight
                 cancellationToken.ThrowIfCancellationRequested();
                 string?[] roots = LibraryMutationValidation.ConfiguredRoots(library);
                 requiredRootsByLibrary[library.Id] = LibraryRootSet.Create(roots);
-                OriginalArchiveIndex index = await OriginalArchiveIndex
-                    .LoadForLibraryAsync(dbContext, library, cancellationToken)
-                    .ConfigureAwait(false);
+                OriginalArchiveIndex index = indexCache is not null
+                    ? await indexCache
+                        .GetOrLoadAsync(dbContext, library, cancellationToken)
+                        .ConfigureAwait(false)
+                    : await OriginalArchiveIndex
+                        .LoadForLibraryAsync(dbContext, library, cancellationToken)
+                        .ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
                 indexes[library.Id] = index;
 
@@ -650,7 +661,8 @@ internal static class OriginalArchiveProtectionPreflight
                 resolveLibrariesAsync,
                 logger,
                 evaluateAsync,
-                cancellationToken
+                cancellationToken,
+                indexCache
             )
             .ConfigureAwait(false);
     }
@@ -668,7 +680,8 @@ internal static class OriginalArchiveProtectionPreflight
         Func<CancellationToken, Task<Library?>> resolveLibraryAsync,
         ILogger logger,
         Func<OriginalArchiveIndex, Library, CancellationToken, Task<T>> evaluateAsync,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        IOriginalArchiveIndexCache? indexCache = null
     )
     {
         for (int leasedAttempt = 1; leasedAttempt <= MaxLeasedAttempts; leasedAttempt++)
@@ -729,9 +742,13 @@ internal static class OriginalArchiveProtectionPreflight
                 );
             }
 
-            OriginalArchiveIndex index = await OriginalArchiveIndex
-                .LoadForLibraryAsync(dbContext, leasedLibrary, cancellationToken)
-                .ConfigureAwait(false);
+            OriginalArchiveIndex index = indexCache is not null
+                ? await indexCache
+                    .GetOrLoadAsync(dbContext, leasedLibrary, cancellationToken)
+                    .ConfigureAwait(false)
+                : await OriginalArchiveIndex
+                    .LoadForLibraryAsync(dbContext, leasedLibrary, cancellationToken)
+                    .ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
             if (
                 !LibraryMutationValidation.TryValidateVersionedSnapshot(
@@ -865,7 +882,8 @@ internal static class OriginalArchiveProtectionPreflight
             CancellationToken,
             Task<T>
         > evaluateAsync,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        IOriginalArchiveIndexCache? indexCache = null
     )
     {
         for (int leasedAttempt = 1; leasedAttempt <= MaxLeasedAttempts; leasedAttempt++)
@@ -965,9 +983,13 @@ internal static class OriginalArchiveProtectionPreflight
             foreach (Library library in distinctLeased)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                OriginalArchiveIndex index = await OriginalArchiveIndex
-                    .LoadForLibraryAsync(dbContext, library, cancellationToken)
-                    .ConfigureAwait(false);
+                OriginalArchiveIndex index = indexCache is not null
+                    ? await indexCache
+                        .GetOrLoadAsync(dbContext, library, cancellationToken)
+                        .ConfigureAwait(false)
+                    : await OriginalArchiveIndex
+                        .LoadForLibraryAsync(dbContext, library, cancellationToken)
+                        .ConfigureAwait(false);
                 cancellationToken.ThrowIfCancellationRequested();
                 indexes[library.Id] = index;
 

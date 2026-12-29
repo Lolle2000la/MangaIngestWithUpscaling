@@ -332,6 +332,12 @@ internal sealed class LibraryIndexWorkspace
     )
     {
         LibraryMutationStamp baseStamp = stored.MutationStamp;
+        if (baseStamp.Generations.Count == 0)
+        {
+            reason = LibraryMutationStamp.UnversionedSnapshotReason;
+            return false;
+        }
+
         IReadOnlyDictionary<string, long> current = LibraryMutationCoordinator
             .CaptureStamp(baseStamp.RootSet)
             .Generations;

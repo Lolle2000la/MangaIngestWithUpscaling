@@ -30,6 +30,8 @@ public sealed class LibraryMutationStamp
     public const string ConflictReason =
         "the combined original archive indexes carry conflicting mutation versions for a shared gate key";
 
+    private readonly IReadOnlyDictionary<string, long>? _originalPathGenerations;
+
     /// <summary>The empty, unversioned stamp.</summary>
     public static LibraryMutationStamp Empty { get; } =
         new(
@@ -41,11 +43,13 @@ public sealed class LibraryMutationStamp
 
     private LibraryMutationStamp(
         LibraryRootSet rootSet,
-        IReadOnlyDictionary<string, long> generations
+        IReadOnlyDictionary<string, long> generations,
+        IReadOnlyDictionary<string, long>? originalPathGenerations = null
     )
     {
         RootSet = rootSet;
         Generations = generations;
+        _originalPathGenerations = originalPathGenerations;
     }
 
     /// <summary>The root set this stamp was captured for.</summary>
@@ -57,18 +61,40 @@ public sealed class LibraryMutationStamp
     /// </summary>
     public IReadOnlyDictionary<string, long> Generations { get; }
 
+    /// <summary>
+    ///     The captured original-archive-path generation per gate key when captured separately from
+    ///     <see cref="Generations" />; otherwise <see cref="Generations" />.
+    /// </summary>
+    public IReadOnlyDictionary<string, long> OriginalPathGenerations =>
+        _originalPathGenerations ?? Generations;
+
+    /// <summary>
+    ///     True when this stamp carries an explicit <see cref="OriginalPathGenerations" /> map
+    ///     distinct from <see cref="Generations" />.
+    /// </summary>
+    internal bool HasSeparateOriginalPathGenerations => _originalPathGenerations is not null;
+
     /// <summary>True when the stamp carries at least one captured generation.</summary>
-    public bool IsVersioned => Generations.Count > 0;
+    public bool IsVersioned => Generations.Count > 0 || (_originalPathGenerations?.Count ?? 0) > 0;
 
     /// <summary>True when the stamp carries neither generations nor roots.</summary>
-    public bool IsEmpty => Generations.Count == 0 && RootSet.IsEmpty;
+    public bool IsEmpty => !IsVersioned && RootSet.IsEmpty;
 
     /// <summary>
     ///     True when this versioned stamp still reflects the coordinator's current generations for
     ///     every captured gate key.
     /// </summary>
     public bool IsCurrent =>
-        IsVersioned && LibraryMutationCoordinator.AreGenerationsCurrent(Generations, out _);
+        Generations.Count > 0
+        && LibraryMutationCoordinator.AreGenerationsCurrent(Generations, out _);
+
+    /// <summary>
+    ///     True when this versioned stamp still reflects the coordinator's current
+    ///     original-archive-path generations for every captured gate key (or current
+    ///     <see cref="Generations" /> when constructed without a separate original-path map).
+    /// </summary>
+    public bool IsOriginalPathsCurrent =>
+        IsVersioned && GetOriginalPathsCurrentRefusal(out _) is null;
 
     /// <summary>
     ///     True when the stamp carries a captured generation for every gate key derived from
@@ -92,7 +118,10 @@ public sealed class LibraryMutationStamp
             return true;
         }
 
-        return LibraryMutationCoordinator.CoversGenerations(Generations, requiredRoots);
+        return LibraryMutationCoordinator.CoversGenerations(
+            _originalPathGenerations ?? Generations,
+            requiredRoots
+        );
     }
 
     /// <summary>
@@ -104,7 +133,7 @@ public sealed class LibraryMutationStamp
     /// </param>
     public string? GetCurrentRefusal(out bool versionChanged)
     {
-        if (!IsVersioned)
+        if (Generations.Count == 0)
         {
             versionChanged = false;
             return UnversionedSnapshotReason;
@@ -113,6 +142,38 @@ public sealed class LibraryMutationStamp
         // AreGenerationsCurrent reports the same flag through its out parameter and returns its
         // negation, so negating the result is the per-key difference signal itself.
         versionChanged = !LibraryMutationCoordinator.AreGenerationsCurrent(Generations, out _);
+        return versionChanged ? StaleLibraryMutationReason : null;
+    }
+
+    /// <summary>
+    ///     The canonical refusal reason for relying on original archive paths under this stamp, or
+    ///     null when no <see cref="LibraryMutationScope.OriginalArchivePaths" /> mutation has
+    ///     published since capture. Stamps constructed without separate original-path generations
+    ///     fall back to <see cref="GetCurrentRefusal" /> so manual stamps stay fail-closed.
+    /// </summary>
+    public string? GetOriginalPathsCurrentRefusal(out bool versionChanged)
+    {
+        if (!IsVersioned)
+        {
+            versionChanged = false;
+            return UnversionedSnapshotReason;
+        }
+
+        if (_originalPathGenerations is null)
+        {
+            return GetCurrentRefusal(out versionChanged);
+        }
+
+        if (_originalPathGenerations.Count == 0)
+        {
+            versionChanged = false;
+            return UnversionedSnapshotReason;
+        }
+
+        versionChanged = !LibraryMutationCoordinator.AreOriginalPathGenerationsCurrent(
+            _originalPathGenerations,
+            out _
+        );
         return versionChanged ? StaleLibraryMutationReason : null;
     }
 
@@ -175,13 +236,161 @@ public sealed class LibraryMutationStamp
             return Empty;
         }
 
+        return new LibraryMutationStamp(rootSet, CopyMap(generations));
+    }
+
+    /// <summary>
+    ///     Creates an immutable stamp carrying both full mutation <paramref name="generations" />
+    ///     and separate <paramref name="originalPathGenerations" /> (copied).
+    /// </summary>
+    public static LibraryMutationStamp Create(
+        LibraryRootSet rootSet,
+        IReadOnlyDictionary<string, long> generations,
+        IReadOnlyDictionary<string, long> originalPathGenerations
+    )
+    {
+        ArgumentNullException.ThrowIfNull(rootSet);
+        ArgumentNullException.ThrowIfNull(generations);
+        ArgumentNullException.ThrowIfNull(originalPathGenerations);
+
+        if (generations.Count == 0 && originalPathGenerations.Count == 0 && rootSet.IsEmpty)
+        {
+            return Empty;
+        }
+
+        if (generations.Count > 0 && originalPathGenerations.Count > 0)
+        {
+            if (generations.Count != originalPathGenerations.Count)
+            {
+                throw new ArgumentException(
+                    "Full generations and original-path generations must contain the exact same gate keys.",
+                    nameof(originalPathGenerations)
+                );
+            }
+
+            foreach (string key in generations.Keys)
+            {
+                if (!originalPathGenerations.ContainsKey(key))
+                {
+                    throw new ArgumentException(
+                        $"Original-path generations is missing gate key '{key}'.",
+                        nameof(originalPathGenerations)
+                    );
+                }
+            }
+        }
+
+        return new LibraryMutationStamp(
+            rootSet,
+            CopyMap(generations),
+            CopyMap(originalPathGenerations)
+        );
+    }
+
+    internal static LibraryMutationStamp CreateOriginalPathOnly(
+        LibraryRootSet rootSet,
+        IReadOnlyDictionary<string, long> originalPathGenerations
+    )
+    {
+        ArgumentNullException.ThrowIfNull(rootSet);
+        ArgumentNullException.ThrowIfNull(originalPathGenerations);
+
+        if (originalPathGenerations.Count == 0 && rootSet.IsEmpty)
+        {
+            return Empty;
+        }
+
+        return new LibraryMutationStamp(
+            rootSet,
+            new ReadOnlyDictionary<string, long>(
+                new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase)
+            ),
+            CopyMap(originalPathGenerations)
+        );
+    }
+
+    /// <summary>
+    ///     Merges two stamps into one over <paramref name="combinedRoots" />. When either carries
+    ///     separate original-path generations, conflicts are judged against
+    ///     <see cref="OriginalPathGenerations" />; if both full <see cref="Generations" /> maps are
+    ///     non-empty and agree both maps are preserved, otherwise the merged stamp is
+    ///     original-path-only so callers requiring full mutation generations fail closed.
+    /// </summary>
+    public static bool TryMerge(
+        LibraryMutationStamp first,
+        LibraryMutationStamp second,
+        LibraryRootSet combinedRoots,
+        out LibraryMutationStamp? mergedStamp,
+        out string? failureReason
+    )
+    {
+        ArgumentNullException.ThrowIfNull(first);
+        ArgumentNullException.ThrowIfNull(second);
+        ArgumentNullException.ThrowIfNull(combinedRoots);
+
+        if (first.HasSeparateOriginalPathGenerations || second.HasSeparateOriginalPathGenerations)
+        {
+            if (
+                !TryMergeGenerations(
+                    first.OriginalPathGenerations,
+                    second.OriginalPathGenerations,
+                    out IReadOnlyDictionary<string, long>? mergedOriginal,
+                    out failureReason
+                )
+            )
+            {
+                mergedStamp = null;
+                return false;
+            }
+
+            if (
+                first.Generations.Count > 0
+                && second.Generations.Count > 0
+                && TryMergeGenerations(
+                    first.Generations,
+                    second.Generations,
+                    out IReadOnlyDictionary<string, long>? mergedGenerations,
+                    out _
+                )
+            )
+            {
+                mergedStamp = Create(combinedRoots, mergedGenerations!, mergedOriginal!);
+                failureReason = null;
+                return true;
+            }
+
+            mergedStamp = CreateOriginalPathOnly(combinedRoots, mergedOriginal!);
+            failureReason = null;
+            return true;
+        }
+
+        if (
+            !TryMergeGenerations(
+                first.Generations,
+                second.Generations,
+                out IReadOnlyDictionary<string, long>? merged,
+                out failureReason
+            )
+        )
+        {
+            mergedStamp = null;
+            return false;
+        }
+
+        mergedStamp = Create(combinedRoots, merged!);
+        failureReason = null;
+        return true;
+    }
+
+    private static ReadOnlyDictionary<string, long> CopyMap(IReadOnlyDictionary<string, long> map)
+    {
         var copy = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
-        foreach (KeyValuePair<string, long> pair in generations)
+        foreach (KeyValuePair<string, long> pair in map)
         {
             copy[pair.Key] = pair.Value;
         }
 
-        return new LibraryMutationStamp(rootSet, new ReadOnlyDictionary<string, long>(copy));
+        return new ReadOnlyDictionary<string, long>(copy);
     }
 
     /// <summary>

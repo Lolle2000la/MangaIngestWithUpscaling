@@ -96,7 +96,8 @@ internal static class TaskQueueUiTestSupport
             Options.Create(new UpscalerConfig()),
             Substitute.For<ILogger<DistributedUpscaleTaskProcessor>>(),
             Substitute.For<ITaskPersistenceService>(),
-            scheduler ?? CreateSchedulerSubstitute()
+            scheduler ?? CreateSchedulerSubstitute(),
+            null
         );
 
     /// <summary>

@@ -50,6 +50,11 @@ public sealed class LibraryMutationSession : IDisposable, IAsyncDisposable
     /// </summary>
     public void MarkMutationStarting() => Batch.MarkMutationStarting();
 
+    public void MarkNonOriginalMutationStarting() => Batch.MarkNonOriginalMutationStarting();
+
+    public void MarkMutationStarting(LibraryMutationScope scope) =>
+        Batch.MarkMutationStarting(scope);
+
     /// <summary>Publishes the session's mutation version bump while the gate is still held.</summary>
     public void PublishMutationVersion() => Batch.PublishMutationVersion();
 

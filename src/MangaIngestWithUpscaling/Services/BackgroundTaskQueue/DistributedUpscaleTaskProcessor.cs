@@ -36,6 +36,7 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
     private readonly ILogger<DistributedUpscaleTaskProcessor> logger;
     private readonly ITaskPersistenceService taskPersistenceService;
     private readonly UnifiedTaskScheduler scheduler;
+    private readonly IOriginalArchiveIndexCache? originalArchiveIndexCache;
     private readonly Lock _lock = new();
 
     [ActivatorUtilitiesConstructor]
@@ -45,7 +46,8 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
         IOptions<UpscalerConfig> upscalerConfig,
         ILogger<DistributedUpscaleTaskProcessor> logger,
         ITaskPersistenceService taskPersistenceService,
-        UnifiedTaskScheduler scheduler
+        UnifiedTaskScheduler scheduler,
+        IOriginalArchiveIndexCache? originalArchiveIndexCache = null
     )
     {
         this.taskQueue = taskQueue;
@@ -54,6 +56,7 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
         this.logger = logger;
         this.taskPersistenceService = taskPersistenceService;
         this.scheduler = scheduler;
+        this.originalArchiveIndexCache = originalArchiveIndexCache;
     }
 
     /// <summary>
@@ -1097,7 +1100,8 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
                         ),
                     logger,
                     EvaluatePreparationPreflightAsync,
-                    cancellationToken
+                    cancellationToken,
+                    indexCache: originalArchiveIndexCache
                 );
 
             if (!evaluation.Succeeded || evaluation.Index is null)
@@ -1386,8 +1390,19 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
                     chapter.Id,
                     libraryRoots,
                     () =>
-                        OriginalArchiveIndex
-                            .LoadForLibraryAsync(dbContext, library, CancellationToken.None)
+                        (
+                            originalArchiveIndexCache is not null
+                                ? originalArchiveIndexCache.GetOrLoadAsync(
+                                    dbContext,
+                                    library,
+                                    CancellationToken.None
+                                )
+                                : OriginalArchiveIndex.LoadForLibraryAsync(
+                                    dbContext,
+                                    library,
+                                    CancellationToken.None
+                                )
+                        )
                             .GetAwaiter()
                             .GetResult(),
                     mergeProfile

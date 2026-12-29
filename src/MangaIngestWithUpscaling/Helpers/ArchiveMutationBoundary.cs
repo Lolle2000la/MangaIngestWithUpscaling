@@ -211,7 +211,8 @@ public sealed record ArchivePublishRequest(
     OriginalArchiveIndex ProtectedOriginals,
     int OwnerChapterId,
     Func<string, CancellationToken, Task<ArchivePublishTargetDecision>> ClassifyExistingTargetAsync,
-    FreshOriginalArchiveIndexLoader? FreshOriginalsLoader = null
+    FreshOriginalArchiveIndexLoader? FreshOriginalsLoader = null,
+    LibraryMutationScope MutationScope = LibraryMutationScope.OriginalArchivePaths
 );
 
 /// <summary>
@@ -2294,7 +2295,8 @@ public static class ArchiveMutationBoundary
                 stagedPath,
                 destinationPath,
                 effectiveLogger,
-                cancellationToken
+                cancellationToken,
+                request.MutationScope
             );
         }
 
@@ -2346,7 +2348,8 @@ public static class ArchiveMutationBoundary
                 stagedPath,
                 destinationPath,
                 targetDecision.Reason,
-                effectiveLogger
+                effectiveLogger,
+                request.MutationScope
             ),
             ArchivePublishTargetAction.PreserveAndStage => PreserveDestinationAndStage(
                 libraryBatch,
@@ -2355,7 +2358,8 @@ public static class ArchiveMutationBoundary
                 stagedPath,
                 destinationPath,
                 targetDecision.Reason,
-                effectiveLogger
+                effectiveLogger,
+                request.MutationScope
             ),
             ArchivePublishTargetAction.ReplaceVerifiedPrevious => ReplaceVerifiedDestination(
                 libraryBatch,
@@ -2365,7 +2369,8 @@ public static class ArchiveMutationBoundary
                 destinationPath,
                 targetDecision.Reason,
                 effectiveLogger,
-                cancellationToken
+                cancellationToken,
+                request.MutationScope
             ),
             _ => UpscaledFileReconciliationResult.Refused(
                 $"the existing target '{destinationPath}' has no publish action (None)"
@@ -4451,7 +4456,8 @@ public static class ArchiveMutationBoundary
         string stagedPath,
         string destinationPath,
         ILogger logger,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        LibraryMutationScope mutationScope = LibraryMutationScope.OriginalArchivePaths
     )
     {
         if (!BatchCoversRoots(libraryBatch, logger, out string? batchFailure, libraryRoot))
@@ -4459,7 +4465,7 @@ public static class ArchiveMutationBoundary
             return UpscaledFileReconciliationResult.Refused(batchFailure!);
         }
 
-        libraryBatch.MarkMutationStarting();
+        libraryBatch.MarkMutationStarting(mutationScope);
         try
         {
             fileSystem.Move(stagedPath, destinationPath, overwrite: false);
@@ -4531,7 +4537,8 @@ public static class ArchiveMutationBoundary
         string stagedPath,
         string destinationPath,
         string? reason,
-        ILogger logger
+        ILogger logger,
+        LibraryMutationScope mutationScope = LibraryMutationScope.OriginalArchivePaths
     )
     {
         if (!BatchCoversRoots(libraryBatch, logger, out string? batchFailure, libraryRoot))
@@ -4544,7 +4551,7 @@ public static class ArchiveMutationBoundary
             : reason;
         if (FileExists(fileSystem, stagedPath))
         {
-            libraryBatch.MarkMutationStarting();
+            libraryBatch.MarkMutationStarting(mutationScope);
             try
             {
                 File.Delete(stagedPath);
@@ -4584,7 +4591,8 @@ public static class ArchiveMutationBoundary
         string stagedPath,
         string destinationPath,
         string? reason,
-        ILogger logger
+        ILogger logger,
+        LibraryMutationScope mutationScope = LibraryMutationScope.OriginalArchivePaths
     )
     {
         if (!BatchCoversRoots(libraryBatch, logger, out string? batchFailure, libraryRoot))
@@ -4625,7 +4633,7 @@ public static class ArchiveMutationBoundary
             return UpscaledFileReconciliationResult.Refused(collisionReason, stagedPath);
         }
 
-        libraryBatch.MarkMutationStarting();
+        libraryBatch.MarkMutationStarting(mutationScope);
         try
         {
             fileSystem.Move(stagedPath, durableStagedPath, overwrite: false);
@@ -4730,7 +4738,8 @@ public static class ArchiveMutationBoundary
         string destinationPath,
         string? reason,
         ILogger logger,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        LibraryMutationScope mutationScope = LibraryMutationScope.OriginalArchivePaths
     )
     {
         if (!BatchCoversRoots(libraryBatch, logger, out string? batchFailure, libraryRoot))
@@ -4760,7 +4769,7 @@ public static class ArchiveMutationBoundary
             return UpscaledFileReconciliationResult.Refused(collisionReason, stagedPath);
         }
 
-        libraryBatch.MarkMutationStarting();
+        libraryBatch.MarkMutationStarting(mutationScope);
         try
         {
             fileSystem.Move(destinationPath, backupPath, overwrite: false);

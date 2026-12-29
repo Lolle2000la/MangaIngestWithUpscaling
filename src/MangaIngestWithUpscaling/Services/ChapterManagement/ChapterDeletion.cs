@@ -12,7 +12,8 @@ public class ChapterDeletion(
     IDbContextFactory<ApplicationDbContext> dbContextFactory,
     IDeletionMarkerManager deletionMarkers,
     ChapterTaskCoordinator chapterTaskCoordinator,
-    ILogger<ChapterDeletion> logger
+    ILogger<ChapterDeletion> logger,
+    IOriginalArchiveIndexCache? originalArchiveIndexCache = null
 ) : IChapterDeletion
 {
     private const string AbsentRowFileReason =
@@ -1967,11 +1968,14 @@ public class ChapterDeletion(
         return await LibraryMutationSession
             .TryAcquireAsync(
                 roots,
-                snapshot: null,
+                snapshot: originalArchiveIndexCache?.TryGetCurrent(library),
                 freshOriginalsLoader: token =>
-                    OriginalArchiveIndex.LoadForLibraryAsync(db, library, token),
+                    originalArchiveIndexCache is not null
+                        ? originalArchiveIndexCache.GetOrLoadAsync(db, library, token)
+                        : OriginalArchiveIndex.LoadForLibraryAsync(db, library, token),
                 logger,
-                cancellationToken
+                cancellationToken,
+                reuseValidatedSnapshot: originalArchiveIndexCache is not null
             )
             .ConfigureAwait(false);
     }

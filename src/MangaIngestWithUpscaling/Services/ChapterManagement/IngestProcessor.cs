@@ -3285,14 +3285,18 @@ public partial class IngestProcessor(
                 {
                     // The verified upscaled archive has already been published under a library root,
                     // so the mutation version must advance while this gate is held even when the
-                    // guarded row update classifies a concurrent delete/rename conflict.
-                    markBatch.MarkMutationStarting();
+                    // guarded row update classifies a concurrent delete/rename conflict. Only
+                    // IsUpscaled/UpscalerProfileId are updated here.
+                    markBatch.MarkNonOriginalMutationStarting();
 
                     if (
                         profileToUse is not null
                         && dbContext.Entry(profileToUse).State == EntityState.Added
                     )
                     {
+                        // SaveChangesAsync flushes every pending tracked entity on dbContext, not
+                        // just profileToUse, so escalate the batch to OriginalArchivePaths.
+                        markBatch.MarkMutationStarting();
                         // A profile created from ingest metadata only has a temporary key until it
                         // is inserted; persist it so the guarded update writes its real foreign key.
                         await dbContext.SaveChangesAsync(cancellationToken);

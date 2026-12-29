@@ -137,6 +137,7 @@ public static class ServiceRegistration
             )
             .ValidateOnStart();
         services.AddHostedService<ChapterUpscaleMetadataBackfillHostedService>();
+        services.AddSingleton<IOriginalArchiveIndexCache, OriginalArchiveIndexCache>();
         services.AddSingleton<IPreprocessedInputCache, PreprocessedInputCache>();
         services.AddScoped<ILibraryRenamingService, LibraryRenamingService>();
         services.AddScoped<IRepairService, RepairService>();

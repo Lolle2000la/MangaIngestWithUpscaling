@@ -1,6 +1,20 @@
 namespace MangaIngestWithUpscaling.Shared.Helpers;
 
 /// <summary>
+///     Declares which generation counters a mutation batch advances on publication.
+///     <see cref="OriginalArchivePaths" /> is the fail-closed default and advances both
+///     <c>Generations</c> and <c>OriginalPathGenerations</c>. <see cref="NonOriginalOnly" /> is
+///     strictly for mutations that cannot affect any original archive path, series title, chapter
+///     row path or library root mapping (for example writing strictly under
+///     <c>UpscaledLibraryPath</c> or updating only <c>IsUpscaled</c>/<c>UpscalerProfileId</c>).
+/// </summary>
+public enum LibraryMutationScope
+{
+    OriginalArchivePaths = 0,
+    NonOriginalOnly = 1,
+}
+
+/// <summary>
 ///     The single owner of library gate reader/writer state, gate-entry reference counts and
 ///     monotonic per-gate-key mutation generations. <see cref="LibraryArchiveMutationGate" /> and
 ///     <see cref="LibraryMutationBatch" /> are thin facades over this coordinator; no parallel state
@@ -108,7 +122,14 @@ public static class LibraryMutationCoordinator
     // Monotonic per-gate-key mutation generations guarded by Sync. Kept separately from Gates so a
     // generation survives after the last holder releases a gate entry. Publishing a root set
     // increments each distinct gate key once, keeping unrelated libraries independent.
+    // Generations advances on every publication; OriginalPathGenerations advances only when a
+    // publication has scope OriginalArchivePaths so non-original writes do not invalidate
+    // OriginalArchiveIndex snapshots.
     private static readonly Dictionary<string, long> Generations = new(
+        StringComparer.OrdinalIgnoreCase
+    );
+
+    private static readonly Dictionary<string, long> OriginalPathGenerations = new(
         StringComparer.OrdinalIgnoreCase
     );
 
@@ -140,16 +161,21 @@ public static class LibraryMutationCoordinator
         }
 
         var generations = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        var originalPathGenerations = new Dictionary<string, long>(
+            StringComparer.OrdinalIgnoreCase
+        );
         lock (Sync)
         {
             foreach (string key in rootSet.GateKeys)
             {
                 Generations.TryGetValue(key, out long generation);
                 generations[key] = generation;
+                OriginalPathGenerations.TryGetValue(key, out long originalGeneration);
+                originalPathGenerations[key] = originalGeneration;
             }
         }
 
-        return LibraryMutationStamp.Create(rootSet, generations);
+        return LibraryMutationStamp.Create(rootSet, generations, originalPathGenerations);
     }
 
     /// <summary>
@@ -164,13 +190,26 @@ public static class LibraryMutationCoordinator
 
     /// <summary>
     ///     Marks every distinct gate key of <paramref name="rootSet" /> as having completed a
-    ///     library-wide mutation epoch, incrementing each generation once under one lock so readers
-    ///     observe the whole root set advancing together. An empty root set is a no-op.
+    ///     library-wide mutation epoch, incrementing both <c>Generations</c> and
+    ///     <c>OriginalPathGenerations</c> once under one lock so readers observe the whole root set
+    ///     advancing together. An empty root set is a no-op.
     /// </summary>
     /// <exception cref="ArgumentNullException">
     ///     <paramref name="rootSet" /> is null.
     /// </exception>
-    public static void Publish(LibraryRootSet rootSet)
+    public static void Publish(LibraryRootSet rootSet) =>
+        Publish(rootSet, LibraryMutationScope.OriginalArchivePaths);
+
+    /// <summary>
+    ///     Marks every distinct gate key of <paramref name="rootSet" /> as having completed a
+    ///     mutation with <paramref name="scope" />. <c>Generations</c> always advances;
+    ///     <c>OriginalPathGenerations</c> advances only when <paramref name="scope" /> is
+    ///     <see cref="LibraryMutationScope.OriginalArchivePaths" />. An empty root set is a no-op.
+    /// </summary>
+    /// <exception cref="ArgumentNullException">
+    ///     <paramref name="rootSet" /> is null.
+    /// </exception>
+    public static void Publish(LibraryRootSet rootSet, LibraryMutationScope scope)
     {
         ArgumentNullException.ThrowIfNull(rootSet);
 
@@ -185,6 +224,37 @@ public static class LibraryMutationCoordinator
             {
                 Generations.TryGetValue(key, out long generation);
                 Generations[key] = unchecked(generation + 1);
+                if (scope == LibraryMutationScope.OriginalArchivePaths)
+                {
+                    OriginalPathGenerations.TryGetValue(key, out long originalGeneration);
+                    OriginalPathGenerations[key] = unchecked(originalGeneration + 1);
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    ///     Marks every distinct gate key of <paramref name="rootSet" /> as having advanced its
+    ///     <c>OriginalPathGenerations</c> only. Used when a batch that already published
+    ///     <see cref="LibraryMutationScope.NonOriginalOnly" /> subsequently escalates to
+    ///     <see cref="LibraryMutationScope.OriginalArchivePaths" /> so <c>Generations</c> is not
+    ///     double-incremented.
+    /// </summary>
+    internal static void PublishOriginalPathsOnly(LibraryRootSet rootSet)
+    {
+        ArgumentNullException.ThrowIfNull(rootSet);
+
+        if (rootSet.IsEmpty)
+        {
+            return;
+        }
+
+        lock (Sync)
+        {
+            foreach (string key in rootSet.GateKeys)
+            {
+                OriginalPathGenerations.TryGetValue(key, out long originalGeneration);
+                OriginalPathGenerations[key] = unchecked(originalGeneration + 1);
             }
         }
     }
@@ -630,16 +700,36 @@ public static class LibraryMutationCoordinator
     internal static bool AreGenerationsCurrent(
         IReadOnlyDictionary<string, long> generations,
         out bool versionChanged
+    ) => AreGenerationMapCurrent(Generations, generations, out versionChanged);
+
+    /// <summary>
+    ///     Whether every pair in <paramref name="originalPathGenerations" /> matches the
+    ///     coordinator's current <c>OriginalPathGenerations</c> (a missing key counts as 0).
+    /// </summary>
+    internal static bool AreOriginalPathGenerationsCurrent(
+        IReadOnlyDictionary<string, long> originalPathGenerations,
+        out bool versionChanged
+    ) =>
+        AreGenerationMapCurrent(
+            OriginalPathGenerations,
+            originalPathGenerations,
+            out versionChanged
+        );
+
+    private static bool AreGenerationMapCurrent(
+        Dictionary<string, long> currentMap,
+        IReadOnlyDictionary<string, long> captured,
+        out bool versionChanged
     )
     {
-        ArgumentNullException.ThrowIfNull(generations);
+        ArgumentNullException.ThrowIfNull(captured);
 
         versionChanged = false;
         lock (Sync)
         {
-            foreach (KeyValuePair<string, long> pair in generations)
+            foreach (KeyValuePair<string, long> pair in captured)
             {
-                Generations.TryGetValue(pair.Key, out long current);
+                currentMap.TryGetValue(pair.Key, out long current);
                 if (current != pair.Value)
                 {
                     versionChanged = true;
