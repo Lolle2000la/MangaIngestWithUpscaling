@@ -246,6 +246,26 @@ public partial class LibraryIntegrityChecker(
         CancellationToken? cancellationToken = null
     )
     {
+        return await CheckIntegrity(
+            library,
+            progress,
+            checkpoint: null,
+            onCheckpoint: null,
+            cancellationToken
+        );
+    }
+
+    private const int CheckpointChapterInterval = 25;
+
+    /// <inheritdoc />
+    public async Task<bool> CheckIntegrity(
+        Library library,
+        IProgress<IntegrityProgress> progress,
+        IntegrityCheckCheckpoint? checkpoint,
+        Func<IntegrityCheckCheckpoint, CancellationToken, Task<bool>>? onCheckpoint,
+        CancellationToken? cancellationToken = null
+    )
+    {
         CancellationToken ct = cancellationToken ?? CancellationToken.None;
         await using var scanCache = new LibraryScanCache(_counters);
         SurfacePreservedSafetyArtifactsInLibraryRoots(
@@ -295,92 +315,248 @@ public partial class LibraryIntegrityChecker(
         }
 
         bool legacyPartialsChanged = await CleanupBrokenLegacyPartialsAsync(library, scanCache, ct);
-
-        // Parallelize per-chapter within the library using fresh DbContexts per task
-        // Compute totals via DB to avoid relying on loaded graphs
-        int totalChaptersInLibrary = await dbContext
-            .Chapters.Where(c => c.Manga!.Library!.Id == library.Id)
-            .CountAsync(ct);
-        int currentInLibrary = 0;
-        progress.Report(
-            new IntegrityProgress(
-                totalChaptersInLibrary,
-                currentInLibrary,
-                "library",
-                $"Checking {library.Name}"
-            )
-        );
-
-        List<int> chapterIds = await dbContext
-            .Chapters.AsNoTracking()
-            .Where(c => c.Manga!.Library!.Id == library.Id)
-            .Select(c => c.Id)
-            .ToListAsync(ct);
-        // Preload immutable chapter-graph snapshots in bounded id batches so the parallel
-        // workers never issue one tracked chapter load each. Each worker still creates a fresh
-        // context for its writes and required queries and validates the live row against its
-        // snapshot before writing; no tracked context is shared between workers.
-        Dictionary<int, Chapter> chapterSnapshots = await LoadChapterSnapshotsByIdsAsync(
-            chapterIds,
-            ct
-        );
         int anyChange = mergeRecoveryChanged || legacyPartialsChanged ? 1 : 0;
+        int? initialLastCompletedChapterId = checkpoint?.LastCompletedChapterId;
+        bool chaptersPhaseAlreadyCompleted = checkpoint?.ChaptersPhaseCompleted ?? false;
+        int totalChaptersInLibrary;
 
-        var parallelOptions = new ParallelOptions
+        if (chaptersPhaseAlreadyCompleted)
         {
-            MaxDegreeOfParallelism = _maxDegreeOfParallelism,
-            CancellationToken = ct,
-        };
-
-        var busyChapterIds = new ConcurrentBag<int>();
-        await Parallel.ForEachAsync(chapterIds, parallelOptions, async (chapterId, token) =>
-        {
-            bool changed = await ProcessChapterWithLeasingAsync(
-                chapterId,
-                chapterSnapshots,
-                scanCache,
-                busyChapterIds,
-                token
+            totalChaptersInLibrary = await dbContext
+                .Chapters.Where(c => c.Manga!.Library!.Id == library.Id)
+                .CountAsync(ct);
+            logger.LogInformation(
+                "Resuming integrity check of library {LibraryName} at orphan scan (chapter phase already completed).",
+                library.Name
             );
-            if (changed)
-            {
-                Interlocked.Exchange(ref anyChange, 1);
-            }
+            progress.Report(
+                new IntegrityProgress(
+                    totalChaptersInLibrary,
+                    totalChaptersInLibrary,
+                    "library",
+                    $"Checking orphans in {library.Name}"
+                )
+            );
+        }
+        else
+        {
+            // Parallelize per-chapter within the library using fresh DbContexts per task.
+            // Deterministic ascending ID ordering lets the contiguous low-water mark advance safely
+            // even though workers complete out of order.
+            List<int> allChapterIds = await dbContext
+                .Chapters.AsNoTracking()
+                .Where(c => c.Manga!.Library!.Id == library.Id)
+                .OrderBy(c => c.Id)
+                .Select(c => c.Id)
+                .ToListAsync(ct);
+            totalChaptersInLibrary = allChapterIds.Count;
 
-            int curr = Interlocked.Increment(ref currentInLibrary);
-            // Report progress every few chapters, and always at the last chapter
-            if (curr % _progressReportInterval == 0 || curr == totalChaptersInLibrary)
+            List<int> chapterIds;
+            int skippedCount;
+            if (initialLastCompletedChapterId is int resumeAfterId)
             {
-                progress.Report(
-                    new IntegrityProgress(
-                        totalChaptersInLibrary,
-                        curr,
-                        "chapter",
-                        $"Checked chapter {chapterId} in {library.Name}"
-                    )
+                chapterIds = allChapterIds.Where(id => id > resumeAfterId).ToList();
+                skippedCount = totalChaptersInLibrary - chapterIds.Count;
+                logger.LogInformation(
+                    "Resuming integrity check of library {LibraryName} after chapter {LastCompletedChapterId} ({Skipped}/{Total} already completed, {Remaining} remaining).",
+                    library.Name,
+                    resumeAfterId,
+                    skippedCount,
+                    totalChaptersInLibrary,
+                    chapterIds.Count
                 );
             }
-        });
+            else
+            {
+                chapterIds = allChapterIds;
+                skippedCount = 0;
+            }
 
-        if (
-            !busyChapterIds.IsEmpty
-            && await RetryBusyChaptersWithLeasingAsync(
-                busyChapterIds,
-                chapterSnapshots,
-                scanCache,
-                $"library '{library.Name}'",
+            int currentInLibrary = skippedCount;
+            progress.Report(
+                new IntegrityProgress(
+                    totalChaptersInLibrary,
+                    currentInLibrary,
+                    "library",
+                    $"Checking {library.Name}"
+                )
+            );
+
+            // Preload immutable chapter-graph snapshots in bounded id batches so the parallel
+            // workers never issue one tracked chapter load each. Each worker still creates a fresh
+            // context for its writes and required queries and validates the live row against its
+            // snapshot before writing; no tracked context is shared between workers.
+            Dictionary<int, Chapter> chapterSnapshots = await LoadChapterSnapshotsByIdsAsync(
+                chapterIds,
                 ct
-            )
-        )
-        {
-            Interlocked.Exchange(ref anyChange, 1);
-        }
+            );
 
-        // Commit deferred missing-chapter removals after all chapters were observed, before the
-        // orphan scan, so the commit validates a fresh library-wide view under one epoch/gate.
-        if (await CommitPendingMissingChaptersAsync(library, scanCache, ct))
-        {
-            Interlocked.Exchange(ref anyChange, 1);
+            var parallelOptions = new ParallelOptions
+            {
+                MaxDegreeOfParallelism = _maxDegreeOfParallelism,
+                CancellationToken = ct,
+            };
+
+            var busyChapterIds = new ConcurrentBag<int>();
+            var checkpointTracker = new ContiguousChapterCheckpointTracker(
+                chapterIds,
+                initialLastCompletedChapterId
+            );
+            int completedSinceLastCheckpoint = 0;
+            int? lastPersistedChapterId = initialLastCompletedChapterId;
+            bool lastPersistedChaptersPhaseCompleted = false;
+            bool chaptersPhaseCompleted = false;
+            using var checkpointSaveLock = new SemaphoreSlim(1, 1);
+
+            async Task PersistCheckpointAsync(
+                bool phaseCompleted,
+                CancellationToken persistCt,
+                bool resetIntervalCounter = false
+            )
+            {
+                if (onCheckpoint is null)
+                {
+                    return;
+                }
+
+                await checkpointSaveLock.WaitAsync(persistCt);
+                try
+                {
+                    if (resetIntervalCounter)
+                    {
+                        if (
+                            Volatile.Read(ref completedSinceLastCheckpoint)
+                            < CheckpointChapterInterval
+                        )
+                        {
+                            return;
+                        }
+
+                        Interlocked.Exchange(ref completedSinceLastCheckpoint, 0);
+                    }
+
+                    // Re-read the live contiguous low-water mark inside the lock so concurrent
+                    // callers can never persist a stale or regressed chapter ID.
+                    int? currentLowWaterMark = checkpointTracker.LowWaterMarkChapterId;
+                    bool chapterIdAdvanced =
+                        currentLowWaterMark.HasValue
+                        && (
+                            !lastPersistedChapterId.HasValue
+                            || currentLowWaterMark.Value > lastPersistedChapterId.Value
+                        );
+                    bool phaseTransitioned = phaseCompleted && !lastPersistedChaptersPhaseCompleted;
+
+                    if (!chapterIdAdvanced && !phaseTransitioned)
+                    {
+                        return;
+                    }
+
+                    int? nextChapterId = chapterIdAdvanced
+                        ? currentLowWaterMark
+                        : lastPersistedChapterId;
+                    bool nextPhaseCompleted = phaseCompleted || lastPersistedChaptersPhaseCompleted;
+                    var nextCheckpoint = new IntegrityCheckCheckpoint(
+                        nextChapterId,
+                        nextPhaseCompleted
+                    );
+
+                    // Advance the in-memory persisted watermark only after durable confirmation so
+                    // transient write failures are retried on the next interval or exit flush.
+                    if (await onCheckpoint(nextCheckpoint, persistCt))
+                    {
+                        lastPersistedChapterId = nextChapterId;
+                        lastPersistedChaptersPhaseCompleted = nextPhaseCompleted;
+                    }
+                }
+                finally
+                {
+                    checkpointSaveLock.Release();
+                }
+            }
+
+            try
+            {
+                await Parallel.ForEachAsync(chapterIds, parallelOptions, async (chapterId, token) =>
+                {
+                    (bool changed, bool wasBusy) = await ProcessChapterWithLeasingAsync(
+                        chapterId,
+                        chapterSnapshots,
+                        scanCache,
+                        busyChapterIds,
+                        token
+                    );
+                    if (changed)
+                    {
+                        Interlocked.Exchange(ref anyChange, 1);
+                    }
+
+                    if (!wasBusy)
+                    {
+                        checkpointTracker.MarkCompleted(chapterId);
+                    }
+
+                    int curr = Interlocked.Increment(ref currentInLibrary);
+                    // Report progress every few chapters, and always at the last chapter
+                    if (curr % _progressReportInterval == 0 || curr == totalChaptersInLibrary)
+                    {
+                        progress.Report(
+                            new IntegrityProgress(
+                                totalChaptersInLibrary,
+                                curr,
+                                "chapter",
+                                $"Checked chapter {chapterId} in {library.Name}"
+                            )
+                        );
+                    }
+
+                    if (
+                        !wasBusy
+                        && onCheckpoint is not null
+                        && Interlocked.Increment(ref completedSinceLastCheckpoint)
+                            >= CheckpointChapterInterval
+                    )
+                    {
+                        await PersistCheckpointAsync(
+                            phaseCompleted: false,
+                            token,
+                            resetIntervalCounter: true
+                        );
+                    }
+                });
+
+                if (
+                    !busyChapterIds.IsEmpty
+                    && await RetryBusyChaptersWithLeasingAsync(
+                        busyChapterIds,
+                        chapterSnapshots,
+                        scanCache,
+                        $"library '{library.Name}'",
+                        ct,
+                        onChapterCompleted: id => checkpointTracker.MarkCompleted(id)
+                    )
+                )
+                {
+                    Interlocked.Exchange(ref anyChange, 1);
+                }
+
+                // Missing-chapter removal intents remain in memory in scanCache; if interrupted
+                // before this commit finishes, any flagged missing chapter is safely deferred to
+                // the next full integrity check.
+                if (await CommitPendingMissingChaptersAsync(library, scanCache, ct))
+                {
+                    Interlocked.Exchange(ref anyChange, 1);
+                }
+
+                // Only mark the chapter phase complete when every remaining chapter finished;
+                // permanently busy chapters must not be skipped on a resumed run.
+                chaptersPhaseCompleted = checkpointTracker.IsComplete;
+            }
+            finally
+            {
+                // Flush progress on normal chapter-phase exit, cancellation, or error using
+                // CancellationToken.None so shutdown/Ctrl+C still persists the low-water mark.
+                await PersistCheckpointAsync(chaptersPhaseCompleted, CancellationToken.None);
+            }
         }
 
         // Check for orphaned files after processing existing chapters
@@ -525,7 +701,7 @@ public partial class LibraryIntegrityChecker(
         var busyChapterIds = new ConcurrentBag<int>();
         await Parallel.ForEachAsync(chapterIds, parallelOptions, async (chapterId, token) =>
         {
-            bool changed = await ProcessChapterWithLeasingAsync(
+            (bool changed, _) = await ProcessChapterWithLeasingAsync(
                 chapterId,
                 chapterSnapshots,
                 scanCache,
@@ -596,7 +772,7 @@ public partial class LibraryIntegrityChecker(
 
     private const int MaxDynamicLeaseRetryAttempts = 3;
 
-    private async Task<bool> ProcessChapterWithLeasingAsync(
+    private async Task<(bool Changed, bool WasBusy)> ProcessChapterWithLeasingAsync(
         int chapterId,
         IReadOnlyDictionary<int, Chapter> chapterSnapshots,
         LibraryScanCache scanCache,
@@ -614,15 +790,17 @@ public partial class LibraryIntegrityChecker(
             if (lease is null)
             {
                 busyChapterIds.Add(chapterId);
-                return false;
+                return (false, true);
             }
 
             chapterSnapshots.TryGetValue(chapterId, out Chapter? leasedSnapshot);
-            return await ProcessChapterByIdAsync(leasedSnapshot, ct, scanCache);
+            bool leasedChanged = await ProcessChapterByIdAsync(leasedSnapshot, ct, scanCache);
+            return (leasedChanged, false);
         }
 
         chapterSnapshots.TryGetValue(chapterId, out Chapter? chapterSnapshot);
-        return await ProcessChapterByIdAsync(chapterSnapshot, ct, scanCache);
+        bool changed = await ProcessChapterByIdAsync(chapterSnapshot, ct, scanCache);
+        return (changed, false);
     }
 
     private async Task<bool> RetryBusyChaptersWithLeasingAsync(
@@ -630,7 +808,8 @@ public partial class LibraryIntegrityChecker(
         IReadOnlyDictionary<int, Chapter> chapterSnapshots,
         LibraryScanCache scanCache,
         string scopeDescription,
-        CancellationToken ct
+        CancellationToken ct,
+        Action<int>? onChapterCompleted = null
     )
     {
         bool anyChange = false;
@@ -645,17 +824,21 @@ public partial class LibraryIntegrityChecker(
             var nextBusy = new ConcurrentBag<int>();
             foreach (int chapterId in remaining)
             {
-                if (
-                    await ProcessChapterWithLeasingAsync(
-                        chapterId,
-                        chapterSnapshots,
-                        scanCache,
-                        nextBusy,
-                        ct
-                    )
-                )
+                (bool changed, bool wasBusy) = await ProcessChapterWithLeasingAsync(
+                    chapterId,
+                    chapterSnapshots,
+                    scanCache,
+                    nextBusy,
+                    ct
+                );
+                if (changed)
                 {
                     anyChange = true;
+                }
+
+                if (!wasBusy)
+                {
+                    onChapterCompleted?.Invoke(chapterId);
                 }
             }
 

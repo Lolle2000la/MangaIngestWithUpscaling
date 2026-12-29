@@ -25,6 +25,31 @@ public interface ILibraryIntegrityChecker
     );
 
     /// <summary>
+    ///     Checks the integrity of a library with progress reporting and resumable checkpointing.
+    /// </summary>
+    /// <param name="library">The library to check.</param>
+    /// <param name="progress">Progress reporter (units: chapters).</param>
+    /// <param name="checkpoint">
+    ///     Optional initial checkpoint from an earlier interrupted run. Chapters with
+    ///     <c>Id &lt;= LastCompletedChapterId</c> are skipped, and when
+    ///     <c>ChaptersPhaseCompleted</c> is <c>true</c> the chapter loop is skipped entirely.
+    /// </param>
+    /// <param name="onCheckpoint">
+    ///     Optional callback invoked periodically and when exiting the chapter phase to persist
+    ///     the latest contiguous checkpoint. Returns <c>true</c> only when the checkpoint was
+    ///     durably persisted; returning <c>false</c> leaves the prior persisted watermark intact
+    ///     so subsequent intervals or the final exit flush retry it.
+    /// </param>
+    /// <param name="cancellationToken"></param>
+    Task<bool> CheckIntegrity(
+        Library library,
+        IProgress<IntegrityProgress> progress,
+        IntegrityCheckCheckpoint? checkpoint,
+        Func<IntegrityCheckCheckpoint, CancellationToken, Task<bool>>? onCheckpoint,
+        CancellationToken? cancellationToken = null
+    );
+
+    /// <summary>
     /// Checks the integrity of a manga series. Will check all of its chapters one-by-one.
     /// </summary>
     /// <param name="manga">The manga series to check.</param>
