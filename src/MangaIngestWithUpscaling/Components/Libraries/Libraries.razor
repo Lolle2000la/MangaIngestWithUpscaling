@@ -2,6 +2,7 @@
 @using MangaIngestWithUpscaling.Data.Analysis
 @using MangaIngestWithUpscaling.Data.BackgroundTaskQueue
 @using MangaIngestWithUpscaling.Data.LibraryManagement
+@using MangaIngestWithUpscaling.Helpers
 @using MangaIngestWithUpscaling.Services.Analysis
 @using MangaIngestWithUpscaling.Services.BackgroundTaskQueue
 @using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling
@@ -401,9 +402,15 @@
             unappliedSplitChapterIds.UnionWith(detectedIds);
         }
 
+        var chapterNameComparer = new NaturalSortComparer<Chapter>(c => c.FileName);
         foreach (var manga in library.MangaSeries)
         {
-            foreach (var chapter in manga.Chapters)
+            bool enqueuedUpscaleForManga = false;
+            foreach (
+                var chapter in manga
+                    .Chapters.OrderBy(c => c, chapterNameComparer)
+                    .ThenBy(c => c.Id)
+            )
             {
                 if (chapter.IsUpscaled || activeUpscaleChapterIds.Contains(chapter.Id))
                 {
@@ -453,6 +460,12 @@
                     origin: "LibrariesUI"
                 );
                 activeUpscaleChapterIds.Add(chapter.Id);
+                enqueuedUpscaleForManga = true;
+            }
+
+            if (enqueuedUpscaleForManga)
+            {
+                await TaskScheduler.ReorderPendingUpscaleJobsForMangaAsync(manga.Id);
             }
         }
     }

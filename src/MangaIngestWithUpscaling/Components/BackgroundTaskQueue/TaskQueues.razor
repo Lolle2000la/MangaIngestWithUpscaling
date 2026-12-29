@@ -417,12 +417,15 @@
                         var pendingJobs = filteredJobs
                             .Where(j => GetJobSortRank(j) >= 2)
                             .OrderByDescending(j => GetEffectiveJobPriority(j, boostConsumers))
+                            .ThenByDescending(j => TaskJob.IsManualOrigin(j.Origin))
+                            .ThenBy(j => GetEffectiveJobOrder(j))
                             .ThenBy(j => j.CreatedAt)
                             .ThenBy(j => j.Id)
                             .ToList();
                         var pendingOrphans = filteredOrphans
                             .Where(t => GetTaskSortRank(t) >= 2)
                             .OrderByDescending(t => GetEffectiveTaskPriority(t, boostConsumers))
+                            .ThenBy(t => t.Order)
                             .ThenBy(t => t.CreatedAt)
                             .ThenBy(t => t.Id)
                             .ToList();
@@ -1184,6 +1187,20 @@
         }
 
         return best == int.MinValue ? UnifiedTaskScheduler.PriorityNormal : best;
+    }
+
+    private static int GetEffectiveJobOrder(TaskJob job)
+    {
+        int best = int.MaxValue;
+        foreach (PersistedTask task in job.Tasks)
+        {
+            if (task.Status == PersistedTaskStatus.Pending && task.Order < best)
+            {
+                best = task.Order;
+            }
+        }
+
+        return best;
     }
 
     private List<PersistedTask> GetFilteredUnparentedTasks()

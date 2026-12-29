@@ -2494,12 +2494,16 @@ public class UnifiedTaskScheduler : IDisposable
     }
 
     /// <summary>
-    ///     Promotes multiple pending tasks to the front of the queue in a single transaction,
-    ///     preserving their relative <see cref="PersistedTask.Order" />.
+    ///     Promotes multiple pending tasks to the front of the queue in a single transaction.
+    ///     When <paramref name="sortChaptersNaturally" /> is <c>true</c>, chapter jobs for each
+    ///     manga are ordered naturally by <see cref="Chapter.FileName" /> while preserving
+    ///     first-seen manga order and keeping steps within each job in <c>(Order, Id)</c> order.
+    ///     Non-chapter tasks keep their original <c>(Order, Id)</c> positions.
     /// </summary>
     public async Task<int> PromoteTasksAsync(
         IReadOnlyCollection<int> taskIds,
-        CancellationToken cancellationToken = default
+        CancellationToken cancellationToken = default,
+        bool sortChaptersNaturally = true
     )
     {
         List<int> distinctIds = taskIds.Distinct().ToList();
@@ -2529,8 +2533,14 @@ public class UnifiedTaskScheduler : IDisposable
             return 0;
         }
 
-        int nextOrder = minOrder - rows.Count;
-        foreach (PersistedTask row in rows)
+        List<PersistedTask> orderedRows =
+            sortChaptersNaturally && rows.Count > 1
+                ? await OrderPromotedTasksNaturallyAsync(dbContext, rows, cancellationToken)
+                    .ConfigureAwait(false)
+                : rows;
+
+        int nextOrder = minOrder - orderedRows.Count;
+        foreach (PersistedTask row in orderedRows)
         {
             row.Priority = Math.Max(row.Priority, PriorityRunNow);
             row.Order = nextOrder++;
@@ -2538,14 +2548,324 @@ public class UnifiedTaskScheduler : IDisposable
         }
 
         await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-        foreach (PersistedTask row in rows)
+        foreach (PersistedTask row in orderedRows)
         {
             await NotifyTaskChangedAsync(row).ConfigureAwait(false);
         }
 
         SignalWorkAvailable();
-        return rows.Count;
+        return orderedRows.Count;
     }
+
+    private static readonly string[] ReorderableUpscaleTaskTypes =
+    [
+        nameof(UpscaleTask),
+        nameof(RepairUpscaleTask),
+        nameof(UpscalePagesTask),
+        nameof(FinalizeUpscaleTask),
+        nameof(PrepareRepairTask),
+        nameof(CommitRepairTask),
+    ];
+
+    /// <summary>
+    ///     Reorders pending upscale and repair chapter jobs belonging to <paramref name="mangaId" />
+    ///     into natural <see cref="Chapter.FileName" /> order within each
+    ///     <c>(Priority, IsManual)</c> band, reusing only the existing
+    ///     <see cref="PersistedTask.Order" /> slots owned by that manga so other mangas and
+    ///     explicit promotions remain undisturbed. Steps within each job keep their original
+    ///     <c>(Order, Id)</c> order so prerequisites never move behind dependents.
+    /// </summary>
+    /// <returns>The number of task rows whose <see cref="PersistedTask.Order" /> changed.</returns>
+    public async Task<int> ReorderPendingUpscaleJobsForMangaAsync(
+        int mangaId,
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (mangaId <= 0)
+        {
+            return 0;
+        }
+
+        List<PersistedTask> changedRows = [];
+
+        await _enqueueGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            using IServiceScope scope = _scopeFactory.CreateScope();
+            var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+
+            List<PersistedTask> pending = await dbContext
+                .PersistedTasks.Include(t => t.Job)
+                .Where(t =>
+                    t.Status == PersistedTaskStatus.Pending
+                    && ReorderableUpscaleTaskTypes.Contains(t.TaskType)
+                    && (t.Job == null || t.Job.Status == TaskJobStatus.Pending)
+                )
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            if (pending.Count < 2)
+            {
+                return 0;
+            }
+
+            // Skip partially-promoted jobs (e.g. MoveToFrontAsync promoted only the first step)
+            // so a job's dependent steps are never split across priority bands or delayed behind
+            // unrelated chapters.
+            HashSet<int> mixedPriorityJobIds = pending
+                .Where(t => t.JobId.HasValue)
+                .GroupBy(t => t.JobId!.Value)
+                .Where(g => g.Select(t => t.Priority).Distinct().Count() > 1)
+                .Select(g => g.Key)
+                .ToHashSet();
+
+            var candidateTasks = pending
+                .Where(t =>
+                    (!t.JobId.HasValue || !mixedPriorityJobIds.Contains(t.JobId.Value))
+                    && t.Data is IChapterTask { ChapterId: > 0 }
+                )
+                .ToList();
+
+            if (candidateTasks.Count < 2)
+            {
+                return 0;
+            }
+
+            List<int> chapterIds = candidateTasks
+                .Select(t => ((IChapterTask)t.Data).ChapterId)
+                .Distinct()
+                .ToList();
+
+            Dictionary<int, (int MangaId, string FileName)> chapterInfo = await dbContext
+                .Chapters.AsNoTracking()
+                .Where(c => c.MangaId == mangaId && chapterIds.Contains(c.Id))
+                .Select(c => new
+                {
+                    c.Id,
+                    c.MangaId,
+                    c.FileName,
+                })
+                .ToDictionaryAsync(c => c.Id, c => (c.MangaId, c.FileName), cancellationToken)
+                .ConfigureAwait(false);
+
+            var mangaTasks = candidateTasks
+                .Where(t => chapterInfo.ContainsKey(((IChapterTask)t.Data).ChapterId))
+                .ToList();
+
+            if (mangaTasks.Count < 2)
+            {
+                return 0;
+            }
+
+            var naturalComparer = new NaturalSortComparer<ChapterJobEntry>(x => x.FileName);
+
+            foreach (
+                var band in mangaTasks.GroupBy(t =>
+                    (t.Priority, IsManual: TaskJob.IsManualOrigin(t.Job?.Origin))
+                )
+            )
+            {
+                List<PersistedTask> bandTasks = band.ToList();
+                if (bandTasks.Count < 2)
+                {
+                    continue;
+                }
+
+                List<ChapterJobEntry> jobs = bandTasks
+                    .GroupBy(t => t.JobId ?? -t.Id)
+                    .Select(g =>
+                    {
+                        List<PersistedTask> steps = g.OrderBy(t => t.Order)
+                            .ThenBy(t => t.Id)
+                            .ToList();
+                        int chapterId = ((IChapterTask)steps[0].Data).ChapterId;
+                        string fileName = chapterInfo[chapterId].FileName;
+                        return new ChapterJobEntry(
+                            steps,
+                            mangaId,
+                            chapterId,
+                            fileName,
+                            steps[0].Order,
+                            steps[0].Id
+                        );
+                    })
+                    .ToList();
+
+                if (jobs.Count < 2)
+                {
+                    continue;
+                }
+
+                List<int> slots = bandTasks.Select(t => t.Order).OrderBy(o => o).ToList();
+
+                jobs.Sort((a, b) => CompareChapterJobs(a, b, naturalComparer));
+
+                int slotIndex = 0;
+                foreach (ChapterJobEntry job in jobs)
+                {
+                    foreach (PersistedTask step in job.Steps)
+                    {
+                        int targetOrder = slots[slotIndex++];
+                        if (step.Order != targetOrder)
+                        {
+                            step.Order = targetOrder;
+                            changedRows.Add(step);
+                        }
+                    }
+                }
+            }
+
+            if (changedRows.Count == 0)
+            {
+                return 0;
+            }
+
+            await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            _enqueueGate.Release();
+        }
+
+        foreach (PersistedTask row in changedRows)
+        {
+            await NotifyTaskChangedAsync(row).ConfigureAwait(false);
+        }
+
+        SignalWorkAvailable();
+        return changedRows.Count;
+    }
+
+    private static async Task<List<PersistedTask>> OrderPromotedTasksNaturallyAsync(
+        ApplicationDbContext dbContext,
+        List<PersistedTask> rows,
+        CancellationToken cancellationToken
+    )
+    {
+        List<int> chapterIds = rows.Where(t => t.Data is IChapterTask { ChapterId: > 0 })
+            .Select(t => ((IChapterTask)t.Data).ChapterId)
+            .Distinct()
+            .ToList();
+
+        if (chapterIds.Count < 2)
+        {
+            return rows;
+        }
+
+        Dictionary<int, (int MangaId, string FileName)> chapterInfo = await dbContext
+            .Chapters.AsNoTracking()
+            .Where(c => chapterIds.Contains(c.Id))
+            .Select(c => new
+            {
+                c.Id,
+                c.MangaId,
+                c.FileName,
+            })
+            .ToDictionaryAsync(c => c.Id, c => (c.MangaId, c.FileName), cancellationToken)
+            .ConfigureAwait(false);
+
+        if (chapterInfo.Count < 2)
+        {
+            return rows;
+        }
+
+        List<List<PersistedTask>> jobGroups = rows.GroupBy(t => t.JobId ?? -t.Id)
+            .Select(g => g.OrderBy(t => t.Order).ThenBy(t => t.Id).ToList())
+            .OrderBy(g => g[0].Order)
+            .ThenBy(g => g[0].Id)
+            .ToList();
+
+        var orderedJobs = new List<PersistedTask>?[jobGroups.Count];
+        var chapterEntries = new List<ChapterJobEntry>();
+        var openSlots = new List<int>();
+
+        for (int i = 0; i < jobGroups.Count; i++)
+        {
+            List<PersistedTask> steps = jobGroups[i];
+            PersistedTask? chapterStep = steps.FirstOrDefault(s =>
+                s.Data is IChapterTask { ChapterId: > 0 } ch
+                && chapterInfo.ContainsKey(ch.ChapterId)
+            );
+            if (chapterStep is null)
+            {
+                orderedJobs[i] = steps;
+                continue;
+            }
+
+            int chapterId = ((IChapterTask)chapterStep.Data).ChapterId;
+            (int mangaId, string fileName) = chapterInfo[chapterId];
+            chapterEntries.Add(
+                new ChapterJobEntry(
+                    steps,
+                    mangaId,
+                    chapterId,
+                    fileName,
+                    steps[0].Order,
+                    steps[0].Id
+                )
+            );
+            openSlots.Add(i);
+        }
+
+        if (chapterEntries.Count < 2)
+        {
+            return rows;
+        }
+
+        var naturalComparer = new NaturalSortComparer<ChapterJobEntry>(x => x.FileName);
+        int openIndex = 0;
+        foreach (var mangaGroup in chapterEntries.GroupBy(e => e.MangaId))
+        {
+            List<ChapterJobEntry> sortedMangaJobs = mangaGroup.ToList();
+            sortedMangaJobs.Sort((a, b) => CompareChapterJobs(a, b, naturalComparer));
+            foreach (ChapterJobEntry entry in sortedMangaJobs)
+            {
+                orderedJobs[openSlots[openIndex++]] = entry.Steps;
+            }
+        }
+
+        var result = new List<PersistedTask>(rows.Count);
+        foreach (List<PersistedTask>? steps in orderedJobs)
+        {
+            if (steps is not null)
+            {
+                result.AddRange(steps);
+            }
+        }
+
+        return result;
+    }
+
+    private static int CompareChapterJobs(
+        ChapterJobEntry a,
+        ChapterJobEntry b,
+        NaturalSortComparer<ChapterJobEntry> naturalComparer
+    )
+    {
+        int cmp = naturalComparer.Compare(a, b);
+        if (cmp != 0)
+        {
+            return cmp;
+        }
+
+        cmp = a.ChapterId.CompareTo(b.ChapterId);
+        if (cmp != 0)
+        {
+            return cmp;
+        }
+
+        cmp = a.FirstOrder.CompareTo(b.FirstOrder);
+        return cmp != 0 ? cmp : a.FirstId.CompareTo(b.FirstId);
+    }
+
+    private sealed record ChapterJobEntry(
+        List<PersistedTask> Steps,
+        int MangaId,
+        int ChapterId,
+        string FileName,
+        int FirstOrder,
+        int FirstId
+    );
 
     public async Task RemoveTasksAsync(
         IEnumerable<PersistedTask> tasks,

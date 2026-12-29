@@ -4,7 +4,9 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 using MangaIngestWithUpscaling.Shared.Configuration;
+using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using Microsoft.EntityFrameworkCore;
@@ -515,5 +517,446 @@ public class UnifiedTaskSchedulerTests
         ClaimedTaskLease? lease = await sched.TryClaimForWorkerAsync("local-1", ct);
         Assert.NotNull(lease);
         Assert.Equal("local-1", lease.Worker.WorkerId);
+    }
+
+    [Fact]
+    public async Task ReorderPendingUpscaleJobsForManga_InterleavesNaturallyWithoutDisruptingOtherManga()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        var (provider, scheduler, _) = await BuildHarnessAsync(database, ct);
+        await using ServiceProvider _ = provider;
+        using UnifiedTaskScheduler sched = scheduler;
+
+        await using ApplicationDbContext seed = await database.CreateContextAsync(ct);
+        var lib = new Library
+        {
+            Name = "L1",
+            NotUpscaledLibraryPath = "/tmp/orig",
+            UpscaledLibraryPath = "/tmp/up",
+        };
+        var profile = new UpscalerProfile
+        {
+            Name = "P1",
+            ScalingFactor = ScaleFactor.TwoX,
+            CompressionFormat = CompressionFormat.Png,
+            Quality = 90,
+        };
+        var mangaA = new Manga { PrimaryTitle = "Manga A", Library = lib };
+        var mangaB = new Manga { PrimaryTitle = "Manga B", Library = lib };
+        var ch10 = new Chapter
+        {
+            FileName = "Chapter 10.cbz",
+            RelativePath = "A/10.cbz",
+            Manga = mangaA,
+        };
+        var chB = new Chapter
+        {
+            FileName = "Chapter 5.cbz",
+            RelativePath = "B/5.cbz",
+            Manga = mangaB,
+        };
+        var ch1 = new Chapter
+        {
+            FileName = "Chapter 1.cbz",
+            RelativePath = "A/1.cbz",
+            Manga = mangaA,
+        };
+        var ch2 = new Chapter
+        {
+            FileName = "Chapter 2.cbz",
+            RelativePath = "A/2.cbz",
+            Manga = mangaA,
+        };
+        seed.AddRange(lib, profile, mangaA, mangaB, ch10, chB, ch1, ch2);
+        await seed.SaveChangesAsync(ct);
+
+        PersistedTask t10 = await sched.EnqueueAsync(
+            new UpscaleTask(ch10, profile),
+            origin: "Ingest",
+            cancellationToken: ct
+        );
+        PersistedTask tB = await sched.EnqueueAsync(
+            new UpscaleTask(chB, profile),
+            origin: "Ingest",
+            cancellationToken: ct
+        );
+        PersistedTask t1 = await sched.EnqueueAsync(
+            new UpscaleTask(ch1, profile),
+            origin: "Ingest",
+            cancellationToken: ct
+        );
+        PersistedTask t2 = await sched.EnqueueAsync(
+            new UpscaleTask(ch2, profile),
+            origin: "Ingest",
+            cancellationToken: ct
+        );
+
+        await using (ApplicationDbContext setSlots = await database.CreateContextAsync(ct))
+        {
+            (await setSlots.PersistedTasks.SingleAsync(t => t.Id == t10.Id, ct)).Order = 10;
+            (await setSlots.PersistedTasks.SingleAsync(t => t.Id == tB.Id, ct)).Order = 11;
+            (await setSlots.PersistedTasks.SingleAsync(t => t.Id == t1.Id, ct)).Order = 12;
+            (await setSlots.PersistedTasks.SingleAsync(t => t.Id == t2.Id, ct)).Order = 13;
+            await setSlots.SaveChangesAsync(ct);
+        }
+
+        int changed = await sched.ReorderPendingUpscaleJobsForMangaAsync(mangaA.Id, ct);
+        Assert.Equal(3, changed);
+
+        await using ApplicationDbContext verify = await database.CreateContextAsync(ct);
+        List<PersistedTask> rows = await verify
+            .PersistedTasks.AsNoTracking()
+            .OrderBy(t => t.Order)
+            .ToListAsync(ct);
+
+        Assert.Equal([t1.Id, tB.Id, t2.Id, t10.Id], rows.Select(r => r.Id).ToArray());
+        Assert.Equal([10, 11, 12, 13], rows.Select(r => r.Order).ToArray());
+    }
+
+    [Fact]
+    public async Task ReorderPendingUpscaleJobsForManga_PreservesMultiStepJobOrder()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        var (provider, scheduler, _) = await BuildHarnessAsync(database, ct);
+        await using ServiceProvider _ = provider;
+        using UnifiedTaskScheduler sched = scheduler;
+
+        await using ApplicationDbContext seed = await database.CreateContextAsync(ct);
+        var lib = new Library
+        {
+            Name = "L1",
+            NotUpscaledLibraryPath = "/tmp/orig",
+            UpscaledLibraryPath = "/tmp/up",
+        };
+        var profile = new UpscalerProfile
+        {
+            Name = "P1",
+            ScalingFactor = ScaleFactor.TwoX,
+            CompressionFormat = CompressionFormat.Png,
+            Quality = 90,
+        };
+        var manga = new Manga { PrimaryTitle = "Manga A", Library = lib };
+        var ch10 = new Chapter
+        {
+            FileName = "Chapter 10.cbz",
+            RelativePath = "A/10.cbz",
+            Manga = manga,
+        };
+        var ch2 = new Chapter
+        {
+            FileName = "Chapter 2.cbz",
+            RelativePath = "A/2.cbz",
+            Manga = manga,
+        };
+        var ch1 = new Chapter
+        {
+            FileName = "Chapter 1.cbz",
+            RelativePath = "A/1.cbz",
+            Manga = manga,
+        };
+        seed.AddRange(lib, profile, manga, ch10, ch2, ch1);
+        await seed.SaveChangesAsync(ct);
+
+        await sched.EnqueueUpscaleJobAsync(
+            ch10.Id,
+            profile.Id,
+            origin: "Ingest",
+            cancellationToken: ct
+        );
+        await sched.EnqueueUpscaleJobAsync(
+            ch2.Id,
+            profile.Id,
+            origin: "Ingest",
+            cancellationToken: ct
+        );
+        await sched.EnqueueUpscaleJobAsync(
+            ch1.Id,
+            profile.Id,
+            origin: "Ingest",
+            cancellationToken: ct
+        );
+
+        int changed = await sched.ReorderPendingUpscaleJobsForMangaAsync(manga.Id, ct);
+        Assert.Equal(4, changed);
+
+        await using ApplicationDbContext verify = await database.CreateContextAsync(ct);
+        List<PersistedTask> rows = await verify
+            .PersistedTasks.AsNoTracking()
+            .OrderBy(t => t.Order)
+            .ToListAsync(ct);
+
+        Assert.Equal(
+            [
+                (ch1.Id, nameof(UpscalePagesTask)),
+                (ch1.Id, nameof(FinalizeUpscaleTask)),
+                (ch2.Id, nameof(UpscalePagesTask)),
+                (ch2.Id, nameof(FinalizeUpscaleTask)),
+                (ch10.Id, nameof(UpscalePagesTask)),
+                (ch10.Id, nameof(FinalizeUpscaleTask)),
+            ],
+            rows.Select(r => (((IChapterTask)r.Data).ChapterId, r.TaskType)).ToArray()
+        );
+    }
+
+    [Fact]
+    public async Task PromoteTasksAsync_OrdersChaptersNaturallyAndPreservesNonChapterSlots()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        var (provider, scheduler, _) = await BuildHarnessAsync(database, ct);
+        await using ServiceProvider _ = provider;
+        using UnifiedTaskScheduler sched = scheduler;
+
+        await using ApplicationDbContext seed = await database.CreateContextAsync(ct);
+        var lib = new Library
+        {
+            Name = "L1",
+            NotUpscaledLibraryPath = "/tmp/orig",
+            UpscaledLibraryPath = "/tmp/up",
+        };
+        var profile = new UpscalerProfile
+        {
+            Name = "P1",
+            ScalingFactor = ScaleFactor.TwoX,
+            CompressionFormat = CompressionFormat.Png,
+            Quality = 90,
+        };
+        var manga = new Manga { PrimaryTitle = "Manga A", Library = lib };
+        var ch10 = new Chapter
+        {
+            FileName = "Chapter 10.cbz",
+            RelativePath = "A/10.cbz",
+            Manga = manga,
+        };
+        var ch2 = new Chapter
+        {
+            FileName = "Chapter 2.cbz",
+            RelativePath = "A/2.cbz",
+            Manga = manga,
+        };
+        var ch1 = new Chapter
+        {
+            FileName = "Chapter 1.cbz",
+            RelativePath = "A/1.cbz",
+            Manga = manga,
+        };
+        seed.AddRange(lib, profile, manga, ch10, ch2, ch1);
+        await seed.SaveChangesAsync(ct);
+
+        TaskJob job10 = await sched.EnqueueUpscaleJobAsync(
+            ch10.Id,
+            profile.Id,
+            origin: "Ingest",
+            cancellationToken: ct
+        );
+        PersistedTask nonChapter = await sched.EnqueueAsync(
+            new LoggingTask { Message = "keep-slot" },
+            origin: "Ingest",
+            cancellationToken: ct
+        );
+        TaskJob job2 = await sched.EnqueueUpscaleJobAsync(
+            ch2.Id,
+            profile.Id,
+            origin: "Ingest",
+            cancellationToken: ct
+        );
+        TaskJob job1 = await sched.EnqueueUpscaleJobAsync(
+            ch1.Id,
+            profile.Id,
+            origin: "Ingest",
+            cancellationToken: ct
+        );
+
+        int[] promoteIds = job10
+            .Tasks.Concat(job2.Tasks)
+            .Concat(job1.Tasks)
+            .Select(t => t.Id)
+            .Append(nonChapter.Id)
+            .ToArray();
+
+        int promoted = await sched.PromoteTasksAsync(promoteIds, ct);
+        Assert.Equal(7, promoted);
+
+        await using ApplicationDbContext verify = await database.CreateContextAsync(ct);
+        List<PersistedTask> rows = await verify
+            .PersistedTasks.AsNoTracking()
+            .OrderBy(t => t.Order)
+            .ToListAsync(ct);
+
+        Assert.All(rows, r => Assert.Equal(UnifiedTaskScheduler.PriorityRunNow, r.Priority));
+        Assert.Equal(
+            [
+                nameof(UpscalePagesTask),
+                nameof(FinalizeUpscaleTask),
+                nameof(LoggingTask),
+                nameof(UpscalePagesTask),
+                nameof(FinalizeUpscaleTask),
+                nameof(UpscalePagesTask),
+                nameof(FinalizeUpscaleTask),
+            ],
+            rows.Select(r => r.TaskType).ToArray()
+        );
+        Assert.Equal(
+            [ch1.Id, ch1.Id, ch2.Id, ch2.Id, ch10.Id, ch10.Id],
+            rows.Where(r => r.Data is IChapterTask)
+                .Select(r => ((IChapterTask)r.Data).ChapterId)
+                .ToArray()
+        );
+    }
+
+    [Fact]
+    public async Task ReorderPendingUpscaleJobsForManga_DoesNotMixAcrossPriorityBands()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        var (provider, scheduler, _) = await BuildHarnessAsync(database, ct);
+        await using ServiceProvider _ = provider;
+        using UnifiedTaskScheduler sched = scheduler;
+
+        await using ApplicationDbContext seed = await database.CreateContextAsync(ct);
+        var lib = new Library
+        {
+            Name = "L1",
+            NotUpscaledLibraryPath = "/tmp/orig",
+            UpscaledLibraryPath = "/tmp/up",
+        };
+        var profile = new UpscalerProfile
+        {
+            Name = "P1",
+            ScalingFactor = ScaleFactor.TwoX,
+            CompressionFormat = CompressionFormat.Png,
+            Quality = 90,
+        };
+        var manga = new Manga { PrimaryTitle = "Manga A", Library = lib };
+        var ch10 = new Chapter
+        {
+            FileName = "Chapter 10.cbz",
+            RelativePath = "A/10.cbz",
+            Manga = manga,
+        };
+        var ch2 = new Chapter
+        {
+            FileName = "Chapter 2.cbz",
+            RelativePath = "A/2.cbz",
+            Manga = manga,
+        };
+        var ch1 = new Chapter
+        {
+            FileName = "Chapter 1.cbz",
+            RelativePath = "A/1.cbz",
+            Manga = manga,
+        };
+        seed.AddRange(lib, profile, manga, ch10, ch2, ch1);
+        await seed.SaveChangesAsync(ct);
+
+        TaskJob job10 = await sched.EnqueueUpscaleJobAsync(
+            ch10.Id,
+            profile.Id,
+            origin: "Ingest",
+            cancellationToken: ct
+        );
+        await sched.PromoteTasksAsync(job10.Tasks.Select(t => t.Id).ToArray(), ct);
+
+        await sched.EnqueueUpscaleJobAsync(
+            ch2.Id,
+            profile.Id,
+            origin: "Ingest",
+            cancellationToken: ct
+        );
+        await sched.EnqueueUpscaleJobAsync(
+            ch1.Id,
+            profile.Id,
+            origin: "Ingest",
+            cancellationToken: ct
+        );
+
+        await sched.ReorderPendingUpscaleJobsForMangaAsync(manga.Id, ct);
+
+        await using ApplicationDbContext verify = await database.CreateContextAsync(ct);
+        List<PersistedTask> rows = await verify
+            .PersistedTasks.AsNoTracking()
+            .OrderByDescending(t => t.Priority)
+            .ThenBy(t => t.Order)
+            .ToListAsync(ct);
+
+        Assert.Equal(
+            [
+                (ch10.Id, UnifiedTaskScheduler.PriorityRunNow, nameof(UpscalePagesTask)),
+                (ch10.Id, UnifiedTaskScheduler.PriorityRunNow, nameof(FinalizeUpscaleTask)),
+                (ch1.Id, UnifiedTaskScheduler.PriorityNormal, nameof(UpscalePagesTask)),
+                (ch1.Id, UnifiedTaskScheduler.PriorityNormal, nameof(FinalizeUpscaleTask)),
+                (ch2.Id, UnifiedTaskScheduler.PriorityNormal, nameof(UpscalePagesTask)),
+                (ch2.Id, UnifiedTaskScheduler.PriorityNormal, nameof(FinalizeUpscaleTask)),
+            ],
+            rows.Select(r => (((IChapterTask)r.Data).ChapterId, r.Priority, r.TaskType)).ToArray()
+        );
+    }
+
+    [Fact]
+    public async Task ReorderPendingUpscaleJobsForManga_SkipsPartiallyPromotedJobs()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        var (provider, scheduler, _) = await BuildHarnessAsync(database, ct);
+        await using ServiceProvider _ = provider;
+        using UnifiedTaskScheduler sched = scheduler;
+
+        await using ApplicationDbContext seed = await database.CreateContextAsync(ct);
+        var lib = new Library
+        {
+            Name = "L1",
+            NotUpscaledLibraryPath = "/tmp/orig",
+            UpscaledLibraryPath = "/tmp/up",
+        };
+        var profile = new UpscalerProfile
+        {
+            Name = "P1",
+            ScalingFactor = ScaleFactor.TwoX,
+            CompressionFormat = CompressionFormat.Png,
+            Quality = 90,
+        };
+        var manga = new Manga { PrimaryTitle = "Manga A", Library = lib };
+        var ch10 = new Chapter
+        {
+            FileName = "Chapter 10.cbz",
+            RelativePath = "A/10.cbz",
+            Manga = manga,
+        };
+        var ch2 = new Chapter
+        {
+            FileName = "Chapter 2.cbz",
+            RelativePath = "A/2.cbz",
+            Manga = manga,
+        };
+        seed.AddRange(lib, profile, manga, ch10, ch2);
+        await seed.SaveChangesAsync(ct);
+
+        TaskJob job10 = await sched.EnqueueUpscaleJobAsync(
+            ch10.Id,
+            profile.Id,
+            origin: "Ingest",
+            cancellationToken: ct
+        );
+        PersistedTask ch10First = job10.Tasks.OrderBy(t => t.Order).First();
+        PersistedTask ch10Second = job10.Tasks.OrderBy(t => t.Order).Last();
+        await sched.MoveToFrontAsync(ch10First, ct);
+
+        await sched.EnqueueUpscaleJobAsync(
+            ch2.Id,
+            profile.Id,
+            origin: "Ingest",
+            cancellationToken: ct
+        );
+
+        int changed = await sched.ReorderPendingUpscaleJobsForMangaAsync(manga.Id, ct);
+        Assert.Equal(0, changed);
+
+        await using ApplicationDbContext verify = await database.CreateContextAsync(ct);
+        PersistedTask reloadedSecond = await verify
+            .PersistedTasks.AsNoTracking()
+            .SingleAsync(t => t.Id == ch10Second.Id, ct);
+        Assert.Equal(ch10Second.Order, reloadedSecond.Order);
     }
 }

@@ -777,9 +777,13 @@
         _isProcessing = true;
         try
         {
+            var chapterNameComparer = new NaturalSortComparer<Chapter>(c => c.FileName);
+            bool enqueued = false;
             foreach (var chapter in manga.Chapters
                 .Where(chapter => !chapter.IsUpscaled || (chapter.IsUpscaled && chapter.UpscalerProfileId !=
-                manga.Library.UpscalerProfileId)))
+                manga.Library.UpscalerProfileId))
+                .OrderBy(chapter => chapter, chapterNameComparer)
+                .ThenBy(chapter => chapter.Id))
             {
                 var effectiveProfile =
                     chapter.UpscalerProfile ?? manga.EffectiveUpscalerProfile!;
@@ -790,6 +794,12 @@
                     friendlyEntryName: chapter.FileName,
                     origin: "MangasUI"
                 );
+                enqueued = true;
+            }
+
+            if (enqueued)
+            {
+                await TaskScheduler.ReorderPendingUpscaleJobsForMangaAsync(manga.Id);
             }
         }
         catch (Exception e)

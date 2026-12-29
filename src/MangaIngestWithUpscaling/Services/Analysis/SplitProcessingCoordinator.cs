@@ -536,6 +536,11 @@ public class SplitProcessingCoordinator(
                     cancellationToken: cancellationToken
                 );
             }
+
+            await taskScheduler.ReorderPendingUpscaleJobsForMangaAsync(
+                chapter.MangaId,
+                cancellationToken
+            );
         }
     }
 }
