@@ -1353,7 +1353,7 @@
                     await InvokeAsync(StateHasChanged);
                 }
             }
-            else if (!cancellationToken.IsCancellationRequested)
+            else if (titleLoader is not null && !cancellationToken.IsCancellationRequested)
             {
                 _historyTitleLookup = MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers.TaskTitleLookupData.Empty;
                 await InvokeAsync(StateHasChanged);
@@ -1942,7 +1942,11 @@
     {
         if (_activeJobs.Count == 0 && _unparentedActiveTasks.Count == 0)
         {
-            _activeTitleLookup = MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers.TaskTitleLookupData.Empty;
+            if (ServiceProvider.GetService<MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers.TaskTitleBatchLoader>() is not null)
+            {
+                _activeTitleLookup = MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers.TaskTitleLookupData.Empty;
+            }
+
             return;
         }
 

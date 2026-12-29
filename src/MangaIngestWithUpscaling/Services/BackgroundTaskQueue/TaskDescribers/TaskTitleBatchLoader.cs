@@ -157,7 +157,7 @@ public sealed class TaskTitleBatchLoader(
             return TaskTitleLookupData.Empty;
         }
 
-        // Snapshot IDs upfront so concurrent caller mutation mid-await cannot skew LoadedKeys.
+        // Snapshot IDs upfront so concurrent caller mutation mid-await cannot skew the recorded loaded sets.
         List<int> chapterIds = [.. keys.ChapterIds];
         List<int> mangaIds = [.. keys.MangaIds];
         List<int> profileIds = [.. keys.UpscalerProfileIds];
