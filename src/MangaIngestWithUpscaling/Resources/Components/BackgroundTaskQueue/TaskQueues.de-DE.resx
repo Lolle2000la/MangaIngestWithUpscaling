@@ -613,4 +613,40 @@
   <data name="Worker_PrefetchReadyTooltip" xml:space="preserve">
     <value>Bis zu {0} Vorlade-Slot(s) für das nächste Kapitel können während der Ausführung gepuffert werden.</value>
   </data>
+  <data name="Group_JobCount" xml:space="preserve">
+    <value>×{0}</value>
+  </data>
+  <data name="Group_MoreChapters" xml:space="preserve">
+    <value>+{0} weitere</value>
+  </data>
+  <data name="Group_MoreNotes" xml:space="preserve">
+    <value>(+{0} weitere)</value>
+  </data>
+  <data name="ExpandGroup" xml:space="preserve">
+    <value>Kapitel anzeigen</value>
+  </data>
+  <data name="CollapseGroup" xml:space="preserve">
+    <value>Kapitel ausblenden</value>
+  </data>
+  <data name="Action_RunNextInGroup" xml:space="preserve">
+    <value>Nächsten Auftrag in Gruppe starten</value>
+  </data>
+  <data name="Action_RunAllInGroup" xml:space="preserve">
+    <value>Alle {0} Aufträge in Gruppe starten</value>
+  </data>
+  <data name="Action_RetryAll" xml:space="preserve">
+    <value>Alle wiederholen</value>
+  </data>
+  <data name="Action_CancelAll" xml:space="preserve">
+    <value>Alle abbrechen</value>
+  </data>
+  <data name="Group_SelectAll" xml:space="preserve">
+    <value>Alle {0} Aufträge in Gruppe auswählen</value>
+  </data>
+  <data name="Error_RetryGroup" xml:space="preserve">
+    <value>Wiederholung für {0} Schritt(e) fehlgeschlagen: {1}</value>
+  </data>
+  <data name="Error_CancelGroup" xml:space="preserve">
+    <value>Abbruch für {0} Auftrag/Aufträge fehlgeschlagen: {1}</value>
+  </data>
 </root>
