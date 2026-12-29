@@ -27,23 +27,25 @@ public sealed class GrpcTaskClaimSource(
     UpscalingService.UpscalingServiceClient client,
     IEngineIdentityProvider? engineIdentityProvider,
     IOptions<WorkerConfig>? workerConfig = null,
-    IOptions<UpscalerConfig>? upscalerConfig = null
+    IOptions<UpscalerConfig>? upscalerConfig = null,
+    ControlGrpcClient? controlClient = null
 ) : ITaskClaimSource
 {
     public GrpcTaskClaimSource(UpscalingService.UpscalingServiceClient client)
-        : this(client, null, null, null) { }
+        : this(client, null, null, null, null) { }
 
     public async Task<UpscaleTaskDelegationResponse> RequestTaskWithHintAsync(
         CancellationToken stoppingToken
     )
     {
+        var claimClient = controlClient?.Client ?? client;
         string workerId = workerConfig?.Value.ResolveWorkerId() ?? Environment.MachineName;
         var req = new RequestTaskRequest
         {
             Prefetch = true,
             WorkerId = workerId,
             GroupId = $"remote:{workerId}",
-            SlotCount = 1,
+            SlotCount = (workerConfig?.Value.EnableCrossChapterPrefetch ?? true) ? 2 : 1,
             IsEphemeral = workerConfig?.Value.IsEphemeral ?? false,
             DisplayName = Environment.MachineName,
         };
@@ -68,7 +70,7 @@ public sealed class GrpcTaskClaimSource(
         {
             req.Capabilities.Add($"model:{arch.ToString().ToLowerInvariant()}");
         }
-        return await client.RequestUpscaleTaskWithHintAsync(
+        return await claimClient.RequestUpscaleTaskWithHintAsync(
             req,
             deadline: DateTime.UtcNow.AddSeconds(15),
             cancellationToken: stoppingToken

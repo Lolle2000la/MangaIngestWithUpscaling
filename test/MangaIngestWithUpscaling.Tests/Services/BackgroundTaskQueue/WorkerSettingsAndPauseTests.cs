@@ -511,4 +511,41 @@ public class WorkerSettingsAndPauseTests
         Assert.Equal("worker-owner", reloaded.AssignedWorkerId);
         Assert.Equal(1, reloaded.RetryCount);
     }
+
+    [Fact]
+    public async Task ReleaseWorkerSlot_FreesGroupSlotForNextClaimWhileKeepingTaskLease()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase db = TestDatabaseFactory.Create();
+        (ServiceProvider provider, UnifiedTaskScheduler scheduler, WorkerSettingsService _) =
+            await BuildHarnessAsync(db, ct);
+        await using ServiceProvider _ = provider;
+        using UnifiedTaskScheduler __ = scheduler;
+
+        scheduler.RegisterWorker(MakeRemoteWorker("remote-1", TaskCapabilities.MlUpscale));
+
+        PersistedTask first = MakeTask("Upscale1", TaskCapabilities.MlUpscale, order: 1);
+        PersistedTask second = MakeTask("Upscale2", TaskCapabilities.MlUpscale, order: 2);
+        await using (ApplicationDbContext ctx = await db.CreateContextAsync(ct))
+        {
+            ctx.PersistedTasks.AddRange(first, second);
+            await ctx.SaveChangesAsync(ct);
+        }
+
+        ClaimedTaskLease? firstLease = await scheduler.TryClaimForWorkerAsync("remote-1", ct);
+        Assert.NotNull(firstLease);
+        Assert.Equal(first.Id, firstLease.Task.Id);
+
+        // Single-slot worker cannot claim the second task while holding the first slot.
+        Assert.Null(await scheduler.TryClaimForWorkerAsync("remote-1", ct));
+
+        // Releasing only the execution slot allows claiming the next task while task 1 stays leased.
+        scheduler.ReleaseWorkerSlot(first.Id);
+        Assert.Equal("remote-1", scheduler.GetAssignedWorkerId(first.Id));
+
+        ClaimedTaskLease? secondLease = await scheduler.TryClaimForWorkerAsync("remote-1", ct);
+        Assert.NotNull(secondLease);
+        Assert.Equal(second.Id, secondLease.Task.Id);
+        Assert.Equal("remote-1", scheduler.GetAssignedWorkerId(first.Id));
+    }
 }

@@ -2223,6 +2223,27 @@ public class UnifiedTaskScheduler : IDisposable
         }
     }
 
+    /// <summary>
+    ///     Releases only the worker's <see cref="ProcessorGroupState" /> execution slot for
+    ///     <paramref name="taskId" /> while keeping the task's lease and entity locks held until
+    ///     server-side assembly finishes. Safe to call before <see cref="ReleaseLease" />.
+    /// </summary>
+    public void ReleaseWorkerSlot(int taskId)
+    {
+        lock (_stateLock)
+        {
+            if (
+                _activeLeases.TryGetValue(taskId, out ClaimedTaskLease? lease)
+                && _groups.TryGetValue(lease.Worker.GroupId, out ProcessorGroupState? group)
+            )
+            {
+                group.Release(taskId);
+            }
+        }
+
+        SignalWorkAvailable();
+    }
+
     private void ReleaseLease(int taskId)
     {
         ClaimedTaskLease? lease = null;

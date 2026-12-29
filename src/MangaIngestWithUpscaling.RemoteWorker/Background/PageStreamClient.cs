@@ -1,9 +1,11 @@
+using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 using System.Text.Json;
 using System.Threading.Channels;
 using Google.Protobuf;
 using Grpc.Core;
 using MangaIngestWithUpscaling.Api.Upscaling;
+using MangaIngestWithUpscaling.RemoteWorker.Configuration;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Data.LibraryManagement;
@@ -51,9 +53,35 @@ public sealed class PageStreamClient(
     /// <summary>Test seam exposing the optionally injected session factory.</summary>
     internal IOnnxSessionFactory? SessionFactory => sessionFactory;
 
-    private const int ChunkSizeBytes = 1024 * 1024;
-
     private static readonly TimeSpan PageTimeout = TimeSpan.FromMinutes(10);
+
+    private static readonly TimeSpan[] TransientRetryDelays =
+    [
+        TimeSpan.FromMilliseconds(500),
+        TimeSpan.FromMilliseconds(1500),
+    ];
+
+    private static bool IsTransientRpcError(RpcException ex) =>
+        ex.StatusCode
+            is StatusCode.Unavailable
+                or StatusCode.DeadlineExceeded
+                or StatusCode.Aborted
+                or StatusCode.ResourceExhausted
+                or StatusCode.Unknown;
+
+    private WorkerConfig? ResolveWorkerConfig()
+    {
+        using IServiceScope scope = scopeFactory.CreateScope();
+        return scope.ServiceProvider.GetService<IOptions<WorkerConfig>>()?.Value;
+    }
+
+    private UpscalingService.UpscalingServiceClient ResolveProgressClient(
+        UpscalingService.UpscalingServiceClient fallbackClient
+    )
+    {
+        using IServiceScope scope = scopeFactory.CreateScope();
+        return scope.ServiceProvider.GetService<ControlGrpcClient>()?.Client ?? fallbackClient;
+    }
 
     /// <summary>
     /// Deadline for the manifest call. A non-positive configured value falls back to a generous
@@ -325,7 +353,7 @@ public sealed class PageStreamClient(
             // whole extra copy of the chapter) before the uploads catch up. Keeping the channel
             // unbounded means the callback only ever waits on the semaphore, never on a channel write.
             var uploads = Channel.CreateUnbounded<PageUpload>(
-                new UnboundedChannelOptions { SingleReader = true, SingleWriter = false }
+                new UnboundedChannelOptions { SingleReader = false, SingleWriter = false }
             );
             using var uploadSlots = new SemaphoreSlim(UploadBacklogLimit, UploadBacklogLimit);
             var pageErrors = new System.Collections.Concurrent.ConcurrentBag<string>();
@@ -340,7 +368,8 @@ public sealed class PageStreamClient(
                 client,
                 taskId,
                 stoppingToken,
-                logger
+                logger,
+                ResolveProgressClient(client)
             );
 
             using var uploadFailureCts = CancellationTokenSource.CreateLinkedTokenSource(
@@ -663,93 +692,182 @@ public sealed class PageStreamClient(
                 client,
                 taskId,
                 stoppingToken,
-                logger
+                logger,
+                ResolveProgressClient(client)
             );
 
             int current = completed.Count;
-            // One long-lived GetPages stream for the whole chapter (the server opens the source archive
-            // once), yielding each page as it completes; detection reads the page as fetched, so no
-            // preprocessing is applied.
-            await foreach (
-                ChapterPage page in FetchPagesAsync(
-                    client,
-                    taskId,
-                    manifest.TaskIdentity,
-                    missing,
-                    nameByIndex,
-                    sourceDirectory,
-                    stoppingToken,
-                    preprocess: false
-                )
-            )
-            {
-                stoppingToken.ThrowIfCancellationRequested();
-                if (drainToken.IsCancellationRequested)
+            var detectionUploads = Channel.CreateBounded<DetectionUpload>(
+                new BoundedChannelOptions(6)
                 {
-                    throw new PageStreamPausedException(
-                        $"Detection task {taskId} paused cooperatively between pages."
-                    );
+                    SingleReader = true,
+                    SingleWriter = true,
+                    FullMode = BoundedChannelFullMode.Wait,
                 }
+            );
+            using var uploadFailureCts = CancellationTokenSource.CreateLinkedTokenSource(
+                stoppingToken
+            );
 
-                int pageIndex = page.Index;
-                string sourceName = nameByIndex[pageIndex];
-                string path = page.Path;
-
-                List<SplitDetectionResult> results = await detection.DetectSplitsAsync(
-                    path,
-                    progressReporter.Progress,
-                    stoppingToken
-                );
-
-                // The detector echoes the temp file path it was given; report the chapter's own page
-                // name instead, or the server keys the finding to the temp name and the split can
-                // never be matched back to the page. Also merge any extra results for the page, since
-                // the server stores exactly one result per page.
-                SplitDetectionResult pageResult =
-                    results.Count == 0
-                        ? new SplitDetectionResult()
-                        : results.Aggregate(SplitDetectionResultHelper.Merge);
-                pageResult.ImagePath = sourceName;
-
-                string json = JsonSerializer.Serialize(
-                    pageResult,
-                    SharedJsonContext.Default.SplitDetectionResult
-                );
-                UploadDetectionResultResponse response = await client.UploadPageDetectionAsync(
-                    new UploadPageDetectionRequest
-                    {
-                        TaskId = taskId,
-                        PageIndex = pageIndex,
-                        ResultJson = json,
-                        TaskIdentity = manifest.TaskIdentity,
-                        EngineIdentity = detectorIdentity,
-                        AttemptId = manifest.AttemptId,
-                    },
-                    deadline: DateTime.UtcNow.Add(PageTimeout),
-                    cancellationToken: stoppingToken
-                );
-                if (!response.Success)
+            Task uploaderTask = Task.Run(
+                async () =>
                 {
-                    // Mirror the upscale path: a non-terminal rejection means "restart", not "fail".
-                    if (!response.Terminal)
+                    await foreach (
+                        DetectionUpload item in detectionUploads.Reader.ReadAllAsync(
+                            uploadFailureCts.Token
+                        )
+                    )
                     {
-                        throw new PageStreamRestartException(
-                            $"The detection result for page {pageIndex} of task {taskId} was rejected non-terminally: {response.Message}"
+                        await UploadSingleDetectionAsync(
+                            client,
+                            taskId,
+                            manifest.TaskIdentity,
+                            detectorIdentity,
+                            manifest.AttemptId,
+                            item.PageIndex,
+                            item.ResultJson,
+                            uploadFailureCts.Token
+                        );
+
+                        // The detection is done with this page; delete its fetched copy so the
+                        // detection work directory does not hold the whole chapter.
+                        TryDeleteFile(item.Path, item.PageIndex);
+
+                        int reported = Interlocked.Increment(ref current);
+                        progressReporter.Progress.Report(
+                            new UpscaleProgress(
+                                manifest.Pages.Count,
+                                reported,
+                                "Detecting Splits",
+                                null
+                            )
                         );
                     }
+                },
+                CancellationToken.None
+            );
+            _ = uploaderTask.ContinueWith(
+                t =>
+                {
+                    if (t.IsFaulted)
+                    {
+                        uploadFailureCts.Cancel();
+                    }
+                },
+                CancellationToken.None,
+                TaskContinuationOptions.ExecuteSynchronously,
+                TaskScheduler.Default
+            );
 
-                    throw new InvalidOperationException(
-                        $"Uploading the detection result for page {pageIndex} of task {taskId} failed: {response.Message}"
+            Exception? detectionError = null;
+            bool pausedByDrain = false;
+            try
+            {
+                // One long-lived GetPages stream for the whole chapter (the server opens the source
+                // archive once), yielding each page as it completes; detection reads the page as
+                // fetched, so no preprocessing is applied.
+                await foreach (
+                    ChapterPage page in FetchPagesAsync(
+                        client,
+                        taskId,
+                        manifest.TaskIdentity,
+                        missing,
+                        nameByIndex,
+                        sourceDirectory,
+                        uploadFailureCts.Token,
+                        preprocess: false
+                    )
+                )
+                {
+                    uploadFailureCts.Token.ThrowIfCancellationRequested();
+                    if (drainToken.IsCancellationRequested)
+                    {
+                        pausedByDrain = true;
+                        break;
+                    }
+
+                    int pageIndex = page.Index;
+                    string sourceName = nameByIndex[pageIndex];
+                    string path = page.Path;
+
+                    List<SplitDetectionResult> results = await detection.DetectSplitsAsync(
+                        path,
+                        progressReporter.Progress,
+                        uploadFailureCts.Token
+                    );
+
+                    // The detector echoes the temp file path it was given; report the chapter's own
+                    // page name instead, or the server keys the finding to the temp name and the
+                    // split can never be matched back to the page. Also merge any extra results for
+                    // the page, since the server stores exactly one result per page.
+                    SplitDetectionResult pageResult =
+                        results.Count == 0
+                            ? new SplitDetectionResult()
+                            : results.Aggregate(SplitDetectionResultHelper.Merge);
+                    pageResult.ImagePath = sourceName;
+
+                    string json = JsonSerializer.Serialize(
+                        pageResult,
+                        SharedJsonContext.Default.SplitDetectionResult
+                    );
+                    await detectionUploads.Writer.WriteAsync(
+                        new DetectionUpload(pageIndex, path, json),
+                        uploadFailureCts.Token
                     );
                 }
+            }
+            catch (OperationCanceledException) when (drainToken.IsCancellationRequested)
+            {
+                pausedByDrain = true;
+            }
+            catch (Exception ex)
+            {
+                detectionError = ex;
+            }
+            finally
+            {
+                detectionUploads.Writer.TryComplete();
+            }
 
-                // The detection is done with this page; delete its fetched copy so the detection work
-                // directory does not hold the whole chapter.
-                TryDeleteFile(path, pageIndex);
+            Exception? uploadError = null;
+            try
+            {
+                if (detectionError is not null || pausedByDrain)
+                {
+                    await uploadFailureCts.CancelAsync();
+                }
 
-                current++;
-                progressReporter.Progress.Report(
-                    new UpscaleProgress(manifest.Pages.Count, current, "Detecting Splits", null)
+                await uploaderTask;
+            }
+            catch (Exception ex)
+            {
+                uploadError = ex;
+            }
+
+            if (uploadError is not null && !IsCancellation(uploadError))
+            {
+                ExceptionDispatchInfo.Capture(uploadError).Throw();
+            }
+
+            if (detectionError is not null && !IsCancellation(detectionError))
+            {
+                ExceptionDispatchInfo.Capture(detectionError).Throw();
+            }
+
+            if (uploadError is not null && !pausedByDrain)
+            {
+                ExceptionDispatchInfo.Capture(uploadError).Throw();
+            }
+
+            if (detectionError is not null && !pausedByDrain)
+            {
+                ExceptionDispatchInfo.Capture(detectionError).Throw();
+            }
+
+            if (pausedByDrain)
+            {
+                throw new PageStreamPausedException(
+                    $"Detection task {taskId} paused cooperatively between pages."
                 );
             }
         }
@@ -877,16 +995,9 @@ public sealed class PageStreamClient(
             sessionFactory,
             logger
         );
-        for (int offset = 0; offset < missingPages.Count; offset += lookahead)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (drainToken.IsCancellationRequested)
-            {
-                throw new PageStreamPausedException(
-                    $"Task {taskId} paused cooperatively between pages."
-                );
-            }
 
+        async Task<FetchedWindow> FetchWindowAsync(int offset, CancellationToken ct)
+        {
             int windowCount = Math.Min(lookahead, missingPages.Count - offset);
             var window = new List<int>(windowCount);
             for (int i = 0; i < windowCount; i++)
@@ -908,7 +1019,7 @@ public sealed class PageStreamClient(
                     window,
                     nameByIndex,
                     sourceDirectory,
-                    cancellationToken,
+                    ct,
                     preprocessing: preprocessing,
                     fetchedPaths: fetchedPaths,
                     fetchedMetadata: metadataByIndex
@@ -920,12 +1031,72 @@ public sealed class PageStreamClient(
                 entries.Add(BuildPlanEntry(page, planContext, pageMetadata));
             }
 
-            var tracker = new PagePlanTracker<object?>(entries, groupingEnabled);
-            foreach (int pageIndex in tracker.Order)
+            return new FetchedWindow(pagesByIndex, entries);
+        }
+
+        using var prefetchCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        Task<FetchedWindow>? nextWindowTask = null;
+        try
+        {
+            for (int offset = 0; offset < missingPages.Count; offset += lookahead)
             {
-                if (pagesByIndex.TryGetValue(pageIndex, out ChapterPage? page))
+                cancellationToken.ThrowIfCancellationRequested();
+                if (drainToken.IsCancellationRequested)
                 {
-                    yield return page;
+                    throw new PageStreamPausedException(
+                        $"Task {taskId} paused cooperatively between pages."
+                    );
+                }
+
+                FetchedWindow currentWindow;
+                if (nextWindowTask is not null)
+                {
+                    currentWindow = await nextWindowTask;
+                    nextWindowTask = null;
+                }
+                else
+                {
+                    currentWindow = await FetchWindowAsync(offset, prefetchCts.Token);
+                }
+
+                int nextOffset = offset + lookahead;
+                if (nextOffset < missingPages.Count && !drainToken.IsCancellationRequested)
+                {
+                    // Overlap window N+1 download/preprocessing with upscaling window N, bounded
+                    // to at most 2 windows on disk (current + prefetched next).
+                    nextWindowTask = FetchWindowAsync(nextOffset, prefetchCts.Token);
+                }
+
+                var tracker = new PagePlanTracker<object?>(currentWindow.Entries, groupingEnabled);
+                foreach (int pageIndex in tracker.Order)
+                {
+                    if (currentWindow.PagesByIndex.TryGetValue(pageIndex, out ChapterPage? page))
+                    {
+                        yield return page;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            await prefetchCts.CancelAsync();
+            if (nextWindowTask is not null)
+            {
+                try
+                {
+                    await nextWindowTask;
+                }
+                catch (OperationCanceledException)
+                {
+                    // Expected during unwind.
+                }
+                catch (Exception ex)
+                {
+                    logger.LogDebug(
+                        ex,
+                        "Prefetched page window for task {TaskId} failed during unwind.",
+                        taskId
+                    );
                 }
             }
         }
@@ -1282,146 +1453,362 @@ public sealed class PageStreamClient(
         CancellationToken stoppingToken
     )
     {
+        WorkerConfig? workerConfig = ResolveWorkerConfig();
+        int concurrentUploads = Math.Clamp(
+            workerConfig?.ConcurrentUploads ?? 3,
+            1,
+            UploadBacklogLimit
+        );
+        bool asyncFinalize = workerConfig?.EnableAsyncFinalization ?? true;
+        var chunkSizer = new AdaptiveChunkSizer(workerConfig?.ChunkSizeBytes);
+
         // Track the committed total locally so a page that would push the task past the server's
         // per-task budget is stopped before its bytes are sent (the server would reject it
         // terminally anyway). A replacement page is charged against the bytes it replaces, matching
         // the server's accounting.
-        long committedBytes = spoolMetrics?.CommittedBytes ?? 0;
-        var uploadedPageSizes = new Dictionary<int, long>();
-        await foreach (PageUpload upload in uploads.ReadAllAsync(stoppingToken))
+        var accountingLock = new Lock();
+        long initialCommittedBytes = spoolMetrics?.CommittedBytes ?? 0;
+        var pageSizes = new Dictionary<int, long>();
+
+        // Linked token so the first faulting worker immediately unblocks sibling workers parked on
+        // uploads.ReadAllAsync instead of deadlocking Task.WhenAll.
+        using var loopCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        Task[] workers = new Task[concurrentUploads];
+        for (int i = 0; i < concurrentUploads; i++)
         {
-            // Re-read the live engine identity at the point a page is stamped for upload. The
-            // identity captured for the chapter (see RunAsync) is still what every chunk carries, so
-            // the server never sees a mixed chapter; but the page was produced by whichever provider
-            // the session factory resolved when it ran, and the capture alone would hide that. When
-            // the provider now reports a different identity, the page must not be committed into a
-            // chapter manifested under the old one: stop through the same non-terminal restart the
-            // server's own engine-mismatch rejection triggers, so the next manifest re-establishes
-            // the identity and resets the spool rather than blending two providers into one chapter.
-            string liveEngineIdentity = engineIdentity.Upscaler;
-            if (!string.Equals(liveEngineIdentity, engineIdentityValue, StringComparison.Ordinal))
-            {
-                throw new PageStreamRestartException(
-                    $"The engine identity changed mid-chapter for task {taskId}: the chapter was manifested as '{engineIdentityValue}' but the provider now reports '{liveEngineIdentity}'; restarting so the server re-manifests under the new identity."
-                );
-            }
-
-            using AsyncClientStreamingCall<UploadPageChunk, UploadPageResponse> call =
-                client.UploadPage(
-                    deadline: DateTime.UtcNow.Add(PageTimeout),
-                    cancellationToken: stoppingToken
-                );
-
-            int chunkNumber = 0;
-            long pageBytes;
-            await using (FileStream file = File.OpenRead(upload.Path))
-            {
-                pageBytes = file.Length;
-                if (spoolMetrics is not null)
+            workers[i] = Task.Run(
+                async () =>
                 {
-                    long replacedBytes = uploadedPageSizes.GetValueOrDefault(upload.PageIndex);
-                    PageStreamSpoolMetrics projected = spoolMetrics with
+                    try
                     {
-                        CommittedBytes = committedBytes,
-                    };
-                    if (projected.WouldExceed(pageBytes, replacedBytes))
-                    {
-                        // Deterministic over-budget failure: the server's per-task budget cannot
-                        // admit this page, so it would reject the upload terminally. Fail with the
-                        // same terminal disposition without sending the doomed bytes.
-                        throw new InvalidOperationException(
-                            $"Uploading page {upload.PageIndex} ({pageBytes} bytes) of task {taskId} would bring the server spool to {projected.ProjectedCommittedBytes(pageBytes, replacedBytes)} bytes, exceeding its {projected.MaxTaskBytes}-byte per-task budget."
-                        );
+                        await foreach (PageUpload upload in uploads.ReadAllAsync(loopCts.Token))
+                        {
+                            await UploadSinglePageAsync(
+                                client,
+                                taskId,
+                                identity,
+                                engineIdentityValue,
+                                attemptId,
+                                upload,
+                                uploadSlots,
+                                spoolMetrics,
+                                chunkSizer,
+                                accountingLock,
+                                initialCommittedBytes,
+                                pageSizes,
+                                asyncFinalize,
+                                loopCts.Token
+                            );
+                        }
                     }
-                }
+                    catch
+                    {
+                        await loopCts.CancelAsync();
+                        throw;
+                    }
+                },
+                CancellationToken.None
+            );
+        }
 
-                byte[] buffer = new byte[ChunkSizeBytes];
-                int bytesRead;
-                while (
-                    (
-                        bytesRead = await file.ReadAsync(
-                            buffer.AsMemory(0, buffer.Length),
-                            stoppingToken
-                        )
-                    ) > 0
-                )
+        await Task.WhenAll(workers);
+    }
+
+    private static Metadata CreateAsyncFinalizeHeaders() => new() { { "x-async-finalize", "1" } };
+
+    private async Task UploadSinglePageAsync(
+        UpscalingService.UpscalingServiceClient client,
+        int taskId,
+        string identity,
+        string engineIdentityValue,
+        string attemptId,
+        PageUpload upload,
+        SemaphoreSlim uploadSlots,
+        PageStreamSpoolMetrics? spoolMetrics,
+        AdaptiveChunkSizer chunkSizer,
+        Lock accountingLock,
+        long initialCommittedBytes,
+        Dictionary<int, long> pageSizes,
+        bool asyncFinalize,
+        CancellationToken stoppingToken
+    )
+    {
+        // Re-read the live engine identity at the point a page is stamped for upload. The
+        // identity captured for the chapter (see RunAsync) is still what every chunk carries, so
+        // the server never sees a mixed chapter; but the page was produced by whichever provider
+        // the session factory resolved when it ran, and the capture alone would hide that. When
+        // the provider now reports a different identity, the page must not be committed into a
+        // chapter manifested under the old one: stop through the same non-terminal restart the
+        // server's own engine-mismatch rejection triggers, so the next manifest re-establishes
+        // the identity and resets the spool rather than blending two providers into one chapter.
+        string liveEngineIdentity = engineIdentity.Upscaler;
+        if (!string.Equals(liveEngineIdentity, engineIdentityValue, StringComparison.Ordinal))
+        {
+            throw new PageStreamRestartException(
+                $"The engine identity changed mid-chapter for task {taskId}: the chapter was manifested as '{engineIdentityValue}' but the provider now reports '{liveEngineIdentity}'; restarting so the server re-manifests under the new identity."
+            );
+        }
+
+        long pageBytes = 0;
+        bool hadPreviousSize = false;
+        long previousSize = 0;
+        bool reserved = false;
+        bool succeeded = false;
+        try
+        {
+            int maxAttempts = TransientRetryDelays.Length + 1;
+            for (int attempt = 0; attempt < maxAttempts; attempt++)
+            {
+                try
                 {
+                    using AsyncClientStreamingCall<UploadPageChunk, UploadPageResponse> call =
+                        client.UploadPage(
+                            headers: asyncFinalize ? CreateAsyncFinalizeHeaders() : null,
+                            deadline: DateTime.UtcNow.Add(PageTimeout),
+                            cancellationToken: stoppingToken
+                        );
+
+                    int chunkNumber = 0;
+                    await using (FileStream file = File.OpenRead(upload.Path))
+                    {
+                        pageBytes = file.Length;
+                        if (spoolMetrics is not null && !reserved)
+                        {
+                            PageStreamSpoolMetrics projected;
+                            long replacedBytes;
+                            lock (accountingLock)
+                            {
+                                long trackedTotal = 0;
+                                foreach (long sz in pageSizes.Values)
+                                {
+                                    trackedTotal += sz;
+                                }
+
+                                hadPreviousSize = pageSizes.TryGetValue(
+                                    upload.PageIndex,
+                                    out previousSize
+                                );
+                                replacedBytes = hadPreviousSize ? previousSize : 0;
+                                projected = spoolMetrics with
+                                {
+                                    CommittedBytes = initialCommittedBytes + trackedTotal,
+                                };
+                                if (!projected.WouldExceed(pageBytes, replacedBytes))
+                                {
+                                    // Reserve synchronously before sending bytes so concurrent
+                                    // upload workers cannot jointly exceed MaxTaskBytes.
+                                    pageSizes[upload.PageIndex] = pageBytes;
+                                    reserved = true;
+                                }
+                            }
+
+                            if (!reserved)
+                            {
+                                // Deterministic over-budget failure: the server's per-task budget
+                                // cannot admit this page, so it would reject the upload terminally.
+                                // Fail with the same terminal disposition without sending the doomed
+                                // bytes.
+                                throw new InvalidOperationException(
+                                    $"Uploading page {upload.PageIndex} ({pageBytes} bytes) of task {taskId} would bring the server spool to {projected.ProjectedCommittedBytes(pageBytes, replacedBytes)} bytes, exceeding its {projected.MaxTaskBytes}-byte per-task budget."
+                                );
+                            }
+                        }
+
+                        byte[] buffer = new byte[
+                            Math.Max(AdaptiveChunkSizer.MaxChunkBytes, chunkSizer.CurrentChunkBytes)
+                        ];
+                        int bytesRead;
+                        while (
+                            (
+                                bytesRead = await file.ReadAsync(
+                                    buffer.AsMemory(0, chunkSizer.CurrentChunkBytes),
+                                    stoppingToken
+                                )
+                            ) > 0
+                        )
+                        {
+                            long writeStart = Stopwatch.GetTimestamp();
+                            await call.RequestStream.WriteAsync(
+                                new UploadPageChunk
+                                {
+                                    TaskId = taskId,
+                                    PageIndex = upload.PageIndex,
+                                    ChunkNumber = chunkNumber++,
+                                    Chunk = ByteString.CopyFrom(buffer, 0, bytesRead),
+                                    ContentIdentity = identity,
+                                    EngineIdentity = engineIdentityValue,
+                                    AttemptId = attemptId,
+                                },
+                                stoppingToken
+                            );
+                            chunkSizer.RecordTransfer(
+                                bytesRead,
+                                Stopwatch.GetElapsedTime(writeStart)
+                            );
+                        }
+                    }
+
+                    // Mark the end of the page so the server can reject a truncated upload (e.g. the
+                    // worker died mid-page) instead of committing a partial page as if it were whole.
+                    // The capability-gated per-page metadata rides on this final chunk only: a page
+                    // whose upload is truncated never commits metadata for bytes the server never
+                    // received, and a legacy server (capability not negotiated) keeps the previous wire
+                    // shape.
                     await call.RequestStream.WriteAsync(
                         new UploadPageChunk
                         {
                             TaskId = taskId,
                             PageIndex = upload.PageIndex,
-                            ChunkNumber = chunkNumber++,
-                            Chunk = ByteString.CopyFrom(buffer, 0, bytesRead),
+                            ChunkNumber = chunkNumber,
+                            Chunk = ByteString.Empty,
+                            IsLast = true,
                             ContentIdentity = identity,
                             EngineIdentity = engineIdentityValue,
                             AttemptId = attemptId,
+                            PageUpscaleMetadata = ServerCapabilities.Has(
+                                UpscalingCapabilities.PageUpscaleMetadata
+                            )
+                                ? ToProtoPageUpscaleMetadata(upload.Metadata)
+                                : null,
                         },
                         stoppingToken
                     );
+
+                    await call.RequestStream.CompleteAsync();
+                    UploadPageResponse response = await call.ResponseAsync;
+                    if (!response.Success)
+                    {
+                        // A non-terminal rejection means "restart the chapter" (content/engine changed,
+                        // or the request hit a replica without the spool); reporting a failure would
+                        // delete the spool. Only a terminal rejection is a hard failure.
+                        if (!response.Terminal)
+                        {
+                            throw new PageStreamRestartException(
+                                $"Page {upload.PageIndex} of task {taskId} was rejected non-terminally: {response.Message}"
+                            );
+                        }
+
+                        throw new InvalidOperationException(
+                            $"Uploading page {upload.PageIndex} of task {taskId} failed: {response.Message}"
+                        );
+                    }
+
+                    succeeded = true;
+                    break;
+                }
+                catch (RpcException ex)
+                    when (attempt < TransientRetryDelays.Length
+                        && !stoppingToken.IsCancellationRequested
+                        && IsTransientRpcError(ex)
+                    )
+                {
+                    TimeSpan delay = TransientRetryDelays[attempt];
+                    logger.LogWarning(
+                        ex,
+                        "Transient RPC error uploading page {PageIndex} of task {TaskId} (attempt {Attempt}/{MaxAttempts}); retrying in {DelayMs}ms.",
+                        upload.PageIndex,
+                        taskId,
+                        attempt + 1,
+                        maxAttempts,
+                        delay.TotalMilliseconds
+                    );
+                    await Task.Delay(delay, stoppingToken);
                 }
             }
-
-            // Mark the end of the page so the server can reject a truncated upload (e.g. the worker
-            // died mid-page) instead of committing a partial page as if it were whole. The
-            // capability-gated per-page metadata rides on this final chunk only: a page whose upload
-            // is truncated never commits metadata for bytes the server never received, and a legacy
-            // server (capability not negotiated) keeps the previous wire shape.
-            await call.RequestStream.WriteAsync(
-                new UploadPageChunk
-                {
-                    TaskId = taskId,
-                    PageIndex = upload.PageIndex,
-                    ChunkNumber = chunkNumber,
-                    Chunk = ByteString.Empty,
-                    IsLast = true,
-                    ContentIdentity = identity,
-                    EngineIdentity = engineIdentityValue,
-                    AttemptId = attemptId,
-                    PageUpscaleMetadata = ServerCapabilities.Has(
-                        UpscalingCapabilities.PageUpscaleMetadata
-                    )
-                        ? ToProtoPageUpscaleMetadata(upload.Metadata)
-                        : null,
-                },
-                stoppingToken
-            );
-
-            await call.RequestStream.CompleteAsync();
-            UploadPageResponse response = await call.ResponseAsync;
-            if (!response.Success)
+        }
+        finally
+        {
+            if (reserved && !succeeded)
             {
-                // A non-terminal rejection means "restart the chapter" (content/engine changed, or
-                // the request hit a replica without the spool); reporting a failure would delete the
-                // spool. Only a terminal rejection is a hard failure.
-                if (!response.Terminal)
+                lock (accountingLock)
                 {
-                    throw new PageStreamRestartException(
-                        $"Page {upload.PageIndex} of task {taskId} was rejected non-terminally: {response.Message}"
+                    if (hadPreviousSize)
+                    {
+                        pageSizes[upload.PageIndex] = previousSize;
+                    }
+                    else
+                    {
+                        pageSizes.Remove(upload.PageIndex);
+                    }
+                }
+            }
+        }
+
+        if (upload.DeleteAfterUpload)
+        {
+            TryDeleteFile(upload.Path, upload.PageIndex);
+        }
+
+        // Release the slot so the (possibly paused) page-done callback can hand over the next
+        // page. A throwing upload faults the loop, which cancels uploadFailureCts and unblocks the
+        // callback, so the slot is not needed on that path.
+        uploadSlots.Release();
+    }
+
+    private async Task UploadSingleDetectionAsync(
+        UpscalingService.UpscalingServiceClient client,
+        int taskId,
+        string taskIdentity,
+        string detectorIdentity,
+        string attemptId,
+        int pageIndex,
+        string resultJson,
+        CancellationToken stoppingToken
+    )
+    {
+        int maxAttempts = TransientRetryDelays.Length + 1;
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
+        {
+            try
+            {
+                UploadDetectionResultResponse response = await client.UploadPageDetectionAsync(
+                    new UploadPageDetectionRequest
+                    {
+                        TaskId = taskId,
+                        PageIndex = pageIndex,
+                        ResultJson = resultJson,
+                        TaskIdentity = taskIdentity,
+                        EngineIdentity = detectorIdentity,
+                        AttemptId = attemptId,
+                    },
+                    deadline: DateTime.UtcNow.Add(PageTimeout),
+                    cancellationToken: stoppingToken
+                );
+                if (!response.Success)
+                {
+                    // Mirror the upscale path: a non-terminal rejection means "restart", not "fail".
+                    if (!response.Terminal)
+                    {
+                        throw new PageStreamRestartException(
+                            $"The detection result for page {pageIndex} of task {taskId} was rejected non-terminally: {response.Message}"
+                        );
+                    }
+
+                    throw new InvalidOperationException(
+                        $"Uploading the detection result for page {pageIndex} of task {taskId} failed: {response.Message}"
                     );
                 }
 
-                throw new InvalidOperationException(
-                    $"Uploading page {upload.PageIndex} of task {taskId} failed: {response.Message}"
+                return;
+            }
+            catch (RpcException ex)
+                when (attempt < TransientRetryDelays.Length
+                    && !stoppingToken.IsCancellationRequested
+                    && IsTransientRpcError(ex)
+                )
+            {
+                TimeSpan delay = TransientRetryDelays[attempt];
+                logger.LogWarning(
+                    ex,
+                    "Transient RPC error uploading detection result for page {PageIndex} of task {TaskId} (attempt {Attempt}/{MaxAttempts}); retrying in {DelayMs}ms.",
+                    pageIndex,
+                    taskId,
+                    attempt + 1,
+                    maxAttempts,
+                    delay.TotalMilliseconds
                 );
+                await Task.Delay(delay, stoppingToken);
             }
-
-            if (spoolMetrics is not null)
-            {
-                long replacedBytes = uploadedPageSizes.GetValueOrDefault(upload.PageIndex);
-                committedBytes = committedBytes - replacedBytes + pageBytes;
-                uploadedPageSizes[upload.PageIndex] = pageBytes;
-            }
-
-            if (upload.DeleteAfterUpload)
-            {
-                TryDeleteFile(upload.Path, upload.PageIndex);
-            }
-
-            // Release the slot so the (possibly paused) page-done callback can hand over the next
-            // page. A throwing upload faults the loop, which cancels uploadFailureCts and unblocks the
-            // callback, so the slot is not needed on that path.
-            uploadSlots.Release();
         }
     }
 
@@ -1475,6 +1862,13 @@ public sealed class PageStreamClient(
         string Path,
         bool DeleteAfterUpload,
         SharedPageUpscaleMetadata? Metadata = null
+    );
+
+    private sealed record DetectionUpload(int PageIndex, string Path, string ResultJson);
+
+    private sealed record FetchedWindow(
+        Dictionary<int, ChapterPage> PagesByIndex,
+        List<PagePlanEntry> Entries
     );
 
     /// <summary>
@@ -1711,9 +2105,11 @@ public sealed class PageStreamClient(
             UpscalingService.UpscalingServiceClient client,
             int taskId,
             CancellationToken stoppingToken,
-            ILogger<PageStreamClient> logger
+            ILogger<PageStreamClient> logger,
+            UpscalingService.UpscalingServiceClient? progressClient = null
         )
         {
+            UpscalingService.UpscalingServiceClient keepAliveClient = progressClient ?? client;
             _logger = logger;
             _cts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
             Progress = new Progress<UpscaleProgress>(p => _channel.Writer.TryWrite(p));
@@ -1754,9 +2150,9 @@ public sealed class PageStreamClient(
                                         keepAlive.Phase = pending.Phase;
                                     }
 
-                                    await client.KeepAliveAsync(
+                                    await keepAliveClient.KeepAliveAsync(
                                         keepAlive,
-                                        deadline: DateTime.UtcNow.AddSeconds(10),
+                                        deadline: DateTime.UtcNow.AddSeconds(30),
                                         cancellationToken: _cts.Token
                                     );
                                     // Sent; do not re-send the same value every tick.

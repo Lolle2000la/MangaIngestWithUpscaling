@@ -38,8 +38,8 @@ public sealed class KeepAlivePump(IServiceScopeFactory serviceScopeFactory)
             async () =>
             {
                 using IServiceScope scope = serviceScopeFactory.CreateScope();
-                var client =
-                    scope.ServiceProvider.GetRequiredService<UpscalingService.UpscalingServiceClient>();
+                var client = scope.ServiceProvider.GetService<ControlGrpcClient>()?.Client
+                    ?? scope.ServiceProvider.GetRequiredService<UpscalingService.UpscalingServiceClient>();
                 var logger = scope.ServiceProvider.GetRequiredService<
                     ILogger<RemoteTaskProcessor>
                 >();
@@ -58,7 +58,7 @@ public sealed class KeepAlivePump(IServiceScopeFactory serviceScopeFactory)
 
                         KeepAliveResponse? ka = await client.KeepAliveAsync(
                             requestFactory(id.Value),
-                            deadline: DateTime.UtcNow.AddSeconds(10),
+                            deadline: DateTime.UtcNow.AddSeconds(30),
                             cancellationToken: cts.Token
                         );
                         // A success response carrying IsAlive = false is a defensive fallback: the
@@ -72,6 +72,7 @@ public sealed class KeepAlivePump(IServiceScopeFactory serviceScopeFactory)
                             break;
                         }
 
+                        loggedFailure = false;
                         onResponse?.Invoke(ka);
                     }
                     catch (RpcException ex) when (ex.StatusCode == StatusCode.NotFound)

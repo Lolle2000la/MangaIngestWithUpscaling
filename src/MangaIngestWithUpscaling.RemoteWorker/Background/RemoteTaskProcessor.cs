@@ -30,6 +30,7 @@ public class RemoteTaskProcessor(
     private readonly KeepAlivePump _keepAlivePump = new(serviceScopeFactory);
 
     private int _streamingTaskIdValue = -1;
+    private int _prefetchedTaskIdValue = -1;
 
     /// <summary>
     /// Id of the task the streaming loop is currently processing, or <c>null</c>. Used to avoid
@@ -43,6 +44,16 @@ public class RemoteTaskProcessor(
             return value < 0 ? null : value;
         }
         set => Volatile.Write(ref _streamingTaskIdValue, value ?? -1);
+    }
+
+    private int? PrefetchedTaskId
+    {
+        get
+        {
+            int value = Volatile.Read(ref _prefetchedTaskIdValue);
+            return value < 0 ? null : value;
+        }
+        set => Volatile.Write(ref _prefetchedTaskIdValue, value ?? -1);
     }
 
     private Channel<bool>? _fetchSignals;
@@ -59,8 +70,9 @@ public class RemoteTaskProcessor(
 
         logger.LogInformation("Successfully connected to server and waiting for work.");
 
+        bool prefetchEnabled = workerConfig?.Value.EnableCrossChapterPrefetch ?? true;
         _toStream = Channel.CreateBounded<StreamingItem>(
-            new BoundedChannelOptions(1)
+            new BoundedChannelOptions(prefetchEnabled ? 2 : 1)
             {
                 SingleReader = true,
                 SingleWriter = true,
@@ -468,6 +480,8 @@ public class RemoteTaskProcessor(
                 >();
                 var client =
                     scope.ServiceProvider.GetRequiredService<UpscalingService.UpscalingServiceClient>();
+                var controlClient = scope.ServiceProvider.GetService<ControlGrpcClient>()?.Client
+                    ?? client;
                 var claimSource = scope.ServiceProvider.GetRequiredService<ITaskClaimSource>();
 
                 if (!await _toStream.Writer.WaitToWriteAsync(stoppingToken))
@@ -503,14 +517,13 @@ public class RemoteTaskProcessor(
                         throw;
                     }
 
-                    if (StreamingTaskId == resp.TaskId)
+                    if (StreamingTaskId == resp.TaskId || PrefetchedTaskId == resp.TaskId)
                     {
-                        // The server offered the task this worker is already streaming. Back off on
-                        // the dispatcher tick, like every other retry path here: this branch retries
-                        // an inner loop, so a short fixed delay would hit the claim RPC several times
-                        // a second for as long as the server keeps offering the in-flight task. The
-                        // branch cannot outlive the stream: once it finishes, StreamingTaskId is
-                        // cleared and the server stops offering that id.
+                        // The server offered the task this worker is already streaming or has
+                        // prefetched. Back off on the dispatcher tick, like every other retry path
+                        // here: this branch retries an inner loop, so a short fixed delay would hit
+                        // the claim RPC several times a second for as long as the server keeps
+                        // offering the in-flight task.
                         logger.LogDebug(
                             "FetchLoop: got in-flight task {taskId}; retrying shortly",
                             resp.TaskId
@@ -549,7 +562,7 @@ public class RemoteTaskProcessor(
                         resp.TaskType
                     );
                     await HandleStreamingFailureAsync(
-                        client,
+                        controlClient,
                         taskId,
                         new InvalidOperationException(
                             $"The worker does not support task type {resp.TaskType}."
@@ -579,7 +592,7 @@ public class RemoteTaskProcessor(
                         taskId
                     );
                     await HandleStreamingFailureAsync(
-                        client,
+                        controlClient,
                         taskId,
                         new InvalidOperationException(
                             $"The upscaler profile for task {taskId} could not be resolved."
@@ -629,10 +642,15 @@ public class RemoteTaskProcessor(
                 );
                 try
                 {
+                    PrefetchedTaskId = taskId;
                     await _toStream.Writer.WriteAsync(streaming, stoppingToken);
                 }
                 catch
                 {
+                    if (PrefetchedTaskId == taskId)
+                    {
+                        PrefetchedTaskId = null;
+                    }
                     await persistentKeepAliveCts.CancelAsync();
                     try
                     {
@@ -688,175 +706,287 @@ public class RemoteTaskProcessor(
         using var scope = serviceScopeFactory.CreateScope();
         var client =
             scope.ServiceProvider.GetRequiredService<UpscalingService.UpscalingServiceClient>();
+        var controlClient = scope.ServiceProvider.GetService<ControlGrpcClient>()?.Client ?? client;
         var logger = scope.ServiceProvider.GetRequiredService<ILogger<RemoteTaskProcessor>>();
         var pageStreamClient = scope.ServiceProvider.GetRequiredService<PageStreamClient>();
 
-        while (!stoppingToken.IsCancellationRequested)
+        try
         {
-            StreamingItem item;
-            try
+            while (!stoppingToken.IsCancellationRequested)
             {
-                item = await _toStream.Reader.ReadAsync(stoppingToken);
-            }
-            catch (OperationCanceledException)
-            {
-                break;
-            }
+                if (runtimeSettings?.IsPauseRequested == true)
+                {
+                    await DrainPrefetchedTasksAsync(controlClient, logger, "Paused by server");
+                }
 
-            StreamingTaskId = item.TaskId;
-
-            if (item.PersistentKeepAliveCts.IsCancellationRequested)
-            {
-                logger.LogInformation(
-                    "Task {TaskId} was cancelled prior to page streaming, skipping.",
-                    item.TaskId
-                );
-                // Clean stop, not a failure: drop any count the task accumulated earlier, or the
-                // stale entry outlives the task for the process lifetime.
-                _softFailures.Reset(item.TaskId);
-                await item.PersistentKeepAliveCts.CancelAsync();
+                StreamingItem item;
                 try
                 {
-                    await item.PersistentKeepAliveTask;
+                    item = await _toStream.Reader.ReadAsync(stoppingToken);
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+
+                if (PrefetchedTaskId == item.TaskId)
+                {
+                    PrefetchedTaskId = null;
+                }
+
+                StreamingTaskId = item.TaskId;
+
+                // Close the handoff race where FetchLoop claimed an item just before the server
+                // signaled pause: release it immediately instead of starting a new chapter.
+                if (runtimeSettings?.IsPauseRequested == true)
+                {
+                    await ReleaseStreamingItemAsync(
+                        controlClient,
+                        item,
+                        logger,
+                        "Paused by server"
+                    );
+                    StreamingTaskId = null;
+                    await DrainPrefetchedTasksAsync(controlClient, logger, "Paused by server");
+                    _fetchSignals?.Writer.TryWrite(true);
+                    continue;
+                }
+
+                if (item.PersistentKeepAliveCts.IsCancellationRequested)
+                {
+                    logger.LogInformation(
+                        "Task {TaskId} was cancelled prior to page streaming, skipping.",
+                        item.TaskId
+                    );
+                    // Clean stop, not a failure: drop any count the task accumulated earlier, or the
+                    // stale entry outlives the task for the process lifetime.
+                    _softFailures.Reset(item.TaskId);
+                    await item.PersistentKeepAliveCts.CancelAsync();
+                    try
+                    {
+                        await item.PersistentKeepAliveTask;
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogDebug(
+                            ex,
+                            "The keep-alive task for {TaskId} faulted.",
+                            item.TaskId
+                        );
+                    }
+                    item.PersistentKeepAliveCts.Dispose();
+                    StreamingTaskId = null;
+                    // Re-signal the fetch loop, or it would block on _fetchSignals forever and the
+                    // worker would stop claiming tasks.
+                    _fetchSignals?.Writer.TryWrite(true);
+                    continue;
+                }
+
+                using var streamCts = CancellationTokenSource.CreateLinkedTokenSource(
+                    stoppingToken,
+                    item.PersistentKeepAliveCts.Token
+                );
+                using var drainCts = new CancellationTokenSource();
+                item.KeepAliveState.AttachDrainCts(drainCts);
+
+                try
+                {
+                    if (item.TaskType == TaskType.SplitDetection)
+                    {
+                        logger.LogInformation(
+                            "Page-streaming split detection for task {TaskId}.",
+                            item.TaskId
+                        );
+                        await pageStreamClient.RunDetectionAsync(
+                            client,
+                            item.TaskId,
+                            streamCts.Token,
+                            drainCts.Token
+                        );
+                    }
+                    else
+                    {
+                        logger.LogInformation("Page-streaming task {TaskId}.", item.TaskId);
+                        await pageStreamClient.RunAsync(
+                            client,
+                            item.TaskId,
+                            item.Profile,
+                            streamCts.Token,
+                            drainCts.Token
+                        );
+                    }
+
+                    // Completed without a soft failure; clear this task's counter.
+                    _softFailures.Reset(item.TaskId);
+                }
+                catch (PageStreamPausedException)
+                {
+                    // Cooperative pause between pages: in-flight page already uploaded and committed.
+                    // Release the task back to the queue instead of reporting a failure.
+                    _softFailures.Reset(item.TaskId);
+                    string workerId = workerConfig?.Value.ResolveWorkerId()
+                        ?? Environment.MachineName;
+                    logger.LogInformation(
+                        "Task {TaskId} paused cooperatively between pages; releasing back to server.",
+                        item.TaskId
+                    );
+                    try
+                    {
+                        await controlClient.ReleaseTaskAsync(
+                            new ReleaseTaskRequest
+                            {
+                                TaskId = item.TaskId,
+                                Reason = "Paused by server",
+                                WorkerId = workerId,
+                            },
+                            deadline: DateTime.UtcNow.AddSeconds(15),
+                            cancellationToken: stoppingToken
+                        );
+                    }
+                    catch (Exception releaseEx)
+                    {
+                        logger.LogWarning(
+                            releaseEx,
+                            "Failed to release paused task {TaskId}; letting the server requeue it.",
+                            item.TaskId
+                        );
+                    }
+
+                    await DrainPrefetchedTasksAsync(controlClient, logger, "Paused by server");
+                }
+                catch (OperationCanceledException)
+                {
+                    // Normal user interruption or task cancellation. A clean stop is not a failure, so
+                    // clear the task's counter like the success and terminal paths do; otherwise a task
+                    // that was counted and then cancelled keeps its stale count for the process.
+                    _softFailures.Reset(item.TaskId);
+                }
+                catch (Exception) when (item.KeepAliveState.TaskGone)
+                {
+                    // The server no longer tracks the task: its keep-alive answered NotFound, which
+                    // cancelled this stream. grpc-dotnet reports that cancellation as
+                    // RpcException(StatusCode.Cancelled), not as an OperationCanceledException, so it
+                    // otherwise fell into the general catch and consumed a soft-failure slot for a task
+                    // the server already retired — repeated infrastructure requeues could then push it to
+                    // the terminal cap. A task the server has forgotten needs no report: stop cleanly,
+                    // dropping whatever count it accumulated before it was retired.
+                    _softFailures.Reset(item.TaskId);
+                    logger.LogInformation(
+                        "Task {TaskId} stopped streaming because the server no longer tracks it.",
+                        item.TaskId
+                    );
                 }
                 catch (Exception ex)
                 {
-                    logger.LogDebug(ex, "The keep-alive task for {TaskId} faulted.", item.TaskId);
+                    int softFailures = _softFailures.Increment(item.TaskId);
+
+                    bool reported = await HandleStreamingFailureAsync(
+                        controlClient,
+                        item.TaskId,
+                        ex,
+                        logger,
+                        stoppingToken,
+                        softFailures
+                    );
+                    if (reported)
+                    {
+                        // The task is terminal, so its counter will never be read again; drop it rather
+                        // than letting the map grow one entry per permanently-failed task.
+                        _softFailures.Reset(item.TaskId);
+                    }
                 }
-                item.PersistentKeepAliveCts.Dispose();
-                StreamingTaskId = null;
-                // Re-signal the fetch loop, or it would block on _fetchSignals forever and the
-                // worker would stop claiming tasks.
-                _fetchSignals?.Writer.TryWrite(true);
-                continue;
+                finally
+                {
+                    item.KeepAliveState.DetachDrainCts();
+                    await item.PersistentKeepAliveCts.CancelAsync();
+                    try
+                    {
+                        await item.PersistentKeepAliveTask;
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogDebug(
+                            ex,
+                            "The keep-alive task for {TaskId} faulted.",
+                            item.TaskId
+                        );
+                    }
+                    item.PersistentKeepAliveCts.Dispose();
+                    StreamingTaskId = null;
+                    _fetchSignals?.Writer.TryWrite(true);
+                }
             }
+        }
+        finally
+        {
+            await DrainPrefetchedTasksAsync(controlClient, logger, "Worker stopping");
+        }
+    }
 
-            using var streamCts = CancellationTokenSource.CreateLinkedTokenSource(
-                stoppingToken,
-                item.PersistentKeepAliveCts.Token
+    private async Task DrainPrefetchedTasksAsync(
+        UpscalingService.UpscalingServiceClient controlClient,
+        ILogger logger,
+        string reason
+    )
+    {
+        if (_toStream is null)
+        {
+            return;
+        }
+
+        while (_toStream.Reader.TryRead(out StreamingItem? pending))
+        {
+            await ReleaseStreamingItemAsync(controlClient, pending, logger, reason);
+        }
+    }
+
+    private async Task ReleaseStreamingItemAsync(
+        UpscalingService.UpscalingServiceClient controlClient,
+        StreamingItem pending,
+        ILogger logger,
+        string reason
+    )
+    {
+        if (PrefetchedTaskId == pending.TaskId)
+        {
+            PrefetchedTaskId = null;
+        }
+
+        string workerId = workerConfig?.Value.ResolveWorkerId() ?? Environment.MachineName;
+        try
+        {
+            await controlClient.ReleaseTaskAsync(
+                new ReleaseTaskRequest
+                {
+                    TaskId = pending.TaskId,
+                    Reason = reason,
+                    WorkerId = workerId,
+                },
+                deadline: DateTime.UtcNow.AddSeconds(15),
+                cancellationToken: CancellationToken.None
             );
-            using var drainCts = new CancellationTokenSource();
-            item.KeepAliveState.AttachDrainCts(drainCts);
-
+        }
+        catch (Exception releaseEx)
+        {
+            logger.LogWarning(
+                releaseEx,
+                "Failed to release prefetched task {TaskId} ({Reason}); letting the server requeue it.",
+                pending.TaskId,
+                reason
+            );
+        }
+        finally
+        {
+            await pending.PersistentKeepAliveCts.CancelAsync();
             try
             {
-                if (item.TaskType == TaskType.SplitDetection)
-                {
-                    logger.LogInformation(
-                        "Page-streaming split detection for task {TaskId}.",
-                        item.TaskId
-                    );
-                    await pageStreamClient.RunDetectionAsync(
-                        client,
-                        item.TaskId,
-                        streamCts.Token,
-                        drainCts.Token
-                    );
-                }
-                else
-                {
-                    logger.LogInformation("Page-streaming task {TaskId}.", item.TaskId);
-                    await pageStreamClient.RunAsync(
-                        client,
-                        item.TaskId,
-                        item.Profile,
-                        streamCts.Token,
-                        drainCts.Token
-                    );
-                }
-
-                // Completed without a soft failure; clear this task's counter.
-                _softFailures.Reset(item.TaskId);
-            }
-            catch (PageStreamPausedException)
-            {
-                // Cooperative pause between pages: in-flight page already uploaded and committed.
-                // Release the task back to the queue instead of reporting a failure.
-                _softFailures.Reset(item.TaskId);
-                string workerId = workerConfig?.Value.ResolveWorkerId() ?? Environment.MachineName;
-                logger.LogInformation(
-                    "Task {TaskId} paused cooperatively between pages; releasing back to server.",
-                    item.TaskId
-                );
-                try
-                {
-                    await client.ReleaseTaskAsync(
-                        new ReleaseTaskRequest
-                        {
-                            TaskId = item.TaskId,
-                            Reason = "Paused by server",
-                            WorkerId = workerId,
-                        },
-                        deadline: DateTime.UtcNow.AddSeconds(15),
-                        cancellationToken: stoppingToken
-                    );
-                }
-                catch (Exception releaseEx)
-                {
-                    logger.LogWarning(
-                        releaseEx,
-                        "Failed to release paused task {TaskId}; letting the server requeue it.",
-                        item.TaskId
-                    );
-                }
-            }
-            catch (OperationCanceledException)
-            {
-                // Normal user interruption or task cancellation. A clean stop is not a failure, so
-                // clear the task's counter like the success and terminal paths do; otherwise a task
-                // that was counted and then cancelled keeps its stale count for the process.
-                _softFailures.Reset(item.TaskId);
-            }
-            catch (Exception) when (item.KeepAliveState.TaskGone)
-            {
-                // The server no longer tracks the task: its keep-alive answered NotFound, which
-                // cancelled this stream. grpc-dotnet reports that cancellation as
-                // RpcException(StatusCode.Cancelled), not as an OperationCanceledException, so it
-                // otherwise fell into the general catch and consumed a soft-failure slot for a task
-                // the server already retired — repeated infrastructure requeues could then push it to
-                // the terminal cap. A task the server has forgotten needs no report: stop cleanly,
-                // dropping whatever count it accumulated before it was retired.
-                _softFailures.Reset(item.TaskId);
-                logger.LogInformation(
-                    "Task {TaskId} stopped streaming because the server no longer tracks it.",
-                    item.TaskId
-                );
+                await pending.PersistentKeepAliveTask;
             }
             catch (Exception ex)
             {
-                int softFailures = _softFailures.Increment(item.TaskId);
-
-                bool reported = await HandleStreamingFailureAsync(
-                    client,
-                    item.TaskId,
-                    ex,
-                    logger,
-                    stoppingToken,
-                    softFailures
-                );
-                if (reported)
-                {
-                    // The task is terminal, so its counter will never be read again; drop it rather
-                    // than letting the map grow one entry per permanently-failed task.
-                    _softFailures.Reset(item.TaskId);
-                }
+                logger.LogDebug(ex, "The keep-alive task for {TaskId} faulted.", pending.TaskId);
             }
-            finally
-            {
-                item.KeepAliveState.DetachDrainCts();
-                await item.PersistentKeepAliveCts.CancelAsync();
-                try
-                {
-                    await item.PersistentKeepAliveTask;
-                }
-                catch (Exception ex)
-                {
-                    logger.LogDebug(ex, "The keep-alive task for {TaskId} faulted.", item.TaskId);
-                }
-                item.PersistentKeepAliveCts.Dispose();
-                StreamingTaskId = null;
-                _fetchSignals?.Writer.TryWrite(true);
-            }
+            pending.PersistentKeepAliveCts.Dispose();
         }
     }
 
