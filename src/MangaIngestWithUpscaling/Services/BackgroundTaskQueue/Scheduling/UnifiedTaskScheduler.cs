@@ -1730,9 +1730,44 @@ public class UnifiedTaskScheduler : IDisposable
             return PendingCancelOutcome.NotCancellable;
         }
 
-        int deleted = await TryDeletePendingRowAsync(dbContext, taskId, cancellationToken)
+        bool hasDependents = await dbContext
+            .PersistedTaskDependencies.AsNoTracking()
+            .AnyAsync(d => d.DependsOnTaskId == taskId, cancellationToken)
             .ConfigureAwait(false);
-        if (deleted == 0)
+
+        int affected;
+        if (hasDependents)
+        {
+            DateTime now = DateTime.UtcNow;
+            // Use a tracked update rather than ExecuteUpdateAsync because Status uses a string
+            // value converter on both SQLite and PostgreSQL.
+            PersistedTask? tracked = await dbContext
+                .PersistedTasks.FirstOrDefaultAsync(
+                    t => t.Id == taskId && t.Status == PersistedTaskStatus.Pending,
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
+            if (tracked is null)
+            {
+                affected = 0;
+            }
+            else
+            {
+                tracked.Status = PersistedTaskStatus.Canceled;
+                tracked.ProcessedAt = now;
+                await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                affected = 1;
+                row.Status = PersistedTaskStatus.Canceled;
+                row.ProcessedAt = now;
+            }
+        }
+        else
+        {
+            affected = await TryDeletePendingRowAsync(dbContext, taskId, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        if (affected == 0)
         {
             return PendingCancelOutcome.NotPending;
         }
@@ -1744,11 +1779,31 @@ public class UnifiedTaskScheduler : IDisposable
 
         if (row.JobId is int jobId)
         {
+            if (hasDependents)
+            {
+                await PropagateUpstreamTerminalOutcomeAsync(
+                        dbContext,
+                        jobId,
+                        taskId,
+                        PersistedTaskStatus.Canceled,
+                        cancellationToken
+                    )
+                    .ConfigureAwait(false);
+            }
+
             await UpdateJobAggregateStatusAsync(dbContext, jobId, cancellationToken)
                 .ConfigureAwait(false);
         }
 
-        await NotifyTaskRemovedAsync(row).ConfigureAwait(false);
+        if (hasDependents)
+        {
+            await NotifyTaskChangedAsync(row).ConfigureAwait(false);
+        }
+        else
+        {
+            await NotifyTaskRemovedAsync(row).ConfigureAwait(false);
+        }
+
         SignalWorkAvailable();
         return PendingCancelOutcome.Removed;
     }
@@ -1986,6 +2041,54 @@ public class UnifiedTaskScheduler : IDisposable
         if (stranded.Count > 0)
         {
             await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        // Cancel any Pending DAG tasks whose upstream dependency is already in an
+        // unsatisfiable terminal state before re-pinning staging keys.
+        List<PersistedTask> pendingWithJob = await dbContext
+            .PersistedTasks.AsNoTracking()
+            .Include(t => t.Dependencies)
+                .ThenInclude(d => d.DependsOnTask)
+            .Where(t => t.Status == PersistedTaskStatus.Pending && t.JobId != null)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        var affectedJobIds = new HashSet<int>();
+        foreach (PersistedTask pending in pendingWithJob)
+        {
+            if (pending.JobId is not int jobId)
+            {
+                continue;
+            }
+
+            foreach (PersistedTaskDependency dep in pending.Dependencies)
+            {
+                PersistedTaskStatus upstreamStatus = dep.DependsOnTask.Status;
+                if (
+                    upstreamStatus
+                        is PersistedTaskStatus.Failed
+                            or PersistedTaskStatus.Canceled
+                            or PersistedTaskStatus.Skipped
+                    && !IsDependencySatisfiable(dep.Condition, upstreamStatus)
+                )
+                {
+                    await PropagateUpstreamTerminalOutcomeAsync(
+                            dbContext,
+                            jobId,
+                            dep.DependsOnTaskId,
+                            upstreamStatus,
+                            cancellationToken
+                        )
+                        .ConfigureAwait(false);
+                    affectedJobIds.Add(jobId);
+                }
+            }
+        }
+
+        foreach (int jobId in affectedJobIds)
+        {
+            await UpdateJobAggregateStatusAsync(dbContext, jobId, cancellationToken)
+                .ConfigureAwait(false);
         }
 
         // Re-pin all staging keys owned by non-terminal jobs so the spool sweep protects them.

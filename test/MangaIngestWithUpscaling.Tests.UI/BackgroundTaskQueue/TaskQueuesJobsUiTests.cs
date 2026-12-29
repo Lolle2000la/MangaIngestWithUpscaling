@@ -60,7 +60,7 @@ public class TaskQueuesJobsUiTests : BunitContext
         Services.AddSingleton(Substitute.For<IQuietHoursGate>());
         Services.AddSingleton<IStringLocalizer<TaskQueues>>(new MockStringLocalizer<TaskQueues>());
         Services.AddSingleton<IStringLocalizer<TaskTable>>(new MockStringLocalizer<TaskTable>());
-        Services.AddSingleton(Substitute.For<ITaskDescriberFactory>());
+        Services.AddSingleton(CreateStubDescriberFactory());
         Services.AddSingleton(Substitute.For<ILogger<TaskQueues>>());
         Services.AddSingleton(Substitute.For<ILogger<TaskTable>>());
 
@@ -148,7 +148,7 @@ public class TaskQueuesJobsUiTests : BunitContext
         Services.AddSingleton(Substitute.For<IQuietHoursGate>());
         Services.AddSingleton<IStringLocalizer<TaskQueues>>(new MockStringLocalizer<TaskQueues>());
         Services.AddSingleton<IStringLocalizer<TaskTable>>(new MockStringLocalizer<TaskTable>());
-        Services.AddSingleton(Substitute.For<ITaskDescriberFactory>());
+        Services.AddSingleton(CreateStubDescriberFactory());
         Services.AddSingleton(Substitute.For<ILogger<TaskQueues>>());
         Services.AddSingleton(Substitute.For<ILogger<TaskTable>>());
 
@@ -219,5 +219,24 @@ public class TaskQueuesJobsUiTests : BunitContext
         });
 
         await registry.StopAsync(ct);
+    }
+
+    private static ITaskDescriberFactory CreateStubDescriberFactory()
+    {
+        var describer = Substitute.For<
+            ITaskDescriber<MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.BaseTask>
+        >();
+        describer
+            .GetTitleAsync(
+                Arg.Any<MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.BaseTask>()
+            )
+            .Returns(Task.FromResult("Stub Task Title"));
+        var factory = Substitute.For<ITaskDescriberFactory>();
+        factory
+            .GetDescriber(
+                Arg.Any<MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.BaseTask>()
+            )
+            .Returns(describer);
+        return factory;
     }
 }

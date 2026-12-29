@@ -1,23 +1,42 @@
+using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers;
 
 [RegisterScoped(typeof(ApplySplitsTaskDescriber))]
-public class ApplySplitsTaskDescriber(IStringLocalizer<TaskStrings> localizer)
-    : ITaskDescriber<BaseTask>
+public class ApplySplitsTaskDescriber(
+    IStringLocalizer<TaskStrings> localizer,
+    IDbContextFactory<ApplicationDbContext> dbFactory
+) : ITaskDescriber<BaseTask>
 {
-    public Task<string> GetTitleAsync(BaseTask task)
+    public async Task<string> GetTitleAsync(BaseTask task)
     {
-        if (task is ApplySplitsTask t)
+        if (task is not ApplySplitsTask t)
         {
-            return Task.FromResult(
-                !string.IsNullOrEmpty(t.FriendlyEntryName)
-                    ? t.FriendlyEntryName
-                    : localizer["Title_ApplySplitsTask", t.ChapterId].Value
-            );
+            return string.Empty;
         }
-        return Task.FromResult(string.Empty);
+
+        await using var db = await dbFactory.CreateDbContextAsync();
+        var chapter = await db
+            .Chapters.AsNoTracking()
+            .Where(c => c.Id == t.ChapterId)
+            .Select(c => new { c.FileName, MangaTitle = c.Manga.PrimaryTitle })
+            .FirstOrDefaultAsync();
+
+        if (chapter is not null && !string.IsNullOrWhiteSpace(chapter.MangaTitle))
+        {
+            return localizer[
+                "Title_ApplySplitsTask_Resolved",
+                chapter.FileName,
+                chapter.MangaTitle
+            ].Value;
+        }
+
+        return !string.IsNullOrEmpty(t.FriendlyEntryName)
+            ? t.FriendlyEntryName
+            : localizer["Title_ApplySplitsTask", t.ChapterId].Value;
     }
 
     public Task<string> GetProgressStatusAsync(BaseTask task, ProgressInfo progress)

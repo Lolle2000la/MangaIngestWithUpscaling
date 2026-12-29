@@ -1,28 +1,87 @@
+using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Localization;
 
 namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers;
 
 /// <summary>Describer for internal workflow DAG step payloads.</summary>
 [RegisterScoped(typeof(WorkflowStepTaskDescriber))]
-public sealed class WorkflowStepTaskDescriber : ITaskDescriber<Tasks.BaseTask>
+public sealed class WorkflowStepTaskDescriber(
+    IStringLocalizer<TaskStrings> localizer,
+    IDbContextFactory<ApplicationDbContext> dbFactory
+) : ITaskDescriber<Tasks.BaseTask>
 {
-    public Task<string> GetTitleAsync(Tasks.BaseTask task) =>
-        Task.FromResult(
+    public async Task<string> GetTitleAsync(Tasks.BaseTask task)
+    {
+        (int ChapterId, string FriendlyEntryName, string TitleKey, string FallbackKey)? info =
             task switch
             {
-                PrepareRepairTask p when !string.IsNullOrWhiteSpace(p.FriendlyEntryName) =>
-                    $"Prepare repair: {p.FriendlyEntryName}",
-                PrepareRepairTask p => $"Prepare repair (chapter {p.ChapterId})",
-                UpscalePagesTask u when !string.IsNullOrWhiteSpace(u.FriendlyEntryName) =>
-                    $"Upscale pages: {u.FriendlyEntryName}",
-                UpscalePagesTask u => $"Upscale pages (chapter {u.ChapterId})",
-                CommitRepairTask c when !string.IsNullOrWhiteSpace(c.FriendlyEntryName) =>
-                    $"Commit repair: {c.FriendlyEntryName}",
-                CommitRepairTask c => $"Commit repair (chapter {c.ChapterId})",
-                FinalizeUpscaleTask f when !string.IsNullOrWhiteSpace(f.FriendlyEntryName) =>
-                    $"Finalize upscale: {f.FriendlyEntryName}",
-                FinalizeUpscaleTask f => $"Finalize upscale (chapter {f.ChapterId})",
-                _ => task.GetType().Name,
-            }
-        );
+                PrepareRepairTask p => (
+                    p.ChapterId,
+                    p.FriendlyEntryName,
+                    "Title_PrepareRepairTask",
+                    "Title_PrepareRepairTask_Chapter"
+                ),
+                UpscalePagesTask u => (
+                    u.ChapterId,
+                    u.FriendlyEntryName,
+                    "Title_UpscalePagesTask",
+                    "Title_UpscalePagesTask_Chapter"
+                ),
+                CommitRepairTask c => (
+                    c.ChapterId,
+                    c.FriendlyEntryName,
+                    "Title_CommitRepairTask",
+                    "Title_CommitRepairTask_Chapter"
+                ),
+                FinalizeUpscaleTask f => (
+                    f.ChapterId,
+                    f.FriendlyEntryName,
+                    "Title_FinalizeUpscaleTask",
+                    "Title_FinalizeUpscaleTask_Chapter"
+                ),
+                _ => null,
+            };
+
+        if (info is not { } step)
+        {
+            return task.GetType().Name;
+        }
+
+        string? targetLabel = await ResolveChapterLabelAsync(step.ChapterId);
+        if (!string.IsNullOrWhiteSpace(targetLabel))
+        {
+            return localizer[step.TitleKey, targetLabel].Value;
+        }
+
+        if (!string.IsNullOrWhiteSpace(step.FriendlyEntryName))
+        {
+            return localizer[step.TitleKey, step.FriendlyEntryName].Value;
+        }
+
+        return localizer[step.FallbackKey, step.ChapterId].Value;
+    }
+
+    private async Task<string?> ResolveChapterLabelAsync(int chapterId)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync();
+        var chapter = await db
+            .Chapters.AsNoTracking()
+            .Where(c => c.Id == chapterId)
+            .Select(c => new { c.FileName, MangaTitle = c.Manga.PrimaryTitle })
+            .FirstOrDefaultAsync();
+
+        if (chapter is null)
+        {
+            return null;
+        }
+
+        if (string.IsNullOrWhiteSpace(chapter.MangaTitle))
+        {
+            return chapter.FileName;
+        }
+
+        return localizer["Title_ChapterOfManga", chapter.FileName, chapter.MangaTitle].Value;
+    }
 }

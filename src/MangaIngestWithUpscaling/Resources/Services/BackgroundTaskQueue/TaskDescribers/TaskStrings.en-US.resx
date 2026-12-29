@@ -45,11 +45,44 @@
     <data name="Title_UpdatePerceptualHashesTask" xml:space="preserve">
         <value>Updating Perceptual Hashes</value>
     </data>
+    <data name="Title_ChapterOfManga" xml:space="preserve">
+        <value>{0} of {1}</value>
+    </data>
     <data name="Title_DetectSplitCandidatesTask" xml:space="preserve">
         <value>Detecting Splits for Chapter {0}</value>
     </data>
+    <data name="Title_DetectSplitCandidatesTask_Resolved" xml:space="preserve">
+        <value>Detecting splits for {0} of {1}</value>
+    </data>
     <data name="Title_ApplySplitsTask" xml:space="preserve">
         <value>Applying Splits for Chapter {0}</value>
+    </data>
+    <data name="Title_ApplySplitsTask_Resolved" xml:space="preserve">
+        <value>Applying splits for {0} of {1}</value>
+    </data>
+    <data name="Title_PrepareRepairTask" xml:space="preserve">
+        <value>Prepare repair: {0}</value>
+    </data>
+    <data name="Title_PrepareRepairTask_Chapter" xml:space="preserve">
+        <value>Prepare repair (chapter {0})</value>
+    </data>
+    <data name="Title_UpscalePagesTask" xml:space="preserve">
+        <value>Upscale pages: {0}</value>
+    </data>
+    <data name="Title_UpscalePagesTask_Chapter" xml:space="preserve">
+        <value>Upscale pages (chapter {0})</value>
+    </data>
+    <data name="Title_CommitRepairTask" xml:space="preserve">
+        <value>Commit repair: {0}</value>
+    </data>
+    <data name="Title_CommitRepairTask_Chapter" xml:space="preserve">
+        <value>Commit repair (chapter {0})</value>
+    </data>
+    <data name="Title_FinalizeUpscaleTask" xml:space="preserve">
+        <value>Finalize upscale: {0}</value>
+    </data>
+    <data name="Title_FinalizeUpscaleTask_Chapter" xml:space="preserve">
+        <value>Finalize upscale (chapter {0})</value>
     </data>
     <data name="Progress_UpscaleTask" xml:space="preserve">
         <value>Upscaled {0} of {1} pages</value>

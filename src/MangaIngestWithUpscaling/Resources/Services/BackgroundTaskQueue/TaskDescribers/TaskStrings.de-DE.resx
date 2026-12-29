@@ -45,11 +45,44 @@
     <data name="Title_UpdatePerceptualHashesTask" xml:space="preserve">
         <value>Aktualisiere Wahrnehmungshashes</value>
     </data>
+    <data name="Title_ChapterOfManga" xml:space="preserve">
+        <value>{0} von {1}</value>
+    </data>
     <data name="Title_DetectSplitCandidatesTask" xml:space="preserve">
         <value>Erkenne Trennungen für Kapitel {0}</value>
     </data>
+    <data name="Title_DetectSplitCandidatesTask_Resolved" xml:space="preserve">
+        <value>Erkenne Trennungen für {0} von {1}</value>
+    </data>
     <data name="Title_ApplySplitsTask" xml:space="preserve">
         <value>Wende Trennungen für Kapitel {0} an</value>
+    </data>
+    <data name="Title_ApplySplitsTask_Resolved" xml:space="preserve">
+        <value>Wende Trennungen für {0} von {1} an</value>
+    </data>
+    <data name="Title_PrepareRepairTask" xml:space="preserve">
+        <value>Reparatur vorbereiten: {0}</value>
+    </data>
+    <data name="Title_PrepareRepairTask_Chapter" xml:space="preserve">
+        <value>Reparatur vorbereiten (Kapitel {0})</value>
+    </data>
+    <data name="Title_UpscalePagesTask" xml:space="preserve">
+        <value>Seiten hochskalieren: {0}</value>
+    </data>
+    <data name="Title_UpscalePagesTask_Chapter" xml:space="preserve">
+        <value>Seiten hochskalieren (Kapitel {0})</value>
+    </data>
+    <data name="Title_CommitRepairTask" xml:space="preserve">
+        <value>Reparatur übernehmen: {0}</value>
+    </data>
+    <data name="Title_CommitRepairTask_Chapter" xml:space="preserve">
+        <value>Reparatur übernehmen (Kapitel {0})</value>
+    </data>
+    <data name="Title_FinalizeUpscaleTask" xml:space="preserve">
+        <value>Hochskalierung abschließen: {0}</value>
+    </data>
+    <data name="Title_FinalizeUpscaleTask_Chapter" xml:space="preserve">
+        <value>Hochskalierung abschließen (Kapitel {0})</value>
     </data>
     <data name="Progress_UpscaleTask" xml:space="preserve">
         <value>Hochskaliert: {0} von {1} Seiten</value>

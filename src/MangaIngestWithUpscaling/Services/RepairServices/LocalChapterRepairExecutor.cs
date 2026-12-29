@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO.Compression;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
@@ -67,21 +68,32 @@ public sealed class LocalChapterRepairExecutor(IServiceProvider services)
             .Include(c => c.UpscalerProfile)
             .FirstOrDefaultAsync(c => c.Id == request.ChapterId, cancellationToken);
         UpscalerProfile? upscalerProfile = chapter?.UpscalerProfile
-            ?? await dbContext.UpscalerProfiles.FirstOrDefaultAsync(
-                c => c.Id == request.UpscalerProfileId,
-                cancellationToken
-            );
+            ?? await dbContext
+                .UpscalerProfiles.IgnoreQueryFilters()
+                .FirstOrDefaultAsync(c => c.Id == request.UpscalerProfileId, cancellationToken);
 
         if (chapter == null || upscalerProfile == null)
         {
-            throw new InvalidOperationException(
-                localizer[
+            CultureInfo previousUiCulture = CultureInfo.CurrentUICulture;
+            if (string.IsNullOrEmpty(previousUiCulture.Name))
+            {
+                CultureInfo.CurrentUICulture = CultureInfo.GetCultureInfo("en-US");
+            }
+            string message;
+            try
+            {
+                message = localizer[
                     "Error_ChapterOrProfileNotFound",
                     chapter?.RelativePath ?? "Not found",
                     upscalerProfile?.Name ?? "Not found",
                     request.UpscalerProfileId
-                ]
-            );
+                ].Value;
+            }
+            finally
+            {
+                CultureInfo.CurrentUICulture = previousUiCulture;
+            }
+            throw new InvalidOperationException(message);
         }
 
         // A rename, merge or library move can commit while the preflight waits for the mutation

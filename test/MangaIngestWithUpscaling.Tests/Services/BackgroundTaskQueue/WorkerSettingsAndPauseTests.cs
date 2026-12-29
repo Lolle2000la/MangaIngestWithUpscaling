@@ -1,5 +1,6 @@
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Shared.Services.QuietHours;
@@ -624,5 +625,160 @@ public class WorkerSettingsAndPauseTests
         Assert.Equal(PersistedTaskStatus.Canceled, downRow.Status);
         Assert.Equal(TaskJobStatus.Failed, jobRow.Status);
         Assert.Equal("Profile missing", jobRow.ErrorSummary);
+    }
+
+    [Fact]
+    public async Task TryCancelPendingAsync_WithDownstreamDependent_CancelsBothAndUnpinsJob()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase db = TestDatabaseFactory.Create();
+        (ServiceProvider provider, UnifiedTaskScheduler scheduler, WorkerSettingsService _) =
+            await BuildHarnessAsync(db, ct);
+        await using ServiceProvider _ = provider;
+        using UnifiedTaskScheduler __ = scheduler;
+
+        int jobId;
+        int upstreamId;
+        int downstreamId;
+        await using (ApplicationDbContext ctx = await db.CreateContextAsync(ct))
+        {
+            var job = new TaskJob
+            {
+                Kind = "Upscale",
+                Origin = "Manual",
+                Status = TaskJobStatus.Pending,
+                StagingKey = "job-cancel-dag",
+                CreatedAt = DateTime.UtcNow,
+            };
+            ctx.TaskJobs.Add(job);
+            await ctx.SaveChangesAsync(ct);
+            jobId = job.Id;
+
+            var upstream = new PersistedTask
+            {
+                JobId = jobId,
+                TaskType = "UpscalePagesTask",
+                RequiredCapabilities = [TaskCapabilities.MlUpscale],
+                Status = PersistedTaskStatus.Pending,
+                Data = new LoggingTask { Message = "upstream", RetryFor = 1 },
+                CreatedAt = DateTime.UtcNow,
+            };
+            var downstream = new PersistedTask
+            {
+                JobId = jobId,
+                TaskType = "FinalizeUpscaleTask",
+                RequiredCapabilities = [TaskCapabilities.LocalIo],
+                Status = PersistedTaskStatus.Pending,
+                Data = new LoggingTask { Message = "downstream", RetryFor = 1 },
+                CreatedAt = DateTime.UtcNow,
+            };
+            ctx.PersistedTasks.AddRange(upstream, downstream);
+            await ctx.SaveChangesAsync(ct);
+            upstreamId = upstream.Id;
+            downstreamId = downstream.Id;
+
+            ctx.PersistedTaskDependencies.Add(
+                new PersistedTaskDependency
+                {
+                    TaskId = downstreamId,
+                    DependsOnTaskId = upstreamId,
+                    Condition = TaskDependencyCondition.OnCompleted,
+                }
+            );
+            await ctx.SaveChangesAsync(ct);
+        }
+
+        scheduler.SpoolAdmission.Pin("job-cancel-dag");
+
+        PendingCancelOutcome outcome = await scheduler.TryCancelPendingAsync(upstreamId, ct);
+        Assert.Equal(PendingCancelOutcome.Removed, outcome);
+
+        await using ApplicationDbContext verify = await db.CreateContextAsync(ct);
+        PersistedTask upRow = await verify.PersistedTasks.SingleAsync(t => t.Id == upstreamId, ct);
+        PersistedTask downRow = await verify.PersistedTasks.SingleAsync(
+            t => t.Id == downstreamId,
+            ct
+        );
+        TaskJob jobRow = await verify.TaskJobs.SingleAsync(j => j.Id == jobId, ct);
+
+        Assert.Equal(PersistedTaskStatus.Canceled, upRow.Status);
+        Assert.Equal(PersistedTaskStatus.Canceled, downRow.Status);
+        Assert.Equal(TaskJobStatus.Canceled, jobRow.Status);
+        Assert.False(scheduler.SpoolAdmission.IsTaskKeyPinned("job-cancel-dag"));
+    }
+
+    [Fact]
+    public async Task ReconcileStartupAsync_OrphanedPendingAfterFailedUpstream_CleansUpAndUnpins()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase db = TestDatabaseFactory.Create();
+        (ServiceProvider provider, UnifiedTaskScheduler scheduler, WorkerSettingsService _) =
+            await BuildHarnessAsync(db, ct);
+        await using ServiceProvider _ = provider;
+        using UnifiedTaskScheduler __ = scheduler;
+
+        int jobId;
+        int downstreamId;
+        await using (ApplicationDbContext ctx = await db.CreateContextAsync(ct))
+        {
+            var job = new TaskJob
+            {
+                Kind = "Upscale",
+                Origin = "Manual",
+                Status = TaskJobStatus.Pending,
+                StagingKey = "job-orphan-startup",
+                CreatedAt = DateTime.UtcNow,
+            };
+            ctx.TaskJobs.Add(job);
+            await ctx.SaveChangesAsync(ct);
+            jobId = job.Id;
+
+            var upstream = new PersistedTask
+            {
+                JobId = jobId,
+                TaskType = "UpscalePagesTask",
+                RequiredCapabilities = [TaskCapabilities.MlUpscale],
+                Status = PersistedTaskStatus.Failed,
+                ErrorSummary = "Old failure",
+                Data = new LoggingTask { Message = "upstream", RetryFor = 1 },
+                CreatedAt = DateTime.UtcNow,
+            };
+            var downstream = new PersistedTask
+            {
+                JobId = jobId,
+                TaskType = "FinalizeUpscaleTask",
+                RequiredCapabilities = [TaskCapabilities.LocalIo],
+                Status = PersistedTaskStatus.Pending,
+                Data = new LoggingTask { Message = "downstream", RetryFor = 1 },
+                CreatedAt = DateTime.UtcNow,
+            };
+            ctx.PersistedTasks.AddRange(upstream, downstream);
+            await ctx.SaveChangesAsync(ct);
+            downstreamId = downstream.Id;
+
+            ctx.PersistedTaskDependencies.Add(
+                new PersistedTaskDependency
+                {
+                    TaskId = downstreamId,
+                    DependsOnTaskId = upstream.Id,
+                    Condition = TaskDependencyCondition.OnCompleted,
+                }
+            );
+            await ctx.SaveChangesAsync(ct);
+        }
+
+        await scheduler.ReconcileStartupAsync(ct);
+
+        await using ApplicationDbContext verify = await db.CreateContextAsync(ct);
+        PersistedTask downRow = await verify.PersistedTasks.SingleAsync(
+            t => t.Id == downstreamId,
+            ct
+        );
+        TaskJob jobRow = await verify.TaskJobs.SingleAsync(j => j.Id == jobId, ct);
+
+        Assert.Equal(PersistedTaskStatus.Canceled, downRow.Status);
+        Assert.Equal(TaskJobStatus.Failed, jobRow.Status);
+        Assert.Equal("Old failure", jobRow.ErrorSummary);
+        Assert.False(scheduler.SpoolAdmission.IsTaskKeyPinned("job-orphan-startup"));
     }
 }

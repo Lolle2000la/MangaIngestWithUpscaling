@@ -217,4 +217,184 @@
   <data name="Error_WorkerSettings" xml:space="preserve">
     <value>Fehler beim Aktualisieren der Worker-Einstellungen: {0}</value>
   </data>
+  <data name="Error_RetryFailed" xml:space="preserve">
+    <value>Fehler beim erneuten Ausführen der Aufgabe: {0}</value>
+  </data>
+  <data name="Error_DeleteTask" xml:space="preserve">
+    <value>Fehler beim Löschen der Aufgabe: {0}</value>
+  </data>
+  <data name="Error_CancelRunningFailed" xml:space="preserve">
+    <value>Fehler beim Abbrechen der Aufgabe: {0}</value>
+  </data>
+  <data name="JobStatus_Pending" xml:space="preserve">
+    <value>Ausstehend</value>
+  </data>
+  <data name="JobStatus_Processing" xml:space="preserve">
+    <value>In Bearbeitung</value>
+  </data>
+  <data name="JobStatus_Completed" xml:space="preserve">
+    <value>Abgeschlossen</value>
+  </data>
+  <data name="JobStatus_Failed" xml:space="preserve">
+    <value>Fehlgeschlagen</value>
+  </data>
+  <data name="JobStatus_Canceled" xml:space="preserve">
+    <value>Abgebrochen</value>
+  </data>
+  <data name="StepStatus_Pending" xml:space="preserve">
+    <value>Ausstehend</value>
+  </data>
+  <data name="StepStatus_Processing" xml:space="preserve">
+    <value>In Bearbeitung</value>
+  </data>
+  <data name="StepStatus_Completed" xml:space="preserve">
+    <value>Abgeschlossen</value>
+  </data>
+  <data name="StepStatus_Skipped" xml:space="preserve">
+    <value>Übersprungen</value>
+  </data>
+  <data name="StepStatus_Failed" xml:space="preserve">
+    <value>Fehlgeschlagen</value>
+  </data>
+  <data name="StepStatus_Canceled" xml:space="preserve">
+    <value>Abgebrochen</value>
+  </data>
+  <data name="JobKind_Upscale" xml:space="preserve">
+    <value>Hochskalieren</value>
+  </data>
+  <data name="JobKind_RepairUpscale" xml:space="preserve">
+    <value>Hochskalierung reparieren</value>
+  </data>
+  <data name="JobKind_SplitPipeline" xml:space="preserve">
+    <value>Aufteilungs-Pipeline</value>
+  </data>
+  <data name="JobKind_DetectSplitCandidates" xml:space="preserve">
+    <value>Aufteilungskandidaten erkennen</value>
+  </data>
+  <data name="JobKind_ApplySplits" xml:space="preserve">
+    <value>Aufteilungen anwenden</value>
+  </data>
+  <data name="JobKind_RenameManga" xml:space="preserve">
+    <value>Manga umbenennen</value>
+  </data>
+  <data name="JobKind_MergeManga" xml:space="preserve">
+    <value>Manga zusammenführen</value>
+  </data>
+  <data name="JobKind_DeleteManga" xml:space="preserve">
+    <value>Manga löschen</value>
+  </data>
+  <data name="JobKind_ScanIngestTask" xml:space="preserve">
+    <value>Ingest scannen</value>
+  </data>
+  <data name="JobKind_LibraryIntegrityCheckTask" xml:space="preserve">
+    <value>Bibliotheksintegrität prüfen</value>
+  </data>
+  <data name="JobKind_ApplyImageFiltersTask" xml:space="preserve">
+    <value>Bildfilter anwenden</value>
+  </data>
+  <data name="JobKind_UpdatePerceptualHashesTask" xml:space="preserve">
+    <value>Perzeptuelle Hashes aktualisieren</value>
+  </data>
+  <data name="JobKind_RenameUpscaledChaptersSeriesTask" xml:space="preserve">
+    <value>Hochskalierte Kapitelreihe umbenennen</value>
+  </data>
+  <data name="JobKind_LoggingTask" xml:space="preserve">
+    <value>Protokollierung</value>
+  </data>
+  <data name="TaskType_UpscalePagesTask" xml:space="preserve">
+    <value>Seiten hochskalieren</value>
+  </data>
+  <data name="TaskType_FinalizeUpscaleTask" xml:space="preserve">
+    <value>Hochskalierung abschließen</value>
+  </data>
+  <data name="TaskType_PrepareRepairTask" xml:space="preserve">
+    <value>Reparatur vorbereiten</value>
+  </data>
+  <data name="TaskType_CommitRepairTask" xml:space="preserve">
+    <value>Reparatur übernehmen</value>
+  </data>
+  <data name="TaskType_UpscaleTask" xml:space="preserve">
+    <value>Hochskalieren</value>
+  </data>
+  <data name="TaskType_RepairUpscaleTask" xml:space="preserve">
+    <value>Hochskalierung reparieren</value>
+  </data>
+  <data name="TaskType_DetectSplitCandidatesTask" xml:space="preserve">
+    <value>Aufteilungskandidaten erkennen</value>
+  </data>
+  <data name="TaskType_ApplySplitsTask" xml:space="preserve">
+    <value>Aufteilungen anwenden</value>
+  </data>
+  <data name="TaskType_RenameMangaTask" xml:space="preserve">
+    <value>Manga umbenennen</value>
+  </data>
+  <data name="TaskType_MergeMangaTask" xml:space="preserve">
+    <value>Manga zusammenführen</value>
+  </data>
+  <data name="TaskType_DeleteMangaTask" xml:space="preserve">
+    <value>Manga löschen</value>
+  </data>
+  <data name="TaskType_ScanIngestTask" xml:space="preserve">
+    <value>Ingest scannen</value>
+  </data>
+  <data name="TaskType_LibraryIntegrityCheckTask" xml:space="preserve">
+    <value>Bibliotheksintegrität prüfen</value>
+  </data>
+  <data name="TaskType_ApplyImageFiltersTask" xml:space="preserve">
+    <value>Bildfilter anwenden</value>
+  </data>
+  <data name="TaskType_UpdatePerceptualHashesTask" xml:space="preserve">
+    <value>Perzeptuelle Hashes aktualisieren</value>
+  </data>
+  <data name="TaskType_RenameUpscaledChaptersSeriesTask" xml:space="preserve">
+    <value>Hochskalierte Kapitelreihe umbenennen</value>
+  </data>
+  <data name="TaskType_LoggingTask" xml:space="preserve">
+    <value>Protokollierung</value>
+  </data>
+  <data name="Origin_Manual" xml:space="preserve">
+    <value>Manuell</value>
+  </data>
+  <data name="Origin_LibrariesUI" xml:space="preserve">
+    <value>Bibliotheken-Oberfläche</value>
+  </data>
+  <data name="Origin_ChapterListUI" xml:space="preserve">
+    <value>Kapitellisten-Oberfläche</value>
+  </data>
+  <data name="Origin_MangasUI" xml:space="preserve">
+    <value>Manga-Oberfläche</value>
+  </data>
+  <data name="Origin_Watcher" xml:space="preserve">
+    <value>Überwachung</value>
+  </data>
+  <data name="Origin_Periodic" xml:space="preserve">
+    <value>Periodisch</value>
+  </data>
+  <data name="Origin_Recovery" xml:space="preserve">
+    <value>Wiederherstellung</value>
+  </data>
+  <data name="Origin_Internal" xml:space="preserve">
+    <value>Intern</value>
+  </data>
+  <data name="Origin_Ingest" xml:space="preserve">
+    <value>Ingest</value>
+  </data>
+  <data name="Origin_IntegrityCheck" xml:space="preserve">
+    <value>Integritätsprüfung</value>
+  </data>
+  <data name="Origin_SplitDetection" xml:space="preserve">
+    <value>Aufteilungserkennung</value>
+  </data>
+  <data name="Origin_SplitApplication" xml:space="preserve">
+    <value>Aufteilungsanwendung</value>
+  </data>
+  <data name="Origin_SplitsApplied" xml:space="preserve">
+    <value>Aufteilungen angewendet</value>
+  </data>
+  <data name="Origin_ChapterMerge" xml:space="preserve">
+    <value>Kapitelzusammenführung</value>
+  </data>
+  <data name="Origin_ChapterMergeRecovery" xml:space="preserve">
+    <value>Kapitelzusammenführung (Wiederherstellung)</value>
+  </data>
 </root>

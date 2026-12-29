@@ -45,11 +45,44 @@
     <data name="Title_UpdatePerceptualHashesTask" xml:space="preserve">
         <value>知覚ハッシュを更新中</value>
     </data>
+    <data name="Title_ChapterOfManga" xml:space="preserve">
+        <value>{1} の {0}</value>
+    </data>
     <data name="Title_DetectSplitCandidatesTask" xml:space="preserve">
         <value>チャプター {0} の分割候補を検出中</value>
     </data>
+    <data name="Title_DetectSplitCandidatesTask_Resolved" xml:space="preserve">
+        <value>{1} の {0} の分割候補を検出中</value>
+    </data>
     <data name="Title_ApplySplitsTask" xml:space="preserve">
         <value>チャプター {0} の分割を適用中</value>
+    </data>
+    <data name="Title_ApplySplitsTask_Resolved" xml:space="preserve">
+        <value>{1} の {0} の分割を適用中</value>
+    </data>
+    <data name="Title_PrepareRepairTask" xml:space="preserve">
+        <value>修復の準備: {0}</value>
+    </data>
+    <data name="Title_PrepareRepairTask_Chapter" xml:space="preserve">
+        <value>修復の準備 (チャプター {0})</value>
+    </data>
+    <data name="Title_UpscalePagesTask" xml:space="preserve">
+        <value>ページをアップスケール: {0}</value>
+    </data>
+    <data name="Title_UpscalePagesTask_Chapter" xml:space="preserve">
+        <value>ページをアップスケール (チャプター {0})</value>
+    </data>
+    <data name="Title_CommitRepairTask" xml:space="preserve">
+        <value>修復を確定: {0}</value>
+    </data>
+    <data name="Title_CommitRepairTask_Chapter" xml:space="preserve">
+        <value>修復を確定 (チャプター {0})</value>
+    </data>
+    <data name="Title_FinalizeUpscaleTask" xml:space="preserve">
+        <value>アップスケールを最終処理: {0}</value>
+    </data>
+    <data name="Title_FinalizeUpscaleTask_Chapter" xml:space="preserve">
+        <value>アップスケールを最終処理 (チャプター {0})</value>
     </data>
     <data name="Progress_UpscaleTask" xml:space="preserve">
         <value>{0} / {1} ページをアップスケール完了</value>
