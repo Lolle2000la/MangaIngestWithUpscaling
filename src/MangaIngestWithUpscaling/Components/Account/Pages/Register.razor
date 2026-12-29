@@ -71,6 +71,8 @@ else
 }
 
 @code {
+    private static readonly SemaphoreSlim FirstUserRegistrationLock = new(1, 1);
+
     private IEnumerable<IdentityError>? identityErrors;
     private bool singleUserExistsAlready;
     private bool hasExternalLogins;
@@ -105,30 +107,46 @@ else
             return;
         }
 
-        // Re-check on POST to prevent bypassing the single-user restriction via concurrent or forged requests.
-        if (await UserManager.Users.AnyAsync())
+        await FirstUserRegistrationLock.WaitAsync();
+        try
         {
-            singleUserExistsAlready = true;
-            return;
+            // Re-check inside the lock to prevent bypassing the single-user restriction via concurrent requests.
+            if (await UserManager.Users.AnyAsync())
+            {
+                singleUserExistsAlready = true;
+                return;
+            }
+
+            var user = CreateUser();
+
+            await UserStore.SetUserNameAsync(user, Input!.Email, CancellationToken.None);
+            var emailStore = GetEmailStore();
+            await emailStore.SetEmailAsync(user, Input.Email, CancellationToken.None);
+            var result = await UserManager.CreateAsync(user, Input.Password);
+
+            if (!result.Succeeded)
+            {
+                identityErrors = result.Errors;
+                return;
+            }
+
+            // Guard against multi-replica races where two nodes passed AnyAsync simultaneously.
+            if (await UserManager.Users.CountAsync() > 1)
+            {
+                await UserManager.DeleteAsync(user);
+                singleUserExistsAlready = true;
+                return;
+            }
+
+            Logger.LogInformation("User created a new account with password.");
+
+            await SignInManager.SignInAsync(user, isPersistent: false);
+            RedirectManager.RedirectTo(ReturnUrl);
         }
-
-        var user = CreateUser();
-
-        await UserStore.SetUserNameAsync(user, Input!.Email, CancellationToken.None);
-        var emailStore = GetEmailStore();
-        await emailStore.SetEmailAsync(user, Input.Email, CancellationToken.None);
-        var result = await UserManager.CreateAsync(user, Input.Password);
-
-        if (!result.Succeeded)
+        finally
         {
-            identityErrors = result.Errors;
-            return;
+            FirstUserRegistrationLock.Release();
         }
-
-        Logger.LogInformation("User created a new account with password.");
-
-        await SignInManager.SignInAsync(user, isPersistent: false);
-        RedirectManager.RedirectTo(ReturnUrl);
     }
 
     private ApplicationUser CreateUser()

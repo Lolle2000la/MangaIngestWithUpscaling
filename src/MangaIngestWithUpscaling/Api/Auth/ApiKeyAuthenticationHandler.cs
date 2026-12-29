@@ -17,6 +17,7 @@ public class ApiKeyAuthenticationHandler : AuthenticationHandler<AuthenticationS
 {
     private readonly ApplicationDbContext _context;
     private readonly IMemoryCache _cache;
+    private readonly ApiKeyCacheInvalidator? _cacheInvalidator;
     private readonly ApiKeyLastUsedTracker? _lastUsedTracker;
 
     public ApiKeyAuthenticationHandler(
@@ -25,12 +26,14 @@ public class ApiKeyAuthenticationHandler : AuthenticationHandler<AuthenticationS
         UrlEncoder encoder,
         ApplicationDbContext context,
         IMemoryCache cache,
+        ApiKeyCacheInvalidator? cacheInvalidator = null,
         ApiKeyLastUsedTracker? lastUsedTracker = null
     )
         : base(options, logger, encoder)
     {
         _context = context;
         _cache = cache;
+        _cacheInvalidator = cacheInvalidator;
         _lastUsedTracker = lastUsedTracker;
     }
 
@@ -77,6 +80,8 @@ public class ApiKeyAuthenticationHandler : AuthenticationHandler<AuthenticationS
             return AuthenticateResult.Success(cachedTicket);
         }
 
+        long generationBeforeQuery = _cacheInvalidator?.GetGeneration(keyHash) ?? 0;
+
         var apiKey = await _context
             .ApiKeys.AsNoTracking()
             .FirstOrDefaultAsync(k => k.KeyHash == keyHash, Context.RequestAborted);
@@ -93,7 +98,7 @@ public class ApiKeyAuthenticationHandler : AuthenticationHandler<AuthenticationS
             return AuthenticateResult.Fail("Invalid API Key");
         }
 
-        if (apiKey.RevokedAtUtc is not null)
+        if (apiKey.RevokedAtUtc is not null || !apiKey.IsActive)
             return AuthenticateResult.Fail("API Key has been revoked");
 
         if (apiKey.ExpiresAtUtc is not null && apiKey.ExpiresAtUtc <= currentUtc)
@@ -126,7 +131,14 @@ public class ApiKeyAuthenticationHandler : AuthenticationHandler<AuthenticationS
             }
         }
 
-        if (cacheTtl > TimeSpan.Zero)
+        // Only populate the cache if no invalidation occurred while the DB lookup was in flight.
+        if (
+            cacheTtl > TimeSpan.Zero
+            && (
+                _cacheInvalidator is null
+                || _cacheInvalidator.GetGeneration(keyHash) == generationBeforeQuery
+            )
+        )
         {
             _cache.Set(
                 cacheKey,

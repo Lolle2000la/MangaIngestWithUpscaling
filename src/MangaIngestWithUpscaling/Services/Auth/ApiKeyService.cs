@@ -192,6 +192,7 @@ public sealed class ApiKeyService(
         }
 
         cacheInvalidator.Invalidate(apiKey.KeyHash);
+        lastUsedTracker.Remove(id);
         return true;
     }
 

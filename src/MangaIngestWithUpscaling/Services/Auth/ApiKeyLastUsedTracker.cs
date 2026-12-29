@@ -19,17 +19,31 @@ public sealed class ApiKeyLastUsedTracker(
 
     public void RecordUse(int apiKeyId, DateTime utcNow)
     {
-        if (!TryClaimUpdateWindow(apiKeyId, utcNow))
+        if (!TryClaimUpdateWindow(apiKeyId, utcNow, out DateTime? previous))
         {
             return;
         }
 
-        _ = PersistAsync(apiKeyId, utcNow);
+        _ = PersistAsync(apiKeyId, utcNow, previous);
+    }
+
+    internal async Task<bool> RecordUseAsync(
+        int apiKeyId,
+        DateTime utcNow,
+        CancellationToken cancellationToken = default
+    )
+    {
+        if (!TryClaimUpdateWindow(apiKeyId, utcNow, out DateTime? previous))
+        {
+            return false;
+        }
+
+        return await PersistAsync(apiKeyId, utcNow, previous, cancellationToken);
     }
 
     public void Remove(int apiKeyId) => _lastPersistedByKeyId.TryRemove(apiKeyId, out _);
 
-    private bool TryClaimUpdateWindow(int apiKeyId, DateTime utcNow)
+    private bool TryClaimUpdateWindow(int apiKeyId, DateTime utcNow, out DateTime? previous)
     {
         while (true)
         {
@@ -37,6 +51,7 @@ public sealed class ApiKeyLastUsedTracker(
             {
                 if (_lastPersistedByKeyId.TryAdd(apiKeyId, utcNow))
                 {
+                    previous = null;
                     return true;
                 }
 
@@ -45,17 +60,24 @@ public sealed class ApiKeyLastUsedTracker(
 
             if (utcNow - lastPersisted < PersistInterval)
             {
+                previous = lastPersisted;
                 return false;
             }
 
             if (_lastPersistedByKeyId.TryUpdate(apiKeyId, utcNow, lastPersisted))
             {
+                previous = lastPersisted;
                 return true;
             }
         }
     }
 
-    private async Task PersistAsync(int apiKeyId, DateTime utcNow)
+    private async Task<bool> PersistAsync(
+        int apiKeyId,
+        DateTime utcNow,
+        DateTime? previous,
+        CancellationToken cancellationToken = default
+    )
     {
         try
         {
@@ -63,11 +85,26 @@ public sealed class ApiKeyLastUsedTracker(
             var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
             await dbContext
                 .ApiKeys.Where(k => k.Id == apiKeyId)
-                .ExecuteUpdateAsync(s => s.SetProperty(k => k.LastUsedAtUtc, utcNow));
+                .ExecuteUpdateAsync(
+                    s => s.SetProperty(k => k.LastUsedAtUtc, utcNow),
+                    cancellationToken
+                );
+            return true;
         }
         catch (Exception ex)
         {
+            // Restore the previous claim so a transient DB failure does not suppress updates for 5 min.
+            if (previous.HasValue)
+            {
+                _lastPersistedByKeyId.TryUpdate(apiKeyId, previous.Value, utcNow);
+            }
+            else
+            {
+                _lastPersistedByKeyId.TryRemove(new KeyValuePair<int, DateTime>(apiKeyId, utcNow));
+            }
+
             logger.LogDebug(ex, "Failed to update LastUsedAtUtc for API key {ApiKeyId}", apiKeyId);
+            return false;
         }
     }
 }

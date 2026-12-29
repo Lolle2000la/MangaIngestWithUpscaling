@@ -73,6 +73,10 @@
         {
             try
             {
+                // Always read the effective preference/state from the browser so Blazor Server
+                // reconnects (where HttpContextAccessor.HttpContext is null) stay in sync.
+                string browserPref = await JS.InvokeAsync<string>("miwuTheme.getPref");
+                _themePreference = browserPref is "light" or "dark" ? browserPref : "system";
                 bool shouldBeDark = _themePreference switch
                 {
                     "dark" => true,

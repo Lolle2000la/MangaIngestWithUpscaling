@@ -48,9 +48,15 @@ public static class ApiKeyMigration
         {
             string plaintext = row.Key!;
             row.KeyHash = ApiKeyService.HashKey(plaintext);
-            row.KeyPrefix = plaintext.Length > 12 ? plaintext[..12] : plaintext;
+            // Never expose the full value of a short legacy secret as its display prefix.
+            row.KeyPrefix =
+                plaintext.Length <= 16 ? "legacy" : plaintext[..Math.Min(plaintext.Length / 2, 12)];
             row.Name = $"Migrated legacy key #{row.Id}";
             row.Scopes = ApiKeyScopes.WorkerUpscale;
+            if (row.CreatedAt == DateTime.MinValue)
+            {
+                row.CreatedAt = utcNow;
+            }
             // Existing active keys become unexpiring worker:upscale keys so existing remote
             // workers keep working indefinitely after the upgrade.
             row.ExpiresAtUtc = null;

@@ -138,7 +138,7 @@
             ExpirationPreset.Days90 => DateTime.UtcNow.AddDays(90),
             ExpirationPreset.Year1 => DateTime.UtcNow.AddYears(1),
             ExpirationPreset.Custom when _customDate.HasValue =>
-                DateTime.SpecifyKind(_customDate.Value.Date.AddDays(1).AddTicks(-1), DateTimeKind.Utc),
+                DateTime.SpecifyKind(_customDate.Value.Date.AddDays(1).AddSeconds(-1), DateTimeKind.Utc),
             _ => null,
         };
 

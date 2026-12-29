@@ -491,18 +491,14 @@ app.MapGet("/Account/Manage/ApiKeys", () => Results.Redirect("/settings/api-keys
 if (app.Configuration.GetValue<bool>("OIDC:Enabled"))
 {
     app.MapGet("/Account/LoginOidc", (string? returnUrl) =>
-        {
-            string target =
-                !string.IsNullOrEmpty(returnUrl)
-                && returnUrl.StartsWith('/')
-                && !returnUrl.StartsWith("//")
-                    ? returnUrl
-                    : "/";
-            return Results.Challenge(
-                new AuthenticationProperties { RedirectUri = target },
+            Results.Challenge(
+                new AuthenticationProperties
+                {
+                    RedirectUri = ReturnUrlValidator.NormalizeOrDefault(returnUrl),
+                },
                 [OpenIdConnectDefaults.AuthenticationScheme]
-            );
-        })
+            )
+        )
         .AllowAnonymous();
 
     app.MapPost(
@@ -516,7 +512,10 @@ if (app.Configuration.GetValue<bool>("OIDC:Enabled"))
                 await signInManager.SignOutAsync();
                 await context.SignOutAsync(
                     OpenIdConnectDefaults.AuthenticationScheme,
-                    new AuthenticationProperties { RedirectUri = returnUrl ?? "/" }
+                    new AuthenticationProperties
+                    {
+                        RedirectUri = ReturnUrlValidator.NormalizeOrDefault(returnUrl),
+                    }
                 );
             }
         )
