@@ -32,7 +32,10 @@ internal static class LibraryMutationValidation
         && ArchiveFileSafety.IsStrictlyUnderDirectory(targetPath, upscaledRoot)
         && (
             string.IsNullOrWhiteSpace(notUpscaledRoot)
-            || !ArchiveFileSafety.IsSameOrUnderDirectory(targetPath, notUpscaledRoot)
+            || (
+                PhysicalPathResolver.TryResolvePhysicalPath(notUpscaledRoot, out _)
+                && !ArchiveFileSafety.IsSameOrUnderDirectory(targetPath, notUpscaledRoot)
+            )
         )
             ? LibraryMutationScope.NonOriginalOnly
             : LibraryMutationScope.OriginalArchivePaths;

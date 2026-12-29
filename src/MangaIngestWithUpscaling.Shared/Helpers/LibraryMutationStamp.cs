@@ -310,11 +310,11 @@ public sealed class LibraryMutationStamp
     }
 
     /// <summary>
-    ///     Merges two stamps into one over <paramref name="combinedRoots" />. When both carry
+    ///     Merges two stamps into one over <paramref name="combinedRoots" />. When either carries
     ///     separate original-path generations, conflicts are judged against
-    ///     <see cref="OriginalPathGenerations" />; if full <see cref="Generations" /> also agree
-    ///     both maps are preserved, otherwise the merged stamp is original-path-only so callers
-    ///     requiring full mutation generations fail closed.
+    ///     <see cref="OriginalPathGenerations" />; if both full <see cref="Generations" /> maps are
+    ///     non-empty and agree both maps are preserved, otherwise the merged stamp is
+    ///     original-path-only so callers requiring full mutation generations fail closed.
     /// </summary>
     public static bool TryMerge(
         LibraryMutationStamp first,

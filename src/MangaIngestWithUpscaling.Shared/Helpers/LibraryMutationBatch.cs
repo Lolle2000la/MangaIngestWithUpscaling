@@ -21,7 +21,7 @@ public sealed class LibraryMutationBatch : IDisposable, IAsyncDisposable
     private readonly HashSet<string> _coveredGateKeys;
     private readonly LibraryArchiveMutationLease _lease;
 
-    // Guards the three state flags below; public properties read them with volatile semantics.
+    // Guards the five state flags below; public properties read them with volatile semantics.
     private readonly object _stateSync = new();
 
     private int _mutationStarted;

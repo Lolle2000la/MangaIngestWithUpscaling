@@ -213,7 +213,8 @@ internal static class TaskQueuesPageTestHost
             Options.Create(new UpscalerConfig()),
             Substitute.For<ILogger<DistributedUpscaleTaskProcessor>>(),
             Substitute.For<ITaskPersistenceService>(),
-            scheduler
+            scheduler,
+            null
         );
         services.AddSingleton(distributed);
 
