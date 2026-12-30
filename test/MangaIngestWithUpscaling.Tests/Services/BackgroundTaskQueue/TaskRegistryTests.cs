@@ -408,6 +408,43 @@ public class TaskRegistryTests
         Assert.Null(exception);
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task OnJobChanged_KeepsFailedJobInActiveSnapshotUntilTerminalOtherThanFailed()
+    {
+        using ServiceProvider provider = BuildProvider($"TaskRegistryFailed_{Guid.NewGuid()}");
+        var registry = BuildRegistry(provider, out _);
+        await registry.StartAsync(TestContext.Current.CancellationToken);
+
+        var job = new TaskJob
+        {
+            Id = 42,
+            Kind = "Upscale",
+            Status = TaskJobStatus.Processing,
+            CreatedAt = DateTime.UtcNow,
+        };
+        await registry.OnJobChanged(job);
+        Assert.Contains(registry.GetActiveJobsSnapshot(), j => j.Id == 42);
+
+        job.Status = TaskJobStatus.Failed;
+        await registry.OnJobChanged(job);
+        Assert.Contains(registry.GetActiveJobsSnapshot(), j =>
+            j.Id == 42 && j.Status == TaskJobStatus.Failed
+        );
+
+        job.Status = TaskJobStatus.Pending;
+        await registry.OnJobChanged(job);
+        Assert.Contains(registry.GetActiveJobsSnapshot(), j =>
+            j.Id == 42 && j.Status == TaskJobStatus.Pending
+        );
+
+        job.Status = TaskJobStatus.Canceled;
+        await registry.OnJobChanged(job);
+        Assert.DoesNotContain(registry.GetActiveJobsSnapshot(), j => j.Id == 42);
+
+        await registry.StopAsync(TestContext.Current.CancellationToken);
+    }
+
     private static ServiceProvider BuildProvider(string dbName)
     {
         var services = new ServiceCollection();

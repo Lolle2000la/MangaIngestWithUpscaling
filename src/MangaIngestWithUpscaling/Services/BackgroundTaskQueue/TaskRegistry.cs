@@ -406,7 +406,14 @@ public class TaskRegistry : IHostedService, IDisposable
     {
         lock (_registryLock)
         {
-            bool active = job.Status is TaskJobStatus.Pending or TaskJobStatus.Processing;
+            // Keep failed jobs in the active snapshot while they live in memory so they match
+            // _kpiFailedCount on /tasks and remain visible in the Failed section for retry or
+            // clearing (Clear Failed transitions the job out via UpdateJobAggregateStatusAsync).
+            bool active =
+                job.Status
+                is TaskJobStatus.Pending
+                    or TaskJobStatus.Processing
+                    or TaskJobStatus.Failed;
             if (active)
             {
                 _activeJobs[job.Id] = job;
