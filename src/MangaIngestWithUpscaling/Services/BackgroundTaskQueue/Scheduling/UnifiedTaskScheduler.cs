@@ -3105,10 +3105,21 @@ public class UnifiedTaskScheduler : IDisposable
             .ToList();
         if (touchedJobs.Count > 0)
         {
-            // ExecuteDeleteAsync bypasses EF Core's change tracker, so the previously loaded
-            // `rows` instances would otherwise be stitched back into `job.Tasks` by relationship
-            // fix-up inside UpdateJobAggregateStatusAsync — leaving empty ghost TaskJobs behind.
-            dbContext.ChangeTracker.Clear();
+            // ExecuteDeleteAsync bypasses EF Core's change tracker, so detach only the deleted
+            // PersistedTask entries before UpdateJobAggregateStatusAsync reloads job.Tasks —
+            // otherwise EF relationship fix-up stitches the deleted rows back in and leaves empty
+            // ghost TaskJobs behind. Avoid ChangeTracker.Clear() so unrelated tracked entities
+            // stay intact when a caller shares one DbContext instance across scopes (e.g. tests).
+            var removedIdSet = actuallyRemoved.Select(r => r.Id).ToHashSet();
+            foreach (
+                var entry in dbContext
+                    .ChangeTracker.Entries<PersistedTask>()
+                    .Where(e => removedIdSet.Contains(e.Entity.Id))
+                    .ToList()
+            )
+            {
+                entry.State = EntityState.Detached;
+            }
         }
 
         foreach (int jobId in touchedJobs)
