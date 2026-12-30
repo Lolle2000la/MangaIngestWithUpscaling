@@ -296,7 +296,8 @@ public partial class IngestProcessor(
         void QueueScan(Chapter scanChapter)
         {
             int libraryId = scanChapter.Manga?.LibraryId ?? library.Id;
-            string folder = Path.GetDirectoryName(scanChapter.RelativePath) ?? string.Empty;
+            string normalizedRelative = scanChapter.RelativePath.Replace('\\', '/');
+            string folder = Path.GetDirectoryName(normalizedRelative) ?? string.Empty;
             scanTargets.TryAdd((libraryId, folder), scanChapter);
         }
         var upscalerProfileCache = new Dictionary<UpscalerProfileJsonDto, UpscalerProfile>();
@@ -415,9 +416,9 @@ public partial class IngestProcessor(
             List<ProcessedChapterInfo> finalProcessedItems = processedItems;
             ChapterMergeResult? mergeResult = null;
             Exception? workUnitFailure = null;
-            // Chapters placed by earlier work units are already indexed; only this unit's new rows
-            // may be indexed after its save, instead of every chapter in the change tracker.
-            HashSet<Chapter> chaptersBeforeWorkUnit = new(allProcessedChapters);
+            // Track only chapters placed or merged in this work unit (including merges whose
+            // upscaled state was cleared) so pre-existing tracked chapters are never re-hashed.
+            HashSet<Chapter> chaptersToIndexThisUnit = new();
             OperationCanceledException? workUnitCancellation = null;
             var pendingIngestPartDeletions = new List<PendingIngestPartDeletion>();
             // Chapters whose row is still unsaved (State == Added) when an already-upscaled ingest
@@ -1034,6 +1035,7 @@ public partial class IngestProcessor(
                             }
 
                             mergedChapter.Manga = reloadedSeries;
+                            chaptersToIndexThisUnit.Add(mergedChapter);
                             QueueScan(mergedChapter);
                             // A merge that cleared upscaled state recorded RequiresFullUpscale in
                             // the durable journal and the coordinator's post-commit recovery handler
@@ -1679,6 +1681,7 @@ public partial class IngestProcessor(
 
                 seriesEntity.Chapters.Add(chapterEntity);
                 allProcessedChapters.Add(chapterEntity);
+                chaptersToIndexThisUnit.Add(chapterEntity);
 
                 QueueScan(chapterEntity);
 
@@ -1740,6 +1743,7 @@ public partial class IngestProcessor(
 
                         seriesEntity.Chapters.Add(mergedChapterEntity);
                         allProcessedChapters.Add(mergedChapterEntity);
+                        chaptersToIndexThisUnit.Add(mergedChapterEntity);
 
                         // Create and save merge info to database
                         var mergedChapterInfo = new MergedChapterInfo
@@ -1946,11 +1950,7 @@ public partial class IngestProcessor(
 
                 if (pageIndexingService is not null)
                 {
-                    foreach (
-                        var entry in allProcessedChapters
-                            .Where(c => c.Id > 0 && !chaptersBeforeWorkUnit.Contains(c))
-                            .ToList()
-                    )
+                    foreach (var entry in chaptersToIndexThisUnit.Where(c => c.Id > 0).ToList())
                     {
                         string originalPath = entry.NotUpscaledFullPath;
                         if (!string.IsNullOrWhiteSpace(originalPath) && File.Exists(originalPath))

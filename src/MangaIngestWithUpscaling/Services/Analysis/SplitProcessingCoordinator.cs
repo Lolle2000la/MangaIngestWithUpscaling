@@ -13,7 +13,6 @@ using MangaIngestWithUpscaling.Shared.Services.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 using Microsoft.EntityFrameworkCore;
-using NetVips;
 
 namespace MangaIngestWithUpscaling.Services.Analysis;
 

@@ -159,11 +159,22 @@ public sealed class ChapterPageIndexingService(
                 var inFlight = new List<Task>(maxParallelHashes);
 
                 using var ms = new MemoryStream();
+                bool primaryFaulted = false;
                 try
                 {
                     for (int i = 0; i < imageEntries.Count; i++)
                     {
                         cancellationToken.ThrowIfCancellationRequested();
+
+                        // Drain a completed worker before reading the next entry so peak memory
+                        // stays strictly bounded to maxParallelHashes buffers.
+                        if (inFlight.Count >= maxParallelHashes)
+                        {
+                            Task finished = await Task.WhenAny(inFlight);
+                            inFlight.Remove(finished);
+                            await finished;
+                        }
+
                         ZipArchiveEntry entry = imageEntries[i];
                         currentEntryName = entry.FullName;
                         string normalizedEntryName = entry.FullName.Replace('\\', '/');
@@ -239,13 +250,6 @@ public sealed class ChapterPageIndexingService(
                             continue;
                         }
 
-                        if (inFlight.Count >= maxParallelHashes)
-                        {
-                            Task finished = await Task.WhenAny(inFlight);
-                            inFlight.Remove(finished);
-                            await finished;
-                        }
-
                         int pageIndex = i;
                         inFlight.Add(
                             Task.Run(
@@ -263,11 +267,23 @@ public sealed class ChapterPageIndexingService(
                         );
                     }
                 }
+                catch
+                {
+                    primaryFaulted = true;
+                    throw;
+                }
                 finally
                 {
                     if (inFlight.Count > 0)
                     {
-                        await Task.WhenAll(inFlight);
+                        try
+                        {
+                            await Task.WhenAll(inFlight);
+                        }
+                        catch when (primaryFaulted)
+                        {
+                            // Preserve the primary exception already unwinding.
+                        }
                     }
                 }
 
