@@ -512,26 +512,35 @@ button.tq-kpi-card {
 .tq-job-card-processing::after {
     content: "";
     position: absolute;
-    inset: 0;
+    inset-block: 0;
+    inset-inline-start: 0;
+    width: 200%;
     pointer-events: none;
     background: linear-gradient(
-        110deg,
+        105deg,
         transparent 0%,
-        color-mix(in srgb, var(--mud-palette-text-primary) 3.5%, transparent) 25%,
-        transparent 50%,
-        color-mix(in srgb, var(--mud-palette-text-primary) 3.5%, transparent) 75%,
+        transparent 12%,
+        color-mix(in srgb, var(--mud-palette-text-primary) 2%, transparent) 18%,
+        color-mix(in srgb, var(--mud-palette-text-primary) 8%, transparent) 25%,
+        color-mix(in srgb, var(--mud-palette-text-primary) 2%, transparent) 32%,
+        transparent 38%,
+        transparent 62%,
+        color-mix(in srgb, var(--mud-palette-text-primary) 2%, transparent) 68%,
+        color-mix(in srgb, var(--mud-palette-text-primary) 8%, transparent) 75%,
+        color-mix(in srgb, var(--mud-palette-text-primary) 2%, transparent) 82%,
+        transparent 88%,
         transparent 100%
     );
-    background-size: 200% 100%;
-    animation: tq-processing-wave 7s linear infinite;
+    will-change: transform;
+    animation: tq-processing-wave 5s linear infinite;
 }
 
 @keyframes tq-processing-wave {
     from {
-        background-position: 200% 0;
+        transform: translate3d(-50%, 0, 0);
     }
     to {
-        background-position: 0% 0;
+        transform: translate3d(0%, 0, 0);
     }
 }
 
