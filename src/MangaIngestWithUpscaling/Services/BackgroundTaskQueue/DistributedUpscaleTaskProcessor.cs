@@ -229,6 +229,7 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
         // query running state) must never be able to deadlock the processor by calling back in.
         if (canceled != null)
         {
+            _ = scheduler.NotifyExternalTaskChangedAsync(canceled);
             _ = StatusChanged?.Invoke(canceled);
         }
 
@@ -295,6 +296,7 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
 
         task.Status = PersistedTaskStatus.Completed;
         task.ProcessedAt = DateTime.UtcNow;
+        await scheduler.NotifyExternalTaskChangedAsync(task);
         _ = StatusChanged?.Invoke(task);
     }
 
@@ -325,6 +327,7 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
         task.Status = PersistedTaskStatus.Failed;
         task.ProcessedAt = DateTime.UtcNow;
         task.RetryCount++;
+        await scheduler.NotifyExternalTaskChangedAsync(task);
         _ = StatusChanged?.Invoke(task);
     }
 
@@ -844,6 +847,7 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
 
         dbTask.ProcessedAt = time;
         dbTask.Status = PersistedTaskStatus.Completed;
+        await scheduler.NotifyExternalTaskChangedAsync(dbTask);
         _ = StatusChanged?.Invoke(dbTask);
     }
 
@@ -1006,7 +1010,12 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
 
         if (localTask != null)
         {
+            await scheduler.NotifyExternalTaskChangedAsync(localTask);
             _ = StatusChanged?.Invoke(localTask);
+        }
+        else if (failedTask != null && affected > 0)
+        {
+            await scheduler.NotifyExternalTaskChangedAsync(failedTask);
         }
     }
 
@@ -1352,6 +1361,7 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
                 persistedTask.Data.Progress.Total = differences.MissingPages.Count;
                 persistedTask.Data.Progress.Current = 0;
                 // persistedTask.Data.Progress.ProgressUnit = "pages";
+                await scheduler.NotifyExternalTaskChangedAsync(persistedTask);
                 _ = StatusChanged?.Invoke(persistedTask);
 
                 logger.LogInformation(
@@ -1527,6 +1537,7 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
         }
 
         persistedTask.Status = PersistedTaskStatus.Pending;
+        await scheduler.NotifyExternalTaskChangedAsync(persistedTask);
         _ = StatusChanged?.Invoke(persistedTask);
         DeferUpscaleTask(persistedTask, logger);
     }
@@ -1606,6 +1617,7 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
             );
         }
 
+        await scheduler.NotifyExternalTaskChangedAsync(persistedTask);
         _ = StatusChanged?.Invoke(persistedTask);
         return true;
     }

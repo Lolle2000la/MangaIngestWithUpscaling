@@ -670,12 +670,16 @@ public class TaskQueuesCancelPolicyTests : BunitContext
     public async Task TasksPage_RunningCancelRefused_WarnsWithCancelRunningError()
     {
         CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
-        await _host.SeedTaskAsync(
+        // Start the registry (running startup reconciliation) before seeding a live Processing row,
+        // since startup reconciliation legitimately resets stranded Processing rows back to Pending.
+        IRenderedComponent<TaskQueues> page = await RenderPageAsync();
+        PersistedTask seeded = await _host.SeedTaskAsync(
             new RenameMangaTask(1, "New Title", true, "operation-1"),
             PersistedTaskStatus.Processing,
             ct
         );
-        IRenderedComponent<TaskQueues> page = await RenderPageAsync();
+        await TaskQueueUiTestSupport.NotifyTaskChangedAsync(_host.Registry, seeded);
+        TaskQueueUiTestSupport.FlushRegistry(_host.Registry);
         WaitForRow(page, "Rename:operation-1");
 
         // The processor substitute refuses the cancel (its default): the page must warn instead

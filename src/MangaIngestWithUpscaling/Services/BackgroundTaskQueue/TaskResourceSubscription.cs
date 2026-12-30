@@ -221,6 +221,7 @@ internal sealed class ResourceSubscription : ITaskResourceSubscription
 {
     private readonly Action<ResourceSubscription> _onDispose;
     private volatile TaskResourceSnapshot _current;
+    private int _disposed;
 
     internal ResourceSubscription(
         IReadOnlySet<TaskResourceKey> keys,
@@ -244,6 +245,8 @@ internal sealed class ResourceSubscription : ITaskResourceSubscription
 
     internal bool IncludeProgress { get; }
 
+    internal bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
     /// <summary>The snapshot the last change notification compared against.</summary>
     internal TaskResourceSnapshot LastNotified { get; set; }
 
@@ -252,5 +255,13 @@ internal sealed class ResourceSubscription : ITaskResourceSubscription
 
     internal void Publish(TaskResourceSnapshot snapshot) => _current = snapshot;
 
-    public void Dispose() => _onDispose(this);
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
+        _onDispose(this);
+    }
 }

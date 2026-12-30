@@ -320,6 +320,7 @@ else
     // rebuilt from the registry's resource snapshot on every flush that changes the projection.
     private ITaskResourceSubscription? _lockSubscription;
     private TaskResourceEntry? _lockEntry;
+    private volatile bool _disposed;
 
     private bool _mangaLocked => _lockEntry is not null;
 
@@ -374,9 +375,13 @@ else
             upscalerProfiles = await DbContext.UpscalerProfiles.ToListAsync();
         });
 
-        if (notFound)
+        if (notFound || _disposed)
         {
-            NavigationManager.NavigateTo("/mangas");
+            if (notFound && !_disposed)
+            {
+                NavigationManager.NavigateTo("/mangas");
+            }
+
             return;
         }
 
@@ -388,6 +393,13 @@ else
             OnResourceLocksChanged,
             includeProgress: true
         );
+        if (_disposed)
+        {
+            _lockSubscription.Dispose();
+            _lockSubscription = null;
+            return;
+        }
+
         _lockEntry = CurrentLockEntry(_lockSubscription.Current);
     }
 
@@ -400,10 +412,20 @@ else
     {
         // The callback runs on the registry's flush thread, outside the registry lock: marshal
         // into the circuit context and treat a disposed component (navigation) as a no-op.
+        if (_disposed)
+        {
+            return;
+        }
+
         _ = InvokeAsync(async () =>
         {
             try
             {
+                if (_disposed)
+                {
+                    return;
+                }
+
                 TaskResourceEntry? previous = _lockEntry;
                 _lockEntry = CurrentLockEntry(snapshot);
                 StateHasChanged();
@@ -417,6 +439,11 @@ else
                     bool found = await _dbGate.RunAsync(
                         async () => await ReloadPersistedMangaAsync()
                     );
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
                     if (!found)
                     {
                         // A completed delete task removed the row: leave the details view.
@@ -514,7 +541,9 @@ else
 
     public void Dispose()
     {
+        _disposed = true;
         _lockSubscription?.Dispose();
+        _lockSubscription = null;
     }
 
     private void InitializeDraftsFromManga()

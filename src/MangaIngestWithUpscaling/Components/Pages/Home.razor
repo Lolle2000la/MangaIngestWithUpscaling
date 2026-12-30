@@ -8,6 +8,7 @@
 
 @inject IStringLocalizer<Home> Loc
 @inject ITaskQueue TaskQueue
+@inject TaskRegistry TaskRegistry
 @inject IWebHostEnvironment WebHostEnvironment
 
 <PageTitle>@Loc["Home"]</PageTitle>
@@ -87,8 +88,8 @@
                 </MudButton>
 
                 <MudText Typo="Typo.caption" Align="Align.Center">
-                    @Loc["PendingTask"].Value.ToLocalizedQuantity(TaskQueue.GetStandardSnapshot().Count +
-                                        TaskQueue.GetUpscaleSnapshot().Count, CultureInfo.CurrentUICulture)
+                    @Loc["PendingTask"].Value.ToLocalizedQuantity(TaskRegistry.GetStandardSnapshot().Count +
+                                        TaskRegistry.GetUpscaleSnapshot().Count, CultureInfo.CurrentUICulture)
                 </MudText>
 
 
