@@ -127,6 +127,32 @@ public class KeyedAuthorizeRouteViewTests : BunitContext
             KeyedAuthorizeRouteView.BuildRouteKey(routeA),
             KeyedAuthorizeRouteView.BuildRouteKey(routeB)
         );
+
+        var routeNull = new RouteData(
+            typeof(AuthorizedSamplePage),
+            new Dictionary<string, object?> { ["A"] = null }
+        );
+        var routeEmpty = new RouteData(
+            typeof(AuthorizedSamplePage),
+            new Dictionary<string, object?> { ["A"] = "" }
+        );
+        Assert.NotEqual(
+            KeyedAuthorizeRouteView.BuildRouteKey(routeNull),
+            KeyedAuthorizeRouteView.BuildRouteKey(routeEmpty)
+        );
+
+        var routeInjected = new RouteData(
+            typeof(AuthorizedSamplePage),
+            new Dictionary<string, object?> { ["A"] = "1|B=2" }
+        );
+        var routeSplit = new RouteData(
+            typeof(AuthorizedSamplePage),
+            new Dictionary<string, object?> { ["A"] = "1", ["B"] = "2" }
+        );
+        Assert.NotEqual(
+            KeyedAuthorizeRouteView.BuildRouteKey(routeInjected),
+            KeyedAuthorizeRouteView.BuildRouteKey(routeSplit)
+        );
     }
 
     private sealed class TestLayout : LayoutComponentBase

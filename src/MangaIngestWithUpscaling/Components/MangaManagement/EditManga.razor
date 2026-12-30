@@ -388,24 +388,7 @@ else
 
             originalTitle = manga.PrimaryTitle;
             InitializeDraftsFromManga();
-            upscalerProfiles = await DbContext.UpscalerProfiles.ToListAsync();
-            // Keep deleted profiles out of the selectable list so they cannot be newly assigned,
-            // but load an already-referenced deleted profile so the UI shows it and warns that
-            // upscaling falls back to the default until changed or cleared.
-            if (
-                manga.UpscalerProfilePreferenceId is int preferredProfileId
-                && upscalerProfiles.All(p => p.Id != preferredProfileId)
-            )
-            {
-                deletedPreferredProfile = await DbContext
-                    .UpscalerProfiles.IgnoreQueryFilters()
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(p => p.Id == preferredProfileId);
-            }
-            else
-            {
-                deletedPreferredProfile = null;
-            }
+            await LoadUpscalerProfilesAsync(manga);
         });
 
         if (notFound || _disposed)
@@ -685,6 +668,7 @@ else
             manga = reloaded;
             originalTitle = manga.PrimaryTitle;
             InitializeDraftsFromManga();
+            await LoadUpscalerProfilesAsync(manga);
             return true;
         }
         catch (Exception ex)
@@ -695,6 +679,28 @@ else
                 MangaId
             );
             return true;
+        }
+    }
+
+    private async Task LoadUpscalerProfilesAsync(Manga target)
+    {
+        upscalerProfiles = await DbContext.UpscalerProfiles.ToListAsync();
+        // Keep deleted profiles out of the selectable list so they cannot be newly assigned,
+        // but load an already-referenced deleted profile so the UI shows it and warns that
+        // upscaling falls back to the default until changed or cleared.
+        if (
+            target.UpscalerProfilePreferenceId is int preferredProfileId
+            && upscalerProfiles.All(p => p.Id != preferredProfileId)
+        )
+        {
+            deletedPreferredProfile = await DbContext
+                .UpscalerProfiles.IgnoreQueryFilters()
+                .AsNoTracking()
+                .FirstOrDefaultAsync(p => p.Id == preferredProfileId);
+        }
+        else
+        {
+            deletedPreferredProfile = null;
         }
     }
 

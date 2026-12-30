@@ -1475,7 +1475,9 @@ public class RepairService(
 
     private static Dictionary<string, List<string>> IndexFilesByStem(string directory)
     {
-        var byStem = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        // Ordinal matches MetadataHandlingService.AnalyzePageDifferencesAsync so stems differing
+        // only in case on Linux never collide and delete/copy the wrong page.
+        var byStem = new Dictionary<string, List<string>>(StringComparer.Ordinal);
         if (!Directory.Exists(directory))
         {
             return byStem;

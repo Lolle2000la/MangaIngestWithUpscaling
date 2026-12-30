@@ -585,18 +585,23 @@ else
 
     private async Task ReindexAllFilteredAsync()
     {
-        if (_disposed)
+        if (_disposed || _reindexingAll)
         {
             return;
         }
 
-        CancellationToken queryCt = _lifetimeCts.Token;
-        List<ReindexTarget> targets;
+        using var localCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
+        _reindexCts = localCts;
+        CancellationToken ct = localCts.Token;
+
+        _reindexingAll = true;
+        _reindexDone = 0;
+        _reindexTotal = 0;
+        int failedCount = 0;
+        int stillBrokenCount = 0;
         try
         {
-            await using ApplicationDbContext db = await DbContextFactory.CreateDbContextAsync(
-                queryCt
-            );
+            await using ApplicationDbContext db = await DbContextFactory.CreateDbContextAsync(ct);
             var rows = await ApplyFilters(
                     db.ChapterPages.AsNoTracking().Where(p => p.ErrorKind != null)
                 )
@@ -607,15 +612,15 @@ else
                     NotUpscaledRoot = p.Chapter.Manga.Library.NotUpscaledLibraryPath,
                 })
                 .Distinct()
-                .ToListAsync(queryCt);
+                .ToListAsync(ct);
 
-            targets = await Task.Run(
+            List<ReindexTarget> targets = await Task.Run(
                 () =>
                 {
                     var list = new List<ReindexTarget>(rows.Count);
                     foreach (var row in rows)
                     {
-                        queryCt.ThrowIfCancellationRequested();
+                        ct.ThrowIfCancellationRequested();
                         if (string.IsNullOrWhiteSpace(row.NotUpscaledRoot))
                         {
                             continue;
@@ -633,39 +638,20 @@ else
 
                     return list;
                 },
-                queryCt
+                ct
             );
-        }
-        catch (OperationCanceledException) when (_disposed || queryCt.IsCancellationRequested)
-        {
-            return;
-        }
-        catch (Exception ex)
-        {
-            Logger.LogError(ex, "Failed to query broken chapters for re-indexing");
+
+            if (targets.Count == 0)
+            {
+                return;
+            }
+
+            _reindexTotal = targets.Count;
             if (!_disposed)
             {
-                Snackbar.Add(Loc["LoadFailed"], Severity.Error);
+                StateHasChanged();
             }
-            return;
-        }
 
-        if (targets.Count == 0)
-        {
-            return;
-        }
-
-        using var localCts = CancellationTokenSource.CreateLinkedTokenSource(_lifetimeCts.Token);
-        _reindexCts = localCts;
-        CancellationToken ct = localCts.Token;
-
-        _reindexingAll = true;
-        _reindexDone = 0;
-        _reindexTotal = targets.Count;
-        int failedCount = 0;
-        int stillBrokenCount = 0;
-        try
-        {
             foreach (ReindexTarget chapter in targets)
             {
                 ct.ThrowIfCancellationRequested();

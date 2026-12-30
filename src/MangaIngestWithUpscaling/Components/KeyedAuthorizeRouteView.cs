@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Reflection;
 using System.Text;
 using Microsoft.AspNetCore.Authorization;
@@ -45,7 +46,7 @@ public sealed class KeyedAuthorizeRouteView : RouteView
     private void RenderAuthorizedPage(RenderTreeBuilder builder, RouteData routeData)
     {
         Type pageType = routeData.PageType;
-        if (pageType.IsDefined(typeof(AllowAnonymousAttribute), inherit: true))
+        if (pageType.GetCustomAttributes(inherit: true).Any(a => a is IAllowAnonymous))
         {
             RenderKeyedPage(builder, routeData);
             return;
@@ -93,12 +94,14 @@ public sealed class KeyedAuthorizeRouteView : RouteView
 
     internal static string BuildRouteKey(RouteData routeData)
     {
+        string typeName = routeData.PageType.FullName ?? routeData.PageType.Name;
         if (routeData.RouteValues.Count == 0)
         {
-            return routeData.PageType.FullName ?? routeData.PageType.Name;
+            return typeName;
         }
 
-        var sb = new StringBuilder(routeData.PageType.FullName ?? routeData.PageType.Name);
+        var sb = new StringBuilder();
+        sb.Append(typeName.Length).Append(':').Append(typeName);
         foreach (
             KeyValuePair<string, object?> kvp in routeData.RouteValues.OrderBy(
                 x => x.Key,
@@ -106,7 +109,16 @@ public sealed class KeyedAuthorizeRouteView : RouteView
             )
         )
         {
-            sb.Append('|').Append(kvp.Key).Append('=').Append(kvp.Value);
+            sb.Append('|').Append(kvp.Key.Length).Append(':').Append(kvp.Key);
+            if (kvp.Value is null)
+            {
+                sb.Append("=N");
+            }
+            else
+            {
+                string formatted = Convert.ToString(kvp.Value, CultureInfo.InvariantCulture) ?? "";
+                sb.Append("=S").Append(formatted.Length).Append(':').Append(formatted);
+            }
         }
 
         return sb.ToString();
