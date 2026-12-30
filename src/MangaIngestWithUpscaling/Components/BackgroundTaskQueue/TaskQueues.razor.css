@@ -517,9 +517,9 @@ button.tq-kpi-card {
     background: linear-gradient(
         110deg,
         transparent 0%,
-        color-mix(in srgb, var(--mud-palette-info) 5.5%, transparent) 25%,
+        color-mix(in srgb, var(--mud-palette-text-primary) 3.5%, transparent) 25%,
         transparent 50%,
-        color-mix(in srgb, var(--mud-palette-info) 5.5%, transparent) 75%,
+        color-mix(in srgb, var(--mud-palette-text-primary) 3.5%, transparent) 75%,
         transparent 100%
     );
     background-size: 200% 100%;
