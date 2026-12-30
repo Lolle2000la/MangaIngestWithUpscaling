@@ -371,6 +371,107 @@ public class IdleShutdownTests
         );
     }
 
+    [Fact]
+    public void FindUnsetEnvVars_DetectsMissingVarsWithoutExposingValues()
+    {
+        string setVar = $"MIWU_TEST_SET_{Guid.NewGuid():N}";
+        string missingUrlVar = $"MIWU_TEST_MISSING_URL_{Guid.NewGuid():N}";
+        string missingHeaderVar = $"MIWU_TEST_MISSING_HDR_{Guid.NewGuid():N}";
+        string missingBodyVar = $"MIWU_TEST_MISSING_BODY_{Guid.NewGuid():N}";
+        Environment.SetEnvironmentVariable(setVar, "super-secret-value");
+        try
+        {
+            var config = new WorkerConfig
+            {
+                IdleCallbackUrl = $"https://example.test/${missingUrlVar}/${setVar}/",
+                IdleCallbackHeaders = new Dictionary<string, string>
+                {
+                    ["Authorization"] = $"Bearer ${{{missingHeaderVar}}}",
+                    ["X-Ok"] = $"${setVar}",
+                },
+                IdleCallbackBody = $"{{\"token\":\"${missingBodyVar}\"}}",
+            };
+
+            IReadOnlyList<(string Field, string VariableName)> unset =
+                IdleCallbackRunner.FindUnsetEnvVars(config);
+
+            Assert.Contains((nameof(WorkerConfig.IdleCallbackUrl), missingUrlVar), unset);
+            Assert.Contains(
+                ($"{nameof(WorkerConfig.IdleCallbackHeaders)}[Authorization]", missingHeaderVar),
+                unset
+            );
+            Assert.Contains((nameof(WorkerConfig.IdleCallbackBody), missingBodyVar), unset);
+            Assert.DoesNotContain(unset, entry => entry.VariableName == setVar);
+
+            var logger = new CapturingLogger<IdleCallbackRunner>();
+            IdleCallbackRunner.WarnUnsetEnvVars(config, logger);
+
+            Assert.Equal(3, logger.Warnings.Count);
+            Assert.All(logger.Warnings, msg => Assert.DoesNotContain("super-secret-value", msg));
+            Assert.Contains(logger.Warnings, msg => msg.Contains(missingHeaderVar));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(setVar, null);
+        }
+    }
+
+    [Fact]
+    public async Task Runner_NonSuccessResponse_LogsTruncatedResponseBody()
+    {
+        string longBody = "{\"error\":\"not_found\",\"msg\":\"" + new string('x', 700) + "\"}";
+        var handler = new StubHttpMessageHandler(
+            (_, _) =>
+                Task.FromResult(
+                    new HttpResponseMessage(HttpStatusCode.NotFound)
+                    {
+                        Content = new StringContent(longBody, Encoding.UTF8, "application/json"),
+                    }
+                )
+        );
+        var logger = new CapturingLogger<IdleCallbackRunner>();
+
+        var runner = new IdleCallbackRunner(logger, httpMessageHandler: handler);
+        await runner.RunAsync(
+            new WorkerConfig
+            {
+                IdleCallbackUrl = "https://example.test/instances/123/",
+                IdleCallbackMethod = "DELETE",
+                IdleCallbackRetries = 1,
+            },
+            TestContext.Current.CancellationToken
+        );
+
+        string warning = Assert.Single(logger.Warnings);
+        Assert.Contains("404", warning);
+        Assert.Contains("not_found", warning);
+        Assert.Contains("...", warning);
+    }
+
+    private sealed class CapturingLogger<T> : ILogger<T>
+    {
+        public List<string> Warnings { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter
+        )
+        {
+            if (logLevel == LogLevel.Warning)
+            {
+                Warnings.Add(formatter(state, exception));
+            }
+        }
+    }
+
     private sealed class FuncTaskClaimSource(
         Func<CancellationToken, Task<UpscaleTaskDelegationResponse>> handler
     ) : ITaskClaimSource

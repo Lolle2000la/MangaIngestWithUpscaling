@@ -22,6 +22,7 @@ public interface IIdleCallbackRunner
 public sealed partial class IdleCallbackRunner : IIdleCallbackRunner
 {
     private static readonly TimeSpan BaseRetryDelay = TimeSpan.FromSeconds(1);
+    internal const int MaxLoggedResponseBodyLength = 512;
 
     private readonly HttpMessageHandler? _httpMessageHandler;
     private readonly TimeProvider _timeProvider;
@@ -66,6 +67,69 @@ public sealed partial class IdleCallbackRunner : IIdleCallbackRunner
     [GeneratedRegex(@"\$\{(?<braced>[A-Za-z_][A-Za-z0-9_]*)\}|\$(?<bare>[A-Za-z_][A-Za-z0-9_]*)")]
     private static partial Regex EnvVarRegex();
 
+    /// <summary>
+    /// Returns the distinct environment variable names referenced via <c>$VAR</c> or <c>${VAR}</c>
+    /// in the idle HTTP callback URL, header values, or body that are currently unset. Only
+    /// variable names are returned — never values.
+    /// </summary>
+    public static IReadOnlyList<(string Field, string VariableName)> FindUnsetEnvVars(
+        WorkerConfig config
+    )
+    {
+        var unset = new List<(string Field, string VariableName)>();
+        var seen = new HashSet<(string Field, string VariableName)>();
+
+        void Collect(string field, string? input)
+        {
+            if (string.IsNullOrEmpty(input) || !input.Contains('$'))
+            {
+                return;
+            }
+
+            foreach (Match match in EnvVarRegex().Matches(input))
+            {
+                string name = match.Groups["braced"].Success
+                    ? match.Groups["braced"].Value
+                    : match.Groups["bare"].Value;
+                if (Environment.GetEnvironmentVariable(name) is null && seen.Add((field, name)))
+                {
+                    unset.Add((field, name));
+                }
+            }
+        }
+
+        Collect(nameof(WorkerConfig.IdleCallbackUrl), config.IdleCallbackUrl);
+        if (config.IdleCallbackHeaders is not null)
+        {
+            foreach ((string key, string rawValue) in config.IdleCallbackHeaders)
+            {
+                if (!string.IsNullOrWhiteSpace(key))
+                {
+                    Collect($"{nameof(WorkerConfig.IdleCallbackHeaders)}[{key}]", rawValue);
+                }
+            }
+        }
+        Collect(nameof(WorkerConfig.IdleCallbackBody), config.IdleCallbackBody);
+
+        return unset;
+    }
+
+    /// <summary>
+    /// Logs a warning for each unset environment variable referenced by the idle HTTP callback
+    /// configuration. Logs only the field and variable name — never header/body/URL values.
+    /// </summary>
+    public static void WarnUnsetEnvVars(WorkerConfig config, ILogger logger)
+    {
+        foreach ((string field, string variableName) in FindUnsetEnvVars(config))
+        {
+            logger.LogWarning(
+                "Idle HTTP callback {Field} references unset environment variable '{VariableName}'; it will be sent literally.",
+                field,
+                variableName
+            );
+        }
+    }
+
     public async Task RunAsync(WorkerConfig config, CancellationToken cancellationToken)
     {
         int maxAttempts = Math.Max(1, config.IdleCallbackRetries);
@@ -94,6 +158,8 @@ public sealed partial class IdleCallbackRunner : IIdleCallbackRunner
         CancellationToken cancellationToken
     )
     {
+        WarnUnsetEnvVars(config, _logger);
+
         string url = ExpandEnvVars(config.IdleCallbackUrl!.Trim());
         string methodText = string.IsNullOrWhiteSpace(config.IdleCallbackMethod)
             ? "DELETE"
@@ -152,14 +218,33 @@ public sealed partial class IdleCallbackRunner : IIdleCallbackRunner
                     return;
                 }
 
-                _logger.LogWarning(
-                    "Idle HTTP callback attempt {Attempt}/{MaxAttempts} returned non-success status {StatusCode} ({Method} {Url}).",
-                    attempt,
-                    maxAttempts,
-                    (int)response.StatusCode,
-                    methodText,
-                    RedactQuery(url)
+                string responseSnippet = await ReadResponseSnippetAsync(
+                    response,
+                    cancellationToken
                 );
+                if (responseSnippet.Length > 0)
+                {
+                    _logger.LogWarning(
+                        "Idle HTTP callback attempt {Attempt}/{MaxAttempts} returned non-success status {StatusCode} ({Method} {Url}): {ResponseBody}",
+                        attempt,
+                        maxAttempts,
+                        (int)response.StatusCode,
+                        methodText,
+                        RedactQuery(url),
+                        responseSnippet
+                    );
+                }
+                else
+                {
+                    _logger.LogWarning(
+                        "Idle HTTP callback attempt {Attempt}/{MaxAttempts} returned non-success status {StatusCode} ({Method} {Url}).",
+                        attempt,
+                        maxAttempts,
+                        (int)response.StatusCode,
+                        methodText,
+                        RedactQuery(url)
+                    );
+                }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -230,6 +315,34 @@ public sealed partial class IdleCallbackRunner : IIdleCallbackRunner
             {
                 await DelayForRetryAsync(attempt, cancellationToken);
             }
+        }
+    }
+
+    private static async Task<string> ReadResponseSnippetAsync(
+        HttpResponseMessage response,
+        CancellationToken cancellationToken
+    )
+    {
+        try
+        {
+            string body = await response.Content.ReadAsStringAsync(cancellationToken);
+            if (string.IsNullOrWhiteSpace(body))
+            {
+                return string.Empty;
+            }
+
+            string singleLine = body.Replace("\r", " ").Replace("\n", " ").Trim();
+            return singleLine.Length <= MaxLoggedResponseBodyLength
+                ? singleLine
+                : string.Concat(singleLine.AsSpan(0, MaxLoggedResponseBodyLength), "...");
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+            return string.Empty;
         }
     }
 
