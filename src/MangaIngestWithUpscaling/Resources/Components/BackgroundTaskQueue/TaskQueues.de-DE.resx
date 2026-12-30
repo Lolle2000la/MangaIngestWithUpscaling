@@ -649,4 +649,16 @@
   <data name="Error_CancelGroup" xml:space="preserve">
     <value>Abbruch für {0} Auftrag/Aufträge fehlgeschlagen: {1}</value>
   </data>
+  <data name="Action_DeleteAll" xml:space="preserve">
+    <value>Alle löschen</value>
+  </data>
+  <data name="Bulk_Delete" xml:space="preserve">
+    <value>Löschen</value>
+  </data>
+  <data name="Error_DeleteGroup" xml:space="preserve">
+    <value>{0} Auftrag/Aufträge konnten nicht gelöscht werden: {1}</value>
+  </data>
+  <data name="Snackbar_DeletedJobs" xml:space="preserve">
+    <value>{0} Auftrag/Aufträge gelöscht.</value>
+  </data>
 </root>

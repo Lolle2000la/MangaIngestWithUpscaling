@@ -312,6 +312,118 @@ public class TaskQueuesJobsUiTests : BunitContext
         await registry.StopAsync(ct);
     }
 
+    [Fact]
+    public async Task FailedJobCard_ShowsDeleteButtonAndRemovesJobOnClick()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        JSInterop.Mode = JSRuntimeMode.Loose;
+
+        string dbName = $"task-queues-ui-delete-failed-{Guid.NewGuid():N}";
+        var dbServices = new ServiceCollection();
+        dbServices.AddDbContext<ApplicationDbContext>(options =>
+            options.UseInMemoryDatabase(dbName)
+        );
+        await using ServiceProvider dbProvider = dbServices.BuildServiceProvider();
+        IServiceScopeFactory scopeFactory = dbProvider.GetRequiredService<IServiceScopeFactory>();
+
+        Services.AddMudServices();
+        Services.AddSingleton<TimeProvider>(TimeProvider.System);
+        Services.AddSingleton(Substitute.For<IQuietHoursGate>());
+        Services.AddSingleton<IStringLocalizer<TaskQueues>>(new MockStringLocalizer<TaskQueues>());
+        Services.AddSingleton<IStringLocalizer<TaskTable>>(new MockStringLocalizer<TaskTable>());
+        Services.AddSingleton(CreateStubDescriberFactory());
+        Services.AddSingleton(Substitute.For<ILogger<TaskQueues>>());
+        Services.AddSingleton(Substitute.For<ILogger<TaskTable>>());
+
+        var spoolAdmission = new SpoolAdmissionController(() => 0, () => 1_000_000_000);
+        using var scheduler = new UnifiedTaskScheduler(
+            scopeFactory,
+            new TaskDefinitionCatalog(),
+            new TaskHandlerRegistry(),
+            spoolAdmission,
+            NullLogger<UnifiedTaskScheduler>.Instance
+        );
+        var queue = new TaskQueue(scopeFactory, NullLogger<TaskQueue>.Instance, scheduler);
+        var persistence = new TaskPersistenceService(scopeFactory);
+        var dist = new DistributedUpscaleTaskProcessor(
+            queue,
+            scopeFactory,
+            Options.Create(new UpscalerConfig()),
+            NullLogger<DistributedUpscaleTaskProcessor>.Instance,
+            persistence,
+            scheduler
+        );
+        using var registry = new TaskRegistry(
+            scopeFactory,
+            queue,
+            dist,
+            scheduler,
+            NullLogger<TaskRegistry>.Instance
+        );
+        await registry.StartAsync(ct);
+
+        TaskJob job = await scheduler.EnqueueUpscaleJobAsync(
+            chapterId: 77,
+            upscalerProfileId: 1,
+            updateIfProfileNew: false,
+            friendlyEntryName: "Failed Chapter 77",
+            cancellationToken: ct
+        );
+        List<PersistedTask> steps = job.Tasks.OrderBy(t => t.Order).ThenBy(t => t.Id).ToList();
+        using (IServiceScope scope = scopeFactory.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            PersistedTask first = await db.PersistedTasks.SingleAsync(t => t.Id == steps[0].Id, ct);
+            first.Status = PersistedTaskStatus.Failed;
+            first.RetryCount = first.Data.RetryFor;
+            first.ErrorSummary = "Test failure";
+            foreach (PersistedTask later in steps.Skip(1))
+            {
+                PersistedTask row = await db.PersistedTasks.SingleAsync(t => t.Id == later.Id, ct);
+                row.Status = PersistedTaskStatus.Canceled;
+            }
+
+            TaskJob dbJob = await db.TaskJobs.SingleAsync(j => j.Id == job.Id, ct);
+            dbJob.Status = TaskJobStatus.Failed;
+            await db.SaveChangesAsync(ct);
+
+            dbJob = await db
+                .TaskJobs.AsNoTracking()
+                .Include(j => j.Tasks)
+                .SingleAsync(j => j.Id == job.Id, ct);
+            await registry.OnJobChanged(dbJob);
+        }
+
+        Services.AddSingleton(queue);
+        Services.AddSingleton(dist);
+        Services.AddSingleton(registry);
+
+        Render<MudPopoverProvider>();
+        IRenderedComponent<TaskQueues> cut = Render<TaskQueues>();
+
+        cut.WaitForAssertion(() =>
+        {
+            Assert.NotNull(cut.Find($"[data-testid='delete-job-{job.Id}']"));
+            Assert.Empty(cut.FindAll($"[data-testid='cancel-job-{job.Id}']"));
+        });
+
+        await cut.InvokeAsync(() => cut.Find($"[data-testid='delete-job-{job.Id}']").Click());
+
+        cut.WaitForAssertion(() =>
+        {
+            Assert.Empty(cut.FindAll($"[data-testid='active-job-card-{job.Id}']"));
+        });
+
+        using (IServiceScope verifyScope = scopeFactory.CreateScope())
+        {
+            var verify = verifyScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            Assert.False(await verify.TaskJobs.AnyAsync(j => j.Id == job.Id, ct));
+            Assert.False(await verify.PersistedTasks.AnyAsync(t => t.JobId == job.Id, ct));
+        }
+
+        await registry.StopAsync(ct);
+    }
+
     private static ITaskDescriberFactory CreateStubDescriberFactory()
     {
         var describer = Substitute.For<

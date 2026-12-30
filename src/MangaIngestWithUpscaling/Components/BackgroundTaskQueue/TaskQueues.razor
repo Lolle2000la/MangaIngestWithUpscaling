@@ -407,6 +407,17 @@
                                                data-testid="bulk-cancel">
                                         @Loc["Bulk_Cancel"]
                                     </MudButton>
+                                    @if (_activeJobs.Any(j => _selectedJobIds.Contains(j.Id) && CanDeleteJob(j)))
+                                    {
+                                        <MudButton Size="Size.Small"
+                                                   Variant="Variant.Outlined"
+                                                   Color="Color.Error"
+                                                   StartIcon="@Icons.Material.Outlined.DeleteOutline"
+                                                   OnClick="OnBulkDeleteAsync"
+                                                   data-testid="bulk-delete">
+                                            @Loc["Bulk_Delete"]
+                                        </MudButton>
+                                    }
                                     <MudButton Size="Size.Small"
                                                Variant="Variant.Text"
                                                OnClick="ClearSelection">
@@ -833,6 +844,7 @@
                 bool expanded = _expandedActiveJobIds.Contains(job.Id);
                 bool selected = _selectedJobIds.Contains(job.Id);
                 bool canCancel = HasCancellableSteps(job);
+                bool canDelete = CanDeleteJob(job);
                 List<PersistedTask> orderedSteps = job.Tasks.OrderBy(t => t.Order).ThenBy(t => t.Id).ToList();
                 PersistedTask? rep = GetRepresentativeStep(job);
                 PersistedTask? firstPending = orderedSteps.FirstOrDefault(t => t.Status == PersistedTaskStatus.Pending);
@@ -1038,6 +1050,18 @@
                                            data-testid="@($"cancel-job-{job.Id}")" />
                         </MudTooltip>
                     }
+                    @if (canDelete)
+                    {
+                        <MudTooltip Text="@Loc["Action_Delete"]">
+                            <MudIconButton Size="Size.Small"
+                                           Icon="@Icons.Material.Outlined.DeleteOutline"
+                                           Color="Color.Error"
+                                           aria-label="@Loc["Action_Delete"]"
+                                           Class="tq-cancel-btn"
+                                           OnClick="@(() => OnDeleteJobAsync(job))"
+                                           data-testid="@($"delete-job-{job.Id}")" />
+                        </MudTooltip>
+                    }
                 </div>
             </footer>
 
@@ -1086,6 +1110,7 @@
                     j.Tasks.Any(t => t.Status is PersistedTaskStatus.Failed or PersistedTaskStatus.Canceled)
                 );
                 bool canCancelAny = group.Jobs.Any(HasCancellableSteps);
+                bool canDeleteAny = group.Jobs.Any(CanDeleteJob);
                 List<TaskJob> mangaJobs = GetActiveJobsForManga(group.MangaId);
             }
 
@@ -1246,6 +1271,18 @@
                                            data-testid="@($"cancel-group-{group.FirstJobId}")" />
                         </MudTooltip>
                     }
+                    @if (canDeleteAny)
+                    {
+                        <MudTooltip Text="@Loc["Action_DeleteAll"]">
+                            <MudIconButton Size="Size.Small"
+                                           Icon="@Icons.Material.Outlined.DeleteOutline"
+                                           Color="Color.Error"
+                                           aria-label="@Loc["Action_DeleteAll"]"
+                                           Class="tq-cancel-btn"
+                                           OnClick="@(() => OnDeleteGroupJobsAsync(group.Jobs))"
+                                           data-testid="@($"delete-group-{group.FirstJobId}")" />
+                        </MudTooltip>
+                    }
                 </div>
             </footer>
 
@@ -1259,6 +1296,7 @@
                             PersistedTask? itemFirstPending = itemSteps.FirstOrDefault(t => t.Status == PersistedTaskStatus.Pending);
                             PersistedTask? itemFirstFailed = itemSteps.FirstOrDefault(t => t.Status is PersistedTaskStatus.Failed or PersistedTaskStatus.Canceled);
                             bool itemCanCancel = HasCancellableSteps(item);
+                            bool itemCanDelete = CanDeleteJob(item);
                             string? itemWarning = itemSteps.Select(s => s.WaitingReason).FirstOrDefault(w => !string.IsNullOrWhiteSpace(w));
                             string? itemError = itemSteps.Select(s => s.ErrorSummary).FirstOrDefault(e => !string.IsNullOrWhiteSpace(e));
 
@@ -1327,6 +1365,18 @@
                                                            Class="tq-cancel-btn"
                                                            OnClick="@(() => OnCancelJobAsync(item.Id))"
                                                            data-testid="@($"cancel-job-{item.Id}")" />
+                                        </MudTooltip>
+                                    }
+                                    @if (itemCanDelete)
+                                    {
+                                        <MudTooltip Text="@Loc["Action_Delete"]">
+                                            <MudIconButton Size="Size.Small"
+                                                           Icon="@Icons.Material.Outlined.DeleteOutline"
+                                                           Color="Color.Error"
+                                                           aria-label="@Loc["Action_Delete"]"
+                                                           Class="tq-cancel-btn"
+                                                           OnClick="@(() => OnDeleteJobAsync(item))"
+                                                           data-testid="@($"delete-job-{item.Id}")" />
                                         </MudTooltip>
                                     }
                                 </div>
@@ -1486,6 +1536,52 @@
                         {
                             <MudText Typo="Typo.caption" Color="Color.Error">@step.ErrorSummary</MudText>
                         }
+                        <span style="margin-left: auto; display: inline-flex; align-items: center; gap: 2px;">
+                            @if (step.Status == PersistedTaskStatus.Pending && TaskLockingPolicy.CanCancelPending(step))
+                            {
+                                <MudTooltip Text="@Loc["Action_Cancel"]">
+                                    <MudIconButton Size="Size.Small"
+                                                   Icon="@Icons.Material.Outlined.Cancel"
+                                                   Color="Color.Error"
+                                                   aria-label="@Loc["Action_Cancel"]"
+                                                   OnClick="@(() => OnCancelPendingTask(step))"
+                                                   data-testid="@($"cancel-step-{step.Id}")" />
+                                </MudTooltip>
+                            }
+                            else if (step.Status == PersistedTaskStatus.Processing && step.IsCancellable && TaskLockingPolicy.CanCancelRunning(step))
+                            {
+                                <MudTooltip Text="@Loc["Action_Cancel"]">
+                                    <MudIconButton Size="Size.Small"
+                                                   Icon="@Icons.Material.Outlined.Cancel"
+                                                   Color="Color.Error"
+                                                   aria-label="@Loc["Action_Cancel"]"
+                                                   OnClick="@(() => OnCancelRunningTask(step))"
+                                                   data-testid="@($"cancel-step-{step.Id}")" />
+                                </MudTooltip>
+                            }
+                            else if (step.Status is PersistedTaskStatus.Failed or PersistedTaskStatus.Canceled)
+                            {
+                                <MudTooltip Text="@Loc["Action_Retry"]">
+                                    <MudIconButton Size="Size.Small"
+                                                   Icon="@Icons.Material.Filled.Refresh"
+                                                   Color="Color.Warning"
+                                                   aria-label="@Loc["Action_Retry"]"
+                                                   OnClick="@(() => OnRetryFailed(step))"
+                                                   data-testid="@($"retry-step-{step.Id}")" />
+                                </MudTooltip>
+                                @if (TaskLockingPolicy.CanRemove(step))
+                                {
+                                    <MudTooltip Text="@Loc["Action_Delete"]">
+                                        <MudIconButton Size="Size.Small"
+                                                       Icon="@Icons.Material.Outlined.DeleteOutline"
+                                                       Color="Color.Error"
+                                                       aria-label="@Loc["Action_Delete"]"
+                                                       OnClick="@(() => OnDelete(step))"
+                                                       data-testid="@($"delete-step-{step.Id}")" />
+                                    </MudTooltip>
+                                }
+                            }
+                        </span>
                     </div>
                 </div>
             }
@@ -1677,6 +1773,16 @@
                 && t.IsCancellable
                 && TaskLockingPolicy.CanCancelRunning(t)
             )
+        );
+
+    private static bool CanDeleteJob(TaskJob job) =>
+        job.Tasks.Count > 0
+        && job.Tasks.All(t =>
+            t.Status
+                is PersistedTaskStatus.Failed
+                    or PersistedTaskStatus.Canceled
+                    or PersistedTaskStatus.Completed
+            && TaskLockingPolicy.CanRemove(t)
         );
 
     private static Color GetJobStatusColor(TaskJobStatus status) =>
@@ -2178,6 +2284,7 @@
         {
             var failed = _standardTasks
                 .Concat(_upscaleTasks)
+                .Concat(_activeJobs.SelectMany(j => j.Tasks))
                 .Where(x => x.Status == PersistedTaskStatus.Failed)
                 .GroupBy(x => x.Id)
                 .Select(g => g.First())
@@ -2527,6 +2634,97 @@
                 string.Format(Loc["Error_RetryGroup"], failed, firstError ?? string.Empty),
                 Severity.Error
             );
+        }
+    }
+
+    private async Task OnDeleteJobAsync(TaskJob job)
+    {
+        if (!CanDeleteJob(job))
+        {
+            return;
+        }
+
+        try
+        {
+            await TaskQueue.RemoveTasksAsync(job.Tasks);
+            _selectedJobIds.Remove(job.Id);
+            Snackbar.Add(string.Format(Loc["Snackbar_DeletedJobs"], 1), Severity.Info);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to delete job {JobId}", job.Id);
+            Snackbar.Add(string.Format(Loc["Error_DeleteTask"], ex.Message), Severity.Error);
+            StateHasChanged();
+        }
+    }
+
+    private async Task OnBulkDeleteAsync()
+    {
+        List<TaskJob> deletable = _activeJobs
+            .Where(j => _selectedJobIds.Contains(j.Id) && CanDeleteJob(j))
+            .ToList();
+        if (deletable.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            List<PersistedTask> tasks = deletable
+                .SelectMany(j => j.Tasks)
+                .GroupBy(t => t.Id)
+                .Select(g => g.First())
+                .ToList();
+            await TaskQueue.RemoveTasksAsync(tasks);
+            foreach (TaskJob job in deletable)
+            {
+                _selectedJobIds.Remove(job.Id);
+            }
+
+            Snackbar.Add(string.Format(Loc["Snackbar_DeletedJobs"], deletable.Count), Severity.Info);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to delete selected jobs.");
+            Snackbar.Add(
+                string.Format(Loc["Error_DeleteGroup"], deletable.Count, ex.Message),
+                Severity.Error
+            );
+            StateHasChanged();
+        }
+    }
+
+    private async Task OnDeleteGroupJobsAsync(IReadOnlyList<TaskJob> jobs)
+    {
+        List<TaskJob> deletable = jobs.Where(CanDeleteJob).ToList();
+        if (deletable.Count == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            List<PersistedTask> tasks = deletable
+                .SelectMany(j => j.Tasks)
+                .GroupBy(t => t.Id)
+                .Select(g => g.First())
+                .ToList();
+            await TaskQueue.RemoveTasksAsync(tasks);
+            foreach (TaskJob job in deletable)
+            {
+                _selectedJobIds.Remove(job.Id);
+            }
+
+            Snackbar.Add(string.Format(Loc["Snackbar_DeletedJobs"], deletable.Count), Severity.Info);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(ex, "Failed to delete {Count} group job(s).", deletable.Count);
+            Snackbar.Add(
+                string.Format(Loc["Error_DeleteGroup"], deletable.Count, ex.Message),
+                Severity.Error
+            );
+            StateHasChanged();
         }
     }
 
