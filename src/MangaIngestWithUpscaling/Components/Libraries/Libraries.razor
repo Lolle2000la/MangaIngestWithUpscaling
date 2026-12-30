@@ -126,7 +126,7 @@
                             </ChildContent>
                             <TooltipContent>
                                 <MudStack Spacing="0">
-                                    @foreach (var ingestPath in context.IngestPaths.OrderBy(p => p.SortOrder))
+                                    @foreach (var ingestPath in GetSortedIngestPaths(context))
                                     {
                                         <MudText Typo="Typo.caption">@ingestPath.Path</MudText>
                                     }
@@ -219,11 +219,16 @@
     private bool _isDeleting;
     private bool _disposed;
 
-    private static string GetIngestPathsDisplay(Library library)
+    private readonly Dictionary<int, List<LibraryIngestPath>> _sortedIngestPathsByLibrary = new();
+
+    private IReadOnlyList<LibraryIngestPath> GetSortedIngestPaths(Library library) =>
+        _sortedIngestPathsByLibrary.TryGetValue(library.Id, out List<LibraryIngestPath>? paths)
+            ? paths
+            : [];
+
+    private string GetIngestPathsDisplay(Library library)
     {
-        List<LibraryIngestPath> ingestPaths = library
-            .IngestPaths.OrderBy(p => p.SortOrder)
-            .ToList();
+        IReadOnlyList<LibraryIngestPath> ingestPaths = GetSortedIngestPaths(library);
 
         return ingestPaths.Count switch
         {
@@ -253,6 +258,14 @@
             .Include(x => x.MangaSeries)
             .ThenInclude(x => x.Chapters)
             .ToListAsync();
+
+        _sortedIngestPathsByLibrary.Clear();
+        foreach (Library library in LoadedLibraries)
+        {
+            _sortedIngestPathsByLibrary[library.Id] = library
+                .IngestPaths.OrderBy(p => p.SortOrder)
+                .ToList();
+        }
     }
 
     private async Task OnLibraryChanged()

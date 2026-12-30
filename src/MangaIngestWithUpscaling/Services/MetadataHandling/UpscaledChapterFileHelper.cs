@@ -21,7 +21,7 @@ namespace MangaIngestWithUpscaling.Services.MetadataHandling;
 /// stale <c>ComicInfo.xml</c> or an archive stranded under the old title directory; these helpers
 /// reconcile those files without overwriting a valid archive at the canonical target path.
 /// </summary>
-public static class UpscaledChapterFileHelper
+public static partial class UpscaledChapterFileHelper
 {
     /// <summary>
     /// Moves an upscaled archive from <paramref name="sourcePath"/> to <paramref name="targetPath"/>
@@ -1356,12 +1356,8 @@ public static class UpscaledChapterFileHelper
         Converters = { new JsonStringEnumConverter() },
     };
 
-    private static Regex? _chapterNumberFallbackRegex;
-    private static Regex ChapterNumberFallbackRegex =>
-        _chapterNumberFallbackRegex ??= new Regex(
-            @"\d+(?:\.\d+)?",
-            RegexOptions.CultureInvariant | RegexOptions.Compiled
-        );
+    [GeneratedRegex(@"\d+(?:\.\d+)?", RegexOptions.CultureInvariant)]
+    private static partial Regex ChapterNumberFallbackRegex();
 
     /// <summary>
     /// Strongly verifies that the existing upscaled archive at <paramref name="targetPath" /> can
@@ -1793,7 +1789,7 @@ public static class UpscaledChapterFileHelper
             }
 
             var distinctNumbers = new HashSet<decimal>();
-            foreach (Match match in ChapterNumberFallbackRegex.Matches(stem))
+            foreach (Match match in ChapterNumberFallbackRegex().Matches(stem))
             {
                 if (TryNormalizeChapterNumber(match.Value, out decimal parsed))
                 {

@@ -244,4 +244,10 @@
   <data name="CancelRunning_NotFound" xml:space="preserve">
     <value>Der Task existiert nicht mehr in der Warteschlange</value>
   </data>
+  <data name="Label_DeletedProfile" xml:space="preserve">
+    <value>gelöscht</value>
+  </data>
+  <data name="Warning_DeletedProfileFallback" xml:space="preserve">
+    <value>Dieses Upscaler-Profil wurde gelöscht. Neue Upscalings greifen auf die Bibliotheksstandard-Einstellung zurück, bis Sie ein anderes Profil auswählen oder diese Einstellung zurücksetzen.</value>
+  </data>
 </root>
