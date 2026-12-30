@@ -1384,11 +1384,51 @@ public class UnifiedTaskSchedulerTests
             ghostCompletedId = ghostCompleted.Id;
         }
 
+        var notifiedEvictions = new List<int>();
+        sched.JobChanged += job =>
+        {
+            if (job.Status == TaskJobStatus.Canceled)
+            {
+                notifiedEvictions.Add(job.Id);
+            }
+
+            return Task.CompletedTask;
+        };
+
         await sched.ReconcileStartupAsync(ct);
 
         await using ApplicationDbContext verify = await database.CreateContextAsync(ct);
         Assert.True(await verify.TaskJobs.AnyAsync(j => j.Id == realJob.Id, ct));
         Assert.False(await verify.TaskJobs.AnyAsync(j => j.Id == ghostPendingId, ct));
         Assert.False(await verify.TaskJobs.AnyAsync(j => j.Id == ghostCompletedId, ct));
+        Assert.Contains(ghostPendingId, notifiedEvictions);
+        Assert.Contains(ghostCompletedId, notifiedEvictions);
+    }
+
+    [Fact]
+    public async Task CancelJobAsync_MissingJobId_StillNotifiesCanceledToEvictStaleUiCard()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        (ServiceProvider provider, UnifiedTaskScheduler sched, _) = await BuildHarnessAsync(
+            database,
+            ct
+        );
+        await using ServiceProvider providerDispose = provider;
+
+        var evictedIds = new List<int>();
+        sched.JobChanged += job =>
+        {
+            if (job.Status == TaskJobStatus.Canceled)
+            {
+                evictedIds.Add(job.Id);
+            }
+
+            return Task.CompletedTask;
+        };
+
+        await sched.CancelJobAsync(999999, ct);
+
+        Assert.Contains(999999, evictedIds);
     }
 }

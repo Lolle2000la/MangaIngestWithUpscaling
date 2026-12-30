@@ -2219,9 +2219,25 @@ public class UnifiedTaskScheduler : IDisposable
 
         if (tasks.Count == 0)
         {
-            // Clean up empty/ghost jobs that have no remaining tasks.
-            await UpdateJobAggregateStatusAsync(dbContext, jobId, cancellationToken)
+            // Clean up empty/ghost jobs that have no remaining tasks; if already deleted in DB,
+            // still notify listeners so any stale in-memory card in TaskRegistry is evicted.
+            bool exists = await dbContext
+                .TaskJobs.AsNoTracking()
+                .AnyAsync(j => j.Id == jobId, cancellationToken)
                 .ConfigureAwait(false);
+            if (exists)
+            {
+                await UpdateJobAggregateStatusAsync(dbContext, jobId, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                await NotifyJobChangedAsync(
+                        new TaskJob { Id = jobId, Status = TaskJobStatus.Canceled }
+                    )
+                    .ConfigureAwait(false);
+            }
+
             return;
         }
 
@@ -2473,6 +2489,14 @@ public class UnifiedTaskScheduler : IDisposable
 
             dbContext.TaskJobs.RemoveRange(emptyJobs);
             await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            foreach (TaskJob emptyJob in emptyJobs)
+            {
+                // TaskRegistry may have loaded these before startup reconciliation ran; notify as
+                // Canceled so any in-memory cards are evicted immediately.
+                emptyJob.Status = TaskJobStatus.Canceled;
+                await NotifyJobChangedAsync(emptyJob).ConfigureAwait(false);
+            }
+
             _logger.LogInformation(
                 "Pruned {Count} orphaned empty TaskJob row(s) during startup recovery.",
                 emptyJobs.Count
