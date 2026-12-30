@@ -1,8 +1,12 @@
 ﻿@page "/upscaling/profiles/edit/{ProfileId:int}"
+@using MangaIngestWithUpscaling.Data.BackgroundTaskQueue
+@using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling
 @using MangaIngestWithUpscaling.Shared.Data.LibraryManagement
+@using Microsoft.Extensions.DependencyInjection
 @using Microsoft.Extensions.Localization
 
 @inject IDbContextFactory<ApplicationDbContext> DbFactory
+@inject IServiceProvider ServiceProvider
 @inject NavigationManager NavigationManager
 @inject ISnackbar Snackbar
 @inject ILogger<EditUpscalerProfile> Logger
@@ -117,69 +121,96 @@
 
         _isSaving = true;
         int oldProfileId = existingProfile.Id;
+        UnifiedTaskScheduler? scheduler = ServiceProvider.GetService<UnifiedTaskScheduler>();
+        IReadOnlyList<PersistedTask> updatedTasks = [];
         try
         {
-            await using ApplicationDbContext db = await DbFactory.CreateDbContextAsync();
-            await using var transaction = await db.Database.BeginTransactionAsync();
-            // The replacement keeps the original CreatedAt, which the automatic timestamp hook would
-            // otherwise overwrite with "now" for an Added entity; set ModifiedAt explicitly instead.
-            db.SkipTimestampUpdates = true;
-
-            UpscalerProfile? current = await db.UpscalerProfiles.FirstOrDefaultAsync(p =>
-                p.Id == oldProfileId
-            );
-            if (current is null)
+            // Acquire the scheduler's claim gate before opening the DB transaction so concurrent
+            // claims cannot observe a mix of old and new profile ids, and SQLite lock ordering
+            // stays deadlock-free.
+            using (scheduler is not null ? await scheduler.AcquireClaimGateAsync() : null)
             {
-                Logger.LogWarning(
-                    "Upscaler profile {ProfileId} no longer exists when saving",
-                    oldProfileId
+                await using ApplicationDbContext db = await DbFactory.CreateDbContextAsync();
+                await using var transaction = await db.Database.BeginTransactionAsync();
+                // The replacement keeps the original CreatedAt, which the automatic timestamp hook would
+                // otherwise overwrite with "now" for an Added entity; set ModifiedAt explicitly instead.
+                db.SkipTimestampUpdates = true;
+
+                UpscalerProfile? current = await db.UpscalerProfiles.FirstOrDefaultAsync(p =>
+                    p.Id == oldProfileId
                 );
-                Snackbar.Add(Loc["Error_ProfileNotFound"], Severity.Error);
-                NavigationManager.NavigateTo("/upscaling/profiles");
-                return;
+                if (current is null)
+                {
+                    Logger.LogWarning(
+                        "Upscaler profile {ProfileId} no longer exists when saving",
+                        oldProfileId
+                    );
+                    Snackbar.Add(Loc["Error_ProfileNotFound"], Severity.Error);
+                    NavigationManager.NavigateTo("/upscaling/profiles");
+                    return;
+                }
+
+                // The edit is modelled as replacing the profile: the old row is soft-deleted and every
+                // reference is repointed at the new row, all inside one transaction so a failure cannot
+                // leave references pointing at a deleted profile.
+                DateTime now = DateTime.UtcNow;
+                var replacement = new UpscalerProfile
+                {
+                    Name = Profile.Name,
+                    ScalingFactor = Profile.ScalingFactor,
+                    CompressionFormat = Profile.CompressionFormat,
+                    Quality = Profile.Quality,
+                    UpscalerMethod = Profile.UpscalerMethod,
+                    MaxDimensionBeforeUpscaling = Profile.MaxDimensionBeforeUpscaling,
+                    EnableSmartDownscale = Profile.EnableSmartDownscale,
+                    SmartDownscaleThreshold = Profile.SmartDownscaleThreshold,
+                    SmartDownscaleFactor = Profile.SmartDownscaleFactor,
+                    GrayscaleDetectionThreshold = Profile.GrayscaleDetectionThreshold,
+                    CreatedAt = current.CreatedAt,
+                    ModifiedAt = now,
+                };
+
+                db.UpscalerProfiles.Add(replacement);
+                current.Deleted = true;
+                current.ModifiedAt = now;
+                await db.SaveChangesAsync();
+
+                await db
+                    .Libraries.Where(l => l.UpscalerProfileId == oldProfileId)
+                    .ExecuteUpdateAsync(s =>
+                        s.SetProperty(l => l.UpscalerProfileId, replacement.Id)
+                    );
+
+                await db
+                    .MangaSeries.Where(m => m.UpscalerProfilePreferenceId == oldProfileId)
+                    .ExecuteUpdateAsync(s =>
+                        s.SetProperty(m => m.UpscalerProfilePreferenceId, replacement.Id)
+                    );
+
+                await db
+                    .Chapters.Where(c => c.UpscalerProfileId == oldProfileId)
+                    .ExecuteUpdateAsync(s =>
+                        s.SetProperty(c => c.UpscalerProfileId, replacement.Id)
+                    );
+
+                if (scheduler is not null)
+                {
+                    updatedTasks = await scheduler.RepointPendingUpscalerProfileAsync(
+                        db,
+                        oldProfileId,
+                        replacement.Id
+                    );
+                }
+
+                await db.SaveChangesAsync();
+                await transaction.CommitAsync();
             }
 
-            // The edit is modelled as replacing the profile: the old row is soft-deleted and every
-            // reference is repointed at the new row, all inside one transaction so a failure cannot
-            // leave references pointing at a deleted profile.
-            DateTime now = DateTime.UtcNow;
-            var replacement = new UpscalerProfile
+            if (scheduler is not null && updatedTasks.Count > 0)
             {
-                Name = Profile.Name,
-                ScalingFactor = Profile.ScalingFactor,
-                CompressionFormat = Profile.CompressionFormat,
-                Quality = Profile.Quality,
-                UpscalerMethod = Profile.UpscalerMethod,
-                MaxDimensionBeforeUpscaling = Profile.MaxDimensionBeforeUpscaling,
-                EnableSmartDownscale = Profile.EnableSmartDownscale,
-                SmartDownscaleThreshold = Profile.SmartDownscaleThreshold,
-                SmartDownscaleFactor = Profile.SmartDownscaleFactor,
-                GrayscaleDetectionThreshold = Profile.GrayscaleDetectionThreshold,
-                CreatedAt = current.CreatedAt,
-                ModifiedAt = now,
-            };
+                await scheduler.NotifyTasksChangedAsync(updatedTasks);
+            }
 
-            db.UpscalerProfiles.Add(replacement);
-            current.Deleted = true;
-            current.ModifiedAt = now;
-            await db.SaveChangesAsync();
-
-            await db
-                .Libraries.Where(l => l.UpscalerProfileId == oldProfileId)
-                .ExecuteUpdateAsync(s => s.SetProperty(l => l.UpscalerProfileId, replacement.Id));
-
-            await db
-                .MangaSeries.Where(m => m.UpscalerProfilePreferenceId == oldProfileId)
-                .ExecuteUpdateAsync(s =>
-                    s.SetProperty(m => m.UpscalerProfilePreferenceId, replacement.Id)
-                );
-
-            await db
-                .Chapters.Where(c => c.UpscalerProfileId == oldProfileId)
-                .ExecuteUpdateAsync(s => s.SetProperty(c => c.UpscalerProfileId, replacement.Id));
-
-            await db.SaveChangesAsync();
-            await transaction.CommitAsync();
             NavigationManager.NavigateTo("/upscaling/profiles");
         }
         catch (Exception ex)

@@ -514,10 +514,9 @@ public sealed class LocalChapterRepairExecutor(IServiceProvider services)
         var upscaler = services.GetRequiredService<IUpscaler>();
         var repairService = services.GetRequiredService<IRepairService>();
 
-        UpscalerProfile? upscalerProfile = await dbContext.UpscalerProfiles.FirstOrDefaultAsync(
-            p => p.Id == manifest.UpscalerProfileId,
-            cancellationToken
-        );
+        UpscalerProfile? upscalerProfile = await dbContext
+            .UpscalerProfiles.IgnoreQueryFilters()
+            .FirstOrDefaultAsync(p => p.Id == manifest.UpscalerProfileId, cancellationToken);
         if (upscalerProfile is null)
         {
             throw new InvalidOperationException(

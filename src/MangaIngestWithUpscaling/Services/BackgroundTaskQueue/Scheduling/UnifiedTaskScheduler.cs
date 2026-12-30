@@ -3908,6 +3908,149 @@ public class UnifiedTaskScheduler : IDisposable
         return trimmed.Length <= 512 ? trimmed : trimmed[..512];
     }
 
+    private static readonly string[] ProfileTaskTypes =
+    [
+        nameof(UpscaleTask),
+        nameof(UpscalePagesTask),
+        nameof(FinalizeUpscaleTask),
+        nameof(RepairUpscaleTask),
+        nameof(PrepareRepairTask),
+        nameof(CommitRepairTask),
+    ];
+
+    /// <summary>
+    ///     Acquires the scheduler's claim gate so a caller can atomically replace a profile row and
+    ///     repoint pending tasks inside its own database transaction without racing a concurrent
+    ///     claim. Always acquire this <em>before</em> opening a database transaction to preserve
+    ///     lock ordering on single-writer providers (SQLite).
+    /// </summary>
+    public async Task<IDisposable> AcquireClaimGateAsync(
+        CancellationToken cancellationToken = default
+    )
+    {
+        await _claimGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        return new SemaphoreReleaser(_claimGate);
+    }
+
+    /// <summary>
+    ///     Repoints pending upscale/repair tasks (that have not yet started running) from
+    ///     <paramref name="oldProfileId" /> to <paramref name="newProfileId" /> inside the caller's
+    ///     <paramref name="dbContext" /> transaction. Downstream steps whose profile-carrying
+    ///     upstream step is already running or finished are left unchanged so in-flight jobs keep
+    ///     a consistent profile id. Call <see cref="NotifyTasksChangedAsync" /> after committing.
+    /// </summary>
+    public async Task<IReadOnlyList<PersistedTask>> RepointPendingUpscalerProfileAsync(
+        ApplicationDbContext dbContext,
+        int oldProfileId,
+        int newProfileId,
+        CancellationToken cancellationToken = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(dbContext);
+        if (oldProfileId == newProfileId)
+        {
+            return [];
+        }
+
+        List<PersistedTask> pendingTasks = await dbContext
+            .PersistedTasks.Where(t =>
+                t.Status == PersistedTaskStatus.Pending && ProfileTaskTypes.Contains(t.TaskType)
+            )
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        if (pendingTasks.Count == 0)
+        {
+            return [];
+        }
+
+        // Skip any job where a profile-carrying step (e.g. PrepareRepair or UpscalePages) has
+        // already started or finished, checking across the whole job so multi-hop downstream steps
+        // (e.g. PrepareRepair [Completed] -> UpscalePages [Pending] -> CommitRepair [Pending])
+        // stay consistent with the profile captured in the manifest/stage. Non-profile upstream
+        // steps (e.g. ApplySplits [Completed] -> UpscalePages [Pending]) do not block updates.
+        HashSet<int> candidateJobIds = pendingTasks
+            .Where(t => t.JobId.HasValue)
+            .Select(t => t.JobId!.Value)
+            .ToHashSet();
+
+        HashSet<int> startedProfileJobIds =
+            candidateJobIds.Count > 0
+                ? (
+                    await dbContext
+                        .PersistedTasks.AsNoTracking()
+                        .Where(t =>
+                            t.JobId.HasValue
+                            && candidateJobIds.Contains(t.JobId.Value)
+                            && ProfileTaskTypes.Contains(t.TaskType)
+                            && t.Status != PersistedTaskStatus.Pending
+                        )
+                        .Select(t => t.JobId!.Value)
+                        .Distinct()
+                        .ToListAsync(cancellationToken)
+                        .ConfigureAwait(false)
+                ).ToHashSet()
+                : [];
+
+        var updated = new List<PersistedTask>();
+        foreach (PersistedTask task in pendingTasks)
+        {
+            if (task.JobId.HasValue && startedProfileJobIds.Contains(task.JobId.Value))
+            {
+                continue;
+            }
+
+            if (TryRepointTaskProfileId(task.Data, oldProfileId, newProfileId))
+            {
+                // PersistedTask.Data uses a JSON value converter without a ValueComparer, so EF
+                // does not detect in-place property mutations automatically.
+                dbContext.Entry(task).Property(t => t.Data).IsModified = true;
+                updated.Add(task);
+            }
+        }
+
+        return updated;
+    }
+
+    /// <summary>
+    ///     Notifies listeners (e.g. the task dashboard) about tasks updated inside an external
+    ///     transaction after that transaction has committed.
+    /// </summary>
+    public async Task NotifyTasksChangedAsync(IEnumerable<PersistedTask> tasks)
+    {
+        foreach (PersistedTask task in tasks)
+        {
+            await NotifyTaskChangedAsync(task).ConfigureAwait(false);
+        }
+    }
+
+    private static bool TryRepointTaskProfileId(BaseTask data, int oldProfileId, int newProfileId)
+    {
+        switch (data)
+        {
+            case UpscaleTask upscale when upscale.UpscalerProfileId == oldProfileId:
+                upscale.UpscalerProfileId = newProfileId;
+                return true;
+            case UpscalePagesTask upscalePages when upscalePages.UpscalerProfileId == oldProfileId:
+                upscalePages.UpscalerProfileId = newProfileId;
+                return true;
+            case FinalizeUpscaleTask finalize when finalize.UpscalerProfileId == oldProfileId:
+                finalize.UpscalerProfileId = newProfileId;
+                return true;
+            case RepairUpscaleTask repair when repair.UpscalerProfileId == oldProfileId:
+                repair.UpscalerProfileId = newProfileId;
+                return true;
+            case PrepareRepairTask prepare when prepare.UpscalerProfileId == oldProfileId:
+                prepare.UpscalerProfileId = newProfileId;
+                return true;
+            case CommitRepairTask commit when commit.UpscalerProfileId == oldProfileId:
+                commit.UpscalerProfileId = newProfileId;
+                return true;
+            default:
+                return false;
+        }
+    }
+
     private Task NotifyTaskChangedAsync(PersistedTask task)
     {
         Func<PersistedTask, Task>? handler = TaskChanged;
@@ -3928,6 +4071,16 @@ public class UnifiedTaskScheduler : IDisposable
 
     private static TaskCompletionSource NewSignal() =>
         new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private sealed class SemaphoreReleaser(SemaphoreSlim semaphore) : IDisposable
+    {
+        private SemaphoreSlim? _semaphore = semaphore;
+
+        public void Dispose()
+        {
+            Interlocked.Exchange(ref _semaphore, null)?.Release();
+        }
+    }
 
     private sealed class NoOpLease : IDisposable
     {

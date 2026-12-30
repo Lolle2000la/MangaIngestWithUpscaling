@@ -1084,4 +1084,200 @@ public class UnifiedTaskSchedulerTests
             .SingleAsync(t => t.Id == ch10Second.Id, ct);
         Assert.Equal(ch10Second.Order, reloadedSecond.Order);
     }
+
+    [Fact]
+    public async Task RepointPendingUpscalerProfileAsync_UpdatesPendingJobsAndSkipsJobsWithStartedProfileSteps()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        (ServiceProvider provider, UnifiedTaskScheduler sched, _) = await BuildHarnessAsync(
+            database,
+            ct
+        );
+        await using ServiceProvider providerDispose = provider;
+
+        const int oldProfileId = 10;
+        const int newProfileId = 20;
+        const int otherProfileId = 99;
+
+        int pendingUpscaleId;
+        int pendingFinalizeId;
+        int startedUpscaleId;
+        int startedFinalizeId;
+        int afterSplitUpscaleId;
+        int afterSplitFinalizeId;
+        int repairUpscaleId;
+        int repairCommitId;
+        int otherProfileTaskId;
+
+        await using (ApplicationDbContext seed = await database.CreateContextAsync(ct))
+        {
+            var pendingJob = new TaskJob { Kind = "Upscale" };
+            var pendingUpscale = new PersistedTask
+            {
+                Job = pendingJob,
+                TaskType = nameof(UpscalePagesTask),
+                Status = PersistedTaskStatus.Pending,
+                Data = new UpscalePagesTask(1, oldProfileId),
+            };
+            var pendingFinalize = new PersistedTask
+            {
+                Job = pendingJob,
+                TaskType = nameof(FinalizeUpscaleTask),
+                Status = PersistedTaskStatus.Pending,
+                Data = new FinalizeUpscaleTask(1, oldProfileId),
+            };
+
+            var startedJob = new TaskJob { Kind = "Upscale" };
+            var startedUpscale = new PersistedTask
+            {
+                Job = startedJob,
+                TaskType = nameof(UpscalePagesTask),
+                Status = PersistedTaskStatus.Processing,
+                Data = new UpscalePagesTask(2, oldProfileId),
+            };
+            var startedFinalize = new PersistedTask
+            {
+                Job = startedJob,
+                TaskType = nameof(FinalizeUpscaleTask),
+                Status = PersistedTaskStatus.Pending,
+                Data = new FinalizeUpscaleTask(2, oldProfileId),
+            };
+
+            // Non-profile upstream step (ApplySplits) already completed: upscale hasn't run yet.
+            var afterSplitJob = new TaskJob { Kind = "Upscale" };
+            var completedSplit = new PersistedTask
+            {
+                Job = afterSplitJob,
+                TaskType = nameof(ApplySplitsTask),
+                Status = PersistedTaskStatus.Completed,
+                Data = new ApplySplitsTask(),
+            };
+            var afterSplitUpscale = new PersistedTask
+            {
+                Job = afterSplitJob,
+                TaskType = nameof(UpscalePagesTask),
+                Status = PersistedTaskStatus.Pending,
+                Data = new UpscalePagesTask(3, oldProfileId),
+            };
+            var afterSplitFinalize = new PersistedTask
+            {
+                Job = afterSplitJob,
+                TaskType = nameof(FinalizeUpscaleTask),
+                Status = PersistedTaskStatus.Pending,
+                Data = new FinalizeUpscaleTask(3, oldProfileId),
+            };
+
+            // 3-step repair chain where PrepareRepair already completed: CommitRepair must stay on
+            // oldProfileId even though its immediate parent (UpscalePages) is still Pending.
+            var repairJob = new TaskJob { Kind = "RepairUpscale" };
+            var completedPrepare = new PersistedTask
+            {
+                Job = repairJob,
+                TaskType = nameof(PrepareRepairTask),
+                Status = PersistedTaskStatus.Completed,
+                Data = new PrepareRepairTask(4, oldProfileId),
+            };
+            var repairUpscale = new PersistedTask
+            {
+                Job = repairJob,
+                TaskType = nameof(UpscalePagesTask),
+                Status = PersistedTaskStatus.Pending,
+                Data = new UpscalePagesTask(4, oldProfileId, isRepair: true),
+            };
+            var repairCommit = new PersistedTask
+            {
+                Job = repairJob,
+                TaskType = nameof(CommitRepairTask),
+                Status = PersistedTaskStatus.Pending,
+                Data = new CommitRepairTask(4, oldProfileId),
+            };
+
+            var otherJob = new TaskJob { Kind = "Upscale" };
+            var otherProfileTask = new PersistedTask
+            {
+                Job = otherJob,
+                TaskType = nameof(UpscaleTask),
+                Status = PersistedTaskStatus.Pending,
+                Data = new UpscaleTask { ChapterId = 5, UpscalerProfileId = otherProfileId },
+            };
+
+            seed.AddRange(
+                pendingUpscale,
+                pendingFinalize,
+                startedUpscale,
+                startedFinalize,
+                completedSplit,
+                afterSplitUpscale,
+                afterSplitFinalize,
+                completedPrepare,
+                repairUpscale,
+                repairCommit,
+                otherProfileTask
+            );
+            await seed.SaveChangesAsync(ct);
+
+            pendingUpscaleId = pendingUpscale.Id;
+            pendingFinalizeId = pendingFinalize.Id;
+            startedUpscaleId = startedUpscale.Id;
+            startedFinalizeId = startedFinalize.Id;
+            afterSplitUpscaleId = afterSplitUpscale.Id;
+            afterSplitFinalizeId = afterSplitFinalize.Id;
+            repairUpscaleId = repairUpscale.Id;
+            repairCommitId = repairCommit.Id;
+            otherProfileTaskId = otherProfileTask.Id;
+        }
+
+        await using (ApplicationDbContext editDb = await database.CreateContextAsync(ct))
+        {
+            using IDisposable gate = await sched.AcquireClaimGateAsync(ct);
+            IReadOnlyList<PersistedTask> updated = await sched.RepointPendingUpscalerProfileAsync(
+                editDb,
+                oldProfileId,
+                newProfileId,
+                ct
+            );
+            await editDb.SaveChangesAsync(ct);
+            Assert.Equal(4, updated.Count);
+        }
+
+        await using ApplicationDbContext verify = await database.CreateContextAsync(ct);
+        Dictionary<int, PersistedTask> rows = await verify
+            .PersistedTasks.AsNoTracking()
+            .ToDictionaryAsync(t => t.Id, ct);
+
+        Assert.Equal(
+            newProfileId,
+            ((UpscalePagesTask)rows[pendingUpscaleId].Data).UpscalerProfileId
+        );
+        Assert.Equal(
+            newProfileId,
+            ((FinalizeUpscaleTask)rows[pendingFinalizeId].Data).UpscalerProfileId
+        );
+        Assert.Equal(
+            oldProfileId,
+            ((UpscalePagesTask)rows[startedUpscaleId].Data).UpscalerProfileId
+        );
+        Assert.Equal(
+            oldProfileId,
+            ((FinalizeUpscaleTask)rows[startedFinalizeId].Data).UpscalerProfileId
+        );
+        Assert.Equal(
+            newProfileId,
+            ((UpscalePagesTask)rows[afterSplitUpscaleId].Data).UpscalerProfileId
+        );
+        Assert.Equal(
+            newProfileId,
+            ((FinalizeUpscaleTask)rows[afterSplitFinalizeId].Data).UpscalerProfileId
+        );
+        Assert.Equal(
+            oldProfileId,
+            ((UpscalePagesTask)rows[repairUpscaleId].Data).UpscalerProfileId
+        );
+        Assert.Equal(oldProfileId, ((CommitRepairTask)rows[repairCommitId].Data).UpscalerProfileId);
+        Assert.Equal(
+            otherProfileId,
+            ((UpscaleTask)rows[otherProfileTaskId].Data).UpscalerProfileId
+        );
+    }
 }

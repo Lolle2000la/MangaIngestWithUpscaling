@@ -244,10 +244,9 @@ internal static class ChapterMergePostCommitRecoveryCore
         UpscalerProfile? profile = null;
         if (postCommit.UpscalerProfileId is int profileId)
         {
-            profile = await dbContext.UpscalerProfiles.FirstOrDefaultAsync(
-                candidate => candidate.Id == profileId,
-                cancellationToken
-            );
+            profile = await dbContext
+                .UpscalerProfiles.IgnoreQueryFilters()
+                .FirstOrDefaultAsync(candidate => candidate.Id == profileId, cancellationToken);
         }
 
         if (postCommit.UpscalerMetadataPaths.Count > 0)

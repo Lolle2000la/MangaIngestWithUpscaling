@@ -205,10 +205,9 @@ public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
                 return;
             }
 
-            UpscalerProfile? upscalerProfile = await dbContext.UpscalerProfiles.FirstOrDefaultAsync(
-                p => p.Id == stage.UpscalerProfileId,
-                cancellationToken
-            );
+            UpscalerProfile? upscalerProfile = await dbContext
+                .UpscalerProfiles.IgnoreQueryFilters()
+                .FirstOrDefaultAsync(p => p.Id == stage.UpscalerProfileId, cancellationToken);
             if (upscalerProfile is null)
             {
                 throw new InvalidOperationException(
@@ -2872,10 +2871,9 @@ public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
             .Chapters.Include(c => c.Manga)
                 .ThenInclude(m => m.Library)
             .FirstOrDefaultAsync(c => c.Id == request.ChapterId, cancellationToken);
-        UpscalerProfile? profile = await dbContext.UpscalerProfiles.FirstOrDefaultAsync(
-            c => c.Id == request.UpscalerProfileId,
-            cancellationToken
-        );
+        UpscalerProfile? profile = await dbContext
+            .UpscalerProfiles.IgnoreQueryFilters()
+            .FirstOrDefaultAsync(c => c.Id == request.UpscalerProfileId, cancellationToken);
 
         if (chapter?.Manga?.Library is null || profile is null)
         {
