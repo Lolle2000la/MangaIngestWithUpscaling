@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Globalization;
 using System.Reactive.Disposables;
 using AutoRegisterInject;
 using DynamicData;
@@ -201,6 +202,14 @@ public class TaskRegistry : IHostedService, IDisposable
     {
         ArgumentNullException.ThrowIfNull(keys);
         HashSet<TaskResourceKey> keySet = keys.Distinct().ToHashSet();
+        // Capture the caller's (circuit's) culture so callbacks invoked later from the background
+        // flush loop keep rendering in the subscriber's language instead of InvariantCulture.
+        CultureInfo? subscriberCulture = string.IsNullOrEmpty(CultureInfo.CurrentCulture.Name)
+            ? null
+            : CultureInfo.CurrentCulture;
+        CultureInfo? subscriberUiCulture = string.IsNullOrEmpty(CultureInfo.CurrentUICulture.Name)
+            ? null
+            : CultureInfo.CurrentUICulture;
 
         lock (_registryLock)
         {
@@ -213,7 +222,9 @@ public class TaskRegistry : IHostedService, IDisposable
                     onChanged,
                     includeProgress,
                     TaskResourceSnapshot.Empty,
-                    static _ => { }
+                    static _ => { },
+                    subscriberCulture,
+                    subscriberUiCulture
                 );
             }
 
@@ -223,7 +234,9 @@ public class TaskRegistry : IHostedService, IDisposable
                 onChanged,
                 includeProgress,
                 initial,
-                RemoveSubscription
+                RemoveSubscription,
+                subscriberCulture,
+                subscriberUiCulture
             );
             _subscriptions.Add(subscription);
             return subscription;
@@ -555,6 +568,16 @@ public class TaskRegistry : IHostedService, IDisposable
                 continue;
             }
 
+            CultureInfo previousCulture = CultureInfo.CurrentCulture;
+            CultureInfo previousUiCulture = CultureInfo.CurrentUICulture;
+            if (subscription.SubscriberCulture is not null)
+            {
+                CultureInfo.CurrentCulture = subscription.SubscriberCulture;
+            }
+            if (subscription.SubscriberUICulture is not null)
+            {
+                CultureInfo.CurrentUICulture = subscription.SubscriberUICulture;
+            }
             try
             {
                 callback(subscription.Current);
@@ -562,6 +585,11 @@ public class TaskRegistry : IHostedService, IDisposable
             catch (Exception ex)
             {
                 _logger?.LogError(ex, "Task resource subscription callback failed.");
+            }
+            finally
+            {
+                CultureInfo.CurrentCulture = previousCulture;
+                CultureInfo.CurrentUICulture = previousUiCulture;
             }
         }
     }

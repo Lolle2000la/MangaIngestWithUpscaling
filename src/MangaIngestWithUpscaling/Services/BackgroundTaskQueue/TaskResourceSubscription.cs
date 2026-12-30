@@ -1,3 +1,4 @@
+using System.Globalization;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 
@@ -228,7 +229,9 @@ internal sealed class ResourceSubscription : ITaskResourceSubscription
         Action<TaskResourceSnapshot>? onChanged,
         bool includeProgress,
         TaskResourceSnapshot initial,
-        Action<ResourceSubscription> onDispose
+        Action<ResourceSubscription> onDispose,
+        CultureInfo? subscriberCulture = null,
+        CultureInfo? subscriberUiCulture = null
     )
     {
         Keys = keys;
@@ -237,6 +240,8 @@ internal sealed class ResourceSubscription : ITaskResourceSubscription
         _current = initial;
         LastNotified = initial;
         _onDispose = onDispose;
+        SubscriberCulture = subscriberCulture;
+        SubscriberUICulture = subscriberUiCulture;
     }
 
     internal IReadOnlySet<TaskResourceKey> Keys { get; }
@@ -244,6 +249,10 @@ internal sealed class ResourceSubscription : ITaskResourceSubscription
     internal Action<TaskResourceSnapshot>? OnChanged { get; }
 
     internal bool IncludeProgress { get; }
+
+    internal CultureInfo? SubscriberCulture { get; }
+
+    internal CultureInfo? SubscriberUICulture { get; }
 
     internal bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 

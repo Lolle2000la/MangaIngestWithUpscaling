@@ -256,9 +256,13 @@
     }
 
     private CompositeDisposable disposables = new();
+    private CultureInfo _runTimeCulture = CultureInfo.GetCultureInfo("en-US");
 
     protected override void OnInitialized()
     {
+        _runTimeCulture = string.IsNullOrEmpty(CultureInfo.CurrentUICulture.Name)
+            ? CultureInfo.GetCultureInfo("en-US")
+            : CultureInfo.CurrentUICulture;
         NavigationManager.LocationChanged += OnLocationChanged;
 
         _searchSubject
@@ -267,6 +271,8 @@
             {
                 _ = InvokeAsync(async () =>
                 {
+                    CultureInfo.CurrentCulture = _runTimeCulture;
+                    CultureInfo.CurrentUICulture = _runTimeCulture;
                     if (
                         HttpUtility
                             .ParseQueryString(new Uri(NavigationManager.Uri).Query)

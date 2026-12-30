@@ -368,6 +368,66 @@ public class TaskRegistryResourceSubscriptionTests
             CreatedAt = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc),
         };
 
+    [Fact]
+    public async Task SubscribeResources_RestoresSubscriberCultureOnFlush()
+    {
+        using ServiceProvider provider = BuildProvider();
+        using TaskRegistry registry = BuildRegistry(provider);
+
+        var jaJp = System.Globalization.CultureInfo.GetCultureInfo("ja-JP");
+        var previousCulture = System.Globalization.CultureInfo.CurrentCulture;
+        var previousUiCulture = System.Globalization.CultureInfo.CurrentUICulture;
+        string? observedCulture = null;
+        string? observedUiCulture = null;
+        ITaskResourceSubscription subscription;
+        try
+        {
+            System.Globalization.CultureInfo.CurrentCulture = jaJp;
+            System.Globalization.CultureInfo.CurrentUICulture = jaJp;
+            subscription = registry.SubscribeResources([TaskResourceKey.Manga(5)], _ =>
+            {
+                observedCulture = System.Globalization.CultureInfo.CurrentCulture.Name;
+                observedUiCulture = System.Globalization.CultureInfo.CurrentUICulture.Name;
+            });
+        }
+        finally
+        {
+            System.Globalization.CultureInfo.CurrentCulture = System
+                .Globalization
+                .CultureInfo
+                .InvariantCulture;
+            System.Globalization.CultureInfo.CurrentUICulture = System
+                .Globalization
+                .CultureInfo
+                .InvariantCulture;
+        }
+
+        try
+        {
+            using (subscription)
+            {
+                await registry.OnTaskChanged(FailedRow(1, 1));
+                registry.FlushPendingUpdates();
+
+                Assert.Equal("ja-JP", observedCulture);
+                Assert.Equal("ja-JP", observedUiCulture);
+                Assert.Equal(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.CultureInfo.CurrentCulture
+                );
+                Assert.Equal(
+                    System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.CultureInfo.CurrentUICulture
+                );
+            }
+        }
+        finally
+        {
+            System.Globalization.CultureInfo.CurrentCulture = previousCulture;
+            System.Globalization.CultureInfo.CurrentUICulture = previousUiCulture;
+        }
+    }
+
     private static PersistedTask FailedRow(int id, int retryCount) =>
         new()
         {
