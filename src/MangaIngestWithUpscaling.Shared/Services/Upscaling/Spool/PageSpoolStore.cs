@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using MangaIngestWithUpscaling.Shared.Configuration;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -731,10 +732,11 @@ public sealed class PageSpoolStore
 
         try
         {
-            // The move path is only safe when the caller may lose the source anyway: a failed
-            // commit would have to put it back, and a cross-volume move fails anyway. Otherwise
-            // copy, so the source is never at risk.
-            if (deleteSource)
+            // The move path is only safe when the caller may lose the source anyway and both
+            // paths share a device: a failed commit would have to put it back, and .NET's
+            // File.Move swallows EXDEV and silently copies onto tempPath. Otherwise copy directly
+            // with fsync, so the source is never at risk.
+            if (deleteSource && SafeFileMove.AreSameDevice(sourceFilePath, tempPath))
             {
                 try
                 {
@@ -743,7 +745,8 @@ public sealed class PageSpoolStore
                 }
                 catch (IOException)
                 {
-                    // Cross-volume (or a destination clash): fall through to the copy.
+                    // Remove any partial temp left behind so FileMode.CreateNew below succeeds.
+                    PageSpoolFileIo.TryDelete(tempPath);
                 }
             }
 
@@ -795,7 +798,7 @@ public sealed class PageSpoolStore
             {
                 try
                 {
-                    File.Move(tempPath, sourceFilePath, overwrite: true);
+                    SafeFileMove.Move(tempPath, sourceFilePath, overwrite: true, tempTag: "spool");
                 }
                 catch (IOException ex)
                 {
@@ -819,7 +822,7 @@ public sealed class PageSpoolStore
             {
                 try
                 {
-                    File.Move(tempPath, sourceFilePath, overwrite: true);
+                    SafeFileMove.Move(tempPath, sourceFilePath, overwrite: true, tempTag: "spool");
                 }
                 catch (IOException)
                 {

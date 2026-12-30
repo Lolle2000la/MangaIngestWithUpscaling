@@ -272,7 +272,7 @@ public class ImageResizeService(
 
         if (resultExtension == originalExtension)
         {
-            File.Move(resultPath, originalPath, overwrite: true);
+            SafeFileMove.Move(resultPath, originalPath, overwrite: true, tempTag: "resize");
             return originalPath;
         }
 
@@ -290,7 +290,7 @@ public class ImageResizeService(
             } while (File.Exists(targetPath));
         }
 
-        File.Move(resultPath, targetPath);
+        SafeFileMove.Move(resultPath, targetPath, overwrite: false, tempTag: "resize");
         File.Delete(originalPath);
         return targetPath;
     }

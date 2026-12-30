@@ -2651,7 +2651,12 @@ public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
             // copy, preserving the source when anything fails.
             try
             {
-                File.Copy(currentRunStagingPath, targetPath, overwrite: false);
+                SafeFileMove.CopyAtomic(
+                    currentRunStagingPath,
+                    targetPath,
+                    overwrite: false,
+                    tempTag: "relocate"
+                );
                 if (!File.Exists(targetPath))
                 {
                     throw new IOException(
