@@ -2671,7 +2671,7 @@
         {
             try
             {
-                await TaskQueue.RetryAsync(step);
+                await TaskQueue.RetryAsync(UnifiedTaskScheduler.CloneTaskShallow(step));
                 retried++;
             }
             catch (Exception ex)
