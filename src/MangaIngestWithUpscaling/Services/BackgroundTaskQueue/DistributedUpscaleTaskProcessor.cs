@@ -1361,6 +1361,7 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
                 persistedTask.Data.Progress.Total = differences.MissingPages.Count;
                 persistedTask.Data.Progress.Current = 0;
                 // persistedTask.Data.Progress.ProgressUnit = "pages";
+                await scheduler.NotifyExternalTaskChangedAsync(persistedTask);
                 _ = StatusChanged?.Invoke(persistedTask);
 
                 logger.LogInformation(

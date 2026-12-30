@@ -1536,17 +1536,32 @@ public class UnifiedTaskScheduler : IDisposable
                 await NotifyTaskChangedAsync(candidate).ConfigureAwait(false);
                 if (candidate.JobId is int claimedJobId)
                 {
-                    TaskJob? fullJob = await dbContext
-                        .TaskJobs.AsNoTracking()
-                        .Include(j => j.Tasks)
-                            .ThenInclude(t => t.Dependencies)
-                        .Include(j => j.Tasks)
-                            .ThenInclude(t => t.Locks)
-                        .FirstOrDefaultAsync(j => j.Id == claimedJobId, cancellationToken)
-                        .ConfigureAwait(false);
-                    if (fullJob is not null)
+                    // The lease is already committed above: keep the full-job snapshot refresh
+                    // best-effort with CancellationToken.None so a canceled token or transient DB
+                    // error can never throw out of TryClaimForWorkerAsync and strand the lease.
+                    try
                     {
-                        await NotifyJobChangedAsync(fullJob).ConfigureAwait(false);
+                        TaskJob? fullJob = await dbContext
+                            .TaskJobs.AsNoTracking()
+                            .Include(j => j.Tasks)
+                                .ThenInclude(t => t.Dependencies)
+                            .Include(j => j.Tasks)
+                                .ThenInclude(t => t.Locks)
+                            .FirstOrDefaultAsync(j => j.Id == claimedJobId, CancellationToken.None)
+                            .ConfigureAwait(false);
+                        if (fullJob is not null)
+                        {
+                            await NotifyJobChangedAsync(fullJob).ConfigureAwait(false);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(
+                            ex,
+                            "Could not refresh full job snapshot for job {JobId} after committing lease on task {TaskId}.",
+                            claimedJobId,
+                            candidate.Id
+                        );
                     }
                 }
 
@@ -2622,7 +2637,7 @@ public class UnifiedTaskScheduler : IDisposable
                     _trackedJobs.Clear();
                     foreach (TaskJob job in activeJobs)
                     {
-                        _trackedJobs[job.Id] = job;
+                        _trackedJobs[job.Id] = CloneJobSnapshot(job);
                     }
 
                     _trackedTasks.Clear();
@@ -2631,7 +2646,10 @@ public class UnifiedTaskScheduler : IDisposable
                         _trackedTasks[task.Id] = CloneTaskShallow(task);
                     }
 
-                    _activeJobsSnapshot = activeJobs;
+                    _activeJobsSnapshot = _trackedJobs
+                        .Values.OrderByDescending(j => j.CreatedAt)
+                        .ThenByDescending(j => j.Id)
+                        .ToArray();
                     _activeTasksSnapshot = _trackedTasks.Values.ToArray();
                 }
 
@@ -2710,6 +2728,9 @@ public class UnifiedTaskScheduler : IDisposable
         row.AssignedWorkerId = null;
         await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
 
+        // Mirror the persisted transition onto the caller's detached object (expected by existing
+        // queue callers/tests). Shared UI snapshot callers pass a shallow clone so sibling circuits
+        // never observe in-place field mutations mid-render.
         task.Status = PersistedTaskStatus.Pending;
         task.NotBeforeUtc = null;
         task.ErrorSummary = null;
@@ -2779,9 +2800,6 @@ public class UnifiedTaskScheduler : IDisposable
         row.NotBeforeUtc = null;
         await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
 
-        task.Priority = row.Priority;
-        task.Order = row.Order;
-        task.NotBeforeUtc = null;
         await NotifyTaskChangedAsync(row).ConfigureAwait(false);
         SignalWorkAvailable();
     }
@@ -3644,8 +3662,9 @@ public class UnifiedTaskScheduler : IDisposable
             return;
         }
 
-        task.Order = newOrder;
-        await NotifyTaskChangedAsync(task).ConfigureAwait(false);
+        PersistedTask updated = CloneTaskShallow(task);
+        updated.Order = newOrder;
+        await NotifyTaskChangedAsync(updated).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -3786,16 +3805,32 @@ public class UnifiedTaskScheduler : IDisposable
         }
         finally
         {
-            CancellationToken aggregateCt = cancellationToken.IsCancellationRequested
-                ? CancellationToken.None
-                : cancellationToken;
-            foreach (int jobId in touchedJobIds)
+            try
             {
-                await UpdateJobAggregateStatusAsync(dbContext, jobId, aggregateCt)
-                    .ConfigureAwait(false);
+                CancellationToken aggregateCt = cancellationToken.IsCancellationRequested
+                    ? CancellationToken.None
+                    : cancellationToken;
+                foreach (int jobId in touchedJobIds)
+                {
+                    try
+                    {
+                        await UpdateJobAggregateStatusAsync(dbContext, jobId, aggregateCt)
+                            .ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogWarning(
+                            ex,
+                            "Failed to update aggregate status for job {JobId} after replay.",
+                            jobId
+                        );
+                    }
+                }
             }
-
-            SignalWorkAvailable();
+            finally
+            {
+                SignalWorkAvailable();
+            }
         }
     }
 
@@ -4564,7 +4599,7 @@ public class UnifiedTaskScheduler : IDisposable
                     or TaskJobStatus.Failed;
             if (active)
             {
-                _trackedJobs[job.Id] = job;
+                _trackedJobs[job.Id] = CloneJobSnapshot(job);
             }
             else
             {
@@ -4579,6 +4614,65 @@ public class UnifiedTaskScheduler : IDisposable
 
         Func<TaskJob, Task>? handler = JobChanged;
         return handler is null ? Task.CompletedTask : handler(job);
+    }
+
+    /// <summary>
+    ///     Builds a detached snapshot clone of a <see cref="TaskJob" /> graph (including steps,
+    ///     dependencies, and locks) so UI circuits never share mutable or EF-tracked job objects
+    ///     with the scheduler or each other.
+    /// </summary>
+    internal static TaskJob CloneJobSnapshot(TaskJob src)
+    {
+        var copy = new TaskJob
+        {
+            Id = src.Id,
+            Kind = src.Kind,
+            Status = src.Status,
+            Origin = src.Origin,
+            StagingKey = src.StagingKey,
+            CreatedAt = src.CreatedAt,
+            FinishedAt = src.FinishedAt,
+            ErrorSummary = src.ErrorSummary,
+        };
+
+        if (src.Tasks is { Count: > 0 })
+        {
+            var tasks = new List<PersistedTask>(src.Tasks.Count);
+            foreach (PersistedTask step in src.Tasks)
+            {
+                PersistedTask stepCopy = CloneTaskShallow(step);
+                if (step.Dependencies is { Count: > 0 })
+                {
+                    stepCopy.Dependencies = step
+                        .Dependencies.Select(d => new PersistedTaskDependency
+                        {
+                            TaskId = d.TaskId,
+                            DependsOnTaskId = d.DependsOnTaskId,
+                            Condition = d.Condition,
+                        })
+                        .ToList();
+                }
+
+                if (step.Locks is { Count: > 0 })
+                {
+                    stepCopy.Locks = step
+                        .Locks.Select(l => new PersistedTaskLock
+                        {
+                            TaskId = l.TaskId,
+                            ScopeKind = l.ScopeKind,
+                            ScopeId = l.ScopeId,
+                            Mode = l.Mode,
+                        })
+                        .ToList();
+                }
+
+                tasks.Add(stepCopy);
+            }
+
+            copy.Tasks = tasks;
+        }
+
+        return copy;
     }
 
     /// <summary>

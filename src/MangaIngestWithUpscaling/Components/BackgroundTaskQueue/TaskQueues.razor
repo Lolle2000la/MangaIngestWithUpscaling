@@ -1943,12 +1943,27 @@
 
     private void OnWorkerSettingsChanged()
     {
-        RefreshSchedulerState();
-        _ = InvokeAsync(() =>
+        if (_disposed)
         {
-            RestoreCulture();
-            StateHasChanged();
-        });
+            return;
+        }
+
+        try
+        {
+            _ = InvokeAsync(() =>
+            {
+                if (_disposed)
+                {
+                    return;
+                }
+
+                RestoreCulture();
+                RefreshSchedulerState();
+                StateHasChanged();
+            });
+        }
+        catch (ObjectDisposedException) { }
+        catch (InvalidOperationException) { }
     }
 
     private void RestoreCulture()
@@ -2150,13 +2165,21 @@
 
     private void OnJobsOrWorkersChanged()
     {
-        RefreshSchedulerState();
+        if (_disposed)
+        {
+            return;
+        }
+
         ScheduleLookupRefresh(reloadHistory: true);
     }
 
     private void OnTasksChanged()
     {
-        RefreshSchedulerState();
+        if (_disposed)
+        {
+            return;
+        }
+
         ScheduleLookupRefresh(reloadHistory: false);
     }
 
@@ -2164,6 +2187,11 @@
 
     private void ScheduleLookupRefresh(bool reloadHistory)
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         if (reloadHistory)
         {
             Interlocked.Exchange(ref _historyReloadPending, 1);
@@ -2175,36 +2203,55 @@
             return;
         }
 
-        _ = InvokeAsync(async () =>
+        try
         {
-            try
+            _ = InvokeAsync(async () =>
             {
-                while (Interlocked.Exchange(ref _lookupRefreshPending, 0) == 1)
+                try
                 {
-                    bool shouldReloadHistory =
-                        Interlocked.Exchange(ref _historyReloadPending, 0) == 1;
-                    RestoreCulture();
-                    await RefreshMangaLookupAsync();
-                    ReconcileExpandedGroups();
-                    StateHasChanged();
-                    if (shouldReloadHistory)
+                    while (!_disposed && Interlocked.Exchange(ref _lookupRefreshPending, 0) == 1)
                     {
-                        await ReloadHistoryAsync();
+                        bool shouldReloadHistory =
+                            Interlocked.Exchange(ref _historyReloadPending, 0) == 1;
+                        RestoreCulture();
+                        RefreshSchedulerState();
+                        await RefreshMangaLookupAsync();
+                        if (_disposed)
+                        {
+                            return;
+                        }
+
+                        ReconcileExpandedGroups();
+                        StateHasChanged();
+                        if (shouldReloadHistory)
+                        {
+                            await ReloadHistoryAsync();
+                        }
                     }
                 }
-            }
-            finally
-            {
-                Interlocked.Exchange(ref _lookupRefreshRunning, 0);
-            }
+                catch (ObjectDisposedException) { }
+                catch (InvalidOperationException) { }
+                finally
+                {
+                    Interlocked.Exchange(ref _lookupRefreshRunning, 0);
+                }
 
-            // Re-check after clearing the running flag so an event arriving between the loop
-            // exit and finally cannot be stranded.
-            if (Volatile.Read(ref _lookupRefreshPending) == 1)
-            {
-                ScheduleLookupRefresh(reloadHistory: false);
-            }
-        });
+                // Re-check after clearing the running flag so an event arriving between the loop
+                // exit and finally cannot be stranded.
+                if (!_disposed && Volatile.Read(ref _lookupRefreshPending) == 1)
+                {
+                    ScheduleLookupRefresh(reloadHistory: false);
+                }
+            });
+        }
+        catch (ObjectDisposedException)
+        {
+            Interlocked.Exchange(ref _lookupRefreshRunning, 0);
+        }
+        catch (InvalidOperationException)
+        {
+            Interlocked.Exchange(ref _lookupRefreshRunning, 0);
+        }
     }
 
     private QuietHoursState CurrentQuietState() => QuietHours.Current;
@@ -2216,6 +2263,11 @@
         {
             while (await timer.WaitForNextTickAsync(cancellationToken))
             {
+                if (_disposed)
+                {
+                    return;
+                }
+
                 QuietHoursState current = CurrentQuietState();
                 if (current == _quietState)
                 {
@@ -2225,6 +2277,11 @@
                 _quietState = current;
                 await InvokeAsync(() =>
                 {
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
                     RestoreCulture();
                     StateHasChanged();
                 });
@@ -2234,6 +2291,8 @@
         {
             // Navigated away or disposed.
         }
+        catch (ObjectDisposedException) { }
+        catch (InvalidOperationException) { }
     }
 
     public async ValueTask DisposeAsync()
@@ -2319,7 +2378,7 @@
     {
         try
         {
-            await TaskQueue.RetryAsync(task);
+            await TaskQueue.RetryAsync(UnifiedTaskScheduler.CloneTaskShallow(task));
         }
         catch (Exception ex)
         {
@@ -2397,7 +2456,7 @@
     {
         try
         {
-            await TaskQueue.MoveToFrontAsync(task);
+            await TaskQueue.MoveToFrontAsync(UnifiedTaskScheduler.CloneTaskShallow(task));
         }
         catch (Exception ex)
         {

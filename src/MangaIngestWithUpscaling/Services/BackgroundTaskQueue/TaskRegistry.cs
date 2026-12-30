@@ -544,6 +544,11 @@ public class TaskRegistry : IHostedService, IDisposable
     {
         foreach (ResourceSubscription subscription in subscriptionsToNotify)
         {
+            if (subscription.IsDisposed)
+            {
+                continue;
+            }
+
             Action<TaskResourceSnapshot>? callback = subscription.OnChanged;
             if (callback is null)
             {
