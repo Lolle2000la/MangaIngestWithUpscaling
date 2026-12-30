@@ -78,7 +78,12 @@
                 ScalingFactor = existingProfile.ScalingFactor,
                 CompressionFormat = existingProfile.CompressionFormat,
                 Quality = existingProfile.Quality,
-                UpscalerMethod = existingProfile.UpscalerMethod
+                UpscalerMethod = existingProfile.UpscalerMethod,
+                MaxDimensionBeforeUpscaling = existingProfile.MaxDimensionBeforeUpscaling,
+                EnableSmartDownscale = existingProfile.EnableSmartDownscale,
+                SmartDownscaleThreshold = existingProfile.SmartDownscaleThreshold,
+                SmartDownscaleFactor = existingProfile.SmartDownscaleFactor,
+                GrayscaleDetectionThreshold = existingProfile.GrayscaleDetectionThreshold,
             };
         }
         else

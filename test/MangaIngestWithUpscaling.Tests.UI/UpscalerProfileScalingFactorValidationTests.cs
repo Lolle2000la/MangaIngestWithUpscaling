@@ -209,6 +209,60 @@ public class UpscalerProfileScalingFactorValidationTests : BunitContext
         Assert.False(stored.Deleted);
     }
 
+    [Fact]
+    public async Task EditUpscalerProfile_LoadsAndPreservesPreprocessingOverrides()
+    {
+        UseFactory();
+        int profileId;
+        await using (ApplicationDbContext seedDb = await _database.CreateContextAsync(Ct))
+        {
+            UpscalerProfile seeded = new()
+            {
+                Name = "Override Profile",
+                ScalingFactor = ScaleFactor.TwoX,
+                CompressionFormat = CompressionFormat.Avif,
+                Quality = 85,
+                MaxDimensionBeforeUpscaling = 4000,
+                EnableSmartDownscale = true,
+                SmartDownscaleThreshold = 14.5,
+                SmartDownscaleFactor = 0.65,
+                GrayscaleDetectionThreshold = 6.0,
+            };
+            seedDb.UpscalerProfiles.Add(seeded);
+            await seedDb.SaveChangesAsync(Ct);
+            profileId = seeded.Id;
+        }
+
+        IRenderedComponent<EditUpscalerProfile> component = Render<EditUpscalerProfile>(
+            parameters => parameters.Add(p => p.ProfileId, profileId)
+        );
+        component.WaitForAssertion(() =>
+        {
+            UpscalerProfile loaded = component.Instance.Profile;
+            Assert.Equal("Override Profile", loaded.Name);
+            Assert.Equal(4000, loaded.MaxDimensionBeforeUpscaling);
+            Assert.True(loaded.EnableSmartDownscale);
+            Assert.Equal(14.5, loaded.SmartDownscaleThreshold);
+            Assert.Equal(0.65, loaded.SmartDownscaleFactor);
+            Assert.Equal(6.0, loaded.GrayscaleDetectionThreshold);
+        });
+
+        await SetProfileNameAsync(component, "Renamed Override Profile");
+        component.WaitForAssertion(() => Assert.False(SaveButtonOf(component).Instance.Disabled));
+        await component.InvokeAsync(() =>
+            SaveButtonOf(component).Instance.OnClick.InvokeAsync(new MouseEventArgs())
+        );
+
+        await using ApplicationDbContext verifyDb = await _database.CreateContextAsync(Ct);
+        UpscalerProfile saved = await verifyDb.UpscalerProfiles.SingleAsync(p => !p.Deleted, Ct);
+        Assert.Equal("Renamed Override Profile", saved.Name);
+        Assert.Equal(4000, saved.MaxDimensionBeforeUpscaling);
+        Assert.True(saved.EnableSmartDownscale);
+        Assert.Equal(14.5, saved.SmartDownscaleThreshold);
+        Assert.Equal(0.65, saved.SmartDownscaleFactor);
+        Assert.Equal(6.0, saved.GrayscaleDetectionThreshold);
+    }
+
     private async Task<int> CountProfilesAsync()
     {
         await using ApplicationDbContext db = await _database.CreateContextAsync(Ct);
