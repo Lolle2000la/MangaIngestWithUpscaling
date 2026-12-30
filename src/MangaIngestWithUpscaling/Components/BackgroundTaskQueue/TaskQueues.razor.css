@@ -515,23 +515,23 @@ button.tq-kpi-card {
     inset: 0;
     pointer-events: none;
     background: linear-gradient(
-        105deg,
-        transparent 25%,
-        color-mix(in srgb, var(--mud-palette-info) 11%, transparent) 50%,
-        transparent 75%
+        110deg,
+        transparent 0%,
+        color-mix(in srgb, var(--mud-palette-info) 5.5%, transparent) 25%,
+        transparent 50%,
+        color-mix(in srgb, var(--mud-palette-info) 5.5%, transparent) 75%,
+        transparent 100%
     );
-    transform: translateX(-100%);
-    animation: tq-processing-wave 4.2s ease-in-out infinite;
+    background-size: 200% 100%;
+    animation: tq-processing-wave 7s linear infinite;
 }
 
 @keyframes tq-processing-wave {
-    0%,
-    10% {
-        transform: translateX(-100%);
+    from {
+        background-position: 200% 0;
     }
-    70%,
-    100% {
-        transform: translateX(100%);
+    to {
+        background-position: 0% 0;
     }
 }
 
