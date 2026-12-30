@@ -372,6 +372,8 @@
     private HashSet<int> _highlightedTaskIds = [];
     private GraphNode? _selectedNode;
     private int _totalClusterCount;
+    private Dictionary<int, List<int>> _incomingEdges = new();
+    private Dictionary<int, List<int>> _outgoingEdges = new();
     private int _canvasWidth = 640;
     private int _canvasHeight = 200;
 
@@ -404,31 +406,37 @@
 
         _highlightedTaskIds.Add(selectedId);
 
-        // Traverse upstream
+        // Traverse upstream using precomputed adjacency lists (O(V + E))
         var queue = new Queue<int>();
         queue.Enqueue(selectedId);
         while (queue.Count > 0)
         {
             int current = queue.Dequeue();
-            foreach (GraphEdge edge in _visibleEdges)
+            if (_incomingEdges.TryGetValue(current, out List<int>? parents))
             {
-                if (edge.ToTaskId == current && _highlightedTaskIds.Add(edge.FromTaskId))
+                foreach (int fromId in parents)
                 {
-                    queue.Enqueue(edge.FromTaskId);
+                    if (_highlightedTaskIds.Add(fromId))
+                    {
+                        queue.Enqueue(fromId);
+                    }
                 }
             }
         }
 
-        // Traverse downstream
+        // Traverse downstream using precomputed adjacency lists (O(V + E))
         queue.Enqueue(selectedId);
         while (queue.Count > 0)
         {
             int current = queue.Dequeue();
-            foreach (GraphEdge edge in _visibleEdges)
+            if (_outgoingEdges.TryGetValue(current, out List<int>? children))
             {
-                if (edge.FromTaskId == current && _highlightedTaskIds.Add(edge.ToTaskId))
+                foreach (int toId in children)
                 {
-                    queue.Enqueue(edge.ToTaskId);
+                    if (_highlightedTaskIds.Add(toId))
+                    {
+                        queue.Enqueue(toId);
+                    }
                 }
             }
         }
@@ -670,7 +678,33 @@
             _visibleEdges.Add(new GraphEdge(holderId, waiterId, EdgeKind.LockWait, path, tooltip));
         }
 
+        RebuildAdjacencyLists();
         UpdateSelectionHighlight();
+    }
+
+    private void RebuildAdjacencyLists()
+    {
+        var incoming = new Dictionary<int, List<int>>();
+        var outgoing = new Dictionary<int, List<int>>();
+        foreach (GraphEdge edge in _visibleEdges)
+        {
+            if (!incoming.TryGetValue(edge.ToTaskId, out List<int>? parents))
+            {
+                parents = [];
+                incoming[edge.ToTaskId] = parents;
+            }
+            parents.Add(edge.FromTaskId);
+
+            if (!outgoing.TryGetValue(edge.FromTaskId, out List<int>? children))
+            {
+                children = [];
+                outgoing[edge.FromTaskId] = children;
+            }
+            children.Add(edge.ToTaskId);
+        }
+
+        _incomingEdges = incoming;
+        _outgoingEdges = outgoing;
     }
 
     private static Dictionary<int, int> ComputeTopologicalDepths(List<PersistedTask> steps)

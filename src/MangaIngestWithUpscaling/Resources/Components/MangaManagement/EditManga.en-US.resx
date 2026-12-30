@@ -244,4 +244,10 @@
   <data name="CancelRunning_NotFound" xml:space="preserve">
     <value>The task no longer exists in the queue</value>
   </data>
+  <data name="Label_DeletedProfile" xml:space="preserve">
+    <value>deleted</value>
+  </data>
+  <data name="Warning_DeletedProfileFallback" xml:space="preserve">
+    <value>This upscaler profile was deleted. New upscales fall back to the library default until you select another profile or clear this setting.</value>
+  </data>
 </root>

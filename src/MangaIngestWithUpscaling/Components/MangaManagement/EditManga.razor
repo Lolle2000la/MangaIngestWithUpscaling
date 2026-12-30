@@ -78,11 +78,26 @@
                                 HelperText="@Loc["Helper_UpscalerProfile"]" Variant="Variant.Outlined"
                                 Disabled="@(_mangaLocked || _isSaving)">
                                 <MudSelectItem T="int?" Value="@((int?)null)">@Loc["Option_None"]</MudSelectItem>
+                                @if (deletedPreferredProfile is not null)
+                                {
+                                    <MudSelectItem T="int?" Value="@deletedPreferredProfile.Id" Disabled="true">
+                                        @deletedPreferredProfile.Name (@Loc["Label_DeletedProfile"])
+                                    </MudSelectItem>
+                                }
                                 @foreach (var profile in upscalerProfiles)
                                 {
                                     <MudSelectItem T="int?" Value="@profile.Id">@profile.Name</MudSelectItem>
                                 }
                             </MudSelect>
+                            @if (
+                                deletedPreferredProfile is not null
+                                && editUpscalerProfilePreferenceId == deletedPreferredProfile.Id
+                            )
+                            {
+                                <MudAlert Severity="Severity.Warning" Variant="Variant.Text" Class="mt-2">
+                                    @Loc["Warning_DeletedProfileFallback"]
+                                </MudAlert>
+                            }
                         </MudItem>
 
                         <MudItem md="6" xs="12">
@@ -306,6 +321,7 @@ else
     private string newTitle = string.Empty;
     private bool addOldTitleToOtherTitles = true;
     private List<UpscalerProfile> upscalerProfiles = [];
+    private UpscalerProfile? deletedPreferredProfile;
 
     // Editable fields live in local drafts until Save applies them, so cancelling or navigating
     // away never leaves a dirty tracked entity on the circuit-scoped context.
@@ -373,6 +389,23 @@ else
             originalTitle = manga.PrimaryTitle;
             InitializeDraftsFromManga();
             upscalerProfiles = await DbContext.UpscalerProfiles.ToListAsync();
+            // Keep deleted profiles out of the selectable list so they cannot be newly assigned,
+            // but load an already-referenced deleted profile so the UI shows it and warns that
+            // upscaling falls back to the default until changed or cleared.
+            if (
+                manga.UpscalerProfilePreferenceId is int preferredProfileId
+                && upscalerProfiles.All(p => p.Id != preferredProfileId)
+            )
+            {
+                deletedPreferredProfile = await DbContext
+                    .UpscalerProfiles.IgnoreQueryFilters()
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(p => p.Id == preferredProfileId);
+            }
+            else
+            {
+                deletedPreferredProfile = null;
+            }
         });
 
         if (notFound || _disposed)

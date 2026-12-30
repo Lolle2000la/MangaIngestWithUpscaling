@@ -244,4 +244,10 @@
   <data name="CancelRunning_NotFound" xml:space="preserve">
     <value>タスクはキューに存在しません</value>
   </data>
+  <data name="Label_DeletedProfile" xml:space="preserve">
+    <value>削除済み</value>
+  </data>
+  <data name="Warning_DeletedProfileFallback" xml:space="preserve">
+    <value>このアップスケーラープロファイルは削除されています。別のプロファイルを選択するか設定をクリアするまで、新規アップスケーリングはライブラリの既定値にフォールバックします。</value>
+  </data>
 </root>

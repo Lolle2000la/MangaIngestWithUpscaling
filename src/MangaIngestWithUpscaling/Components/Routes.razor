@@ -1,11 +1,12 @@
-﻿@using MangaIngestWithUpscaling.Components.Account.Shared
+﻿@using MangaIngestWithUpscaling.Components
+@using MangaIngestWithUpscaling.Components.Account.Shared
 <Router AppAssembly="typeof(Program).Assembly">
     <Found Context="routeData">
-        <AuthorizeRouteView RouteData="routeData" DefaultLayout="typeof(Layout.MainLayout)">
+        <KeyedAuthorizeRouteView RouteData="routeData" DefaultLayout="typeof(Layout.MainLayout)">
             <NotAuthorized>
                 <RedirectToLogin />
             </NotAuthorized>
-        </AuthorizeRouteView>
+        </KeyedAuthorizeRouteView>
         <FocusOnNavigate RouteData="routeData" Selector="h1" />
     </Found>
     <NotFound>

@@ -786,15 +786,33 @@
             return;
         }
 
+        var expandedIds = new HashSet<int>();
+        foreach (HashSet<int> oldSet in _expandedGroupMemberSets)
+        {
+            expandedIds.UnionWith(oldSet);
+        }
+
+        var failedUnsorted = new List<TaskJob>();
+        var pendingUnsorted = new List<TaskJob>();
+        foreach (TaskJob job in _activeJobs)
+        {
+            int rank = GetJobSortRank(job);
+            if (rank == 1)
+            {
+                failedUnsorted.Add(job);
+            }
+            else if (rank >= 2)
+            {
+                pendingUnsorted.Add(job);
+            }
+        }
+
         bool boostConsumers = _spoolPressure == SpoolPressureLevel.HighWater;
-        List<TaskJob> orderedActive = _activeJobs
-            .OrderBy(GetJobSortRank)
-            .ThenBy(j => j.CreatedAt)
+        List<TaskJob> failedJobs = failedUnsorted
+            .OrderBy(j => j.CreatedAt)
             .ThenBy(j => j.Id)
             .ToList();
-        List<TaskJob> failedJobs = orderedActive.Where(j => GetJobSortRank(j) == 1).ToList();
-        List<TaskJob> pendingJobs = orderedActive
-            .Where(j => GetJobSortRank(j) >= 2)
+        List<TaskJob> pendingJobs = pendingUnsorted
             .OrderByDescending(j => GetEffectiveJobPriority(j, boostConsumers))
             .ThenByDescending(j => TaskJob.IsManualOrigin(j.Origin))
             .ThenBy(j => GetEffectiveJobOrder(j))
@@ -813,7 +831,7 @@
                 continue;
             }
 
-            if (_expandedGroupMemberSets.Any(oldSet => group.Jobs.Any(j => oldSet.Contains(j.Id))))
+            if (group.Jobs.Any(j => expandedIds.Contains(j.Id)))
             {
                 nextSets.Add(group.Jobs.Select(j => j.Id).ToHashSet());
             }

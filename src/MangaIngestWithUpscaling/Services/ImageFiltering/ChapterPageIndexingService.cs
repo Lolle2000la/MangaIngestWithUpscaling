@@ -180,9 +180,8 @@ public sealed class ChapterPageIndexingService(
 
                         using Stream stream = entry.Open();
                         await stream.CopyToAsync(ms, cancellationToken);
-                        bytes = ms.ToArray();
 
-                        if (bytes.Length == 0)
+                        if (ms.Length == 0)
                         {
                             logger.LogWarning(
                                 "Recorded empty (0-byte) page in chapter {ChapterId} ({ArchivePath}) at entry {EntryName}",
@@ -206,6 +205,10 @@ public sealed class ChapterPageIndexingService(
                             continue;
                         }
 
+                        // NetVips Image.NewFromBuffer requires an exact-sized byte[]. Avoid
+                        // allocating for empty entries above and reuse the MemoryStream across
+                        // entries so only one copy is made per non-empty image.
+                        bytes = ms.ToArray();
                         pHash = imageFilterService.CalculatePerceptualHash(bytes);
                         contentHash = imageFilterService.CalculateContentHash(bytes);
                     }

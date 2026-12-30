@@ -72,37 +72,45 @@ public class RepairService(
             logger.LogWarning("Upscaled archive not found for repair: {path}", upscaledPath);
         }
 
-        // Remove extra pages from upscaled version
-        foreach (var extraPage in differences.ExtraPages)
+        // Remove extra pages from upscaled version (index directory once instead of per page)
+        if (differences.ExtraPages.Count > 0)
         {
-            var extraFiles = Directory.GetFiles(
-                tempUpscaledDir,
-                $"{extraPage}.*",
-                SearchOption.AllDirectories
-            );
-            foreach (var file in extraFiles)
+            Dictionary<string, List<string>> upscaledByStem = IndexFilesByStem(tempUpscaledDir);
+            foreach (var extraPage in differences.ExtraPages)
             {
-                File.Delete(file);
-                logger.LogDebug("Removed extra page: {fileName}", Path.GetFileName(file));
+                if (!upscaledByStem.TryGetValue(extraPage, out List<string>? extraFiles))
+                {
+                    continue;
+                }
+
+                foreach (var file in extraFiles)
+                {
+                    File.Delete(file);
+                    logger.LogDebug("Removed extra page: {fileName}", Path.GetFileName(file));
+                }
             }
         }
 
-        // Extract missing pages to temporary directory
-        foreach (var missingPage in differences.MissingPages)
+        // Extract missing pages to temporary directory (index directory once instead of per page)
+        if (differences.MissingPages.Count > 0)
         {
-            var missingFiles = Directory.GetFiles(
-                tempOriginalDir,
-                $"{missingPage}.*",
-                SearchOption.AllDirectories
-            );
-            foreach (var file in missingFiles)
+            Dictionary<string, List<string>> originalByStem = IndexFilesByStem(tempOriginalDir);
+            foreach (var missingPage in differences.MissingPages)
             {
-                var destFile = Path.Combine(tempMissingDir, Path.GetFileName(file));
-                File.Copy(file, destFile);
-                logger.LogDebug(
-                    "Extracted missing page for upscaling: {fileName}",
-                    Path.GetFileName(file)
-                );
+                if (!originalByStem.TryGetValue(missingPage, out List<string>? missingFiles))
+                {
+                    continue;
+                }
+
+                foreach (var file in missingFiles)
+                {
+                    var destFile = Path.Combine(tempMissingDir, Path.GetFileName(file));
+                    File.Copy(file, destFile);
+                    logger.LogDebug(
+                        "Extracted missing page for upscaling: {fileName}",
+                        Path.GetFileName(file)
+                    );
+                }
             }
         }
 
@@ -1463,5 +1471,29 @@ public class RepairService(
             expectedPageCount
         );
         await Task.CompletedTask; // Make this truly async if needed in the future
+    }
+
+    private static Dictionary<string, List<string>> IndexFilesByStem(string directory)
+    {
+        var byStem = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        if (!Directory.Exists(directory))
+        {
+            return byStem;
+        }
+
+        foreach (
+            string file in Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories)
+        )
+        {
+            string stem = Path.GetFileNameWithoutExtension(file);
+            if (!byStem.TryGetValue(stem, out List<string>? list))
+            {
+                list = [];
+                byStem[stem] = list;
+            }
+            list.Add(file);
+        }
+
+        return byStem;
     }
 }
