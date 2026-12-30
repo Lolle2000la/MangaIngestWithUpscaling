@@ -122,7 +122,14 @@ public class UnifiedTaskScheduler : IDisposable
 
     private readonly SemaphoreSlim _enqueueGate = new(1, 1);
     private readonly SemaphoreSlim _claimGate = new(1, 1);
+    private readonly SemaphoreSlim _reconcileGate = new(1, 1);
+    private bool _startupReconciled;
     private readonly object _stateLock = new();
+    private readonly object _snapshotLock = new();
+    private readonly Dictionary<int, TaskJob> _trackedJobs = new();
+    private readonly Dictionary<int, PersistedTask> _trackedTasks = new();
+    private volatile IReadOnlyList<TaskJob> _activeJobsSnapshot = [];
+    private volatile IReadOnlyList<PersistedTask> _activeTasksSnapshot = [];
     private readonly TaskLockTable _lockTable = new();
 
     private readonly Dictionary<
@@ -256,6 +263,20 @@ public class UnifiedTaskScheduler : IDisposable
         }
     }
 
+    /// <summary>
+    ///     Returns the scheduler's authoritative in-memory snapshot of active
+    ///     (<see cref="TaskJobStatus.Pending" />, <see cref="TaskJobStatus.Processing" />, and
+    ///     <see cref="TaskJobStatus.Failed" />) jobs, updated atomically before <see cref="JobChanged" />
+    ///     is raised.
+    /// </summary>
+    public IReadOnlyList<TaskJob> GetActiveJobsSnapshot() => _activeJobsSnapshot;
+
+    /// <summary>
+    ///     Returns the scheduler's authoritative in-memory snapshot of tracked tasks, updated
+    ///     atomically before <see cref="TaskChanged" /> / <see cref="TaskRemoved" /> is raised.
+    /// </summary>
+    public IReadOnlyList<PersistedTask> GetActiveTasksSnapshot() => _activeTasksSnapshot;
+
     public event Func<PersistedTask, Task>? TaskChanged;
     public event Func<PersistedTask, Task>? TaskRemoved;
     public event Func<TaskJob, Task>? JobChanged;
@@ -282,6 +303,7 @@ public class UnifiedTaskScheduler : IDisposable
 
         _enqueueGate.Dispose();
         _claimGate.Dispose();
+        _reconcileGate.Dispose();
     }
 
     public void RegisterWorker(WorkerRegistration registration)
@@ -2402,6 +2424,35 @@ public class UnifiedTaskScheduler : IDisposable
         UnregisterStaleWorkers(TimeSpan.FromMinutes(5));
     }
 
+    /// <summary>
+    ///     Single-flight startup gate ensuring <see cref="ReconcileStartupAsync" /> runs exactly
+    ///     once across <c>TaskQueue</c>, <c>LocalWorkerHost</c>, and <c>TaskRegistry</c> before
+    ///     any consumer reads the scheduler's in-memory snapshot.
+    /// </summary>
+    public async Task EnsureStartupReconciledAsync(CancellationToken cancellationToken = default)
+    {
+        if (Volatile.Read(ref _startupReconciled))
+        {
+            return;
+        }
+
+        await _reconcileGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (_startupReconciled)
+            {
+                return;
+            }
+
+            await ReconcileStartupAsync(cancellationToken).ConfigureAwait(false);
+            Volatile.Write(ref _startupReconciled, true);
+        }
+        finally
+        {
+            _reconcileGate.Release();
+        }
+    }
+
     public async Task ReconcileStartupAsync(CancellationToken cancellationToken = default)
     {
         using IServiceScope scope = _scopeFactory.CreateScope();
@@ -2501,6 +2552,53 @@ public class UnifiedTaskScheduler : IDisposable
                 "Pruned {Count} orphaned empty TaskJob row(s) during startup recovery.",
                 emptyJobs.Count
             );
+        }
+
+        // Load the post-reconciliation active state into the scheduler's authoritative in-memory
+        // store so TaskRegistry and UI consumers observe the exact reconciled view (including
+        // Failed jobs/tasks so they stay visible across restarts until retried or cleared).
+        List<TaskJob> activeJobs = await dbContext
+            .TaskJobs.AsNoTracking()
+            .Include(j => j.Tasks)
+                .ThenInclude(t => t.Dependencies)
+            .Include(j => j.Tasks)
+                .ThenInclude(t => t.Locks)
+            .Where(j =>
+                j.Status == TaskJobStatus.Pending
+                || j.Status == TaskJobStatus.Processing
+                || j.Status == TaskJobStatus.Failed
+            )
+            .OrderByDescending(j => j.CreatedAt)
+            .ThenByDescending(j => j.Id)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        List<PersistedTask> activeTasks = await dbContext
+            .PersistedTasks.AsNoTracking()
+            .Where(t =>
+                t.Status == PersistedTaskStatus.Pending
+                || t.Status == PersistedTaskStatus.Processing
+                || t.Status == PersistedTaskStatus.Failed
+            )
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        lock (_snapshotLock)
+        {
+            _trackedJobs.Clear();
+            foreach (TaskJob job in activeJobs)
+            {
+                _trackedJobs[job.Id] = job;
+            }
+
+            _trackedTasks.Clear();
+            foreach (PersistedTask task in activeTasks)
+            {
+                _trackedTasks[task.Id] = CloneTaskShallow(task);
+            }
+
+            _activeJobsSnapshot = activeJobs;
+            _activeTasksSnapshot = _trackedTasks.Values.ToArray();
         }
 
         // Re-pin all staging keys owned by non-terminal jobs so the spool sweep protects them.
@@ -3439,6 +3537,209 @@ public class UnifiedTaskScheduler : IDisposable
             _ => upstreamStatus == PersistedTaskStatus.Completed,
         };
 
+    /// <summary>
+    ///     Updates <paramref name="task" />'s <see cref="PersistedTask.Order" /> in the database
+    ///     and publishes the updated snapshot through the scheduler's single state owner.
+    /// </summary>
+    public async Task ReorderTaskAsync(
+        PersistedTask task,
+        int newOrder,
+        CancellationToken cancellationToken = default
+    )
+    {
+        ArgumentNullException.ThrowIfNull(task);
+        using IServiceScope scope = _scopeFactory.CreateScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+
+        int affected;
+        if (dbContext.Database.IsRelational())
+        {
+            affected = await dbContext
+                .PersistedTasks.Where(t => t.Id == task.Id)
+                .ExecuteUpdateAsync(
+                    setters => setters.SetProperty(t => t.Order, newOrder),
+                    cancellationToken
+                )
+                .ConfigureAwait(false);
+        }
+        else
+        {
+            PersistedTask? row = await dbContext
+                .PersistedTasks.FirstOrDefaultAsync(t => t.Id == task.Id, cancellationToken)
+                .ConfigureAwait(false);
+            if (row is null)
+            {
+                affected = 0;
+            }
+            else
+            {
+                row.Order = newOrder;
+                try
+                {
+                    await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                    affected = 1;
+                }
+                catch (DbUpdateConcurrencyException)
+                {
+                    dbContext.ChangeTracker.Clear();
+                    affected = 0;
+                }
+            }
+        }
+
+        if (affected == 0)
+        {
+            _logger.LogDebug("Task {TaskId} was not reordered; it no longer exists.", task.Id);
+            return;
+        }
+
+        task.Order = newOrder;
+        await NotifyTaskChangedAsync(task).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    ///     Replays pending tasks and requeues retryable failed tasks whose lock policy allows
+    ///     resurrection, keeping deletion markers, owning <see cref="TaskJob" /> aggregates, and
+    ///     in-memory scheduler snapshots consistent.
+    /// </summary>
+    public async Task ReplayPendingOrFailedAsync(CancellationToken cancellationToken = default)
+    {
+        using IServiceScope scope = _scopeFactory.CreateScope();
+        var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+        IDeletionMarkerManager? deletionMarkers =
+            scope.ServiceProvider.GetService<IDeletionMarkerManager>() ?? _deletionMarkers;
+        ITaskLockService? taskLockService = scope.ServiceProvider.GetService<ITaskLockService>()
+            ?? _taskLockService;
+
+        List<PersistedTask> candidates = await dbContext
+            .PersistedTasks.AsNoTracking()
+            .Where(t =>
+                t.Status == PersistedTaskStatus.Pending || t.Status == PersistedTaskStatus.Failed
+            )
+            .OrderBy(t => t.Order)
+            .ThenBy(t => t.Id)
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+
+        var touchedJobIds = new HashSet<int>();
+        foreach (PersistedTask task in candidates)
+        {
+            bool transitionedFromFailed = false;
+            if (task.Status == PersistedTaskStatus.Failed)
+            {
+                if (task.Data is null || task.RetryCount >= task.Data.RetryFor)
+                {
+                    continue;
+                }
+
+                if (taskLockService is not null)
+                {
+                    bool allowed = true;
+                    try
+                    {
+                        await taskLockService
+                            .EnsureCanEnqueueAsync(task.Data, cancellationToken)
+                            .ConfigureAwait(false);
+                    }
+                    catch (InvalidOperationException ex)
+                    {
+                        allowed = false;
+                        _logger.LogInformation(
+                            ex,
+                            "Skipping replay of failed task {TaskId} ({TaskType}) due to task lock policy.",
+                            task.Id,
+                            task.Data.GetType().Name
+                        );
+                    }
+
+                    if (!allowed)
+                    {
+                        continue;
+                    }
+                }
+
+                int updated;
+                if (dbContext.Database.IsRelational())
+                {
+                    updated = await dbContext
+                        .PersistedTasks.Where(t =>
+                            t.Id == task.Id && t.Status == PersistedTaskStatus.Failed
+                        )
+                        .ExecuteUpdateAsync(
+                            setters =>
+                                setters
+                                    .SetProperty(t => t.Status, PersistedTaskStatus.Pending)
+                                    .SetProperty(t => t.NotBeforeUtc, (DateTime?)null)
+                                    .SetProperty(t => t.ErrorSummary, (string?)null)
+                                    .SetProperty(t => t.AssignedWorkerId, (string?)null),
+                            cancellationToken
+                        )
+                        .ConfigureAwait(false);
+                }
+                else
+                {
+                    PersistedTask? tracked = await dbContext
+                        .PersistedTasks.FirstOrDefaultAsync(
+                            t => t.Id == task.Id && t.Status == PersistedTaskStatus.Failed,
+                            cancellationToken
+                        )
+                        .ConfigureAwait(false);
+                    if (tracked is null)
+                    {
+                        continue;
+                    }
+
+                    tracked.Status = PersistedTaskStatus.Pending;
+                    tracked.NotBeforeUtc = null;
+                    tracked.ErrorSummary = null;
+                    tracked.AssignedWorkerId = null;
+                    updated = await dbContext
+                        .SaveChangesAsync(cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+                if (updated == 0)
+                {
+                    continue;
+                }
+
+                task.Status = PersistedTaskStatus.Pending;
+                task.NotBeforeUtc = null;
+                task.ErrorSummary = null;
+                task.AssignedWorkerId = null;
+                task.Data.Progress.ResetRuntimeState(task.Data.CanCancelRunning);
+                transitionedFromFailed = true;
+                if (task.JobId is int jobId)
+                {
+                    touchedJobIds.Add(jobId);
+                }
+            }
+
+            if (task.Data is DeleteMangaTask deleteTask)
+            {
+                deletionMarkers?.MarkMangaForDeletion(
+                    task.Id,
+                    deleteTask.MangaId,
+                    deleteTask.RecoverySnapshot?.LibraryId,
+                    deleteTask.RecoverySnapshot?.Chapters.Select(c => c.ChapterId).ToArray()
+                );
+            }
+
+            if (transitionedFromFailed)
+            {
+                await NotifyTaskChangedAsync(task).ConfigureAwait(false);
+            }
+        }
+
+        foreach (int jobId in touchedJobIds)
+        {
+            await UpdateJobAggregateStatusAsync(dbContext, jobId, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        SignalWorkAvailable();
+    }
+
     private async Task UpdateJobAggregateStatusAsync(
         ApplicationDbContext dbContext,
         int jobId,
@@ -3447,6 +3748,9 @@ public class UnifiedTaskScheduler : IDisposable
     {
         TaskJob? job = await dbContext
             .TaskJobs.Include(j => j.Tasks)
+                .ThenInclude(t => t.Dependencies)
+            .Include(j => j.Tasks)
+                .ThenInclude(t => t.Locks)
             .FirstOrDefaultAsync(j => j.Id == jobId, cancellationToken)
             .ConfigureAwait(false);
         if (job is null)
@@ -4136,23 +4440,105 @@ public class UnifiedTaskScheduler : IDisposable
         }
     }
 
+    /// <summary>
+    ///     Publishes a task state change produced by a legacy fallback persistence path (outside
+    ///     the scheduler's own lease lifecycle) so the single in-memory snapshot stays consistent.
+    /// </summary>
+    internal Task NotifyExternalTaskChangedAsync(PersistedTask task) =>
+        NotifyTaskChangedAsync(task);
+
     private Task NotifyTaskChangedAsync(PersistedTask task)
     {
+        PersistedTask copy = CloneTaskShallow(task);
+        lock (_snapshotLock)
+        {
+            _trackedTasks[copy.Id] = copy;
+            _activeTasksSnapshot = _trackedTasks.Values.ToArray();
+        }
+
         Func<PersistedTask, Task>? handler = TaskChanged;
         return handler is null ? Task.CompletedTask : handler(task);
     }
 
     private Task NotifyTaskRemovedAsync(PersistedTask task)
     {
+        lock (_snapshotLock)
+        {
+            if (_trackedTasks.Remove(task.Id))
+            {
+                _activeTasksSnapshot = _trackedTasks.Values.ToArray();
+            }
+        }
+
         Func<PersistedTask, Task>? handler = TaskRemoved;
         return handler is null ? Task.CompletedTask : handler(task);
     }
 
     private Task NotifyJobChangedAsync(TaskJob job)
     {
+        lock (_snapshotLock)
+        {
+            bool active =
+                job.Status
+                is TaskJobStatus.Pending
+                    or TaskJobStatus.Processing
+                    or TaskJobStatus.Failed;
+            if (active)
+            {
+                _trackedJobs[job.Id] = job;
+            }
+            else
+            {
+                _trackedJobs.Remove(job.Id);
+            }
+
+            _activeJobsSnapshot = _trackedJobs
+                .Values.OrderByDescending(j => j.CreatedAt)
+                .ThenByDescending(j => j.Id)
+                .ToArray();
+        }
+
         Func<TaskJob, Task>? handler = JobChanged;
         return handler is null ? Task.CompletedTask : handler(job);
     }
+
+    /// <summary>
+    ///     Shallow copy of a <see cref="PersistedTask" /> used to isolate in-memory snapshots from
+    ///     EF Core tracking collisions across <see cref="ApplicationDbContext" /> scopes.
+    /// </summary>
+    internal static PersistedTask CloneTaskShallow(PersistedTask src) =>
+        new()
+        {
+            Id = src.Id,
+            JobId = src.JobId,
+            TaskType = src.TaskType,
+            Data = src.Data,
+            Locality = src.Locality,
+            RequiredCapabilities = src.RequiredCapabilities.ToList(),
+            PreferredEngineIdentity = src.PreferredEngineIdentity,
+            SlotPolicy = src.SlotPolicy,
+            SpoolRole = src.SpoolRole,
+            DedupKey = src.DedupKey,
+            Status = src.Status,
+            Priority = src.Priority,
+            GroupKey = src.GroupKey,
+            SortOrder = src.SortOrder,
+            NotBeforeUtc = src.NotBeforeUtc,
+            CreatedAt = src.CreatedAt,
+            RetryCount = src.RetryCount,
+            StartedAt = src.StartedAt,
+            ProcessedAt = src.ProcessedAt,
+            Order = src.Order,
+            AssignedWorkerId = src.AssignedWorkerId,
+            Attempt = src.Attempt,
+            LastHeartbeatUtc = src.LastHeartbeatUtc,
+            LeaseExpiresAtUtc = src.LeaseExpiresAtUtc,
+            IsCancellable = src.IsCancellable,
+            ErrorSummary = src.ErrorSummary,
+            WaitingReason = src.WaitingReason,
+            IsRemote = src.IsRemote,
+            LastKeepAlive = src.LastKeepAlive,
+        };
 
     private static TaskCompletionSource NewSignal() =>
         new(TaskCreationOptions.RunContinuationsAsynchronously);

@@ -19,7 +19,6 @@ namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 public class TaskRegistry : IHostedService, IDisposable
 {
     private readonly CompositeDisposable _cleanups = new();
-    private readonly DistributedUpscaleTaskProcessor _distributedUpscaleProcessor;
     private readonly IServiceScopeFactory _scopeFactory;
 
     // Serializes everything that reads or mutates the flush state: _tasks.Edit + snapshot rebuild
@@ -28,7 +27,6 @@ public class TaskRegistry : IHostedService, IDisposable
     // never run under this lock.
     private readonly object _registryLock = new();
 
-    private readonly TaskQueue _taskQueue;
     private readonly SourceCache<PersistedTask, int> _tasks = new(x => x.Id);
     private readonly UnifiedTaskScheduler _scheduler;
     private readonly ILogger<TaskRegistry>? _logger;
@@ -57,8 +55,8 @@ public class TaskRegistry : IHostedService, IDisposable
     )
     {
         _scopeFactory = scopeFactory;
-        _taskQueue = taskQueue;
-        _distributedUpscaleProcessor = distributedUpscaleProcessor;
+        _ = taskQueue;
+        _ = distributedUpscaleProcessor;
         _scheduler = scheduler;
         _logger = logger;
 
@@ -251,12 +249,9 @@ public class TaskRegistry : IHostedService, IDisposable
         // Unsubscribe here as well so disposal without a prior StopAsync cannot leave the queue
         // and processors holding references to this registry. Re-unsubscribing after StopAsync is
         // safe.
-        _taskQueue.TaskEnqueuedOrChanged -= OnTaskChanged;
-        _taskQueue.TaskRemoved -= OnTaskRemoved;
-        _distributedUpscaleProcessor.StatusChanged -= OnTaskChanged;
         _scheduler.TaskChanged -= OnTaskChanged;
         _scheduler.TaskRemoved -= OnTaskRemoved;
-        _scheduler.JobChanged -= OnJobChanged;
+        _scheduler.JobChanged -= OnSchedulerJobChanged;
         _scheduler.WorkersChanged -= OnWorkersChanged;
 
         _cts.Cancel();
@@ -285,40 +280,19 @@ public class TaskRegistry : IHostedService, IDisposable
 
     public async Task StartAsync(CancellationToken cancellationToken)
     {
-        // Subscribe before loading the DB snapshot: an event handler only buffers into _pending
-        // (no DynamicData mutation), so subscribing first prevents a status transition that fires
-        // between the snapshot query and the subscription from being lost. The flush loop, which is
-        // the only thing that mutates _tasks, starts after the load.
-        _taskQueue.TaskEnqueuedOrChanged += OnTaskChanged;
-        _taskQueue.TaskRemoved += OnTaskRemoved;
-
-        _distributedUpscaleProcessor.StatusChanged += OnTaskChanged;
+        // Subscribe exclusively to UnifiedTaskScheduler before waiting for startup reconciliation:
+        // event handlers only buffer into _pending (no DynamicData mutation), and seeding from the
+        // scheduler's own post-reconciliation snapshot guarantees TaskRegistry can never observe
+        // pre-reconciliation ghost jobs or drift across duplicate event streams.
         _scheduler.TaskChanged += OnTaskChanged;
         _scheduler.TaskRemoved += OnTaskRemoved;
-        _scheduler.JobChanged += OnJobChanged;
+        _scheduler.JobChanged += OnSchedulerJobChanged;
         _scheduler.WorkersChanged += OnWorkersChanged;
 
-        // Initial load of non-terminal tasks; terminal DAG job history is paged directly from the
-        // database via QueryTerminalJobsAsync.
-        using IServiceScope scope = _scopeFactory.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        List<PersistedTask> all = await db
-            .PersistedTasks.AsNoTracking()
-            .Where(t =>
-                t.Status == PersistedTaskStatus.Pending
-                || t.Status == PersistedTaskStatus.Processing
-            )
-            .ToListAsync(cancellationToken);
+        await _scheduler.EnsureStartupReconciledAsync(cancellationToken);
 
-        List<TaskJob> activeJobs = await db
-            .TaskJobs.AsNoTracking()
-            .Include(j => j.Tasks)
-                .ThenInclude(t => t.Dependencies)
-            .Include(j => j.Tasks)
-                .ThenInclude(t => t.Locks)
-            .Where(j => j.Status == TaskJobStatus.Pending || j.Status == TaskJobStatus.Processing)
-            .OrderByDescending(j => j.CreatedAt)
-            .ToListAsync(cancellationToken);
+        IReadOnlyList<PersistedTask> all = _scheduler.GetActiveTasksSnapshot();
+        IReadOnlyList<TaskJob> activeJobs = _scheduler.GetActiveJobsSnapshot();
         lock (_registryLock)
         {
             _activeJobs.Clear();
@@ -360,12 +334,9 @@ public class TaskRegistry : IHostedService, IDisposable
             return;
         }
 
-        _taskQueue.TaskEnqueuedOrChanged -= OnTaskChanged;
-        _taskQueue.TaskRemoved -= OnTaskRemoved;
-        _distributedUpscaleProcessor.StatusChanged -= OnTaskChanged;
         _scheduler.TaskChanged -= OnTaskChanged;
         _scheduler.TaskRemoved -= OnTaskRemoved;
-        _scheduler.JobChanged -= OnJobChanged;
+        _scheduler.JobChanged -= OnSchedulerJobChanged;
         _scheduler.WorkersChanged -= OnWorkersChanged;
 
         try
@@ -399,6 +370,24 @@ public class TaskRegistry : IHostedService, IDisposable
     internal Task OnTaskRemoved(PersistedTask task)
     {
         _pending.QueueRemoval(CloneShallow(task));
+        return Task.CompletedTask;
+    }
+
+    internal Task OnSchedulerJobChanged(TaskJob _)
+    {
+        IReadOnlyList<TaskJob> snapshot = _scheduler.GetActiveJobsSnapshot();
+        lock (_registryLock)
+        {
+            _activeJobs.Clear();
+            foreach (TaskJob active in snapshot)
+            {
+                _activeJobs[active.Id] = active;
+            }
+
+            _activeJobsSnapshot = snapshot;
+        }
+
+        JobsChanged?.Invoke();
         return Task.CompletedTask;
     }
 
@@ -665,42 +654,8 @@ public class TaskRegistry : IHostedService, IDisposable
         IReadOnlyList<PersistedTask> Upscale
     );
 
-    private static PersistedTask CloneShallow(PersistedTask src)
-    {
-        // Shallow copy to avoid EF tracking collisions from different DbContexts
-        return new PersistedTask
-        {
-            Id = src.Id,
-            JobId = src.JobId,
-            TaskType = src.TaskType,
-            Data = src.Data,
-            Locality = src.Locality,
-            RequiredCapabilities = src.RequiredCapabilities.ToList(),
-            PreferredEngineIdentity = src.PreferredEngineIdentity,
-            SlotPolicy = src.SlotPolicy,
-            SpoolRole = src.SpoolRole,
-            DedupKey = src.DedupKey,
-            Status = src.Status,
-            Priority = src.Priority,
-            GroupKey = src.GroupKey,
-            SortOrder = src.SortOrder,
-            NotBeforeUtc = src.NotBeforeUtc,
-            CreatedAt = src.CreatedAt,
-            RetryCount = src.RetryCount,
-            StartedAt = src.StartedAt,
-            ProcessedAt = src.ProcessedAt,
-            Order = src.Order,
-            AssignedWorkerId = src.AssignedWorkerId,
-            Attempt = src.Attempt,
-            LastHeartbeatUtc = src.LastHeartbeatUtc,
-            LeaseExpiresAtUtc = src.LeaseExpiresAtUtc,
-            IsCancellable = src.IsCancellable,
-            ErrorSummary = src.ErrorSummary,
-            WaitingReason = src.WaitingReason,
-            IsRemote = src.IsRemote,
-            LastKeepAlive = src.LastKeepAlive,
-        };
-    }
+    private static PersistedTask CloneShallow(PersistedTask src) =>
+        UnifiedTaskScheduler.CloneTaskShallow(src);
 }
 
 internal static class DisposableExtensions

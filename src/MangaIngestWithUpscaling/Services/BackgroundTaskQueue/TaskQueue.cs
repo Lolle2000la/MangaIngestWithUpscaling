@@ -96,7 +96,7 @@ public class TaskQueue : ITaskQueue, IHostedService
     public event Func<PersistedTask, Task>? TaskRemoved;
 
     public Task StartAsync(CancellationToken cancellationToken) =>
-        _scheduler.ReconcileStartupAsync(cancellationToken);
+        _scheduler.EnsureStartupReconciledAsync(cancellationToken);
 
     public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
 
@@ -145,26 +145,8 @@ public class TaskQueue : ITaskQueue, IHostedService
         await _scheduler.EnqueueAsync(taskData);
     }
 
-    public async Task ReorderTaskAsync(PersistedTask task, int newOrder)
-    {
-        using IServiceScope scope = _scopeFactory.CreateScope();
-        var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-
-        int affected = await TrySetOrderAsync(dbContext, task.Id, newOrder);
-        if (affected == 0)
-        {
-            _logger.LogDebug("Task {TaskId} was not reordered; it no longer exists.", task.Id);
-            return;
-        }
-
-        task.Order = newOrder;
-
-        var enqueuedHandler = TaskEnqueuedOrChanged;
-        if (enqueuedHandler is not null)
-        {
-            await enqueuedHandler.Invoke(task);
-        }
-    }
+    public Task ReorderTaskAsync(PersistedTask task, int newOrder) =>
+        _scheduler.ReorderTaskAsync(task, newOrder);
 
     public Task MoveToFrontAsync(
         PersistedTask task,
@@ -245,123 +227,8 @@ public class TaskQueue : ITaskQueue, IHostedService
 
     public Task RetryAsync(PersistedTask task) => _scheduler.RetryAsync(task);
 
-    public async Task ReplayPendingOrFailed(CancellationToken cancellationToken = default)
-    {
-        using IServiceScope scope = _scopeFactory.CreateScope();
-        var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-        var deletionMarkers = scope.ServiceProvider.GetService<IDeletionMarkerManager>();
-        var taskLockService = scope.ServiceProvider.GetService<ITaskLockService>();
-
-        List<PersistedTask> candidates = await dbContext
-            .PersistedTasks.AsNoTracking()
-            .Where(t =>
-                t.Status == PersistedTaskStatus.Pending || t.Status == PersistedTaskStatus.Failed
-            )
-            .OrderBy(t => t.Order)
-            .ThenBy(t => t.Id)
-            .ToListAsync(cancellationToken);
-
-        foreach (PersistedTask task in candidates)
-        {
-            bool transitionedFromFailed = false;
-            if (task.Status == PersistedTaskStatus.Failed)
-            {
-                if (task.Data is null || task.RetryCount >= task.Data.RetryFor)
-                {
-                    continue;
-                }
-
-                if (taskLockService is not null)
-                {
-                    bool allowed = true;
-                    try
-                    {
-                        await taskLockService.EnsureCanEnqueueAsync(task.Data, cancellationToken);
-                    }
-                    catch (InvalidOperationException ex)
-                    {
-                        allowed = false;
-                        _logger.LogInformation(
-                            ex,
-                            "Skipping replay of failed task {TaskId} ({TaskType}) due to task lock policy.",
-                            task.Id,
-                            task.Data.GetType().Name
-                        );
-                    }
-
-                    if (!allowed)
-                    {
-                        continue;
-                    }
-                }
-
-                int updated;
-                if (dbContext.Database.IsRelational())
-                {
-                    updated = await dbContext
-                        .PersistedTasks.Where(t =>
-                            t.Id == task.Id && t.Status == PersistedTaskStatus.Failed
-                        )
-                        .ExecuteUpdateAsync(
-                            setters =>
-                                setters
-                                    .SetProperty(t => t.Status, PersistedTaskStatus.Pending)
-                                    .SetProperty(t => t.NotBeforeUtc, (DateTime?)null)
-                                    .SetProperty(t => t.ErrorSummary, (string?)null)
-                                    .SetProperty(t => t.AssignedWorkerId, (string?)null),
-                            cancellationToken
-                        );
-                }
-                else
-                {
-                    PersistedTask? tracked = await dbContext.PersistedTasks.FirstOrDefaultAsync(
-                        t => t.Id == task.Id && t.Status == PersistedTaskStatus.Failed,
-                        cancellationToken
-                    );
-                    if (tracked is null)
-                    {
-                        continue;
-                    }
-
-                    tracked.Status = PersistedTaskStatus.Pending;
-                    tracked.NotBeforeUtc = null;
-                    tracked.ErrorSummary = null;
-                    tracked.AssignedWorkerId = null;
-                    updated = await dbContext.SaveChangesAsync(cancellationToken);
-                }
-
-                if (updated == 0)
-                {
-                    continue;
-                }
-
-                task.Status = PersistedTaskStatus.Pending;
-                task.Data.Progress.ResetRuntimeState(task.Data.CanCancelRunning);
-                transitionedFromFailed = true;
-            }
-
-            if (task.Data is Tasks.DeleteMangaTask deleteTask)
-            {
-                deletionMarkers?.MarkMangaForDeletion(
-                    task.Id,
-                    deleteTask.MangaId,
-                    deleteTask.RecoverySnapshot?.LibraryId,
-                    deleteTask.RecoverySnapshot?.Chapters.Select(c => c.ChapterId).ToArray()
-                );
-            }
-
-            if (transitionedFromFailed)
-            {
-                var handler = TaskEnqueuedOrChanged;
-                if (handler is not null)
-                {
-                    await handler.Invoke(task);
-                }
-            }
-        }
-
-        _scheduler.SignalWorkAvailable();
-    }
+    public Task ReplayPendingOrFailed(CancellationToken cancellationToken = default) =>
+        _scheduler.ReplayPendingOrFailedAsync(cancellationToken);
 
     /// <summary>
     ///     The removal-refusal message for a row <see cref="TaskLockingPolicy.CanRemove" />
@@ -378,43 +245,4 @@ public class TaskQueue : ITaskQueue, IHostedService
             _ => $"Task {task.Id} ({task.Data?.GetType().Name}) cannot be removed while "
                 + "it is pending.",
         };
-
-    private static async Task<int> TrySetOrderAsync(
-        ApplicationDbContext dbContext,
-        int taskId,
-        int newOrder,
-        CancellationToken cancellationToken = default
-    )
-    {
-        if (dbContext.Database.IsRelational())
-        {
-            return await dbContext
-                .PersistedTasks.Where(t => t.Id == taskId)
-                .ExecuteUpdateAsync(
-                    setters => setters.SetProperty(t => t.Order, newOrder),
-                    cancellationToken
-                );
-        }
-
-        PersistedTask? row = await dbContext.PersistedTasks.FirstOrDefaultAsync(
-            t => t.Id == taskId,
-            cancellationToken
-        );
-        if (row is null)
-        {
-            return 0;
-        }
-
-        row.Order = newOrder;
-        try
-        {
-            await dbContext.SaveChangesAsync(cancellationToken);
-            return 1;
-        }
-        catch (DbUpdateConcurrencyException)
-        {
-            dbContext.ChangeTracker.Clear();
-            return 0;
-        }
-    }
 }

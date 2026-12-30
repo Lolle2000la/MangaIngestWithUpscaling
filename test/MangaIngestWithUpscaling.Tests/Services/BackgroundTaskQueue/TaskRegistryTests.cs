@@ -445,6 +445,86 @@ public class TaskRegistryTests
         await registry.StopAsync(TestContext.Current.CancellationToken);
     }
 
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task TaskRegistry_StartAsync_ReconcilesFirst_NeverShowsEmptyGhostJobs_AndKeepsFailedJobs()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        using ServiceProvider provider = BuildProvider($"TaskRegistrySingleOwner_{Guid.NewGuid()}");
+        var scopeFactory = provider.GetRequiredService<IServiceScopeFactory>();
+
+        int ghostJobId;
+        int failedJobId;
+        int failedTaskId;
+        using (IServiceScope seedScope = scopeFactory.CreateScope())
+        {
+            var db = seedScope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            var ghostJob = new TaskJob
+            {
+                Kind = "Upscale",
+                Status = TaskJobStatus.Pending,
+                Origin = "Ingest",
+            };
+            var failedJob = new TaskJob
+            {
+                Kind = "LoggingTask",
+                Status = TaskJobStatus.Failed,
+                Origin = "Manual",
+            };
+            var failedTask = new PersistedTask
+            {
+                Job = failedJob,
+                TaskType = nameof(LoggingTask),
+                Status = PersistedTaskStatus.Failed,
+                RetryCount = 0,
+                Data = new LoggingTask { Message = "retryable", RetryFor = 2 },
+            };
+            db.TaskJobs.Add(ghostJob);
+            db.PersistedTasks.Add(failedTask);
+            await db.SaveChangesAsync(ct);
+            ghostJobId = ghostJob.Id;
+            failedJobId = failedJob.Id;
+            failedTaskId = failedTask.Id;
+        }
+
+        TaskRegistry registry = BuildRegistry(provider, out TaskQueue taskQueue);
+        await registry.StartAsync(ct);
+        try
+        {
+            Assert.DoesNotContain(registry.GetActiveJobsSnapshot(), j => j.Id == ghostJobId);
+            Assert.Contains(registry.GetActiveJobsSnapshot(), j =>
+                j.Id == failedJobId && j.Status == TaskJobStatus.Failed
+            );
+            Assert.Contains(registry.GetStandardSnapshot(), t =>
+                t.Id == failedTaskId && t.Status == PersistedTaskStatus.Failed
+            );
+
+            // Replay transitions the failed task back to Pending and updates its owning TaskJob.
+            await taskQueue.ReplayPendingOrFailed(ct);
+            await WaitUntilAsync(
+                () =>
+                    registry
+                        .GetActiveJobsSnapshot()
+                        .Any(j => j.Id == failedJobId && j.Status == TaskJobStatus.Pending)
+                    && registry
+                        .GetStandardSnapshot()
+                        .Any(t => t.Id == failedTaskId && t.Status == PersistedTaskStatus.Pending),
+                ct
+            );
+
+            Assert.Contains(registry.GetActiveJobsSnapshot(), j =>
+                j.Id == failedJobId && j.Status == TaskJobStatus.Pending
+            );
+            Assert.Contains(registry.GetStandardSnapshot(), t =>
+                t.Id == failedTaskId && t.Status == PersistedTaskStatus.Pending
+            );
+        }
+        finally
+        {
+            await registry.StopAsync(ct);
+        }
+    }
+
     private static ServiceProvider BuildProvider(string dbName)
     {
         var services = new ServiceCollection();

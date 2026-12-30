@@ -48,7 +48,7 @@ public sealed class LocalWorkerHost(
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        await scheduler.ReconcileStartupAsync(stoppingToken).ConfigureAwait(false);
+        await scheduler.EnsureStartupReconciledAsync(stoppingToken).ConfigureAwait(false);
 
         if (workerSettings is not null)
         {

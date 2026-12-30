@@ -296,6 +296,14 @@ public class TaskQueuesMangaGroupingUiTests : BunitContext
             firstStep.AssignedWorkerId = workerId;
         }
         await db.SaveChangesAsync(ct);
+        TaskJob detached = await db
+            .TaskJobs.AsNoTracking()
+            .Include(j => j.Tasks)
+                .ThenInclude(t => t.Dependencies)
+            .Include(j => j.Tasks)
+                .ThenInclude(t => t.Locks)
+            .SingleAsync(j => j.Id == jobId, ct);
+        await fixture.Registry.OnJobChanged(detached);
     }
 
     [Fact]
@@ -465,8 +473,6 @@ public class TaskQueuesMangaGroupingUiTests : BunitContext
             workerId: "gpu-1",
             ct
         );
-        await fixture.Registry.StopAsync(ct);
-        await fixture.Registry.StartAsync(ct);
 
         Render<MudPopoverProvider>();
         IRenderedComponent<TaskQueues> cut = Render<TaskQueues>();
@@ -648,8 +654,6 @@ public class TaskQueuesMangaGroupingUiTests : BunitContext
             workerId: null,
             ct
         );
-        await fixture.Registry.StopAsync(ct);
-        await fixture.Registry.StartAsync(ct);
 
         Render<MudPopoverProvider>();
         IRenderedComponent<TaskQueues> cut = Render<TaskQueues>();
@@ -851,8 +855,6 @@ public class TaskQueuesMangaGroupingUiTests : BunitContext
             workerId: null,
             ct
         );
-        await fixture.Registry.StopAsync(ct);
-        await fixture.Registry.StartAsync(ct);
 
         Render<MudPopoverProvider>();
         IRenderedComponent<TaskQueues> cut = Render<TaskQueues>();
