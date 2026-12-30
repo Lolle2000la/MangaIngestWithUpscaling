@@ -11,6 +11,7 @@ using MangaIngestWithUpscaling.Shared.Constants;
 using MangaIngestWithUpscaling.Shared.Data.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
+using MangaIngestWithUpscaling.Shared.Services.Upscaling.Spool;
 using Microsoft.EntityFrameworkCore;
 using NetVips;
 
@@ -146,17 +147,18 @@ public class SplitProcessingCoordinator(
                 )
                     continue;
 
-                using var stream = entry.Open();
-                using var ms = new MemoryStream();
-                stream.CopyTo(ms);
-                ms.Position = 0;
-
-                // Use sequential access for better performance with streams
-                using var image = Image.NewFromStream(ms, access: Enums.Access.Sequential);
+                // Header-only read straight from the zip stream: the pixels are never decoded and
+                // the entry is not copied into memory first.
+                PageImageMetadata metadata = PageImageHeaderReader.ReadFromZipEntry(entry, logger);
+                if (metadata.Width <= 0 || metadata.Height <= 0)
+                {
+                    // Unreadable header: assume we should process to be safe.
+                    return true;
+                }
 
                 // Check aspect ratio: Height / Width > 2.4
                 // This suggests a vertical strip (webtoon) that likely needs splitting
-                if ((double)image.Height / image.Width > 2.4)
+                if ((double)metadata.Height / metadata.Width > 2.4)
                 {
                     return true;
                 }

@@ -152,46 +152,50 @@ public sealed class ChapterPageIndexingService(
                     .OrderBy(e => e.FullName, StringComparer.OrdinalIgnoreCase)
                     .ToList();
 
+                // The zip archive is not thread-safe, so entries are read one at a time, but the
+                // CPU-bound decode + hash of each page runs on a small bounded window of workers.
+                ComputedChapterPage?[] results = new ComputedChapterPage?[imageEntries.Count];
+                int maxParallelHashes = Math.Clamp(Environment.ProcessorCount, 1, 4);
+                var inFlight = new List<Task>(maxParallelHashes);
+
                 using var ms = new MemoryStream();
-                for (int i = 0; i < imageEntries.Count; i++)
+                try
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    ZipArchiveEntry entry = imageEntries[i];
-                    currentEntryName = entry.FullName;
-                    string normalizedEntryName = entry.FullName.Replace('\\', '/');
-                    string ext = Path.GetExtension(entry.FullName)
-                        .TrimStart('.')
-                        .ToLowerInvariant();
-                    string? format = string.IsNullOrEmpty(ext) ? null : ext;
-
-                    ms.SetLength(0);
-                    byte[] bytes;
-                    ulong pHash;
-                    string contentHash;
-                    try
+                    for (int i = 0; i < imageEntries.Count; i++)
                     {
-                        if (
-                            entry.Length > 0
-                            && ms.Capacity < Math.Min(entry.Length, MaxPreallocBytes)
-                        )
-                        {
-                            ms.Capacity = (int)Math.Min(entry.Length, MaxPreallocBytes);
-                        }
+                        cancellationToken.ThrowIfCancellationRequested();
+                        ZipArchiveEntry entry = imageEntries[i];
+                        currentEntryName = entry.FullName;
+                        string normalizedEntryName = entry.FullName.Replace('\\', '/');
+                        string ext = Path.GetExtension(entry.FullName)
+                            .TrimStart('.')
+                            .ToLowerInvariant();
+                        string? format = string.IsNullOrEmpty(ext) ? null : ext;
 
-                        using Stream stream = entry.Open();
-                        await stream.CopyToAsync(ms, cancellationToken);
-
-                        if (ms.Length == 0)
+                        ms.SetLength(0);
+                        byte[] bytes;
+                        try
                         {
-                            logger.LogWarning(
-                                "Recorded empty (0-byte) page in chapter {ChapterId} ({ArchivePath}) at entry {EntryName}",
-                                chapterId,
-                                originalCbzPath,
-                                normalizedEntryName
-                            );
-                            brokenCount++;
-                            computed.Add(
-                                new ComputedChapterPage(
+                            if (
+                                entry.Length > 0
+                                && ms.Capacity < Math.Min(entry.Length, MaxPreallocBytes)
+                            )
+                            {
+                                ms.Capacity = (int)Math.Min(entry.Length, MaxPreallocBytes);
+                            }
+
+                            using Stream stream = entry.Open();
+                            await stream.CopyToAsync(ms, cancellationToken);
+
+                            if (ms.Length == 0)
+                            {
+                                logger.LogWarning(
+                                    "Recorded empty (0-byte) page in chapter {ChapterId} ({ArchivePath}) at entry {EntryName}",
+                                    chapterId,
+                                    originalCbzPath,
+                                    normalizedEntryName
+                                );
+                                results[i] = new ComputedChapterPage(
                                     i,
                                     normalizedEntryName,
                                     null,
@@ -200,34 +204,29 @@ public sealed class ChapterPageIndexingService(
                                     format,
                                     ChapterPageErrorKind.EmptyFile,
                                     null
-                                )
-                            );
-                            continue;
-                        }
+                                );
+                                continue;
+                            }
 
-                        // NetVips Image.NewFromBuffer requires an exact-sized byte[]. Avoid
-                        // allocating for empty entries above and reuse the MemoryStream across
-                        // entries so only one copy is made per non-empty image.
-                        bytes = ms.ToArray();
-                        pHash = imageFilterService.CalculatePerceptualHash(bytes);
-                        contentHash = imageFilterService.CalculateContentHash(bytes);
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        throw;
-                    }
-                    catch (Exception ex)
-                    {
-                        logger.LogWarning(
-                            ex,
-                            "Recorded unreadable page in chapter {ChapterId} ({ArchivePath}) at entry {EntryName}",
-                            chapterId,
-                            originalCbzPath,
-                            normalizedEntryName
-                        );
-                        brokenCount++;
-                        computed.Add(
-                            new ComputedChapterPage(
+                            // NetVips Image.NewFromBuffer requires an exact-sized byte[]. Empty entries
+                            // are handled above and the MemoryStream is reused across entries so only
+                            // one copy is made per non-empty image.
+                            bytes = ms.ToArray();
+                        }
+                        catch (OperationCanceledException)
+                        {
+                            throw;
+                        }
+                        catch (Exception ex)
+                        {
+                            logger.LogWarning(
+                                ex,
+                                "Recorded unreadable page in chapter {ChapterId} ({ArchivePath}) at entry {EntryName}",
+                                chapterId,
+                                originalCbzPath,
+                                normalizedEntryName
+                            );
+                            results[i] = new ComputedChapterPage(
                                 i,
                                 normalizedEntryName,
                                 null,
@@ -236,23 +235,55 @@ public sealed class ChapterPageIndexingService(
                                 format,
                                 ChapterPageErrorKind.UnreadableImage,
                                 TruncateErrorMessage(ex.Message)
+                            );
+                            continue;
+                        }
+
+                        if (inFlight.Count >= maxParallelHashes)
+                        {
+                            Task finished = await Task.WhenAny(inFlight);
+                            inFlight.Remove(finished);
+                            await finished;
+                        }
+
+                        int pageIndex = i;
+                        inFlight.Add(
+                            Task.Run(
+                                () =>
+                                    results[pageIndex] = HashPage(
+                                        pageIndex,
+                                        normalizedEntryName,
+                                        format,
+                                        bytes,
+                                        chapterId,
+                                        originalCbzPath
+                                    ),
+                                CancellationToken.None
                             )
                         );
+                    }
+                }
+                finally
+                {
+                    if (inFlight.Count > 0)
+                    {
+                        await Task.WhenAll(inFlight);
+                    }
+                }
+
+                foreach (ComputedChapterPage? page in results)
+                {
+                    if (page is null)
+                    {
                         continue;
                     }
 
-                    computed.Add(
-                        new ComputedChapterPage(
-                            i,
-                            normalizedEntryName,
-                            pHash,
-                            contentHash,
-                            bytes.Length,
-                            format,
-                            null,
-                            null
-                        )
-                    );
+                    if (page.ErrorKind is not null)
+                    {
+                        brokenCount++;
+                    }
+
+                    computed.Add(page);
                 }
             }
 
@@ -273,6 +304,50 @@ public sealed class ChapterPageIndexingService(
                 currentEntryName ?? "(archive)"
             );
             return new ChapterPageIndexResult(false, 0, 0, TruncateErrorMessage(ex.Message));
+        }
+    }
+
+    private ComputedChapterPage HashPage(
+        int pageIndex,
+        string normalizedEntryName,
+        string? format,
+        byte[] bytes,
+        int chapterId,
+        string originalCbzPath
+    )
+    {
+        try
+        {
+            return new ComputedChapterPage(
+                pageIndex,
+                normalizedEntryName,
+                imageFilterService.CalculatePerceptualHash(bytes),
+                imageFilterService.CalculateContentHash(bytes),
+                bytes.Length,
+                format,
+                null,
+                null
+            );
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Recorded unreadable page in chapter {ChapterId} ({ArchivePath}) at entry {EntryName}",
+                chapterId,
+                originalCbzPath,
+                normalizedEntryName
+            );
+            return new ComputedChapterPage(
+                pageIndex,
+                normalizedEntryName,
+                null,
+                null,
+                bytes.Length,
+                format,
+                ChapterPageErrorKind.UnreadableImage,
+                TruncateErrorMessage(ex.Message)
+            );
         }
     }
 
