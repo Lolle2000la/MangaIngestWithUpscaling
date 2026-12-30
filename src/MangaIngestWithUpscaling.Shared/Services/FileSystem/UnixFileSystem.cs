@@ -1,4 +1,5 @@
 ﻿using MangaIngestWithUpscaling.Shared.Configuration;
+using MangaIngestWithUpscaling.Shared.Helpers;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Mono.Unix.Native;
@@ -156,13 +157,11 @@ public class UnixFileSystem(
     /// <inheritdoc/>
     public void Move(string sourceFileName, string destFileName, bool overwrite)
     {
-        // Retrieve source file's permissions
+        // Retrieve source file's permissions before the move consumes sourceFileName.
         if (Syscall.stat(sourceFileName, out Stat sourceStat) != 0)
         {
             Logger.LogWarning("Unable to get status for {sourceFileName}.", sourceFileName);
         }
-
-        File.Move(sourceFileName, destFileName, overwrite);
 
         UnixPermissionsConfig usedPermissions = permissionsConfig.Value with { };
 
@@ -196,14 +195,17 @@ public class UnixFileSystem(
             }
         }
 
-        // Change the owner and group of the new file
-        if (
-            Syscall.chown(destFileName, usedPermissions.UserId.Value, usedPermissions.GroupId.Value)
-            != 0
-        )
+        SafeFileMove.Move(sourceFileName, destFileName, overwrite, applyPermissions: path =>
         {
-            Logger.LogWarning("Unable to change ownership of {destFileName}.", destFileName);
-        }
+            // Change the owner and group of the destination (or sibling temp before rename).
+            if (
+                Syscall.chown(path, usedPermissions.UserId.Value, usedPermissions.GroupId.Value)
+                != 0
+            )
+            {
+                Logger.LogWarning("Unable to change ownership of {path}.", path);
+            }
+        });
     }
 
     /// <inheritdoc/>

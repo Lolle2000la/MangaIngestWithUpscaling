@@ -2647,11 +2647,16 @@ public sealed class LocalChapterUpscaleExecutor(IServiceProvider services)
 
         if (moveReportedFailure && SourceExists() && !TargetExists())
         {
-            // A move across volumes fails instead of copying; copy and then remove the old-root
-            // copy, preserving the source when anything fails.
+            // A move across volumes (or bind mounts) failed; copy atomically via a sibling temp
+            // and then remove the old-root copy, preserving the source when anything fails.
             try
             {
-                File.Copy(currentRunStagingPath, targetPath, overwrite: false);
+                SafeFileMove.CopyAtomic(
+                    currentRunStagingPath,
+                    targetPath,
+                    overwrite: false,
+                    tempTag: "relocate"
+                );
                 if (!File.Exists(targetPath))
                 {
                     throw new IOException(

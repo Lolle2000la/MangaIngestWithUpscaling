@@ -1,4 +1,6 @@
-﻿namespace MangaIngestWithUpscaling.Shared.Services.FileSystem;
+﻿using MangaIngestWithUpscaling.Shared.Helpers;
+
+namespace MangaIngestWithUpscaling.Shared.Services.FileSystem;
 
 public class GenericFileSystem : IFileSystem
 {
@@ -14,15 +16,13 @@ public class GenericFileSystem : IFileSystem
     }
 
     /// <inheritdoc/>
-    public void Move(string sourceFileName, string destFileName)
-    {
-        File.Move(sourceFileName, destFileName);
-    }
+    public void Move(string sourceFileName, string destFileName) =>
+        Move(sourceFileName, destFileName, overwrite: false);
 
     /// <inheritdoc/>
     public void Move(string sourceFileName, string destFileName, bool overwrite)
     {
-        File.Move(sourceFileName, destFileName, overwrite);
+        SafeFileMove.Move(sourceFileName, destFileName, overwrite);
     }
 
     /// <inheritdoc/>
