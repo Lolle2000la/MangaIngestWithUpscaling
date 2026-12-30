@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Claims;
 using MangaIngestWithUpscaling.Api;
 using MangaIngestWithUpscaling.Api.Auth;
@@ -5,6 +6,7 @@ using MangaIngestWithUpscaling.Components;
 using MangaIngestWithUpscaling.Components.Account;
 using MangaIngestWithUpscaling.Configuration;
 using MangaIngestWithUpscaling.Data;
+using MangaIngestWithUpscaling.Helpers;
 using MangaIngestWithUpscaling.Services;
 using MangaIngestWithUpscaling.Services.Auth;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers;
@@ -17,6 +19,7 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Components.Authorization;
+using Microsoft.AspNetCore.Components.Server.Circuits;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.HttpOverrides;
 using Microsoft.AspNetCore.Identity;
@@ -43,6 +46,12 @@ if (DeviceMemoryBenchmarkHost.IsCommand(args))
     // branch and run a host in another. Nothing below has run yet, so there is nothing to unwind.
     Environment.Exit(await DeviceMemoryBenchmarkHost.RunAsync(args));
 }
+
+// Prevent background worker threads in containers without LANG/LC_* from running with
+// InvariantCulture (which caused ResourceManager to return raw localization keys like
+// Error_ChapterOrProfileNotFound). Request/circuit cultures still override these per user.
+CultureInfo.DefaultThreadCurrentCulture ??= CultureInfo.GetCultureInfo("en-US");
+CultureInfo.DefaultThreadCurrentUICulture ??= CultureInfo.GetCultureInfo("en-US");
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -135,6 +144,8 @@ builder.Services.Configure<ForwardedHeadersOptions>(options =>
 // Add services to the container.
 builder.Services.AddControllers();
 builder.Services.AddRazorComponents().AddInteractiveServerComponents();
+builder.Services.AddScoped<CircuitCultureState>();
+builder.Services.AddScoped<CircuitHandler, CultureCircuitHandler>();
 builder.Services.AddMemoryCache();
 builder.Services.AddHttpContextAccessor();
 
