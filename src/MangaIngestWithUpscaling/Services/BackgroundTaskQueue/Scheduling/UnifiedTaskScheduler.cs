@@ -920,6 +920,13 @@ public class UnifiedTaskScheduler : IDisposable
                 .ConfigureAwait(false)
         ) ?? 0;
 
+        var persistedSteps = new List<PersistedTask>(steps.Count);
+        await using var tx = dbContext.Database.IsRelational()
+            ? await dbContext
+                .Database.BeginTransactionAsync(cancellationToken)
+                .ConfigureAwait(false)
+            : null;
+
         var job = new TaskJob
         {
             Kind = kind,
@@ -939,7 +946,6 @@ public class UnifiedTaskScheduler : IDisposable
             job.StagingKey = $"job-{job.Id}";
         }
 
-        var persistedSteps = new List<PersistedTask>(steps.Count);
         for (int i = 0; i < steps.Count; i++)
         {
             NewTaskSpec spec = steps[i];
@@ -1027,6 +1033,11 @@ public class UnifiedTaskScheduler : IDisposable
         if (hasDeps)
         {
             await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        if (tx is not null)
+        {
+            await tx.CommitAsync(cancellationToken).ConfigureAwait(false);
         }
 
         if (!string.IsNullOrWhiteSpace(job.StagingKey))
@@ -2206,6 +2217,14 @@ public class UnifiedTaskScheduler : IDisposable
             .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
 
+        if (tasks.Count == 0)
+        {
+            // Clean up empty/ghost jobs that have no remaining tasks.
+            await UpdateJobAggregateStatusAsync(dbContext, jobId, cancellationToken)
+                .ConfigureAwait(false);
+            return;
+        }
+
         foreach (PersistedTask task in tasks)
         {
             if (task.Status == PersistedTaskStatus.Pending)
@@ -2435,6 +2454,29 @@ public class UnifiedTaskScheduler : IDisposable
         {
             await UpdateJobAggregateStatusAsync(dbContext, jobId, cancellationToken)
                 .ConfigureAwait(false);
+        }
+
+        // Prune any orphaned empty TaskJobs left by crashes or prior bugs before re-pinning.
+        List<TaskJob> emptyJobs = await dbContext
+            .TaskJobs.Where(j => !j.Tasks.Any())
+            .ToListAsync(cancellationToken)
+            .ConfigureAwait(false);
+        if (emptyJobs.Count > 0)
+        {
+            foreach (TaskJob emptyJob in emptyJobs)
+            {
+                if (!string.IsNullOrWhiteSpace(emptyJob.StagingKey))
+                {
+                    SpoolAdmission.Unpin(emptyJob.StagingKey);
+                }
+            }
+
+            dbContext.TaskJobs.RemoveRange(emptyJobs);
+            await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            _logger.LogInformation(
+                "Pruned {Count} orphaned empty TaskJob row(s) during startup recovery.",
+                emptyJobs.Count
+            );
         }
 
         // Re-pin all staging keys owned by non-terminal jobs so the spool sweep protects them.
@@ -3061,6 +3103,14 @@ public class UnifiedTaskScheduler : IDisposable
             .Select(r => r.JobId!.Value)
             .Distinct()
             .ToList();
+        if (touchedJobs.Count > 0)
+        {
+            // ExecuteDeleteAsync bypasses EF Core's change tracker, so the previously loaded
+            // `rows` instances would otherwise be stitched back into `job.Tasks` by relationship
+            // fix-up inside UpdateJobAggregateStatusAsync — leaving empty ghost TaskJobs behind.
+            dbContext.ChangeTracker.Clear();
+        }
+
         foreach (int jobId in touchedJobs)
         {
             await UpdateJobAggregateStatusAsync(dbContext, jobId, cancellationToken)

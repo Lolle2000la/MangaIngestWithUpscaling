@@ -1280,4 +1280,115 @@ public class UnifiedTaskSchedulerTests
             ((UpscaleTask)rows[otherProfileTaskId].Data).UpscalerProfileId
         );
     }
+
+    [Fact]
+    public async Task RemoveTasksAsync_RemovingLastTasksOfJob_DeletesEmptyTaskJob()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        (ServiceProvider provider, UnifiedTaskScheduler sched, _) = await BuildHarnessAsync(
+            database,
+            ct
+        );
+        await using ServiceProvider providerDispose = provider;
+
+        TaskJob job = await sched.EnqueueUpscaleJobAsync(
+            chapterId: 123,
+            upscalerProfileId: 1,
+            updateIfProfileNew: false,
+            friendlyEntryName: "Ghost Job Regression",
+            cancellationToken: ct
+        );
+        List<PersistedTask> tasks = job.Tasks.ToList();
+
+        // Removing all tasks via the relational ExecuteDeleteAsync path must NOT leave an empty
+        // ghost TaskJob behind via EF Core change-tracker relationship fix-up.
+        await sched.RemoveTasksAsync(tasks, ct);
+
+        await using ApplicationDbContext verify = await database.CreateContextAsync(ct);
+        Assert.False(await verify.PersistedTasks.AnyAsync(t => t.JobId == job.Id, ct));
+        Assert.False(await verify.TaskJobs.AnyAsync(j => j.Id == job.Id, ct));
+    }
+
+    [Fact]
+    public async Task CancelJobAsync_EmptyGhostJob_DeletesJob()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        (ServiceProvider provider, UnifiedTaskScheduler sched, _) = await BuildHarnessAsync(
+            database,
+            ct
+        );
+        await using ServiceProvider providerDispose = provider;
+
+        int ghostJobId;
+        await using (ApplicationDbContext seed = await database.CreateContextAsync(ct))
+        {
+            var ghost = new TaskJob
+            {
+                Kind = "Upscale",
+                Status = TaskJobStatus.Pending,
+                Origin = "Ingest",
+                StagingKey = "job-ghost",
+            };
+            seed.TaskJobs.Add(ghost);
+            await seed.SaveChangesAsync(ct);
+            ghostJobId = ghost.Id;
+        }
+
+        await sched.CancelJobAsync(ghostJobId, ct);
+
+        await using ApplicationDbContext verify = await database.CreateContextAsync(ct);
+        Assert.False(await verify.TaskJobs.AnyAsync(j => j.Id == ghostJobId, ct));
+    }
+
+    [Fact]
+    public async Task ReconcileStartupAsync_PrunesEmptyGhostJobs()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        (ServiceProvider provider, UnifiedTaskScheduler sched, _) = await BuildHarnessAsync(
+            database,
+            ct
+        );
+        await using ServiceProvider providerDispose = provider;
+
+        TaskJob realJob = await sched.EnqueueUpscaleJobAsync(
+            chapterId: 456,
+            upscalerProfileId: 1,
+            updateIfProfileNew: false,
+            friendlyEntryName: "Real Job",
+            cancellationToken: ct
+        );
+        int ghostPendingId;
+        int ghostCompletedId;
+        await using (ApplicationDbContext seed = await database.CreateContextAsync(ct))
+        {
+            var ghostPending = new TaskJob
+            {
+                Kind = "Upscale",
+                Status = TaskJobStatus.Pending,
+                Origin = "Ingest",
+                StagingKey = "job-ghost-p",
+            };
+            var ghostCompleted = new TaskJob
+            {
+                Kind = "Upscale",
+                Status = TaskJobStatus.Completed,
+                Origin = "Ingest",
+                StagingKey = "job-ghost-c",
+            };
+            seed.TaskJobs.AddRange(ghostPending, ghostCompleted);
+            await seed.SaveChangesAsync(ct);
+            ghostPendingId = ghostPending.Id;
+            ghostCompletedId = ghostCompleted.Id;
+        }
+
+        await sched.ReconcileStartupAsync(ct);
+
+        await using ApplicationDbContext verify = await database.CreateContextAsync(ct);
+        Assert.True(await verify.TaskJobs.AnyAsync(j => j.Id == realJob.Id, ct));
+        Assert.False(await verify.TaskJobs.AnyAsync(j => j.Id == ghostPendingId, ct));
+        Assert.False(await verify.TaskJobs.AnyAsync(j => j.Id == ghostCompletedId, ct));
+    }
 }

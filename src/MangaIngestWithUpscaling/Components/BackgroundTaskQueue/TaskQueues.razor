@@ -1776,8 +1776,8 @@
         );
 
     private static bool CanDeleteJob(TaskJob job) =>
-        job.Tasks.Count > 0
-        && job.Tasks.All(t =>
+        job.Tasks.Count == 0
+        || job.Tasks.All(t =>
             t.Status
                 is PersistedTaskStatus.Failed
                     or PersistedTaskStatus.Canceled
@@ -2646,7 +2646,15 @@
 
         try
         {
-            await TaskQueue.RemoveTasksAsync(job.Tasks);
+            if (job.Tasks.Count == 0)
+            {
+                await TaskRegistry.CancelJobAsync(job.Id);
+            }
+            else
+            {
+                await TaskQueue.RemoveTasksAsync(job.Tasks);
+            }
+
             _selectedJobIds.Remove(job.Id);
             Snackbar.Add(string.Format(Loc["Snackbar_DeletedJobs"], 1), Severity.Info);
         }
@@ -2675,7 +2683,16 @@
                 .GroupBy(t => t.Id)
                 .Select(g => g.First())
                 .ToList();
-            await TaskQueue.RemoveTasksAsync(tasks);
+            if (tasks.Count > 0)
+            {
+                await TaskQueue.RemoveTasksAsync(tasks);
+            }
+
+            foreach (TaskJob empty in deletable.Where(j => j.Tasks.Count == 0))
+            {
+                await TaskRegistry.CancelJobAsync(empty.Id);
+            }
+
             foreach (TaskJob job in deletable)
             {
                 _selectedJobIds.Remove(job.Id);
@@ -2709,7 +2726,16 @@
                 .GroupBy(t => t.Id)
                 .Select(g => g.First())
                 .ToList();
-            await TaskQueue.RemoveTasksAsync(tasks);
+            if (tasks.Count > 0)
+            {
+                await TaskQueue.RemoveTasksAsync(tasks);
+            }
+
+            foreach (TaskJob empty in deletable.Where(j => j.Tasks.Count == 0))
+            {
+                await TaskRegistry.CancelJobAsync(empty.Id);
+            }
+
             foreach (TaskJob job in deletable)
             {
                 _selectedJobIds.Remove(job.Id);
