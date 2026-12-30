@@ -290,7 +290,16 @@ public partial class IngestProcessor(
 
         List<Chapter> chaptersToUpscale = new();
         List<Chapter> allProcessedChapters = new();
-        List<Task> scans = new();
+        // Kavita scans a whole folder per call, so one notification per distinct (library, folder)
+        // covers every chapter this sweep changed there instead of one POST per chapter.
+        Dictionary<(int LibraryId, string Folder), Chapter> scanTargets = new();
+        void QueueScan(Chapter scanChapter)
+        {
+            int libraryId = scanChapter.Manga?.LibraryId ?? library.Id;
+            string normalizedRelative = scanChapter.RelativePath.Replace('\\', '/');
+            string folder = Path.GetDirectoryName(normalizedRelative) ?? string.Empty;
+            scanTargets.TryAdd((libraryId, folder), scanChapter);
+        }
         var upscalerProfileCache = new Dictionary<UpscalerProfileJsonDto, UpscalerProfile>();
         var processedSeriesEntities = new List<Manga>(); // Track processed series for retroactive merging
 
@@ -407,6 +416,9 @@ public partial class IngestProcessor(
             List<ProcessedChapterInfo> finalProcessedItems = processedItems;
             ChapterMergeResult? mergeResult = null;
             Exception? workUnitFailure = null;
+            // Track only chapters placed or merged in this work unit (including merges whose
+            // upscaled state was cleared) so pre-existing tracked chapters are never re-hashed.
+            HashSet<Chapter> chaptersToIndexThisUnit = new();
             OperationCanceledException? workUnitCancellation = null;
             var pendingIngestPartDeletions = new List<PendingIngestPartDeletion>();
             // Chapters whose row is still unsaved (State == Added) when an already-upscaled ingest
@@ -1023,7 +1035,8 @@ public partial class IngestProcessor(
                             }
 
                             mergedChapter.Manga = reloadedSeries;
-                            scans.Add(chapterChangedNotifier.Notify(mergedChapter, false));
+                            chaptersToIndexThisUnit.Add(mergedChapter);
+                            QueueScan(mergedChapter);
                             // A merge that cleared upscaled state recorded RequiresFullUpscale in
                             // the durable journal and the coordinator's post-commit recovery handler
                             // already ran upscale task management for the merged target, including
@@ -1062,6 +1075,14 @@ public partial class IngestProcessor(
 
             // Move chapters to the target path in file system as specified by the libraries NotUpscaledLibraryPath property.
             // Then create a Chapter entity for each chapter and add it to the series.
+            // Most series have never had parts merged; one existence query then replaces the
+            // per-chapter merged-info lookups. Evaluated after this unit's merges so rows they
+            // just created are visible.
+            bool seriesHasMergedChapters =
+                seriesEntity.Id != 0
+                && await dbContext
+                    .MergedChapterInfos.AsNoTracking()
+                    .AnyAsync(m => m.Chapter.MangaId == seriesEntity.Id, cancellationToken);
             foreach (ProcessedChapterInfo pci in finalProcessedItems)
             {
                 var originalChapter = pci.Original;
@@ -1069,7 +1090,8 @@ public partial class IngestProcessor(
 
                 // Check if this chapter part has already been merged and skip if so
                 if (
-                    await chapterMergeCoordinator.IsChapterPartAlreadyMergedAsync(
+                    seriesHasMergedChapters
+                    && await chapterMergeCoordinator.IsChapterPartAlreadyMergedAsync(
                         renamedChapter.FileName,
                         seriesEntity,
                         cancellationToken
@@ -1659,8 +1681,9 @@ public partial class IngestProcessor(
 
                 seriesEntity.Chapters.Add(chapterEntity);
                 allProcessedChapters.Add(chapterEntity);
+                chaptersToIndexThisUnit.Add(chapterEntity);
 
-                scans.Add(chapterChangedNotifier.Notify(chapterEntity, false));
+                QueueScan(chapterEntity);
 
                 if (
                     library.UpscaleOnIngest
@@ -1720,6 +1743,7 @@ public partial class IngestProcessor(
 
                         seriesEntity.Chapters.Add(mergedChapterEntity);
                         allProcessedChapters.Add(mergedChapterEntity);
+                        chaptersToIndexThisUnit.Add(mergedChapterEntity);
 
                         // Create and save merge info to database
                         var mergedChapterInfo = new MergedChapterInfo
@@ -1734,7 +1758,7 @@ public partial class IngestProcessor(
                         dbContext.MergedChapterInfos.Add(mergedChapterInfo);
 
                         // Notify about the new merged chapter
-                        scans.Add(chapterChangedNotifier.Notify(mergedChapterEntity, false));
+                        QueueScan(mergedChapterEntity);
 
                         // Add to upscale queue if needed
                         if (
@@ -1926,13 +1950,7 @@ public partial class IngestProcessor(
 
                 if (pageIndexingService is not null)
                 {
-                    foreach (
-                        var entry in dbContext
-                            .ChangeTracker.Entries<Chapter>()
-                            .Where(e => e.Entity.Id > 0)
-                            .Select(e => e.Entity)
-                            .ToList()
-                    )
+                    foreach (var entry in chaptersToIndexThisUnit.Where(c => c.Id > 0).ToList())
                     {
                         string originalPath = entry.NotUpscaledFullPath;
                         if (!string.IsNullOrWhiteSpace(originalPath) && File.Exists(originalPath))
@@ -2054,7 +2072,11 @@ public partial class IngestProcessor(
             }
         }
 
-        await Task.WhenAll(scans);
+        await Task.WhenAll(
+            scanTargets.Values.Select(scanChapter =>
+                chapterChangedNotifier.Notify(scanChapter, false)
+            )
+        );
 
         // Check for existing chapter parts that can now be merged retroactively
         foreach (Manga seriesEntity in processedSeriesEntities)
