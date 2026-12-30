@@ -193,6 +193,11 @@ using (var scope = app.Services.CreateScope())
         );
     }
 
+    if (boundWorkerConfig.IdleShutdownSeconds is > 0)
+    {
+        IdleCallbackRunner.WarnUnsetEnvVars(boundWorkerConfig, logger);
+    }
+
     CheckConnectionResponse? connection = null;
     while (connection is null)
     {

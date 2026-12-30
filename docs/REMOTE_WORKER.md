@@ -41,7 +41,7 @@ quiet hours never prevent this worker from fetching.
 For ephemeral workers (such as rented GPUs), the worker can automatically invoke an HTTP webhook and/or shell command and shut down gracefully after being truly idle:
 
 - `WorkerConfig:IdleShutdownSeconds` (`Ingest_WorkerConfig__IdleShutdownSeconds`, optional, default unset): Seconds of true idle before triggering callbacks and stopping the worker. `null` or `<= 0` disables idle shutdown.
-- `WorkerConfig:IdleCallbackUrl` (`Ingest_WorkerConfig__IdleCallbackUrl`, optional): HTTP webhook URL called with .NET `HttpClient` (no `curl` required; neither worker Dockerfile installs `curl`). Supports `$VAR` and `${VAR}` environment variable expansion. Unknown variables are left literal.
+- `WorkerConfig:IdleCallbackUrl` (`Ingest_WorkerConfig__IdleCallbackUrl`, optional): HTTP webhook URL called with .NET `HttpClient` (no `curl` required; neither worker Dockerfile installs `curl`). Supports `$VAR` and `${VAR}` environment variable expansion. Unknown variables are left literal and trigger a startup warning (naming the variable only, never values).
 - `WorkerConfig:IdleCallbackMethod` (`Ingest_WorkerConfig__IdleCallbackMethod`, optional, default `DELETE`): HTTP method for `IdleCallbackUrl`.
 - `WorkerConfig:IdleCallbackHeaders` (`Ingest_WorkerConfig__IdleCallbackHeaders`, optional): Key/value map of HTTP headers (values support `$VAR` / `${VAR}` expansion and are never logged).
 - `WorkerConfig:IdleCallbackBody` (`Ingest_WorkerConfig__IdleCallbackBody`, optional): Optional JSON request body (supports `$VAR` / `${VAR}` expansion).
@@ -62,8 +62,11 @@ Ingest_WorkerConfig__IsEphemeral=true
 Ingest_WorkerConfig__IdleShutdownSeconds=300
 Ingest_WorkerConfig__IdleCallbackUrl="https://console.vast.ai/api/v0/instances/$CONTAINER_ID/"
 Ingest_WorkerConfig__IdleCallbackMethod=DELETE
-Ingest_WorkerConfig__IdleCallbackHeaders__Authorization="Bearer $VAST_API_KEY"
+Ingest_WorkerConfig__IdleCallbackHeaders__Authorization="Bearer $CONTAINER_API_KEY"
+Ingest_WorkerConfig__IdleCallbackBody="{}"
 ```
+
+Vast.ai automatically injects both `$CONTAINER_ID` and `$CONTAINER_API_KEY` (a per-instance restricted key scoped to start, stop, and destroy that instance). It does **not** inject `$VAST_API_KEY` unless you set it manually — if you use a custom variable name that is unset, the worker logs a warning at startup naming the variable. On non-2xx responses, the worker also logs a truncated snippet of the response body (up to 512 chars) for diagnostics.
 
 ## Communication
 
