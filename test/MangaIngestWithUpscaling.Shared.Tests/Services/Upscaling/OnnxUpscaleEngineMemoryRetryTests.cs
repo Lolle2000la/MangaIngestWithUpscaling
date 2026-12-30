@@ -591,6 +591,22 @@ public class OnnxUpscaleEngineMemoryRetryTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public void IsKernelIndexRangeFailure_MatchesCudaResizePitchOverflow()
+    {
+        OnnxRuntimeException ex = ProviderFailure(
+            "Non-zero status code returned while running Resize node. Name:'/model/model.5/Resize' Status Message: upsample.cc:103 BaseCompute Resize: output pitch exceeds supported int range for CUDA kernel indexing."
+        );
+
+        Assert.True(OnnxTiler.IsKernelIndexRangeFailure(ex));
+        Assert.False(OnnxTiler.IsAllocationMemoryFailure(ex));
+        Assert.True(OnnxTiler.IsKernelIndexRangeFailure(new InvalidOperationException("wrap", ex)));
+        Assert.False(
+            OnnxTiler.IsKernelIndexRangeFailure(ProviderFailure("some unrelated execution error"))
+        );
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public void IsAllocationMemoryFailure_ChecksOutOfMemoryAndInnerExceptions()
     {
         Assert.True(OnnxTiler.IsAllocationMemoryFailure(new OutOfMemoryException("shape")));

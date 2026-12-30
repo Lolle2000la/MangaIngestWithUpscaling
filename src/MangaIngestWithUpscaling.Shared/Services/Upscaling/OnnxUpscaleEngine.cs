@@ -3211,7 +3211,10 @@ public class OnnxUpscaleEngine(
                         }
                         break;
                     }
-                    catch (Exception ex) when (OnnxTiler.IsMemoryException(ex))
+                    catch (Exception ex)
+                        when (OnnxTiler.IsMemoryException(ex)
+                            || OnnxTiler.IsKernelIndexRangeFailure(ex)
+                        )
                     {
                         // Reactive backstop: a GPU AVIF encode that failed for memory may have run
                         // out of device memory only because other idle upscale sessions are still
@@ -3321,18 +3324,34 @@ public class OnnxUpscaleEngine(
                             )
                         )
                         {
-                            logger.LogWarning(
-                                ex,
-                                "Memory pressure encountered upscaling in {Columns}x{Rows} tiles of {TileWidth}x{TileHeight}. Halving tile size and recreating session.",
-                                attempt.Columns,
-                                attempt.Rows,
-                                attempt.TileWidth,
-                                attempt.TileHeight
-                            );
+                            bool isKernelIndexRange = OnnxTiler.IsKernelIndexRangeFailure(ex);
+                            if (isKernelIndexRange)
+                            {
+                                logger.LogWarning(
+                                    ex,
+                                    "Provider kernel index range exceeded upscaling in {Columns}x{Rows} tiles of {TileWidth}x{TileHeight}. Halving tile size and recreating session.",
+                                    attempt.Columns,
+                                    attempt.Rows,
+                                    attempt.TileWidth,
+                                    attempt.TileHeight
+                                );
+                            }
+                            else
+                            {
+                                logger.LogWarning(
+                                    ex,
+                                    "Memory pressure encountered upscaling in {Columns}x{Rows} tiles of {TileWidth}x{TileHeight}. Halving tile size and recreating session.",
+                                    attempt.Columns,
+                                    attempt.Rows,
+                                    attempt.TileWidth,
+                                    attempt.TileHeight
+                                );
+                            }
                             // Remember the shape that actually failed at this budget so the next page
                             // does not plan it again (see _failedTileShapes). Only allocation failures
-                            // are shape evidence; a device-lost/reset fault says nothing about the shape.
-                            if (OnnxTiler.IsAllocationMemoryFailure(ex))
+                            // and kernel index-range overflows are shape evidence; a device-lost/reset
+                            // fault says nothing about the shape.
+                            if (OnnxTiler.IsAllocationMemoryFailure(ex) || isKernelIndexRange)
                             {
                                 RecordTileShapeMemoryFailure(
                                     modelPath,
@@ -3401,8 +3420,12 @@ public class OnnxUpscaleEngine(
                             );
                             // Even the floor shape failed at this budget; remembering it keeps the next
                             // page from planning it and hitting the same failure first — but only for
-                            // an allocation failure, not a device fault that says nothing about the shape.
-                            if (OnnxTiler.IsAllocationMemoryFailure(ex))
+                            // an allocation or kernel index-range failure, not a device fault that
+                            // says nothing about the shape.
+                            if (
+                                OnnxTiler.IsAllocationMemoryFailure(ex)
+                                || OnnxTiler.IsKernelIndexRangeFailure(ex)
+                            )
                             {
                                 RecordTileShapeMemoryFailure(
                                     modelPath,

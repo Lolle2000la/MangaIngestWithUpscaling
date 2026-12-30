@@ -2912,6 +2912,34 @@ public static class OnnxTiler
         return ex.InnerException != null && IsAllocationMemoryFailure(ex.InnerException);
     }
 
+    /// <summary>
+    /// True when a provider kernel rejected the tensor shape because its output pitch or index
+    /// exceeds the kernel's integer range (for example ONNX Runtime's CUDA Resize kernel:
+    /// <c>output pitch exceeds supported int range</c>). A smaller tile fixes it directly, and the
+    /// failing shape should be remembered so subsequent pages skip it.
+    /// </summary>
+    internal static bool IsKernelIndexRangeFailure(Exception ex)
+    {
+        if (ex is OnnxRuntimeException runtimeEx && runtimeEx.Message is { } msg)
+        {
+            if (
+                msg.Contains(
+                    "output pitch exceeds supported int range",
+                    StringComparison.OrdinalIgnoreCase
+                )
+                || msg.Contains(
+                    "exceeds supported int range for CUDA kernel",
+                    StringComparison.OrdinalIgnoreCase
+                )
+            )
+            {
+                return true;
+            }
+        }
+
+        return ex.InnerException != null && IsKernelIndexRangeFailure(ex.InnerException);
+    }
+
     private static bool ContainsDeviceFaultToken(string msg) =>
         msg.Contains("device lost", StringComparison.OrdinalIgnoreCase)
         || msg.Contains("VK_ERROR_DEVICE_LOST", StringComparison.OrdinalIgnoreCase)
