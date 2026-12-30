@@ -732,16 +732,15 @@ public sealed class PageSpoolStore
 
         try
         {
-            // The move path is only safe when the caller may lose the source anyway and both
-            // paths share a device: a failed commit would have to put it back, and .NET's
-            // File.Move swallows EXDEV and silently copies onto tempPath. Otherwise copy directly
-            // with fsync, so the source is never at risk.
-            if (deleteSource && SafeFileMove.AreSameDevice(sourceFilePath, tempPath))
+            // The move path is only safe when the caller may lose the source anyway and the
+            // kernel can perform a same-device no-overwrite rename without falling back to a copy
+            // on EXDEV (which also covers Linux bind mounts that share st_dev). Otherwise copy
+            // directly with fsync, so the source is never at risk.
+            if (deleteSource)
             {
                 try
                 {
-                    File.Move(sourceFilePath, tempPath);
-                    movedSource = true;
+                    movedSource = SafeFileMove.TryMoveSameDevice(sourceFilePath, tempPath);
                 }
                 catch (IOException)
                 {
