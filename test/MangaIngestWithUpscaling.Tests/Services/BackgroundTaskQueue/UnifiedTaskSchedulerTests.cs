@@ -1431,4 +1431,86 @@ public class UnifiedTaskSchedulerTests
 
         Assert.Contains(999999, evictedIds);
     }
+
+    [Fact]
+    public async Task NotifyExternalTaskChangedAsync_TerminalStatuses_EvictFromActiveTasksSnapshot()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        (ServiceProvider provider, UnifiedTaskScheduler sched, _) = await BuildHarnessAsync(
+            database,
+            ct
+        );
+        await using ServiceProvider providerDispose = provider;
+
+        var task = new PersistedTask
+        {
+            Id = 5001,
+            TaskType = nameof(LoggingTask),
+            Status = PersistedTaskStatus.Pending,
+            Data = new LoggingTask { Message = "work" },
+        };
+
+        await sched.NotifyExternalTaskChangedAsync(task);
+        Assert.Contains(sched.GetActiveTasksSnapshot(), t => t.Id == 5001);
+
+        task.Status = PersistedTaskStatus.Failed;
+        await sched.NotifyExternalTaskChangedAsync(task);
+        Assert.Contains(sched.GetActiveTasksSnapshot(), t => t.Id == 5001);
+
+        foreach (
+            PersistedTaskStatus terminal in new[]
+            {
+                PersistedTaskStatus.Completed,
+                PersistedTaskStatus.Canceled,
+                PersistedTaskStatus.Skipped,
+            }
+        )
+        {
+            task.Status = PersistedTaskStatus.Pending;
+            await sched.NotifyExternalTaskChangedAsync(task);
+            Assert.Contains(sched.GetActiveTasksSnapshot(), t => t.Id == 5001);
+
+            task.Status = terminal;
+            await sched.NotifyExternalTaskChangedAsync(task);
+            Assert.DoesNotContain(sched.GetActiveTasksSnapshot(), t => t.Id == 5001);
+        }
+    }
+
+    [Fact]
+    public async Task EnsureStartupReconciledAsync_ConcurrentCallsAndEnqueue_PreserveLiveTasks()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        (ServiceProvider provider, UnifiedTaskScheduler sched, _) = await BuildHarnessAsync(
+            database,
+            ct
+        );
+        await using ServiceProvider providerDispose = provider;
+
+        TaskJob enqueued = null!;
+        await Task.WhenAll(
+            sched.EnsureStartupReconciledAsync(ct),
+            sched.EnsureStartupReconciledAsync(ct),
+            Task.Run(
+                async () =>
+                {
+                    enqueued = await sched.EnqueueUpscaleJobAsync(
+                        chapterId: 321,
+                        upscalerProfileId: 1,
+                        updateIfProfileNew: false,
+                        friendlyEntryName: "Concurrent Enqueue",
+                        cancellationToken: ct
+                    );
+                },
+                ct
+            )
+        );
+
+        Assert.Contains(sched.GetActiveJobsSnapshot(), j => j.Id == enqueued.Id);
+        foreach (PersistedTask step in enqueued.Tasks)
+        {
+            Assert.Contains(sched.GetActiveTasksSnapshot(), t => t.Id == step.Id);
+        }
+    }
 }

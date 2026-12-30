@@ -996,7 +996,6 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
         {
             failedTask.Status = PersistedTaskStatus.Failed;
             failedTask.RetryCount++;
-            await scheduler.NotifyExternalTaskChangedAsync(failedTask);
             _ = StatusChanged?.Invoke(failedTask);
         }
 
@@ -1013,6 +1012,10 @@ public class DistributedUpscaleTaskProcessor : BackgroundService
         {
             await scheduler.NotifyExternalTaskChangedAsync(localTask);
             _ = StatusChanged?.Invoke(localTask);
+        }
+        else if (failedTask != null && affected > 0)
+        {
+            await scheduler.NotifyExternalTaskChangedAsync(failedTask);
         }
     }
 

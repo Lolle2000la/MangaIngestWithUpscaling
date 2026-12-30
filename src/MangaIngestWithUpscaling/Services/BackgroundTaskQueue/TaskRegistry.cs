@@ -291,10 +291,12 @@ public class TaskRegistry : IHostedService, IDisposable
 
         await _scheduler.EnsureStartupReconciledAsync(cancellationToken);
 
-        IReadOnlyList<PersistedTask> all = _scheduler.GetActiveTasksSnapshot();
-        IReadOnlyList<TaskJob> activeJobs = _scheduler.GetActiveJobsSnapshot();
+        IReadOnlyList<PersistedTask> all;
+        IReadOnlyList<TaskJob> activeJobs;
         lock (_registryLock)
         {
+            all = _scheduler.GetActiveTasksSnapshot();
+            activeJobs = _scheduler.GetActiveJobsSnapshot();
             _activeJobs.Clear();
             foreach (TaskJob job in activeJobs)
             {
@@ -375,9 +377,9 @@ public class TaskRegistry : IHostedService, IDisposable
 
     internal Task OnSchedulerJobChanged(TaskJob _)
     {
-        IReadOnlyList<TaskJob> snapshot = _scheduler.GetActiveJobsSnapshot();
         lock (_registryLock)
         {
+            IReadOnlyList<TaskJob> snapshot = _scheduler.GetActiveJobsSnapshot();
             _activeJobs.Clear();
             foreach (TaskJob active in snapshot)
             {

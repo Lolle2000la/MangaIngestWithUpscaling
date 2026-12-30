@@ -1534,9 +1534,20 @@ public class UnifiedTaskScheduler : IDisposable
                 }
 
                 await NotifyTaskChangedAsync(candidate).ConfigureAwait(false);
-                if (candidate.Job is not null)
+                if (candidate.JobId is int claimedJobId)
                 {
-                    await NotifyJobChangedAsync(candidate.Job).ConfigureAwait(false);
+                    TaskJob? fullJob = await dbContext
+                        .TaskJobs.AsNoTracking()
+                        .Include(j => j.Tasks)
+                            .ThenInclude(t => t.Dependencies)
+                        .Include(j => j.Tasks)
+                            .ThenInclude(t => t.Locks)
+                        .FirstOrDefaultAsync(j => j.Id == claimedJobId, cancellationToken)
+                        .ConfigureAwait(false);
+                    if (fullJob is not null)
+                    {
+                        await NotifyJobChangedAsync(fullJob).ConfigureAwait(false);
+                    }
                 }
 
                 return lease;
@@ -2444,7 +2455,7 @@ public class UnifiedTaskScheduler : IDisposable
                 return;
             }
 
-            await ReconcileStartupAsync(cancellationToken).ConfigureAwait(false);
+            await ReconcileStartupCoreAsync(cancellationToken).ConfigureAwait(false);
             Volatile.Write(ref _startupReconciled, true);
         }
         finally
@@ -2455,165 +2466,201 @@ public class UnifiedTaskScheduler : IDisposable
 
     public async Task ReconcileStartupAsync(CancellationToken cancellationToken = default)
     {
-        using IServiceScope scope = _scopeFactory.CreateScope();
-        var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
-
-        // Return stranded Processing rows back to Pending (no RetryCount penalty).
-        List<PersistedTask> stranded = await dbContext
-            .PersistedTasks.Where(t => t.Status == PersistedTaskStatus.Processing)
-            .ToListAsync(cancellationToken)
-            .ConfigureAwait(false);
-        foreach (PersistedTask task in stranded)
+        await _reconcileGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            task.Status = PersistedTaskStatus.Pending;
-            task.AssignedWorkerId = null;
-            task.LeaseExpiresAtUtc = null;
+            await ReconcileStartupCoreAsync(cancellationToken).ConfigureAwait(false);
+            Volatile.Write(ref _startupReconciled, true);
         }
-
-        if (stranded.Count > 0)
+        finally
         {
-            await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+            _reconcileGate.Release();
         }
+    }
 
-        // Cancel any Pending DAG tasks whose upstream dependency is already in an
-        // unsatisfiable terminal state before re-pinning staging keys.
-        List<PersistedTask> pendingWithJob = await dbContext
-            .PersistedTasks.AsNoTracking()
-            .Include(t => t.Dependencies)
-                .ThenInclude(d => d.DependsOnTask)
-            .Where(t => t.Status == PersistedTaskStatus.Pending && t.JobId != null)
-            .ToListAsync(cancellationToken)
-            .ConfigureAwait(false);
-
-        var affectedJobIds = new HashSet<int>();
-        foreach (PersistedTask pending in pendingWithJob)
+    private async Task ReconcileStartupCoreAsync(CancellationToken cancellationToken)
+    {
+        // Strict lock ordering: _reconcileGate -> _enqueueGate -> _claimGate -> _snapshotLock.
+        // Holding enqueue/claim prevents any concurrent enqueue or claim from committing between
+        // the reconciliation queries and the initial in-memory snapshot seed.
+        await _enqueueGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            if (pending.JobId is not int jobId)
+            await _claimGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            try
             {
-                continue;
-            }
+                using IServiceScope scope = _scopeFactory.CreateScope();
+                var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
 
-            foreach (PersistedTaskDependency dep in pending.Dependencies)
-            {
-                PersistedTaskStatus upstreamStatus = dep.DependsOnTask.Status;
-                if (
-                    upstreamStatus
-                        is PersistedTaskStatus.Failed
-                            or PersistedTaskStatus.Canceled
-                            or PersistedTaskStatus.Skipped
-                    && !IsDependencySatisfiable(dep.Condition, upstreamStatus)
-                )
+                // Return stranded Processing rows back to Pending (no RetryCount penalty).
+                List<PersistedTask> stranded = await dbContext
+                    .PersistedTasks.Where(t => t.Status == PersistedTaskStatus.Processing)
+                    .ToListAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                foreach (PersistedTask task in stranded)
                 {
-                    await PropagateUpstreamTerminalOutcomeAsync(
-                            dbContext,
-                            jobId,
-                            dep.DependsOnTaskId,
-                            upstreamStatus,
-                            cancellationToken
+                    task.Status = PersistedTaskStatus.Pending;
+                    task.AssignedWorkerId = null;
+                    task.LeaseExpiresAtUtc = null;
+                }
+
+                if (stranded.Count > 0)
+                {
+                    await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                }
+
+                // Cancel any Pending DAG tasks whose upstream dependency is already in an
+                // unsatisfiable terminal state before re-pinning staging keys.
+                List<PersistedTask> pendingWithJob = await dbContext
+                    .PersistedTasks.AsNoTracking()
+                    .Include(t => t.Dependencies)
+                        .ThenInclude(d => d.DependsOnTask)
+                    .Where(t => t.Status == PersistedTaskStatus.Pending && t.JobId != null)
+                    .ToListAsync(cancellationToken)
+                    .ConfigureAwait(false);
+
+                var affectedJobIds = new HashSet<int>();
+                foreach (PersistedTask pending in pendingWithJob)
+                {
+                    if (pending.JobId is not int jobId)
+                    {
+                        continue;
+                    }
+
+                    foreach (PersistedTaskDependency dep in pending.Dependencies)
+                    {
+                        PersistedTaskStatus upstreamStatus = dep.DependsOnTask.Status;
+                        if (
+                            upstreamStatus
+                                is PersistedTaskStatus.Failed
+                                    or PersistedTaskStatus.Canceled
+                                    or PersistedTaskStatus.Skipped
+                            && !IsDependencySatisfiable(dep.Condition, upstreamStatus)
                         )
-                        .ConfigureAwait(false);
-                    affectedJobIds.Add(jobId);
+                        {
+                            await PropagateUpstreamTerminalOutcomeAsync(
+                                    dbContext,
+                                    jobId,
+                                    dep.DependsOnTaskId,
+                                    upstreamStatus,
+                                    cancellationToken
+                                )
+                                .ConfigureAwait(false);
+                            affectedJobIds.Add(jobId);
+                        }
+                    }
                 }
-            }
-        }
 
-        foreach (int jobId in affectedJobIds)
-        {
-            await UpdateJobAggregateStatusAsync(dbContext, jobId, cancellationToken)
-                .ConfigureAwait(false);
-        }
-
-        // Prune any orphaned empty TaskJobs left by crashes or prior bugs before re-pinning.
-        List<TaskJob> emptyJobs = await dbContext
-            .TaskJobs.Where(j => !j.Tasks.Any())
-            .ToListAsync(cancellationToken)
-            .ConfigureAwait(false);
-        if (emptyJobs.Count > 0)
-        {
-            foreach (TaskJob emptyJob in emptyJobs)
-            {
-                if (!string.IsNullOrWhiteSpace(emptyJob.StagingKey))
+                foreach (int jobId in affectedJobIds)
                 {
-                    SpoolAdmission.Unpin(emptyJob.StagingKey);
+                    await UpdateJobAggregateStatusAsync(dbContext, jobId, cancellationToken)
+                        .ConfigureAwait(false);
                 }
-            }
 
-            dbContext.TaskJobs.RemoveRange(emptyJobs);
-            await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
-            foreach (TaskJob emptyJob in emptyJobs)
+                // Prune any orphaned empty TaskJobs left by crashes or prior bugs before re-pinning.
+                List<TaskJob> emptyJobs = await dbContext
+                    .TaskJobs.Where(j => !j.Tasks.Any())
+                    .ToListAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                if (emptyJobs.Count > 0)
+                {
+                    foreach (TaskJob emptyJob in emptyJobs)
+                    {
+                        if (!string.IsNullOrWhiteSpace(emptyJob.StagingKey))
+                        {
+                            SpoolAdmission.Unpin(emptyJob.StagingKey);
+                        }
+                    }
+
+                    dbContext.TaskJobs.RemoveRange(emptyJobs);
+                    await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
+                    foreach (TaskJob emptyJob in emptyJobs)
+                    {
+                        // TaskRegistry may have loaded these before startup reconciliation ran; notify as
+                        // Canceled so any in-memory cards are evicted immediately.
+                        emptyJob.Status = TaskJobStatus.Canceled;
+                        await NotifyJobChangedAsync(emptyJob).ConfigureAwait(false);
+                    }
+
+                    _logger.LogInformation(
+                        "Pruned {Count} orphaned empty TaskJob row(s) during startup recovery.",
+                        emptyJobs.Count
+                    );
+                }
+
+                // Load the post-reconciliation active state into the scheduler's authoritative in-memory
+                // store so TaskRegistry and UI consumers observe the exact reconciled view (including
+                // Failed jobs/tasks so they stay visible across restarts until retried or cleared).
+                List<TaskJob> activeJobs = await dbContext
+                    .TaskJobs.AsNoTracking()
+                    .Include(j => j.Tasks)
+                        .ThenInclude(t => t.Dependencies)
+                    .Include(j => j.Tasks)
+                        .ThenInclude(t => t.Locks)
+                    .Where(j =>
+                        j.Status == TaskJobStatus.Pending
+                        || j.Status == TaskJobStatus.Processing
+                        || j.Status == TaskJobStatus.Failed
+                    )
+                    .OrderByDescending(j => j.CreatedAt)
+                    .ThenByDescending(j => j.Id)
+                    .ToListAsync(cancellationToken)
+                    .ConfigureAwait(false);
+
+                List<PersistedTask> activeTasks = await dbContext
+                    .PersistedTasks.AsNoTracking()
+                    .Where(t =>
+                        t.Status == PersistedTaskStatus.Pending
+                        || t.Status == PersistedTaskStatus.Processing
+                        || t.Status == PersistedTaskStatus.Failed
+                    )
+                    .ToListAsync(cancellationToken)
+                    .ConfigureAwait(false);
+
+                lock (_snapshotLock)
+                {
+                    _trackedJobs.Clear();
+                    foreach (TaskJob job in activeJobs)
+                    {
+                        _trackedJobs[job.Id] = job;
+                    }
+
+                    _trackedTasks.Clear();
+                    foreach (PersistedTask task in activeTasks)
+                    {
+                        _trackedTasks[task.Id] = CloneTaskShallow(task);
+                    }
+
+                    _activeJobsSnapshot = activeJobs;
+                    _activeTasksSnapshot = _trackedTasks.Values.ToArray();
+                }
+
+                // Re-pin all staging keys owned by non-terminal jobs so the spool sweep protects them.
+                List<string> activeKeys = await dbContext
+                    .TaskJobs.AsNoTracking()
+                    .Where(j =>
+                        j.StagingKey != null
+                        && (
+                            j.Status == TaskJobStatus.Pending
+                            || j.Status == TaskJobStatus.Processing
+                        )
+                    )
+                    .Select(j => j.StagingKey!)
+                    .ToListAsync(cancellationToken)
+                    .ConfigureAwait(false);
+                SpoolAdmission.ReplacePinnedKeys(activeKeys);
+
+                SignalWorkAvailable();
+            }
+            finally
             {
-                // TaskRegistry may have loaded these before startup reconciliation ran; notify as
-                // Canceled so any in-memory cards are evicted immediately.
-                emptyJob.Status = TaskJobStatus.Canceled;
-                await NotifyJobChangedAsync(emptyJob).ConfigureAwait(false);
+                _claimGate.Release();
             }
-
-            _logger.LogInformation(
-                "Pruned {Count} orphaned empty TaskJob row(s) during startup recovery.",
-                emptyJobs.Count
-            );
         }
-
-        // Load the post-reconciliation active state into the scheduler's authoritative in-memory
-        // store so TaskRegistry and UI consumers observe the exact reconciled view (including
-        // Failed jobs/tasks so they stay visible across restarts until retried or cleared).
-        List<TaskJob> activeJobs = await dbContext
-            .TaskJobs.AsNoTracking()
-            .Include(j => j.Tasks)
-                .ThenInclude(t => t.Dependencies)
-            .Include(j => j.Tasks)
-                .ThenInclude(t => t.Locks)
-            .Where(j =>
-                j.Status == TaskJobStatus.Pending
-                || j.Status == TaskJobStatus.Processing
-                || j.Status == TaskJobStatus.Failed
-            )
-            .OrderByDescending(j => j.CreatedAt)
-            .ThenByDescending(j => j.Id)
-            .ToListAsync(cancellationToken)
-            .ConfigureAwait(false);
-
-        List<PersistedTask> activeTasks = await dbContext
-            .PersistedTasks.AsNoTracking()
-            .Where(t =>
-                t.Status == PersistedTaskStatus.Pending
-                || t.Status == PersistedTaskStatus.Processing
-                || t.Status == PersistedTaskStatus.Failed
-            )
-            .ToListAsync(cancellationToken)
-            .ConfigureAwait(false);
-
-        lock (_snapshotLock)
+        finally
         {
-            _trackedJobs.Clear();
-            foreach (TaskJob job in activeJobs)
-            {
-                _trackedJobs[job.Id] = job;
-            }
-
-            _trackedTasks.Clear();
-            foreach (PersistedTask task in activeTasks)
-            {
-                _trackedTasks[task.Id] = CloneTaskShallow(task);
-            }
-
-            _activeJobsSnapshot = activeJobs;
-            _activeTasksSnapshot = _trackedTasks.Values.ToArray();
+            _enqueueGate.Release();
         }
-
-        // Re-pin all staging keys owned by non-terminal jobs so the spool sweep protects them.
-        List<string> activeKeys = await dbContext
-            .TaskJobs.AsNoTracking()
-            .Where(j =>
-                j.StagingKey != null
-                && (j.Status == TaskJobStatus.Pending || j.Status == TaskJobStatus.Processing)
-            )
-            .Select(j => j.StagingKey!)
-            .ToListAsync(cancellationToken)
-            .ConfigureAwait(false);
-        SpoolAdmission.ReplacePinnedKeys(activeKeys);
-
-        SignalWorkAvailable();
     }
 
     public async Task RetryAsync(PersistedTask task, CancellationToken cancellationToken = default)
@@ -2671,7 +2718,11 @@ public class UnifiedTaskScheduler : IDisposable
         if (row.JobId is int jobId)
         {
             TaskJob? job = await dbContext
-                .TaskJobs.FirstOrDefaultAsync(j => j.Id == jobId, cancellationToken)
+                .TaskJobs.Include(j => j.Tasks)
+                    .ThenInclude(t => t.Dependencies)
+                .Include(j => j.Tasks)
+                    .ThenInclude(t => t.Locks)
+                .FirstOrDefaultAsync(j => j.Id == jobId, cancellationToken)
                 .ConfigureAwait(false);
             if (job is not null)
             {
@@ -3622,122 +3673,130 @@ public class UnifiedTaskScheduler : IDisposable
             .ConfigureAwait(false);
 
         var touchedJobIds = new HashSet<int>();
-        foreach (PersistedTask task in candidates)
+        try
         {
-            bool transitionedFromFailed = false;
-            if (task.Status == PersistedTaskStatus.Failed)
+            foreach (PersistedTask task in candidates)
             {
-                if (task.Data is null || task.RetryCount >= task.Data.RetryFor)
+                bool transitionedFromFailed = false;
+                if (task.Status == PersistedTaskStatus.Failed)
                 {
-                    continue;
-                }
-
-                if (taskLockService is not null)
-                {
-                    bool allowed = true;
-                    try
+                    if (task.Data is null || task.RetryCount >= task.Data.RetryFor)
                     {
-                        await taskLockService
-                            .EnsureCanEnqueueAsync(task.Data, cancellationToken)
+                        continue;
+                    }
+
+                    if (taskLockService is not null)
+                    {
+                        bool allowed = true;
+                        try
+                        {
+                            await taskLockService
+                                .EnsureCanEnqueueAsync(task.Data, cancellationToken)
+                                .ConfigureAwait(false);
+                        }
+                        catch (InvalidOperationException ex)
+                        {
+                            allowed = false;
+                            _logger.LogInformation(
+                                ex,
+                                "Skipping replay of failed task {TaskId} ({TaskType}) due to task lock policy.",
+                                task.Id,
+                                task.Data.GetType().Name
+                            );
+                        }
+
+                        if (!allowed)
+                        {
+                            continue;
+                        }
+                    }
+
+                    int updated;
+                    if (dbContext.Database.IsRelational())
+                    {
+                        updated = await dbContext
+                            .PersistedTasks.Where(t =>
+                                t.Id == task.Id && t.Status == PersistedTaskStatus.Failed
+                            )
+                            .ExecuteUpdateAsync(
+                                setters =>
+                                    setters
+                                        .SetProperty(t => t.Status, PersistedTaskStatus.Pending)
+                                        .SetProperty(t => t.NotBeforeUtc, (DateTime?)null)
+                                        .SetProperty(t => t.ErrorSummary, (string?)null)
+                                        .SetProperty(t => t.AssignedWorkerId, (string?)null),
+                                cancellationToken
+                            )
                             .ConfigureAwait(false);
                     }
-                    catch (InvalidOperationException ex)
+                    else
                     {
-                        allowed = false;
-                        _logger.LogInformation(
-                            ex,
-                            "Skipping replay of failed task {TaskId} ({TaskType}) due to task lock policy.",
-                            task.Id,
-                            task.Data.GetType().Name
-                        );
+                        PersistedTask? tracked = await dbContext
+                            .PersistedTasks.FirstOrDefaultAsync(
+                                t => t.Id == task.Id && t.Status == PersistedTaskStatus.Failed,
+                                cancellationToken
+                            )
+                            .ConfigureAwait(false);
+                        if (tracked is null)
+                        {
+                            continue;
+                        }
+
+                        tracked.Status = PersistedTaskStatus.Pending;
+                        tracked.NotBeforeUtc = null;
+                        tracked.ErrorSummary = null;
+                        tracked.AssignedWorkerId = null;
+                        updated = await dbContext
+                            .SaveChangesAsync(cancellationToken)
+                            .ConfigureAwait(false);
                     }
 
-                    if (!allowed)
-                    {
-                        continue;
-                    }
-                }
-
-                int updated;
-                if (dbContext.Database.IsRelational())
-                {
-                    updated = await dbContext
-                        .PersistedTasks.Where(t =>
-                            t.Id == task.Id && t.Status == PersistedTaskStatus.Failed
-                        )
-                        .ExecuteUpdateAsync(
-                            setters =>
-                                setters
-                                    .SetProperty(t => t.Status, PersistedTaskStatus.Pending)
-                                    .SetProperty(t => t.NotBeforeUtc, (DateTime?)null)
-                                    .SetProperty(t => t.ErrorSummary, (string?)null)
-                                    .SetProperty(t => t.AssignedWorkerId, (string?)null),
-                            cancellationToken
-                        )
-                        .ConfigureAwait(false);
-                }
-                else
-                {
-                    PersistedTask? tracked = await dbContext
-                        .PersistedTasks.FirstOrDefaultAsync(
-                            t => t.Id == task.Id && t.Status == PersistedTaskStatus.Failed,
-                            cancellationToken
-                        )
-                        .ConfigureAwait(false);
-                    if (tracked is null)
+                    if (updated == 0)
                     {
                         continue;
                     }
 
-                    tracked.Status = PersistedTaskStatus.Pending;
-                    tracked.NotBeforeUtc = null;
-                    tracked.ErrorSummary = null;
-                    tracked.AssignedWorkerId = null;
-                    updated = await dbContext
-                        .SaveChangesAsync(cancellationToken)
-                        .ConfigureAwait(false);
+                    task.Status = PersistedTaskStatus.Pending;
+                    task.NotBeforeUtc = null;
+                    task.ErrorSummary = null;
+                    task.AssignedWorkerId = null;
+                    task.Data.Progress.ResetRuntimeState(task.Data.CanCancelRunning);
+                    transitionedFromFailed = true;
+                    if (task.JobId is int jobId)
+                    {
+                        touchedJobIds.Add(jobId);
+                    }
                 }
 
-                if (updated == 0)
+                if (task.Data is DeleteMangaTask deleteTask)
                 {
-                    continue;
+                    deletionMarkers?.MarkMangaForDeletion(
+                        task.Id,
+                        deleteTask.MangaId,
+                        deleteTask.RecoverySnapshot?.LibraryId,
+                        deleteTask.RecoverySnapshot?.Chapters.Select(c => c.ChapterId).ToArray()
+                    );
                 }
 
-                task.Status = PersistedTaskStatus.Pending;
-                task.NotBeforeUtc = null;
-                task.ErrorSummary = null;
-                task.AssignedWorkerId = null;
-                task.Data.Progress.ResetRuntimeState(task.Data.CanCancelRunning);
-                transitionedFromFailed = true;
-                if (task.JobId is int jobId)
+                if (transitionedFromFailed)
                 {
-                    touchedJobIds.Add(jobId);
+                    await NotifyTaskChangedAsync(task).ConfigureAwait(false);
                 }
-            }
-
-            if (task.Data is DeleteMangaTask deleteTask)
-            {
-                deletionMarkers?.MarkMangaForDeletion(
-                    task.Id,
-                    deleteTask.MangaId,
-                    deleteTask.RecoverySnapshot?.LibraryId,
-                    deleteTask.RecoverySnapshot?.Chapters.Select(c => c.ChapterId).ToArray()
-                );
-            }
-
-            if (transitionedFromFailed)
-            {
-                await NotifyTaskChangedAsync(task).ConfigureAwait(false);
             }
         }
-
-        foreach (int jobId in touchedJobIds)
+        finally
         {
-            await UpdateJobAggregateStatusAsync(dbContext, jobId, cancellationToken)
-                .ConfigureAwait(false);
-        }
+            CancellationToken aggregateCt = cancellationToken.IsCancellationRequested
+                ? CancellationToken.None
+                : cancellationToken;
+            foreach (int jobId in touchedJobIds)
+            {
+                await UpdateJobAggregateStatusAsync(dbContext, jobId, aggregateCt)
+                    .ConfigureAwait(false);
+            }
 
-        SignalWorkAvailable();
+            SignalWorkAvailable();
+        }
     }
 
     private async Task UpdateJobAggregateStatusAsync(
@@ -3805,9 +3864,16 @@ public class UnifiedTaskScheduler : IDisposable
             ?.ErrorSummary;
         await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
 
-        if (isTerminal && !string.IsNullOrWhiteSpace(job.StagingKey))
+        if (!string.IsNullOrWhiteSpace(job.StagingKey))
         {
-            SpoolAdmission.Unpin(job.StagingKey);
+            if (isTerminal)
+            {
+                SpoolAdmission.Unpin(job.StagingKey);
+            }
+            else
+            {
+                SpoolAdmission.Pin(job.StagingKey);
+            }
         }
 
         await NotifyJobChangedAsync(job).ConfigureAwait(false);
@@ -4449,11 +4515,24 @@ public class UnifiedTaskScheduler : IDisposable
 
     private Task NotifyTaskChangedAsync(PersistedTask task)
     {
-        PersistedTask copy = CloneTaskShallow(task);
+        bool keepTracked =
+            task.Status
+            is PersistedTaskStatus.Pending
+                or PersistedTaskStatus.Processing
+                or PersistedTaskStatus.Failed;
         lock (_snapshotLock)
         {
-            _trackedTasks[copy.Id] = copy;
-            _activeTasksSnapshot = _trackedTasks.Values.ToArray();
+            if (keepTracked)
+            {
+                _trackedTasks[task.Id] = CloneTaskShallow(task);
+                _activeTasksSnapshot = _trackedTasks.Values.ToArray();
+            }
+            else if (_trackedTasks.Remove(task.Id))
+            {
+                // Evict Completed/Canceled/Skipped rows so _trackedTasks stays bounded to active
+                // and failed tasks; subscribers still receive the event for terminal UI counts.
+                _activeTasksSnapshot = _trackedTasks.Values.ToArray();
+            }
         }
 
         Func<PersistedTask, Task>? handler = TaskChanged;
