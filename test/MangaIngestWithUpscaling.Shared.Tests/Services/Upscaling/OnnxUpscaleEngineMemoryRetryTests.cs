@@ -607,6 +607,39 @@ public class OnnxUpscaleEngineMemoryRetryTests : IDisposable
 
     [Fact]
     [Trait("Category", "Unit")]
+    public void RecordKernelIndexRangeFailure_LearnsMonotonicAreaCeilingPerModelIgnoringBudget()
+    {
+        IOnnxSessionFactory factory = Substitute.For<IOnnxSessionFactory>();
+        factory.GetEffectiveBackend().Returns(GpuBackend.CUDA);
+        var engine = new OnnxUpscaleEngine(
+            factory,
+            Options.Create(new UpscalerConfig { ModelsDirectory = _tempDir }),
+            Substitute.For<IDeviceMemoryCalibrator>(),
+            NullLogger<OnnxUpscaleEngine>.Instance
+        );
+
+        const string modelA = "/models/4x_esrgan_a.onnx";
+        const string modelB = "/models/4x_esrgan_b.onnx";
+
+        // Learn an initial bad shape at 2000x2800 (5.6M px), then tighten to 1800x2400 (4.32M px),
+        // then ensure a larger failure does not loosen the bound back up.
+        engine.RecordKernelIndexRangeFailure(modelA, 4, true, GpuBackend.CUDA, 2000, 2800);
+        engine.RecordKernelIndexRangeFailure(modelA, 4, true, GpuBackend.CUDA, 1800, 2400);
+        engine.RecordKernelIndexRangeFailure(modelA, 4, true, GpuBackend.CUDA, 2200, 3000);
+
+        long hugeBudget = 128L * 1024 * 1024 * 1024;
+        Assert.True(engine.IsTileShapeRejected(modelA, 4, true, 1800, 2400, hugeBudget));
+        Assert.True(engine.IsTileShapeRejected(modelA, 4, true, 2100, 2100, hugeBudget));
+        Assert.False(engine.IsTileShapeRejected(modelA, 4, true, 1024, 1024, hugeBudget));
+        Assert.False(engine.IsTileShapeRejected(modelB, 4, true, 2000, 2800, hugeBudget));
+
+        // Bound is scoped to backend as well.
+        factory.GetEffectiveBackend().Returns(GpuBackend.WebGPU);
+        Assert.False(engine.IsTileShapeRejected(modelA, 4, true, 2000, 2800, hugeBudget));
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public void IsAllocationMemoryFailure_ChecksOutOfMemoryAndInnerExceptions()
     {
         Assert.True(OnnxTiler.IsAllocationMemoryFailure(new OutOfMemoryException("shape")));

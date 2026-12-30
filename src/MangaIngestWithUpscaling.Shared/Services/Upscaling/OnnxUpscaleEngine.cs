@@ -258,7 +258,23 @@ public class OnnxUpscaleEngine(
     /// </summary>
     private readonly Dictionary<FailedTileShapeKey, long> _failedTileShapes = new();
 
+    /// <summary>
+    /// Lowest padded tile area (<c>paddedWidth * paddedHeight</c>) rejected by a provider kernel
+    /// index-range overflow (e.g. ONNX Runtime's CUDA Resize signed 32-bit output pitch limit).
+    /// Keyed per model/backend/scale/precision and checked independently of VRAM budget so any equal
+    /// or larger tile area is skipped immediately on subsequent pages.
+    /// Guarded by <see cref="_failedTileShapeGate"/>.
+    /// </summary>
+    private readonly Dictionary<KernelBoundKey, long> _kernelRejectedMinArea = new();
+
     private readonly Lock _failedTileShapeGate = new();
+
+    private readonly record struct KernelBoundKey(
+        string ModelPath,
+        GpuBackend Backend,
+        int Scale,
+        bool IsFp16
+    );
 
     private readonly record struct FailedTileShapeKey(
         string ModelPath,
@@ -3347,11 +3363,16 @@ public class OnnxUpscaleEngine(
                                     attempt.TileHeight
                                 );
                             }
-                            // Remember the shape that actually failed at this budget so the next page
-                            // does not plan it again (see _failedTileShapes). Only allocation failures
-                            // and kernel index-range overflows are shape evidence; a device-lost/reset
-                            // fault says nothing about the shape.
-                            if (OnnxTiler.IsAllocationMemoryFailure(ex) || isKernelIndexRange)
+                            // Remember the shape that actually failed so the next page does not
+                            // plan it again. Allocation failures are budget-scoped; kernel
+                            // index-range overflows learn a budget-independent area ceiling per
+                            // model/backend/scale/precision. Device-lost/reset faults are never
+                            // recorded as shape evidence.
+                            if (isKernelIndexRange)
+                            {
+                                RecordKernelIndexRangeFailure(modelPath, scale, isFp16, attempt);
+                            }
+                            else if (OnnxTiler.IsAllocationMemoryFailure(ex))
                             {
                                 RecordTileShapeMemoryFailure(
                                     modelPath,
@@ -3422,10 +3443,11 @@ public class OnnxUpscaleEngine(
                             // page from planning it and hitting the same failure first — but only for
                             // an allocation or kernel index-range failure, not a device fault that
                             // says nothing about the shape.
-                            if (
-                                OnnxTiler.IsAllocationMemoryFailure(ex)
-                                || OnnxTiler.IsKernelIndexRangeFailure(ex)
-                            )
+                            if (OnnxTiler.IsKernelIndexRangeFailure(ex))
+                            {
+                                RecordKernelIndexRangeFailure(modelPath, scale, isFp16, attempt);
+                            }
+                            else if (OnnxTiler.IsAllocationMemoryFailure(ex))
                             {
                                 RecordTileShapeMemoryFailure(
                                     modelPath,
@@ -4680,6 +4702,99 @@ public class OnnxUpscaleEngine(
         }
     }
 
+    internal void RecordKernelIndexRangeFailure(
+        string modelPath,
+        int scale,
+        bool isFp16,
+        OnnxTiler.TileSplit split
+    )
+    {
+        try
+        {
+            (int paddedWidth, int paddedHeight) = OnnxTiler.UniformTileTensorShape(split);
+            if (paddedWidth <= 0 || paddedHeight <= 0)
+            {
+                return;
+            }
+
+            GpuBackend backend = sessionFactory.GetEffectiveBackend();
+            RecordKernelIndexRangeFailure(
+                modelPath,
+                scale,
+                isFp16,
+                backend,
+                paddedWidth,
+                paddedHeight
+            );
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(
+                ex,
+                "Could not record kernel index-range upper bound for {Model}.",
+                Path.GetFileName(modelPath)
+            );
+        }
+    }
+
+    internal void RecordKernelIndexRangeFailure(
+        string modelPath,
+        int scale,
+        bool isFp16,
+        GpuBackend backend,
+        int paddedWidth,
+        int paddedHeight
+    )
+    {
+        long area = (long)paddedWidth * paddedHeight;
+        if (area <= 0)
+        {
+            return;
+        }
+
+        var key = new KernelBoundKey(
+            NormalizeFailureMemoryModelPath(modelPath),
+            backend,
+            scale,
+            isFp16
+        );
+        bool tightened;
+        long? previousMinArea = null;
+        lock (_failedTileShapeGate)
+        {
+            if (!_kernelRejectedMinArea.TryGetValue(key, out long existing))
+            {
+                _kernelRejectedMinArea[key] = area;
+                tightened = true;
+            }
+            else if (area < existing)
+            {
+                previousMinArea = existing;
+                _kernelRejectedMinArea[key] = area;
+                tightened = true;
+            }
+            else
+            {
+                tightened = false;
+            }
+        }
+
+        if (tightened)
+        {
+            logger.LogInformation(
+                "Learned kernel index-range tile area ceiling for {Model} ({Backend}, {Scale}x, fp16={IsFp16}): rejecting padded tiles with area >= {Area} px (triggered by {Width}x{Height}, previous={PreviousArea}).",
+                Path.GetFileName(modelPath),
+                backend,
+                scale,
+                isFp16,
+                area,
+                paddedWidth,
+                paddedHeight,
+                previousMinArea?.ToString() ?? "none"
+            );
+        }
+    }
+
     private bool IsTileShapeRejected(
         string modelPath,
         int scale,
@@ -4692,8 +4807,11 @@ public class OnnxUpscaleEngine(
     {
         try
         {
+            string normalizedModel = NormalizeFailureMemoryModelPath(modelPath);
+            long area = (long)paddedWidth * paddedHeight;
+            var boundKey = new KernelBoundKey(normalizedModel, backend, scale, isFp16);
             var key = new FailedTileShapeKey(
-                NormalizeFailureMemoryModelPath(modelPath),
+                normalizedModel,
                 backend,
                 scale,
                 isFp16,
@@ -4702,6 +4820,15 @@ public class OnnxUpscaleEngine(
             );
             lock (_failedTileShapeGate)
             {
+                if (
+                    area > 0
+                    && _kernelRejectedMinArea.TryGetValue(boundKey, out long minRejectedArea)
+                    && area >= minRejectedArea
+                )
+                {
+                    return true;
+                }
+
                 return _failedTileShapes.TryGetValue(key, out long failedBudget)
                     && IsFailedTileShapeBlockedAtBudget(failedBudget, budget);
             }
