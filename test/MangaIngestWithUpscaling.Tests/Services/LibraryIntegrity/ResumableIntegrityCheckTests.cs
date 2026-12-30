@@ -527,7 +527,9 @@ public class ResumableIntegrityCheckTests : IAsyncDisposable
         (Library library, List<int> chapterIds) = await SeedLibraryWithChaptersAsync(8, ct);
 
         await using ApplicationDbContext ctx = _db.CreateContext();
-        LibraryIntegrityChecker checker = CreateChecker(ctx);
+        // Run sequentially so chapter[0] deterministically finishes before chapter[>=1] triggers
+        // cancellation on a loaded runner.
+        LibraryIntegrityChecker checker = CreateChecker(ctx, maxParallelism: 1);
 
         using var runCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var checkpoints =
@@ -882,7 +884,7 @@ public class ResumableIntegrityCheckTests : IAsyncDisposable
         entryStream.Write([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
     }
 
-    private LibraryIntegrityChecker CreateChecker(ApplicationDbContext ctx)
+    private LibraryIntegrityChecker CreateChecker(ApplicationDbContext ctx, int maxParallelism = 2)
     {
         var metadata = Substitute.For<IMetadataHandlingService>();
         metadata
@@ -907,7 +909,7 @@ public class ResumableIntegrityCheckTests : IAsyncDisposable
             Substitute.For<ITaskQueue>(),
             cbzConverter,
             NullLogger<LibraryIntegrityChecker>.Instance,
-            Options.Create(new IntegrityCheckerConfig { MaxParallelism = 2 }),
+            Options.Create(new IntegrityCheckerConfig { MaxParallelism = maxParallelism }),
             Substitute.For<ISplitProcessingCoordinator>(),
             new SplitProcessingStateManager(
                 _factory,

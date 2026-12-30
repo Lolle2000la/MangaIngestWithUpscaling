@@ -713,6 +713,7 @@
     private MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers.TaskTitleLookupData? _activeTitleLookup;
     private MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers.TaskTitleLookupData? _historyTitleLookup;
     private bool _initialLookupsLoaded;
+    private volatile bool _disposed;
     private int _lookupRefreshPending;
     private int _lookupRefreshRunning;
     private WorkerSettingsService? _workerSettings;
@@ -1871,6 +1872,11 @@
         CancellationToken cancellationToken
     )
     {
+        if (_disposed)
+        {
+            return new TableData<TaskJob> { Items = [], TotalItems = 0 };
+        }
+
         try
         {
             (IReadOnlyList<TaskJob> items, int total) = await TaskRegistry.QueryTerminalJobsAsync(
@@ -1879,6 +1885,11 @@
                 _historyStatusFilter,
                 cancellationToken
             );
+            if (_disposed || cancellationToken.IsCancellationRequested)
+            {
+                return new TableData<TaskJob> { Items = [], TotalItems = 0 };
+            }
+
             var titleLoader = ServiceProvider.GetService<MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers.TaskTitleBatchLoader>();
             if (titleLoader is not null && items.Count > 0)
             {
@@ -1888,13 +1899,13 @@
                     .Select(t => t.Data!)
                     .ToList();
                 var loaded = await titleLoader.LoadAsync(historyTasks, cancellationToken);
-                if (!cancellationToken.IsCancellationRequested)
+                if (!_disposed && !cancellationToken.IsCancellationRequested)
                 {
                     _historyTitleLookup = loaded;
                     await InvokeAsync(StateHasChanged);
                 }
             }
-            else if (titleLoader is not null && !cancellationToken.IsCancellationRequested)
+            else if (titleLoader is not null && !_disposed && !cancellationToken.IsCancellationRequested)
             {
                 _historyTitleLookup = MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers.TaskTitleLookupData.Empty;
                 await InvokeAsync(StateHasChanged);
@@ -1902,6 +1913,10 @@
             return new TableData<TaskJob> { Items = items, TotalItems = total };
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            return new TableData<TaskJob> { Items = [], TotalItems = 0 };
+        }
+        catch (ObjectDisposedException) when (_disposed)
         {
             return new TableData<TaskJob> { Items = [], TotalItems = 0 };
         }
@@ -2117,6 +2132,7 @@
 
     public async ValueTask DisposeAsync()
     {
+        _disposed = true;
         TaskRegistry.JobsChanged -= OnJobsOrWorkersChanged;
         TaskRegistry.StandardTasksChanged -= OnTasksChanged;
         TaskRegistry.UpscaleTasksChanged -= OnTasksChanged;

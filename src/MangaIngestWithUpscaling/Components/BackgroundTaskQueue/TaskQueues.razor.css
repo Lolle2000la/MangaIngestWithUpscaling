@@ -484,7 +484,8 @@ button.tq-kpi-card {
 }
 
 .tq-job-card:hover {
-    border-color: color-mix(in srgb, var(--mud-palette-text-secondary) 45%, var(--mud-palette-lines-default));
+    border-block-color: color-mix(in srgb, var(--mud-palette-text-secondary) 45%, var(--mud-palette-lines-default));
+    border-inline-end-color: color-mix(in srgb, var(--mud-palette-text-secondary) 45%, var(--mud-palette-lines-default));
 }
 
 .tq-job-card-expanded {
@@ -492,16 +493,46 @@ button.tq-kpi-card {
 }
 
 .tq-job-card-selected {
-    border-color: var(--mud-palette-primary);
+    border-block-color: var(--mud-palette-primary);
+    border-inline-end-color: var(--mud-palette-primary);
     background: color-mix(in srgb, var(--mud-palette-primary) 9%, var(--mud-palette-surface));
 }
 
 .tq-job-card-selected:hover {
-    border-color: var(--mud-palette-primary);
+    border-block-color: var(--mud-palette-primary);
+    border-inline-end-color: var(--mud-palette-primary);
 }
 
 .tq-job-card-processing {
     border-inline-start-color: var(--mud-palette-info);
+    position: relative;
+    overflow: hidden;
+}
+
+.tq-job-card-processing::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: linear-gradient(
+        105deg,
+        transparent 25%,
+        color-mix(in srgb, var(--mud-palette-info) 11%, transparent) 50%,
+        transparent 75%
+    );
+    transform: translateX(-100%);
+    animation: tq-processing-wave 4.2s ease-in-out infinite;
+}
+
+@keyframes tq-processing-wave {
+    0%,
+    10% {
+        transform: translateX(-100%);
+    }
+    70%,
+    100% {
+        transform: translateX(100%);
+    }
 }
 
 .tq-job-card-pending {
@@ -1098,6 +1129,13 @@ button.tq-kpi-card {
     color: var(--mud-palette-text-secondary);
     border: 1px dashed var(--mud-palette-lines-default);
     border-radius: 10px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .tq-job-card-processing::after {
+        animation: none;
+        display: none;
+    }
 }
 
 @media (forced-colors: active) {

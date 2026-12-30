@@ -2672,51 +2672,11 @@ public class UnifiedTaskScheduler : IDisposable
             using IServiceScope scope = _scopeFactory.CreateScope();
             var dbContext = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
 
-            List<PersistedTask> pending = await dbContext
-                .PersistedTasks.Include(t => t.Job)
-                .Where(t =>
-                    t.Status == PersistedTaskStatus.Pending
-                    && ReorderableUpscaleTaskTypes.Contains(t.TaskType)
-                    && (t.Job == null || t.Job.Status == TaskJobStatus.Pending)
-                )
-                .ToListAsync(cancellationToken)
-                .ConfigureAwait(false);
-
-            if (pending.Count < 2)
-            {
-                return 0;
-            }
-
-            // Skip partially-promoted jobs (e.g. MoveToFrontAsync promoted only the first step)
-            // so a job's dependent steps are never split across priority bands or delayed behind
-            // unrelated chapters.
-            HashSet<int> mixedPriorityJobIds = pending
-                .Where(t => t.JobId.HasValue)
-                .GroupBy(t => t.JobId!.Value)
-                .Where(g => g.Select(t => t.Priority).Distinct().Count() > 1)
-                .Select(g => g.Key)
-                .ToHashSet();
-
-            var candidateTasks = pending
-                .Where(t =>
-                    (!t.JobId.HasValue || !mixedPriorityJobIds.Contains(t.JobId.Value))
-                    && t.Data is IChapterTask { ChapterId: > 0 }
-                )
-                .ToList();
-
-            if (candidateTasks.Count < 2)
-            {
-                return 0;
-            }
-
-            List<int> chapterIds = candidateTasks
-                .Select(t => ((IChapterTask)t.Data).ChapterId)
-                .Distinct()
-                .ToList();
-
+            // Lightweight AsNoTracking pre-filter: bail early if the manga has fewer than 2
+            // chapters, and avoid materializing/tracking unrelated mangas' rows under _enqueueGate.
             Dictionary<int, (int MangaId, string FileName)> chapterInfo = await dbContext
                 .Chapters.AsNoTracking()
-                .Where(c => c.MangaId == mangaId && chapterIds.Contains(c.Id))
+                .Where(c => c.MangaId == mangaId)
                 .Select(c => new
                 {
                     c.Id,
@@ -2726,9 +2686,62 @@ public class UnifiedTaskScheduler : IDisposable
                 .ToDictionaryAsync(c => c.Id, c => (c.MangaId, c.FileName), cancellationToken)
                 .ConfigureAwait(false);
 
-            var mangaTasks = candidateTasks
-                .Where(t => chapterInfo.ContainsKey(((IChapterTask)t.Data).ChapterId))
+            if (chapterInfo.Count == 0)
+            {
+                return 0;
+            }
+
+            var lightweightPending = await dbContext
+                .PersistedTasks.AsNoTracking()
+                .Where(t =>
+                    t.Status == PersistedTaskStatus.Pending
+                    && ReorderableUpscaleTaskTypes.Contains(t.TaskType)
+                    && (t.Job == null || t.Job.Status == TaskJobStatus.Pending)
+                )
+                .Select(t => new
+                {
+                    t.Id,
+                    t.JobId,
+                    t.Priority,
+                    t.Data,
+                })
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
+
+            if (lightweightPending.Count < 2)
+            {
+                return 0;
+            }
+
+            // Skip partially-promoted jobs (e.g. MoveToFrontAsync promoted only the first step)
+            // so a job's dependent steps are never split across priority bands or delayed behind
+            // unrelated chapters.
+            HashSet<int> mixedPriorityJobIds = lightweightPending
+                .Where(t => t.JobId.HasValue)
+                .GroupBy(t => t.JobId!.Value)
+                .Where(g => g.Select(t => t.Priority).Distinct().Count() > 1)
+                .Select(g => g.Key)
+                .ToHashSet();
+
+            List<int> targetTaskIds = lightweightPending
+                .Where(t =>
+                    (!t.JobId.HasValue || !mixedPriorityJobIds.Contains(t.JobId.Value))
+                    && t.Data is IChapterTask { ChapterId: > 0 } chapterTask
+                    && chapterInfo.ContainsKey(chapterTask.ChapterId)
+                )
+                .Select(t => t.Id)
                 .ToList();
+
+            if (targetTaskIds.Count < 2)
+            {
+                return 0;
+            }
+
+            List<PersistedTask> mangaTasks = await dbContext
+                .PersistedTasks.Include(t => t.Job)
+                .Where(t => targetTaskIds.Contains(t.Id))
+                .ToListAsync(cancellationToken)
+                .ConfigureAwait(false);
 
             if (mangaTasks.Count < 2)
             {
