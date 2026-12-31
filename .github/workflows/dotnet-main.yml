@@ -23,6 +23,10 @@ on:
       - "docker-compose.yml"
       - "Dockerfile"
       - "cuda.Dockerfile"
+      # Every WebGPU Dockerfile copies these before restoring/building, so a change here changes the
+      # image even when no project file does.
+      - ".dockerignore"
+      - "global.json"
 
 # The test jobs run in parallel, and each restores and builds only what it tests (build output is
 # not uploaded between jobs; each test project's bin/ tree is ~1.5 GB of native assets).
@@ -106,3 +110,80 @@ jobs:
         env:
           TEST_DB_PROVIDER: postgres
         run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Tests.UI/MangaIngestWithUpscaling.Tests.UI.csproj --runtime linux-x64 --filter-not-trait Category=Download
+
+  # Cache warming for the PR container jobs in dotnet.yml. GitHub Actions caches (including BuildKit's
+  # `type=gha` cache) are branch-scoped: a cache written on a feature branch is visible only to that
+  # branch, while a PR run can read the caches of its base branch — here, `main`. The PR workflow's
+  # container jobs therefore start from an empty BuildKit cache whenever `main` has not built those
+  # scopes, and rebuild every layer from the base image. These jobs populate the exact scopes the PR
+  # jobs read (`app`, `app-arm64`, `worker`, `compose`) on every qualifying push to `main`, so the
+  # first PR after a main build hits them.
+  #
+  # `push: false` and no `load`: nothing runs these images on `main`; the PR jobs still build (now
+  # cache-backed) and smoke-test them. The `file`, `runs-on`, and cache scopes must stay in sync with
+  # the `containers-*` jobs in dotnet.yml, or the cache misses silently.
+  containers-app:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Warm the application image cache
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          push: false
+          cache-from: type=gha,scope=app
+          cache-to: type=gha,mode=max,scope=app,ignore-error=true
+
+  containers-worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Warm the remote worker image cache
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: src/MangaIngestWithUpscaling.RemoteWorker/Dockerfile
+          push: false
+          cache-from: type=gha,scope=worker
+          cache-to: type=gha,mode=max,scope=worker,ignore-error=true
+
+  containers-compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Warm the Compose image cache
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: src/MangaIngestWithUpscaling/Dockerfile
+          push: false
+          cache-from: type=gha,scope=compose
+          cache-to: type=gha,mode=max,scope=compose,ignore-error=true
+
+  # The arm64 runner is a different machine, so its cache scopes are separate too; the PR job reads
+  # `app-arm64` from `ubuntu-26.04-arm`, which is why this job uses the same runner label.
+  containers-arm64:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Warm the application image cache (arm64)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          push: false
+          cache-from: type=gha,scope=app-arm64
+          cache-to: type=gha,mode=max,scope=app-arm64,ignore-error=true
