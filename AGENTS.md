@@ -377,6 +377,32 @@ dotnet run --project src/MangaIngestWithUpscaling
      ```
    - Add or update tests if your change introduces or modifies features/logic.
 
+### Fast local test loop
+
+Build once, then keep rerunning tests without paying for the build:
+
+```bash
+dotnet build MangaIngestWithUpscaling.sln
+dotnet test --no-build --solution MangaIngestWithUpscaling.sln --filter-not-trait Category=Download
+```
+
+- `dotnet test --solution` runs the four test projects concurrently (wall time is the slowest
+  project), so there is no need to launch projects in separate shells.
+- For one class while iterating, use the xUnit v3 / Microsoft.Testing.Platform `--filter-class`
+  option together with `--no-build`:
+  ```bash
+  dotnet test --no-build --project test/MangaIngestWithUpscaling.Tests/MangaIngestWithUpscaling.Tests.csproj --filter-class "MangaIngestWithUpscaling.Tests.Services.Analysis.SplitApplicationServiceTests"
+  ```
+  Prefix the command with `TEST_DB_PROVIDER=postgres` to run the same class against the
+  Testcontainers PostgreSQL server; the first database test in a process starts the container,
+  and the rest of the process shares it.
+- Measured on a 32-core dev box: a no-op solution build is ~3 s; touching a `.cs` in the app is
+  ~6–7 s, in `Shared` ~4 s, in a test project ~9 s. `-p:RunAnalyzers=false` saves only ~1 s and
+  leaves `/warnaserror` blind to analyzer diagnostics, so don't use it as the default.
+- Test databases are cloned from a schema template (see below), and the throwaway PostgreSQL
+  container skips `initdb`'s fsync pass; avoid reintroducing per-test schema setup or durability
+  work.
+
 ## Troubleshooting
 
 ### Common Issues and Solutions
@@ -400,8 +426,8 @@ dotnet run --project src/MangaIngestWithUpscaling
 ## CI/CD Information
 
 The project uses GitHub Actions for continuous integration:
-- `.github/workflows/dotnet.yml` - Build validation for PRs
-- `.github/workflows/*-main.yml` - Main branch builds
+- `.github/workflows/dotnet.yml` - Build validation for PRs, fanned out into the `format`, `test-sqlite`, `test-pg` and `test-pg-ui` test jobs plus the Docker image jobs (`containers-app`, `containers-worker`, `containers-compose`, `containers-arm64`). Each job restores and builds only what it runs (build artifacts are not uploaded between jobs) and NuGet packages are cached through `actions/setup-dotnet`.
+- `.github/workflows/dotnet-main.yml` - Main branch builds, using the same parallel layout (`test-shared`, `test-sqlite`, `test-pg`, `test-pg-ui`). `.github/workflows/remote-worker-main.yml` stays a single build job.
 - `.github/workflows/*-release.yml` - Release builds
 
 **Always ensure your changes pass:**
@@ -416,6 +442,15 @@ CI (`.github/workflows/dotnet.yml`) runs **three** test passes: unit tests on SQ
 project against PostgreSQL, and the UI test project against PostgreSQL (the last two via
 Testcontainers, so Docker is required). A change that passes locally on SQLite can still fail CI, so
 run the two `TEST_DB_PROVIDER=postgres` commands above when your change touches data access.
+
+The PostgreSQL pass starts one `postgres:19` Testcontainers instance per test process with throwaway
+durability settings (`fsync`, `synchronous_commit` and `full_page_writes` off, raised
+`max_connections`, and `initdb` run with `--no-sync`) and builds a schema template database once per
+process. Databases whose first use is a schema-backed `CreateContextAsync()` clone the template; paths
+that read `ConnectionString`/`Configure`/`CreateOptions` or pass `ensureSchema: false` create an empty
+database, and a later schema request falls back to `EnsureCreated`. The SQLite test database uses the
+same scheme with an in-memory template schema copied per test via `SqliteConnection.BackupDatabase`,
+falling back to `EnsureCreated` for databases touched before schema creation.
 
 **A test that failed once and passed on a re-run is not automatically flaky, and "flaky" is how a real
 race gets left in.** The last one that looked that way was real: the tiler's cancelled path releases a

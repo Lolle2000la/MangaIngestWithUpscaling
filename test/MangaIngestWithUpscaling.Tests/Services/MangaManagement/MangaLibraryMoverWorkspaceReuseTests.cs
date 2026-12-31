@@ -37,7 +37,6 @@ public class MangaLibraryMoverWorkspaceReuseTests : IAsyncDisposable
             _database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         (Library source, Library target, Manga manga, Chapter chapter) = await SeedMoveAsync(
             db,
             ct,
@@ -84,7 +83,6 @@ public class MangaLibraryMoverWorkspaceReuseTests : IAsyncDisposable
             _database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         (Library source, Library target, Manga manga, Chapter chapter) = await SeedMoveAsync(
             db,
             ct,

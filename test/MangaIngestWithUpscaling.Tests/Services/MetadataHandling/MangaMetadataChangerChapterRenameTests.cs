@@ -263,7 +263,6 @@ public class MangaMetadataChangerChapterRenameTests : IAsyncDisposable
             _database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         Manga trackedManga = await db
             .MangaSeries.Include(m => m.Library)
             .Include(m => m.Chapters)
@@ -645,7 +644,6 @@ public class MangaMetadataChangerChapterRenameTests : IAsyncDisposable
             _database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         Manga trackedManga = await db
             .MangaSeries.Include(m => m.Library)
             .Include(m => m.Chapters)
@@ -729,7 +727,6 @@ public class MangaMetadataChangerChapterRenameTests : IAsyncDisposable
             _database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         Manga trackedManga = await db
             .MangaSeries.Include(m => m.Library)
             .Include(m => m.Chapters)
@@ -797,7 +794,6 @@ public class MangaMetadataChangerChapterRenameTests : IAsyncDisposable
             _database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         Manga trackedManga = await db
             .MangaSeries.Include(m => m.Library)
             .Include(m => m.Chapters)
@@ -876,7 +872,6 @@ public class MangaMetadataChangerChapterRenameTests : IAsyncDisposable
             _database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         Manga trackedManga = await db
             .MangaSeries.Include(m => m.Library)
             .Include(m => m.Chapters)
@@ -1442,7 +1437,6 @@ public class MangaMetadataChangerChapterRenameTests : IAsyncDisposable
             _database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         Manga trackedManga = await db
             .MangaSeries.Include(m => m.Library)
             .Include(m => m.Chapters)
@@ -1548,7 +1542,6 @@ public class MangaMetadataChangerChapterRenameTests : IAsyncDisposable
             _database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         Manga trackedManga = await db
             .MangaSeries.Include(m => m.Library)
             .Include(m => m.Chapters)

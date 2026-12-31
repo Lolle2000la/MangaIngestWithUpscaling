@@ -354,33 +354,46 @@ public class EditLibraryPageTests : BunitContext
         QueryGate profilesGate = _interceptor.Block(IsUpscalerProfilesQuery);
 
         IRenderedComponent<CreateLibrary> component = Render<CreateLibrary>();
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
 
         try
         {
-            await profilesGate.Started.WaitAsync(
-                TimeSpan.FromSeconds(10),
-                Xunit.TestContext.Current.CancellationToken
+            // Render has committed the initial loading render: OnInitializedAsync ran up to the
+            // gated profiles query and yielded, so the markup already shows the loading state.
+            // Assert that state directly - WaitForAssertion runs its check on the renderer's
+            // dispatcher, and under thread-pool starvation the check may never run before its
+            // default wait window expires. The gate waits are only failure safety bounds; the gate
+            // signals are what the test actually synchronizes on.
+            await profilesGate.Started.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            Assert.Empty(component.FindComponents<EditLibraryForm>());
+            Assert.Contains("Loading...", component.Markup);
+
+            // Releasing the profiles gate lets the load finish and trigger the render that shows
+            // the form. Wait for that pushed render signal instead of polling the markup.
+            TaskCompletionSource<bool> formRendered = new(
+                TaskCreationOptions.RunContinuationsAsynchronously
             );
-
-            component.WaitForAssertion(() =>
+            void OnFormRendered(object? sender, EventArgs args) => formRendered.TrySetResult(true);
+            component.OnAfterRender += OnFormRendered;
+            try
             {
-                Assert.Empty(component.FindComponents<EditLibraryForm>());
-                Assert.Contains("Loading...", component.Markup);
-            });
-
-            profilesGate.Release();
-
-            component.WaitForAssertion(() =>
+                profilesGate.Release();
+                await formRendered.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            }
+            finally
             {
-                IRenderedComponent<EditLibraryForm> form = Assert.Single(
-                    component.FindComponents<EditLibraryForm>()
-                );
-                Assert.Contains(form.Instance.UpscalerProfiles, profile =>
-                    profile.Id == profileId && profile.Name == "Create Profile"
-                );
-                // The form's OnInitialized adds the default ingest path once it is finally rendered.
-                Assert.Single(form.Instance.Library.IngestPaths);
-            });
+                component.OnAfterRender -= OnFormRendered;
+            }
+
+            // The form render is committed; assert the final state directly.
+            IRenderedComponent<EditLibraryForm> form = Assert.Single(
+                component.FindComponents<EditLibraryForm>()
+            );
+            Assert.Contains(form.Instance.UpscalerProfiles, profile =>
+                profile.Id == profileId && profile.Name == "Create Profile"
+            );
+            // The form's OnInitialized adds the default ingest path once it is finally rendered.
+            Assert.Single(form.Instance.Library.IngestPaths);
         }
         finally
         {

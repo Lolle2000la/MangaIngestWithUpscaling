@@ -23,10 +23,36 @@ on:
       - "docker-compose.yml"
       - "Dockerfile"
       - "cuda.Dockerfile"
+      # Every WebGPU Dockerfile copies these before restoring/building, so a change here changes the
+      # image even when no project file does.
+      - ".dockerignore"
+      - "global.json"
 
+# The test jobs run in parallel, and each restores and builds only what it tests (build output is
+# not uploaded between jobs; each test project's bin/ tree is ~1.5 GB of native assets).
 jobs:
-  build:
+  test-shared:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Restore dependencies
+        run: dotnet restore test/MangaIngestWithUpscaling.Shared.Tests/MangaIngestWithUpscaling.Shared.Tests.csproj
+      - name: Build
+        run: dotnet build --no-restore test/MangaIngestWithUpscaling.Shared.Tests/MangaIngestWithUpscaling.Shared.Tests.csproj /warnaserror
+      - name: Test shared
+        run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Shared.Tests/MangaIngestWithUpscaling.Shared.Tests.csproj --filter-not-trait Category=Download
+
+  test-sqlite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v7
@@ -40,19 +66,130 @@ jobs:
         run: dotnet restore MangaIngestWithUpscaling.sln
       - name: Build
         run: dotnet build --no-restore MangaIngestWithUpscaling.sln /warnaserror
-      - name: Test shared
-        run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Shared.Tests/MangaIngestWithUpscaling.Shared.Tests.csproj --filter-not-trait Category=Download
       # The SQLite steps run the full suite, including the slow Category=Download tests; the
       # PostgreSQL passes skip them because a download test does not depend on the database provider.
       - name: Test server
         run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Tests/MangaIngestWithUpscaling.Tests.csproj
+      - name: Test server UI
+        run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Tests.UI/MangaIngestWithUpscaling.Tests.UI.csproj
+
+  test-pg:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v7
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Restore dependencies
+        run: dotnet restore -r linux-x64 test/MangaIngestWithUpscaling.Tests/MangaIngestWithUpscaling.Tests.csproj
+      - name: Build
+        run: dotnet build --no-restore -r linux-x64 test/MangaIngestWithUpscaling.Tests/MangaIngestWithUpscaling.Tests.csproj /warnaserror -p:RunAnalyzers=false
       - name: Test server against PostgreSQL (Testcontainers)
         env:
           TEST_DB_PROVIDER: postgres
-        run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Tests/MangaIngestWithUpscaling.Tests.csproj --filter-not-trait Category=Download
-      - name: Test server UI
-        run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Tests.UI/MangaIngestWithUpscaling.Tests.UI.csproj
+        run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Tests/MangaIngestWithUpscaling.Tests.csproj --runtime linux-x64 --filter-not-trait Category=Download
+
+  test-pg-ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v7
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+      - name: Restore dependencies
+        run: dotnet restore -r linux-x64 test/MangaIngestWithUpscaling.Tests.UI/MangaIngestWithUpscaling.Tests.UI.csproj
+      - name: Build
+        run: dotnet build --no-restore -r linux-x64 test/MangaIngestWithUpscaling.Tests.UI/MangaIngestWithUpscaling.Tests.UI.csproj /warnaserror -p:RunAnalyzers=false
       - name: Test server UI against PostgreSQL (Testcontainers)
         env:
           TEST_DB_PROVIDER: postgres
-        run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Tests.UI/MangaIngestWithUpscaling.Tests.UI.csproj --filter-not-trait Category=Download
+        run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Tests.UI/MangaIngestWithUpscaling.Tests.UI.csproj --runtime linux-x64 --filter-not-trait Category=Download
+
+  # Cache warming for the PR container jobs in dotnet.yml. GitHub Actions caches (including BuildKit's
+  # `type=gha` cache) are branch-scoped: a cache written on a feature branch is visible only to that
+  # branch, while a PR run can read the caches of its base branch — here, `main`. The PR workflow's
+  # container jobs therefore start from an empty BuildKit cache whenever `main` has not built those
+  # scopes, and rebuild every layer from the base image. These jobs populate the exact scopes the PR
+  # jobs read (`app`, `app-arm64`, `worker`, `compose`) on every qualifying push to `main`, so the
+  # first PR after a main build hits them.
+  #
+  # `push: false` and no `load`: nothing runs these images on `main`; the PR jobs still build (now
+  # cache-backed) and smoke-test them. The `file`, `runs-on`, and cache scopes must stay in sync with
+  # the `containers-*` jobs in dotnet.yml, or the cache misses silently.
+  #
+  # `cache-to` uses `mode=min`, not `mode=max`: `mode=min` exports only the final-stage layers (the
+  # aspnet base, its apt packages, and the published app), which are what the PR jobs' `cache-from`
+  # benefits from. `mode=max` would also export the multi-GB SDK base and intermediate restore/build
+  # layers, which do not survive `.git/HEAD` changing per commit anyway and would fill the
+  # repository's 10 GB Actions cache quota.
+  containers-app:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Warm the application image cache
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          push: false
+          cache-from: type=gha,scope=app
+          cache-to: type=gha,mode=min,scope=app,ignore-error=true
+
+  containers-worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Warm the remote worker image cache
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: src/MangaIngestWithUpscaling.RemoteWorker/Dockerfile
+          push: false
+          cache-from: type=gha,scope=worker
+          cache-to: type=gha,mode=min,scope=worker,ignore-error=true
+
+  containers-compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Warm the Compose image cache
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: src/MangaIngestWithUpscaling/Dockerfile
+          push: false
+          cache-from: type=gha,scope=compose
+          cache-to: type=gha,mode=min,scope=compose,ignore-error=true
+
+  # The arm64 runner is a different machine, so its cache scopes are separate too; the PR job reads
+  # `app-arm64` from `ubuntu-26.04-arm`, which is why this job uses the same runner label.
+  containers-arm64:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Warm the application image cache (arm64)
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          push: false
+          cache-from: type=gha,scope=app-arm64
+          cache-to: type=gha,mode=min,scope=app-arm64,ignore-error=true

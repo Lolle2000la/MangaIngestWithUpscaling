@@ -181,8 +181,7 @@ public class IngestMutationGateTests : IAsyncDisposable
         );
         Library? library = null;
         Manga? manga = null;
-        // Ensure the schema exists, then seed with the interceptor disabled.
-        await db.Database.EnsureCreatedAsync(ct);
+        // The context's schema comes from the template; seed with the interceptor disabled.
         library = new Library
         {
             Name = name,
@@ -3144,7 +3143,6 @@ public class IngestMutationGateTests : IAsyncDisposable
             _database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
 
         var library = new Library
         {
@@ -3247,7 +3245,6 @@ public class IngestMutationGateTests : IAsyncDisposable
             _database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
 
         var library = new Library
         {

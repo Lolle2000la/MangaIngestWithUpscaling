@@ -36,13 +36,7 @@ public static class MutationGateTestSupport
     public static ApplicationDbContext CreateContextWithInterceptor(
         TestDatabase database,
         IInterceptor interceptor
-    )
-    {
-        var builder = new DbContextOptionsBuilder<ApplicationDbContext>();
-        database.Configure(builder);
-        builder.AddInterceptors(interceptor);
-        return new ApplicationDbContext(builder.Options);
-    }
+    ) => database.CreateContext(builder => builder.AddInterceptors(interceptor));
 
     /// <summary>
     ///     Invokes <paramref name="bump" /> once after the first matching SELECT query returns. A

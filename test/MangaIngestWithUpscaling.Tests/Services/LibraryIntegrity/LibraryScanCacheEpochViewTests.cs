@@ -174,7 +174,6 @@ public class LibraryScanCacheEpochViewTests : IDisposable
             database,
             interceptor
         );
-        await ctx.Database.EnsureCreatedAsync(ct);
         string notRoot = Path.Combine(_temp, "orig");
         string upscaledRoot = Path.Combine(_temp, "up");
         Directory.CreateDirectory(notRoot);

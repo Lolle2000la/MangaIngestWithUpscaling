@@ -140,7 +140,6 @@ public class LibraryGraphMutationVersioningTests : IAsyncDisposable
             _database,
             gateObservation
         );
-        await db.Database.EnsureCreatedAsync(ct);
         (Library library, Manga manga) = await SeedAsync(db, ct);
         var oldProfile = new UpscalerProfile
         {
@@ -244,7 +243,6 @@ public class LibraryGraphMutationVersioningTests : IAsyncDisposable
             _database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         (Library library, Manga manga) = await SeedAsync(db, ct);
         manga.Chapters.Add(
             new Chapter

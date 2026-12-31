@@ -802,7 +802,6 @@ public class MangaMergerTests : IAsyncDisposable
             database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         Manga primaryManga = CreateTestManga(library, "Primary Manga");
         Manga mergedManga = CreateTestManga(library, "Merged Manga");
         Chapter chapter = CreateTestChapter(mergedManga, "chapter1.cbz");
@@ -888,7 +887,6 @@ public class MangaMergerTests : IAsyncDisposable
             database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         Manga primaryManga = CreateTestManga(library, "Primary Manga");
         Manga mergedManga = CreateTestManga(library, "Merged Manga");
         Chapter chapter = CreateTestChapter(mergedManga, "chapter1.cbz");
@@ -993,7 +991,6 @@ public class MangaMergerTests : IAsyncDisposable
             database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         Manga primaryManga = CreateTestManga(library, "Primary Manga");
         Manga mergedManga = CreateTestManga(library, "Merged Manga");
         Chapter chapter = CreateTestChapter(mergedManga, "chapter1.cbz");
@@ -1090,7 +1087,6 @@ public class MangaMergerTests : IAsyncDisposable
             database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         Manga primaryManga = CreateTestManga(library, "Primary Manga");
         Manga mergedManga = CreateTestManga(library, "Original Source");
         Chapter chapter = CreateTestChapter(mergedManga, "chapter1.cbz");
@@ -1183,7 +1179,6 @@ public class MangaMergerTests : IAsyncDisposable
             database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         Manga primaryManga = CreateTestManga(primaryLibrary, "Primary Manga");
         Manga healthySource = CreateTestManga(primaryLibrary, "Healthy Source");
         Manga badSource = CreateTestManga(badSourceLibrary, "Bad Source");
@@ -2345,7 +2340,6 @@ public class MangaMergerTests : IAsyncDisposable
             database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
 
         Manga primaryManga = CreateTestManga(targetLibrary, "Primary Manga");
         Manga mergedManga = CreateTestManga(sourceLibrary, "Merged Manga");
@@ -2453,7 +2447,6 @@ public class MangaMergerTests : IAsyncDisposable
             database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
 
         Manga primaryManga = CreateTestManga(targetLibrary, "Primary Manga");
         Manga firstSource = CreateTestManga(sourceLibrary, "First Source");
@@ -2583,7 +2576,6 @@ public class MangaMergerTests : IAsyncDisposable
             database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
 
         Manga primaryManga = CreateTestManga(library, "Primary Manga");
         Manga mergedManga = CreateTestManga(library, "Merged Manga");
@@ -2679,7 +2671,6 @@ public class MangaMergerTests : IAsyncDisposable
             database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
 
         Manga primaryManga = CreateTestManga(targetLibrary, "Primary Manga");
         Manga mergedManga = CreateTestManga(sourceLibrary, "Merged Manga");
@@ -2833,7 +2824,6 @@ public class MangaMergerTests : IAsyncDisposable
             database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
 
         Manga primaryManga = CreateTestManga(library, "Primary Manga");
         Manga mergedManga = CreateTestManga(library, "Merged Manga");
@@ -2968,7 +2958,6 @@ public class MangaMergerTests : IAsyncDisposable
             database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
 
         Manga primaryManga = CreateTestManga(targetLibrary, "Primary Manga");
         Manga mergedManga = CreateTestManga(sourceLibrary, "Merged Manga");
