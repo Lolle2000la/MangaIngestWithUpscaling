@@ -80,13 +80,13 @@ jobs:
         with:
           dotnet-version: 10.0.x
       - name: Restore dependencies
-        run: dotnet restore test/MangaIngestWithUpscaling.Tests/MangaIngestWithUpscaling.Tests.csproj
+        run: dotnet restore -r linux-x64 test/MangaIngestWithUpscaling.Tests/MangaIngestWithUpscaling.Tests.csproj
       - name: Build
-        run: dotnet build --no-restore test/MangaIngestWithUpscaling.Tests/MangaIngestWithUpscaling.Tests.csproj /warnaserror -p:RunAnalyzers=false
+        run: dotnet build --no-restore -r linux-x64 test/MangaIngestWithUpscaling.Tests/MangaIngestWithUpscaling.Tests.csproj /warnaserror -p:RunAnalyzers=false
       - name: Test server against PostgreSQL (Testcontainers)
         env:
           TEST_DB_PROVIDER: postgres
-        run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Tests/MangaIngestWithUpscaling.Tests.csproj --filter-not-trait Category=Download
+        run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Tests/MangaIngestWithUpscaling.Tests.csproj --runtime linux-x64 --filter-not-trait Category=Download
 
   test-pg-ui:
     runs-on: ubuntu-latest
@@ -99,10 +99,10 @@ jobs:
         with:
           dotnet-version: 10.0.x
       - name: Restore dependencies
-        run: dotnet restore test/MangaIngestWithUpscaling.Tests.UI/MangaIngestWithUpscaling.Tests.UI.csproj
+        run: dotnet restore -r linux-x64 test/MangaIngestWithUpscaling.Tests.UI/MangaIngestWithUpscaling.Tests.UI.csproj
       - name: Build
-        run: dotnet build --no-restore test/MangaIngestWithUpscaling.Tests.UI/MangaIngestWithUpscaling.Tests.UI.csproj /warnaserror -p:RunAnalyzers=false
+        run: dotnet build --no-restore -r linux-x64 test/MangaIngestWithUpscaling.Tests.UI/MangaIngestWithUpscaling.Tests.UI.csproj /warnaserror -p:RunAnalyzers=false
       - name: Test server UI against PostgreSQL (Testcontainers)
         env:
           TEST_DB_PROVIDER: postgres
-        run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Tests.UI/MangaIngestWithUpscaling.Tests.UI.csproj --filter-not-trait Category=Download
+        run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Tests.UI/MangaIngestWithUpscaling.Tests.UI.csproj --runtime linux-x64 --filter-not-trait Category=Download
