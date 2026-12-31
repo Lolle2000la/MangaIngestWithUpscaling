@@ -20,9 +20,11 @@ public enum TestDatabaseBackend
 /// environment variable (<c>sqlite</c>, the default, or <c>postgres</c>), so the same test suite can
 /// be run against both providers. PostgreSQL uses a single shared Testcontainers instance started
 /// with throwaway durability settings and one throwaway database per <see cref="TestDatabase"/>.
-/// Schema-backed databases are cloned from a template built once per container instead of
-/// running <c>EnsureCreated</c> for every test; databases that run migrations still get a blank
-/// database so the migration path sees an empty schema.
+/// Schema-backed databases are cloned from a template built once per process instead of running
+/// <c>EnsureCreated</c> for every test: PostgreSQL via <c>CREATE DATABASE ... TEMPLATE</c> and SQLite
+/// via <c>SqliteConnection.BackupDatabase</c> from an in-memory template. Databases whose first use
+/// is a non-schema path (migrations, application startup) keep a blank database so the migration
+/// path still sees an empty schema.
 /// </summary>
 public static class TestDatabaseFactory
 {
@@ -174,6 +176,10 @@ public static class TestDatabaseFactory
                 "-c",
                 "max_connections=500"
             )
+            // The throwaway cluster's initdb fsync pass dominates container startup (~5 s of the
+            // ~6 s); the server itself already runs with fsync off, so skipping the pass is safe
+            // and brings startup to roughly 1 s.
+            .WithEnvironment("POSTGRES_INITDB_ARGS", "--no-sync")
             .Build();
 
         await container.StartAsync().ConfigureAwait(false);
@@ -293,21 +299,98 @@ internal static class PostgresTemplateDatabase
 }
 
 /// <summary>
+/// Builds the per-process schema template that schema-backed SQLite test databases are cloned from.
+/// Creating the schema once here instead of once per test removes the ~15–24 ms <c>EnsureCreated</c>
+/// cost from every SQLite test; a clone via <see cref="SqliteConnection.BackupDatabase"/> takes
+/// ~0.16 ms and is fully isolated from the template and from other clones. Databases touched before
+/// schema creation (migrations, startup tests) are not cloned over and fall back to
+/// <c>EnsureCreated</c>.
+/// </summary>
+internal static class SqliteTemplateDatabase
+{
+    private static readonly object Sync = new();
+    private static SqliteConnection? _keeper;
+
+    internal static void ConfigureSqliteContext(
+        DbContextOptionsBuilder builder,
+        string connectionString
+    ) => builder.UseSqlite(connectionString, sqlite =>
+        {
+            sqlite.MigrationsAssembly(typeof(SqliteMigrationsAssemblyMarker).Assembly.FullName);
+            sqlite.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
+        });
+
+    internal static string CreateConnectionString(string name) =>
+        new SqliteConnectionStringBuilder
+        {
+            DataSource = $"file:{name}-{Guid.NewGuid():N}?mode=memory&cache=shared",
+        }.ToString();
+
+    /// <summary>
+    /// Copies the shared in-memory template schema into <paramref name="destination"/>. The lock
+    /// serialises the shared source connection, which parallel tests would otherwise read
+    /// concurrently.
+    /// </summary>
+    internal static void CopyTo(SqliteConnection destination)
+    {
+        lock (Sync)
+        {
+            SqliteConnection template = EnsureTemplate();
+            template.BackupDatabase(destination);
+        }
+    }
+
+    private static SqliteConnection EnsureTemplate()
+    {
+        if (_keeper is not null)
+        {
+            return _keeper;
+        }
+
+        string connectionString = CreateConnectionString("tests_template");
+        var keeper = new SqliteConnection(connectionString);
+        try
+        {
+            keeper.Open();
+
+            var builder = new DbContextOptionsBuilder<ApplicationDbContext>();
+            ConfigureSqliteContext(builder, connectionString);
+            using (var context = new ApplicationDbContext(builder.Options))
+            {
+                context.Database.EnsureCreated();
+            }
+
+            // Only cache the connection once the template built successfully.
+            _keeper = keeper;
+            return keeper;
+        }
+        catch
+        {
+            keeper.Dispose();
+            throw;
+        }
+    }
+}
+
+/// <summary>
 /// A single isolated test database. Multiple contexts can be created against it. On PostgreSQL the
 /// database is created lazily: schema-backed contexts clone the template database, while paths that
 /// only read the connection string or build options get an empty database. SQLite creates its
-/// in-memory database eagerly. <see cref="Configure"/> lets a test register the same context with a
-/// DI container.
+/// in-memory database eagerly and clones its schema from the shared template on the first
+/// schema-backed context, unless the database was already accessed another way. <see cref="Configure"/>
+/// lets a test register the same context with a DI container.
 /// </summary>
 public sealed class TestDatabase : IAsyncDisposable
 {
     private readonly Action<DbContextOptionsBuilder> _configure;
     private readonly Func<CancellationToken, Task> _dispose;
     private readonly Func<bool, CancellationToken, Task<bool>>? _provisionPostgres;
+    private readonly Action? _provisionSqliteTemplate;
     private readonly SemaphoreSlim _initLock = new(1, 1);
     private readonly string _connectionString;
     private bool _initialized;
     private int _databaseProvisioned;
+    private int _externallyAccessed;
     private int _disposed;
 
     private TestDatabase(
@@ -315,7 +398,8 @@ public sealed class TestDatabase : IAsyncDisposable
         string connectionString,
         Action<DbContextOptionsBuilder> configure,
         Func<CancellationToken, Task> dispose,
-        Func<bool, CancellationToken, Task<bool>>? provisionPostgres = null
+        Func<bool, CancellationToken, Task<bool>>? provisionPostgres = null,
+        Action? provisionSqliteTemplate = null
     )
     {
         Backend = backend;
@@ -323,14 +407,15 @@ public sealed class TestDatabase : IAsyncDisposable
         _configure = configure;
         _dispose = dispose;
         _provisionPostgres = provisionPostgres;
+        _provisionSqliteTemplate = provisionSqliteTemplate;
     }
 
     public TestDatabaseBackend Backend { get; }
 
     /// <summary>
-    /// True when this database's schema was cloned from the shared template database. Stays false for
-    /// SQLite, for empty provisioning, and when the schema came from the <c>EnsureCreated</c>
-    /// fallback.
+    /// True when this database's schema was cloned from the shared template database (PostgreSQL or
+    /// SQLite). Stays false for empty provisioning and when the schema came from the
+    /// <c>EnsureCreated</c> fallback.
     /// </summary>
     internal bool SchemaFromTemplate { get; private set; }
 
@@ -338,6 +423,7 @@ public sealed class TestDatabase : IAsyncDisposable
     {
         get
         {
+            MarkExternallyAccessed();
             EnsureDatabaseProvisionedSync(wantsSchema: false);
             return _connectionString;
         }
@@ -346,17 +432,26 @@ public sealed class TestDatabase : IAsyncDisposable
     /// <summary>Applies this database's provider and migration settings to a context builder.</summary>
     public void Configure(DbContextOptionsBuilder builder)
     {
+        MarkExternallyAccessed();
         EnsureDatabaseProvisionedSync(wantsSchema: false);
         _configure(builder);
     }
 
     public DbContextOptions<ApplicationDbContext> CreateOptions()
     {
+        MarkExternallyAccessed();
         EnsureDatabaseProvisionedSync(wantsSchema: false);
+        return BuildOptions();
+    }
+
+    private DbContextOptions<ApplicationDbContext> BuildOptions()
+    {
         var builder = new DbContextOptionsBuilder<ApplicationDbContext>();
         _configure(builder);
         return builder.Options;
     }
+
+    private void MarkExternallyAccessed() => Interlocked.Exchange(ref _externallyAccessed, 1);
 
     public Task<ApplicationDbContext> CreateContextAsync(
         CancellationToken cancellationToken = default
@@ -374,7 +469,12 @@ public sealed class TestDatabase : IAsyncDisposable
     )
     {
         await ProvisionDatabaseAsync(ensureSchema, cancellationToken).ConfigureAwait(false);
-        var context = new ApplicationDbContext(CreateOptions());
+        if (!ensureSchema)
+        {
+            MarkExternallyAccessed();
+        }
+
+        var context = new ApplicationDbContext(BuildOptions());
         if (ensureSchema)
         {
             await EnsureCreatedAsync(context, cancellationToken).ConfigureAwait(false);
@@ -471,6 +571,16 @@ public sealed class TestDatabase : IAsyncDisposable
                 return;
             }
 
+            if (_provisionSqliteTemplate is not null && Volatile.Read(ref _externallyAccessed) == 0)
+            {
+                // The database has no schema yet and nothing has touched it directly, so clone the
+                // shared in-memory template instead of paying for EnsureCreated again.
+                _provisionSqliteTemplate();
+                SchemaFromTemplate = true;
+                _initialized = true;
+                return;
+            }
+
             await context.Database.EnsureCreatedAsync(cancellationToken).ConfigureAwait(false);
             _initialized = true;
         }
@@ -482,31 +592,24 @@ public sealed class TestDatabase : IAsyncDisposable
 
     internal static TestDatabase CreateSqlite()
     {
-        var connectionString = new SqliteConnectionStringBuilder
-        {
-            DataSource = $"file:test-{Guid.NewGuid():N}?mode=memory&cache=shared",
-        }.ToString();
+        string connectionString = SqliteTemplateDatabase.CreateConnectionString("test");
 
         var keeper = new SqliteConnection(connectionString);
         keeper.Open();
-
-        static void Configure(DbContextOptionsBuilder builder, string cs) =>
-            builder.UseSqlite(cs, sqlite =>
-            {
-                sqlite.MigrationsAssembly(typeof(SqliteMigrationsAssemblyMarker).Assembly.FullName);
-                sqlite.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
-            });
 
         async Task Dispose(CancellationToken token)
         {
             await keeper.DisposeAsync();
         }
 
+        void ProvisionTemplate() => SqliteTemplateDatabase.CopyTo(keeper);
+
         return new TestDatabase(
             TestDatabaseBackend.Sqlite,
             connectionString,
-            builder => Configure(builder, connectionString),
-            Dispose
+            builder => SqliteTemplateDatabase.ConfigureSqliteContext(builder, connectionString),
+            Dispose,
+            provisionSqliteTemplate: ProvisionTemplate
         );
     }
 
@@ -538,6 +641,15 @@ public sealed class TestDatabase : IAsyncDisposable
             // ephemeral (WithCleanUp(true)), so any leftovers are reclaimed with it.
             try
             {
+                // WITH (FORCE) has to terminate idle backends itself when the Npgsql pool for this
+                // database still holds one, which was measured at ~100 ms per drop versus ~10 ms
+                // with the pool cleared first. Active connections (e.g. contexts disposed after the
+                // database) are still handled by WITH (FORCE).
+                using (var poolKey = new NpgsqlConnection(connectionString))
+                {
+                    NpgsqlConnection.ClearPool(poolKey);
+                }
+
                 await using var adminDataSource = NpgsqlDataSource.Create(baseConnectionString);
                 await using var adminConnection = await adminDataSource
                     .OpenConnectionAsync(token)
