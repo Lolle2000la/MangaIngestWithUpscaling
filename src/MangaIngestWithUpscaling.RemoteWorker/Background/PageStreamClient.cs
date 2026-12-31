@@ -1511,7 +1511,49 @@ public sealed class PageStreamClient(
             );
         }
 
-        await Task.WhenAll(workers);
+        try
+        {
+            await Task.WhenAll(workers);
+        }
+        catch
+        {
+            // One worker's failure cancels loopCts, and cancellation can run a sibling's
+            // continuation inline (for example while it is parked in its cancellation-aware chunk
+            // write or retry delay). The sibling therefore faults with OperationCanceledException
+            // before the failing worker rethrows, and Task.WhenAll picks that first completed fault,
+            // masking the real error; RunAsync would surface a cancellation that
+            // RemoteTaskProcessor treats as a normal interruption. Surface the first real
+            // (non-cancellation) failure instead.
+            Exception? failure = null;
+            foreach (Task worker in workers)
+            {
+                if (!worker.IsFaulted || worker.Exception is null)
+                {
+                    continue;
+                }
+
+                foreach (Exception ex in worker.Exception.InnerExceptions)
+                {
+                    if (!IsCancellation(ex))
+                    {
+                        failure = ex;
+                        break;
+                    }
+                }
+
+                if (failure is not null)
+                {
+                    break;
+                }
+            }
+
+            if (failure is not null)
+            {
+                ExceptionDispatchInfo.Capture(failure).Throw();
+            }
+
+            throw;
+        }
     }
 
     private static Metadata CreateAsyncFinalizeHeaders() => new() { { "x-async-finalize", "1" } };
