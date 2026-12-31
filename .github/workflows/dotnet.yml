@@ -23,8 +23,8 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: ~/.nuget/packages
-          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', 'MangaIngestWithUpscaling.sln', 'global.json', '.config/dotnet-tools.json') }}-${{ github.job }}
-          restore-keys: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', 'MangaIngestWithUpscaling.sln', 'global.json', '.config/dotnet-tools.json') }}-
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'MangaIngestWithUpscaling.sln', 'global.json', '.config/dotnet-tools.json') }}-${{ github.job }}
+          restore-keys: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'MangaIngestWithUpscaling.sln', 'global.json', '.config/dotnet-tools.json') }}-
       - name: Check formatting with Csharpier
         run: |
           dotnet tool restore
@@ -34,7 +34,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: ~/.nuget/packages
-          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', 'MangaIngestWithUpscaling.sln', 'global.json', '.config/dotnet-tools.json') }}-${{ github.job }}
+          key: ${{ steps.nuget-cache.outputs.cache-primary-key }}
 
   # Each test job restores and builds only what it tests, rather than one job building the whole
   # solution and uploading it as an artifact: each test project's bin/ tree is ~1.5 GB (every RID's
@@ -54,21 +54,8 @@ jobs:
         uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
-      - name: Restore NuGet cache
-        id: nuget-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: ~/.nuget/packages
-          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', 'MangaIngestWithUpscaling.sln', 'global.json', '.config/dotnet-tools.json') }}-${{ github.job }}
-          restore-keys: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', 'MangaIngestWithUpscaling.sln', 'global.json', '.config/dotnet-tools.json') }}-
       - name: Restore dependencies
         run: dotnet restore MangaIngestWithUpscaling.sln
-      - name: Save NuGet cache
-        if: steps.nuget-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ~/.nuget/packages
-          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', 'MangaIngestWithUpscaling.sln', 'global.json', '.config/dotnet-tools.json') }}-${{ github.job }}
       - name: Build
         run: dotnet build --no-restore MangaIngestWithUpscaling.sln /warnaserror
       - name: Test (Unit Tests Only)
@@ -84,21 +71,8 @@ jobs:
         uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
-      - name: Restore NuGet cache
-        id: nuget-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: ~/.nuget/packages
-          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', 'MangaIngestWithUpscaling.sln', 'global.json', '.config/dotnet-tools.json') }}-${{ github.job }}
-          restore-keys: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', 'MangaIngestWithUpscaling.sln', 'global.json', '.config/dotnet-tools.json') }}-
       - name: Restore dependencies
         run: dotnet restore test/MangaIngestWithUpscaling.Tests/MangaIngestWithUpscaling.Tests.csproj
-      - name: Save NuGet cache
-        if: steps.nuget-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ~/.nuget/packages
-          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', 'MangaIngestWithUpscaling.sln', 'global.json', '.config/dotnet-tools.json') }}-${{ github.job }}
       - name: Build
         run: dotnet build --no-restore test/MangaIngestWithUpscaling.Tests/MangaIngestWithUpscaling.Tests.csproj /warnaserror -p:RunAnalyzers=false
       - name: Test against PostgreSQL (Testcontainers)
@@ -116,21 +90,8 @@ jobs:
         uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
-      - name: Restore NuGet cache
-        id: nuget-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: ~/.nuget/packages
-          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', 'MangaIngestWithUpscaling.sln', 'global.json', '.config/dotnet-tools.json') }}-${{ github.job }}
-          restore-keys: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', 'MangaIngestWithUpscaling.sln', 'global.json', '.config/dotnet-tools.json') }}-
       - name: Restore dependencies
         run: dotnet restore test/MangaIngestWithUpscaling.Tests.UI/MangaIngestWithUpscaling.Tests.UI.csproj
-      - name: Save NuGet cache
-        if: steps.nuget-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ~/.nuget/packages
-          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', 'MangaIngestWithUpscaling.sln', 'global.json', '.config/dotnet-tools.json') }}-${{ github.job }}
       - name: Build
         run: dotnet build --no-restore test/MangaIngestWithUpscaling.Tests.UI/MangaIngestWithUpscaling.Tests.UI.csproj /warnaserror -p:RunAnalyzers=false
       - name: Test UI against PostgreSQL (Testcontainers)
