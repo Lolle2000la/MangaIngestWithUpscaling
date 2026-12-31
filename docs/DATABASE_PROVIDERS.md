@@ -151,6 +151,14 @@ Core's InMemory provider, and a few use a raw SQLite connection directly.
 The same applies to the UI test project, which swaps its in-memory database for the selected provider
 so database-backed component tests run on both backends.
 
+The tests share one `postgres:19` Testcontainers instance per test process started with throwaway
+durability settings (`fsync=off`, `synchronous_commit=off`, `full_page_writes=off`,
+`max_connections=500`). A schema template database is created once per process; a test database
+whose first use is a schema-backed `CreateContextAsync()` is created with
+`CREATE DATABASE ... TEMPLATE`. Paths that read `ConnectionString`/`Configure`/`CreateOptions` or
+pass `ensureSchema: false` (migration and application-startup tests) get an empty database, and a
+later schema request falls back to `EnsureCreated`, so the migration chain is still exercised.
+
 The PostgreSQL pass additionally runs the migration smoke tests (running `Database.Migrate()` against an
 empty database on each provider) and the `DbMigrator` round-trip tests (SQLite ⇄ PostgreSQL, sequence
 reset, log copying and ASP.NET Core Identity data). The identity test seeds a user/role/claim/login

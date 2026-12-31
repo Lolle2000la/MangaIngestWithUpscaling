@@ -400,8 +400,8 @@ dotnet run --project src/MangaIngestWithUpscaling
 ## CI/CD Information
 
 The project uses GitHub Actions for continuous integration:
-- `.github/workflows/dotnet.yml` - Build validation for PRs
-- `.github/workflows/*-main.yml` - Main branch builds
+- `.github/workflows/dotnet.yml` - Build validation for PRs, fanned out into the `format`, `test-sqlite`, `test-pg` and `test-pg-ui` test jobs plus the Docker image jobs (`containers-app`, `containers-worker`, `containers-compose`, `containers-arm64`). Each job restores and builds only what it runs (build artifacts are not uploaded between jobs) and NuGet packages are cached through `actions/setup-dotnet`.
+- `.github/workflows/dotnet-main.yml` - Main branch builds, using the same parallel layout (`test-shared`, `test-sqlite`, `test-pg`, `test-pg-ui`). `.github/workflows/remote-worker-main.yml` stays a single build job.
 - `.github/workflows/*-release.yml` - Release builds
 
 **Always ensure your changes pass:**
@@ -416,6 +416,13 @@ CI (`.github/workflows/dotnet.yml`) runs **three** test passes: unit tests on SQ
 project against PostgreSQL, and the UI test project against PostgreSQL (the last two via
 Testcontainers, so Docker is required). A change that passes locally on SQLite can still fail CI, so
 run the two `TEST_DB_PROVIDER=postgres` commands above when your change touches data access.
+
+The PostgreSQL pass starts one `postgres:19` Testcontainers instance per test process with throwaway
+durability settings (`fsync`, `synchronous_commit` and `full_page_writes` off, raised
+`max_connections`) and builds a schema template database once per process. Databases whose first use
+is a schema-backed `CreateContextAsync()` clone the template; paths that read
+`ConnectionString`/`Configure`/`CreateOptions` or pass `ensureSchema: false` create an empty
+database, and a later schema request falls back to `EnsureCreated`.
 
 **A test that failed once and passed on a re-run is not automatically flaky, and "flaky" is how a real
 race gets left in.** The last one that looked that way was real: the tiler's cancelled path releases a

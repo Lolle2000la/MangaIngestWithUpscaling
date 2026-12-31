@@ -24,9 +24,12 @@ on:
       - "Dockerfile"
       - "cuda.Dockerfile"
 
+# The test jobs run in parallel, and each restores and builds only what it tests (build output is
+# not uploaded between jobs; each test project's bin/ tree is ~1.5 GB of native assets).
 jobs:
-  build:
+  test-shared:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
       - uses: actions/checkout@v7
@@ -36,22 +39,101 @@ jobs:
         uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
+          cache: true
+          cache-dependency-path: |
+            **/*.csproj
+            **/*.props
+            **/*.targets
+            MangaIngestWithUpscaling.sln
+            global.json
+            .config/dotnet-tools.json
+      - name: Restore dependencies
+        run: dotnet restore test/MangaIngestWithUpscaling.Shared.Tests/MangaIngestWithUpscaling.Shared.Tests.csproj
+      - name: Build
+        run: dotnet build --no-restore test/MangaIngestWithUpscaling.Shared.Tests/MangaIngestWithUpscaling.Shared.Tests.csproj /warnaserror
+      - name: Test shared
+        run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Shared.Tests/MangaIngestWithUpscaling.Shared.Tests.csproj --filter-not-trait Category=Download
+
+  test-sqlite:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+          cache: true
+          cache-dependency-path: |
+            **/*.csproj
+            **/*.props
+            **/*.targets
+            MangaIngestWithUpscaling.sln
+            global.json
+            .config/dotnet-tools.json
       - name: Restore dependencies
         run: dotnet restore MangaIngestWithUpscaling.sln
       - name: Build
         run: dotnet build --no-restore MangaIngestWithUpscaling.sln /warnaserror
-      - name: Test shared
-        run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Shared.Tests/MangaIngestWithUpscaling.Shared.Tests.csproj --filter-not-trait Category=Download
       # The SQLite steps run the full suite, including the slow Category=Download tests; the
       # PostgreSQL passes skip them because a download test does not depend on the database provider.
       - name: Test server
         run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Tests/MangaIngestWithUpscaling.Tests.csproj
+      - name: Test server UI
+        run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Tests.UI/MangaIngestWithUpscaling.Tests.UI.csproj
+
+  test-pg:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v7
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+          cache: true
+          cache-dependency-path: |
+            **/*.csproj
+            **/*.props
+            **/*.targets
+            MangaIngestWithUpscaling.sln
+            global.json
+            .config/dotnet-tools.json
+      - name: Restore dependencies
+        run: dotnet restore test/MangaIngestWithUpscaling.Tests/MangaIngestWithUpscaling.Tests.csproj
+      - name: Build
+        run: dotnet build --no-restore test/MangaIngestWithUpscaling.Tests/MangaIngestWithUpscaling.Tests.csproj /warnaserror
       - name: Test server against PostgreSQL (Testcontainers)
         env:
           TEST_DB_PROVIDER: postgres
         run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Tests/MangaIngestWithUpscaling.Tests.csproj --filter-not-trait Category=Download
-      - name: Test server UI
-        run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Tests.UI/MangaIngestWithUpscaling.Tests.UI.csproj
+
+  test-pg-ui:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v7
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 10.0.x
+          cache: true
+          cache-dependency-path: |
+            **/*.csproj
+            **/*.props
+            **/*.targets
+            MangaIngestWithUpscaling.sln
+            global.json
+            .config/dotnet-tools.json
+      - name: Restore dependencies
+        run: dotnet restore test/MangaIngestWithUpscaling.Tests.UI/MangaIngestWithUpscaling.Tests.UI.csproj
+      - name: Build
+        run: dotnet build --no-restore test/MangaIngestWithUpscaling.Tests.UI/MangaIngestWithUpscaling.Tests.UI.csproj /warnaserror
       - name: Test server UI against PostgreSQL (Testcontainers)
         env:
           TEST_DB_PROVIDER: postgres
