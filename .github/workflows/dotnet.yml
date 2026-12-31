@@ -66,7 +66,7 @@ jobs:
         run: dotnet test --no-build --verbosity normal --solution MangaIngestWithUpscaling.sln --filter-not-trait Category=Download --results-directory test-results/test-sqlite --report-xunit-trx
       - name: Upload test results (TRX)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-results-${{ github.job }}
           path: test-results/test-sqlite/
@@ -93,7 +93,7 @@ jobs:
         run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Tests/MangaIngestWithUpscaling.Tests.csproj --runtime linux-x64 --filter-not-trait Category=Download --results-directory test-results/test-pg --report-xunit-trx
       - name: Upload test results (TRX)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-results-${{ github.job }}
           path: test-results/test-pg/
@@ -120,7 +120,7 @@ jobs:
         run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Tests.UI/MangaIngestWithUpscaling.Tests.UI.csproj --runtime linux-x64 --filter-not-trait Category=Download --results-directory test-results/test-pg-ui --report-xunit-trx
       - name: Upload test results (TRX)
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-results-${{ github.job }}
           path: test-results/test-pg-ui/
