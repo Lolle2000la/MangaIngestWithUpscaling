@@ -155,9 +155,11 @@ The tests share one `postgres:19` Testcontainers instance per test process start
 durability settings (`fsync=off`, `synchronous_commit=off`, `full_page_writes=off`,
 `max_connections=500`). A schema template database is created once per process; a test database
 whose first use is a schema-backed `CreateContextAsync()` is created with
-`CREATE DATABASE ... TEMPLATE`. Paths that read `ConnectionString`/`Configure`/`CreateOptions` or
-pass `ensureSchema: false` (migration and application-startup tests) get an empty database, and a
-later schema request falls back to `EnsureCreated`, so the migration chain is still exercised.
+`CREATE DATABASE ... TEMPLATE`. SQLite test databases use the same idea: a once-per-process in-memory
+schema template is cloned into each database with `SqliteConnection.BackupDatabase`. Paths that read
+`ConnectionString`/`Configure`/`CreateOptions` or pass `ensureSchema: false` (migration and
+application-startup tests) get an empty database, and a later schema request falls back to
+`EnsureCreated`, so the migration chain is still exercised.
 
 The PostgreSQL pass additionally runs the migration smoke tests (running `Database.Migrate()` against an
 empty database on each provider) and the `DbMigrator` round-trip tests (SQLite ⇄ PostgreSQL, sequence
