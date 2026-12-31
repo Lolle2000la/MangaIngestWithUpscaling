@@ -13,14 +13,17 @@ using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Scheduling;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.TaskDescribers;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks.WorkflowSteps;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Services.QuietHours;
+using MangaIngestWithUpscaling.Tests.UI.Helpers;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MudBlazor;
+using MudBlazor.Extensions;
 using MudBlazor.Services;
 using NSubstitute;
 
@@ -107,7 +110,9 @@ public class TaskQueuesMangaGroupingUiTests : BunitContext
         Action<ApplicationDbContext> seed,
         CancellationToken ct,
         ISnackbar? snackbar = null,
-        ITaskLockService? taskLockService = null
+        ITaskLockService? taskLockService = null,
+        Func<long>? spoolBytes = null,
+        long spoolLimit = 1000
     )
     {
         JSInterop.Mode = JSRuntimeMode.Loose;
@@ -149,7 +154,9 @@ public class TaskQueuesMangaGroupingUiTests : BunitContext
         Services.AddSingleton(Substitute.For<ILogger<TaskQueues>>());
         Services.AddSingleton(Substitute.For<ILogger<TaskTable>>());
 
-        var spoolAdmission = new SpoolAdmissionController(() => 0, () => 1000);
+        var spoolAdmission = new SpoolAdmissionController(spoolBytes ?? (() => 0), () =>
+            spoolLimit
+        );
         var scheduler = new UnifiedTaskScheduler(
             scopeFactory,
             new TaskDefinitionCatalog(),
@@ -872,6 +879,594 @@ public class TaskQueuesMangaGroupingUiTests : BunitContext
             snackbar.Received(1).Add("Queued retry for 1 step(s).", Severity.Info);
             snackbar.Received(1).Add("Failed to retry 1 step(s): retry failed", Severity.Error);
             snackbar.DidNotReceive().Add("Queued retry for 2 step(s).", Arg.Any<Severity>());
+        });
+    }
+
+    [Fact]
+    public async Task PendingJobs_NonAdjacentSameMangaJobs_DoNotGroup()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        await using TestFixture fixture = await CreateFixtureAsync(
+            db =>
+                SeedMangaAndChapters(
+                    db,
+                    (10, "Berserk", [(101, "Ch 1.cbz"), (102, "Ch 2.cbz")]),
+                    (20, "Vagabond", [(201, "Vol 1.cbz")])
+                ),
+            ct
+        );
+
+        TaskJob b1 = await fixture.Scheduler.EnqueueUpscaleJobAsync(
+            101,
+            1,
+            friendlyEntryName: "Ch 1.cbz",
+            cancellationToken: ct
+        );
+        TaskJob v1 = await fixture.Scheduler.EnqueueUpscaleJobAsync(
+            201,
+            1,
+            friendlyEntryName: "Vol 1.cbz",
+            cancellationToken: ct
+        );
+        TaskJob b2 = await fixture.Scheduler.EnqueueUpscaleJobAsync(
+            102,
+            1,
+            friendlyEntryName: "Ch 2.cbz",
+            cancellationToken: ct
+        );
+
+        Render<MudPopoverProvider>();
+        IRenderedComponent<TaskQueues> cut = Render<TaskQueues>();
+
+        cut.WaitForAssertion(() =>
+        {
+            IElement pendingSection = cut.Find("[data-testid='section-pending']");
+            List<string> cardTestIds = pendingSection
+                .QuerySelectorAll("article.tq-job-card")
+                .Select(el => el.GetAttribute("data-testid")!)
+                .ToList();
+
+            // b1 and b2 share manga 10, but the Vagabond job between them breaks adjacency, so
+            // all three jobs must render as single-job cards.
+            Assert.Equal(
+                [
+                    $"active-job-card-{b1.Id}",
+                    $"active-job-card-{v1.Id}",
+                    $"active-job-card-{b2.Id}",
+                ],
+                cardTestIds
+            );
+            Assert.Empty(pendingSection.QuerySelectorAll("[data-testid^='active-job-group-']"));
+        });
+    }
+
+    [Fact]
+    public async Task PendingJobs_TwoSeparateAdjacentGroups_RenderSeparateGroupCardsAndCounts()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        await using TestFixture fixture = await CreateFixtureAsync(
+            db =>
+                SeedMangaAndChapters(
+                    db,
+                    (
+                        10,
+                        "Berserk",
+                        [(101, "Ch 1.cbz"), (102, "Ch 2.cbz"), (103, "Ch 3.cbz"), (104, "Ch 4.cbz")]
+                    ),
+                    (20, "Vagabond", [(201, "Vol 1.cbz")])
+                ),
+            ct
+        );
+
+        TaskJob b1 = await fixture.Scheduler.EnqueueUpscaleJobAsync(
+            101,
+            1,
+            friendlyEntryName: "Ch 1.cbz",
+            cancellationToken: ct
+        );
+        TaskJob b2 = await fixture.Scheduler.EnqueueUpscaleJobAsync(
+            102,
+            1,
+            friendlyEntryName: "Ch 2.cbz",
+            cancellationToken: ct
+        );
+        TaskJob v1 = await fixture.Scheduler.EnqueueUpscaleJobAsync(
+            201,
+            1,
+            friendlyEntryName: "Vol 1.cbz",
+            cancellationToken: ct
+        );
+        TaskJob b3 = await fixture.Scheduler.EnqueueUpscaleJobAsync(
+            103,
+            1,
+            friendlyEntryName: "Ch 3.cbz",
+            cancellationToken: ct
+        );
+        TaskJob b4 = await fixture.Scheduler.EnqueueUpscaleJobAsync(
+            104,
+            1,
+            friendlyEntryName: "Ch 4.cbz",
+            cancellationToken: ct
+        );
+
+        Render<MudPopoverProvider>();
+        IRenderedComponent<TaskQueues> cut = Render<TaskQueues>();
+
+        cut.WaitForAssertion(() =>
+        {
+            IElement pendingSection = cut.Find("[data-testid='section-pending']");
+            List<string> cardTestIds = pendingSection
+                .QuerySelectorAll("article.tq-job-card")
+                .Select(el => el.GetAttribute("data-testid")!)
+                .ToList();
+
+            // b1+b2 form one group, v1 stays a single card, b3+b4 form a second group.
+            Assert.Equal(
+                [
+                    $"active-job-group-{b1.Id}",
+                    $"active-job-card-{v1.Id}",
+                    $"active-job-group-{b3.Id}",
+                ],
+                cardTestIds
+            );
+            Assert.Contains("×2", cut.Find($"[data-testid='job-group-count-{b1.Id}']").TextContent);
+            Assert.Contains("×2", cut.Find($"[data-testid='job-group-count-{b3.Id}']").TextContent);
+        });
+    }
+
+    [Fact]
+    public async Task PendingJobs_PartiallyPromotedJob_SortsByFirstScheduledStepKey()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        await using TestFixture fixture = await CreateFixtureAsync(
+            db =>
+                SeedMangaAndChapters(
+                    db,
+                    (10, "Berserk", [(101, "Ch 1.cbz"), (102, "Ch 2.cbz")]),
+                    (20, "Vagabond", [(201, "Vol 1.cbz"), (202, "Vol 2.cbz")])
+                ),
+            ct
+        );
+
+        TaskJob jobA = await fixture.Scheduler.EnqueueUpscaleJobAsync(
+            101,
+            1,
+            friendlyEntryName: "Ch 1.cbz",
+            cancellationToken: ct
+        );
+        TaskJob jobB = await fixture.Scheduler.EnqueueUpscaleJobAsync(
+            201,
+            1,
+            friendlyEntryName: "Vol 1.cbz",
+            cancellationToken: ct
+        );
+
+        // Promote only A's second step and B's first step. Each job must then sort by its best
+        // (Compare-minimum) pending step key, never a synthesized min/max across steps.
+        await using (AsyncServiceScope scope = fixture.DbProvider.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            TaskJob jobAEntity = await db
+                .TaskJobs.Include(j => j.Tasks)
+                .SingleAsync(j => j.Id == jobA.Id, ct);
+            TaskJob jobBEntity = await db
+                .TaskJobs.Include(j => j.Tasks)
+                .SingleAsync(j => j.Id == jobB.Id, ct);
+            PersistedTask aStep1 = jobAEntity.Tasks.OrderBy(t => t.Order).ThenBy(t => t.Id).First();
+            PersistedTask aStep2 = jobAEntity.Tasks.OrderBy(t => t.Order).ThenBy(t => t.Id).Last();
+            PersistedTask bStep1 = jobBEntity.Tasks.OrderBy(t => t.Order).ThenBy(t => t.Id).First();
+            PersistedTask bStep2 = jobBEntity.Tasks.OrderBy(t => t.Order).ThenBy(t => t.Id).Last();
+
+            aStep1.Order = 1;
+            aStep1.Priority = UnifiedTaskScheduler.PriorityNormal;
+            aStep2.Order = 5;
+            aStep2.Priority = UnifiedTaskScheduler.PriorityRunNow;
+            bStep1.Order = 3;
+            bStep1.Priority = UnifiedTaskScheduler.PriorityRunNow;
+            bStep2.Order = 4;
+            bStep2.Priority = UnifiedTaskScheduler.PriorityNormal;
+            await db.SaveChangesAsync(ct);
+        }
+
+        // Push the mutated rows through the registry the same way a detached reload does, so the
+        // component sorts from the new step keys.
+        await using (AsyncServiceScope scope = fixture.DbProvider.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            TaskJob detachedA = await db
+                .TaskJobs.AsNoTracking()
+                .Include(j => j.Tasks)
+                    .ThenInclude(t => t.Dependencies)
+                .Include(j => j.Tasks)
+                    .ThenInclude(t => t.Locks)
+                .SingleAsync(j => j.Id == jobA.Id, ct);
+            TaskJob detachedB = await db
+                .TaskJobs.AsNoTracking()
+                .Include(j => j.Tasks)
+                    .ThenInclude(t => t.Dependencies)
+                .Include(j => j.Tasks)
+                    .ThenInclude(t => t.Locks)
+                .SingleAsync(j => j.Id == jobB.Id, ct);
+            await fixture.Registry.OnJobChanged(detachedA);
+            await fixture.Registry.OnJobChanged(detachedB);
+        }
+
+        Render<MudPopoverProvider>();
+        IRenderedComponent<TaskQueues> cut = Render<TaskQueues>();
+
+        cut.WaitForAssertion(() =>
+        {
+            IElement pendingSection = cut.Find("[data-testid='section-pending']");
+            List<string> cardTestIds = pendingSection
+                .QuerySelectorAll("article.tq-job-card")
+                .Select(el => el.GetAttribute("data-testid")!)
+                .ToList();
+
+            // Job A's best pending step is its RunNow step at Order 5; job B's is its RunNow step
+            // at Order 3, so job B sorts first even though job A was enqueued first.
+            Assert.Equal([$"active-job-card-{jobB.Id}", $"active-job-card-{jobA.Id}"], cardTestIds);
+        });
+    }
+
+    [Fact]
+    public async Task PendingJobs_MoveToFront_ReordersCardViaRefreshedJobSnapshot()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        await using TestFixture fixture = await CreateFixtureAsync(_ => { }, ct);
+
+        TaskJob first = await fixture.Scheduler.EnqueueJobAsync(
+            kind: "Upscale",
+            origin: "Test",
+            steps: [new NewTaskSpec(new LoggingTask { Message = "a" })],
+            cancellationToken: ct
+        );
+        TaskJob second = await fixture.Scheduler.EnqueueJobAsync(
+            kind: "Upscale",
+            origin: "Test",
+            steps: [new NewTaskSpec(new LoggingTask { Message = "b" })],
+            cancellationToken: ct
+        );
+
+        Render<MudPopoverProvider>();
+        IRenderedComponent<TaskQueues> cut = Render<TaskQueues>();
+
+        cut.WaitForAssertion(() =>
+        {
+            IElement pendingSection = cut.Find("[data-testid='section-pending']");
+            List<string> cardTestIds = pendingSection
+                .QuerySelectorAll("article.tq-job-card")
+                .Select(el => el.GetAttribute("data-testid")!)
+                .ToList();
+            Assert.Equal(
+                [$"active-job-card-{first.Id}", $"active-job-card-{second.Id}"],
+                cardTestIds
+            );
+        });
+
+        await fixture.Queue.MoveToFrontAsync(
+            second.Tasks.OrderBy(t => t.Order).ThenBy(t => t.Id).First(),
+            ct
+        );
+
+        cut.WaitForAssertion(() =>
+        {
+            IElement pendingSection = cut.Find("[data-testid='section-pending']");
+            List<string> cardTestIds = pendingSection
+                .QuerySelectorAll("article.tq-job-card")
+                .Select(el => el.GetAttribute("data-testid")!)
+                .ToList();
+            Assert.Equal(
+                [$"active-job-card-{second.Id}", $"active-job-card-{first.Id}"],
+                cardTestIds
+            );
+        });
+    }
+
+    [Fact]
+    public async Task PendingOrphan_InterleavesBetweenJobSteps_AndBreaksAdjacency()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        await using TestFixture fixture = await CreateFixtureAsync(
+            db => SeedMangaAndChapters(db, (10, "Berserk", [(101, "Ch 1.cbz"), (102, "Ch 2.cbz")])),
+            ct
+        );
+
+        TaskJob j1 = await fixture.Scheduler.EnqueueUpscaleJobAsync(
+            101,
+            1,
+            friendlyEntryName: "Ch 1.cbz",
+            origin: "Watcher",
+            cancellationToken: ct
+        );
+
+        // An unparented task inserted at Order 3 lands between j1's steps (Order 1-2) and j2's
+        // steps (Order 4-5, assigned after the orphan raises the queue's max Order).
+        int orphanId;
+        await using (AsyncServiceScope scope = fixture.DbProvider.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            PersistedTask orphan = new()
+            {
+                TaskType = nameof(LoggingTask),
+                Data = new LoggingTask { Message = "orphan" },
+                Status = PersistedTaskStatus.Pending,
+                Priority = 0,
+                Order = 3,
+                CreatedAt = DateTime.UtcNow,
+            };
+            db.PersistedTasks.Add(orphan);
+            await db.SaveChangesAsync(ct);
+            orphanId = orphan.Id;
+            await fixture.Registry.OnTaskChanged(orphan);
+        }
+
+        TaskQueueUiTestSupport.FlushRegistry(fixture.Registry);
+
+        TaskJob j2 = await fixture.Scheduler.EnqueueUpscaleJobAsync(
+            102,
+            1,
+            friendlyEntryName: "Ch 2.cbz",
+            origin: "Watcher",
+            cancellationToken: ct
+        );
+
+        Render<MudPopoverProvider>();
+        IRenderedComponent<TaskQueues> cut = Render<TaskQueues>();
+
+        cut.WaitForAssertion(() =>
+        {
+            IElement pendingSection = cut.Find("[data-testid='section-pending']");
+            List<string> cardTestIds = pendingSection
+                .QuerySelectorAll("article.tq-job-card")
+                .Select(el => el.GetAttribute("data-testid")!)
+                .ToList();
+
+            // j1 and j2 share manga 10 and kind Upscale, but the orphan entry between them
+            // breaks the adjacency run, so neither groups with the other.
+            Assert.Equal(
+                [
+                    $"active-job-card-{j1.Id}",
+                    $"orphan-task-card-{orphanId}",
+                    $"active-job-card-{j2.Id}",
+                ],
+                cardTestIds
+            );
+            Assert.Empty(pendingSection.QuerySelectorAll("[data-testid^='active-job-group-']"));
+        });
+    }
+
+    [Fact]
+    public async Task PendingExpandedGroup_SurvivesRefreshWhileFilterHidesInterleavedOrphan()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        await using TestFixture fixture = await CreateFixtureAsync(
+            db =>
+                SeedMangaAndChapters(
+                    db,
+                    (10, "Berserk", [(101, "Ch 1.cbz"), (102, "Ch 2.cbz")]),
+                    (20, "Vagabond", [(201, "Vol 1.cbz")])
+                ),
+            ct
+        );
+
+        TaskJob j1 = await fixture.Scheduler.EnqueueUpscaleJobAsync(
+            101,
+            1,
+            friendlyEntryName: "Ch 1.cbz",
+            origin: "Watcher",
+            cancellationToken: ct
+        );
+
+        // Same interleaving as PendingOrphan_InterleavesBetweenJobSteps_AndBreaksAdjacency: an
+        // unparented LoggingTask at Order 3 splits j1 and j2 apart under the All filter.
+        int orphanId;
+        await using (AsyncServiceScope scope = fixture.DbProvider.CreateAsyncScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<ApplicationDbContext>();
+            PersistedTask orphan = new()
+            {
+                TaskType = nameof(LoggingTask),
+                Data = new LoggingTask { Message = "orphan" },
+                Status = PersistedTaskStatus.Pending,
+                Priority = 0,
+                Order = 3,
+                CreatedAt = DateTime.UtcNow,
+            };
+            db.PersistedTasks.Add(orphan);
+            await db.SaveChangesAsync(ct);
+            orphanId = orphan.Id;
+            await fixture.Registry.OnTaskChanged(orphan);
+        }
+
+        TaskQueueUiTestSupport.FlushRegistry(fixture.Registry);
+
+        TaskJob j2 = await fixture.Scheduler.EnqueueUpscaleJobAsync(
+            102,
+            1,
+            friendlyEntryName: "Ch 2.cbz",
+            origin: "Watcher",
+            cancellationToken: ct
+        );
+
+        Render<MudPopoverProvider>();
+        IRenderedComponent<TaskQueues> cut = Render<TaskQueues>();
+
+        cut.WaitForAssertion(() =>
+        {
+            IElement pendingSection = cut.Find("[data-testid='section-pending']");
+            List<string> cardTestIds = pendingSection
+                .QuerySelectorAll("article.tq-job-card")
+                .Select(el => el.GetAttribute("data-testid")!)
+                .ToList();
+            Assert.Equal(
+                [
+                    $"active-job-card-{j1.Id}",
+                    $"orphan-task-card-{orphanId}",
+                    $"active-job-card-{j2.Id}",
+                ],
+                cardTestIds
+            );
+            Assert.Empty(pendingSection.QuerySelectorAll("[data-testid^='active-job-group-']"));
+        });
+
+        // The Upscale kind filter hides the LoggingTask orphan, so j1/j2 become adjacent and
+        // merge into a group card.
+        await cut.InvokeAsync(() =>
+            cut.FindAll(".tq-filter-chip").Single(b => b.TextContent.Trim() == "Upscale").Click()
+        );
+
+        cut.WaitForAssertion(() =>
+        {
+            IElement pendingSection = cut.Find("[data-testid='section-pending']");
+            Assert.NotNull(
+                pendingSection.QuerySelector($"[data-testid='active-job-group-{j1.Id}']")
+            );
+            Assert.Empty(
+                pendingSection.QuerySelectorAll($"[data-testid='orphan-task-card-{orphanId}']")
+            );
+        });
+
+        await cut.InvokeAsync(() => cut.Find($"[data-testid='toggle-job-group-{j1.Id}']").Click());
+
+        cut.WaitForAssertion(() =>
+        {
+            Assert.Equal(
+                "true",
+                cut.Find($"[data-testid='toggle-job-group-{j1.Id}']").GetAttribute("aria-expanded")
+            );
+            Assert.NotNull(cut.Find($"[data-testid='group-jobs-{j1.Id}']"));
+        });
+
+        // A scheduler refresh must reconcile expanded groups against the *filtered* inputs:
+        // with the unfiltered orphan still splitting j1/j2, the group would dissolve and the
+        // toggle would collapse back to aria-expanded=false.
+        await fixture.Scheduler.EnqueueUpscaleJobAsync(
+            201,
+            1,
+            friendlyEntryName: "Vol 1.cbz",
+            origin: "Watcher",
+            cancellationToken: ct
+        );
+
+        cut.WaitForAssertion(() =>
+        {
+            Assert.Equal(
+                "true",
+                cut.Find($"[data-testid='toggle-job-group-{j1.Id}']").GetAttribute("aria-expanded")
+            );
+            Assert.NotNull(cut.Find($"[data-testid='group-jobs-{j1.Id}']"));
+        });
+    }
+
+    [Theory]
+    [InlineData(700, false)]
+    [InlineData(800, true)]
+    [InlineData(950, true)]
+    public async Task PendingJobs_ConsumerBoostAppliesAtLowWaterAndHighWater(
+        int spoolBytes,
+        bool expectConsumerFirst
+    )
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        await using TestFixture fixture = await CreateFixtureAsync(
+            db =>
+                SeedMangaAndChapters(
+                    db,
+                    (10, "Berserk", [(101, "Ch 1.cbz")]),
+                    (20, "Vagabond", [(201, "Vol 1.cbz")])
+                ),
+            ct,
+            spoolBytes: () => spoolBytes,
+            spoolLimit: 1000
+        );
+
+        TaskJob producer = await fixture.Scheduler.EnqueueJobAsync(
+            kind: "Upscale",
+            origin: "Test",
+            steps: [new NewTaskSpec(new UpscalePagesTask(101, 1, friendlyEntryName: "Ch 1.cbz"))],
+            cancellationToken: ct
+        );
+        TaskJob consumer = await fixture.Scheduler.EnqueueJobAsync(
+            kind: "Upscale",
+            origin: "Test",
+            steps:
+            [
+                new NewTaskSpec(new FinalizeUpscaleTask(201, 1, friendlyEntryName: "Vol 1.cbz")),
+            ],
+            cancellationToken: ct
+        );
+
+        Render<MudPopoverProvider>();
+        IRenderedComponent<TaskQueues> cut = Render<TaskQueues>();
+
+        cut.WaitForAssertion(() =>
+        {
+            IElement pendingSection = cut.Find("[data-testid='section-pending']");
+            List<string> cardTestIds = pendingSection
+                .QuerySelectorAll("article.tq-job-card")
+                .Select(el => el.GetAttribute("data-testid")!)
+                .ToList();
+
+            // 700/1000 stays in Normal (no boost): enqueue order wins (producer first).
+            // 800/1000 hits LowWater and 950/1000 HighWater: the consumer's +50 drain boost
+            // outranks the producer regardless of enqueue order.
+            List<string> expected = expectConsumerFirst
+                ? [$"active-job-card-{consumer.Id}", $"active-job-card-{producer.Id}"]
+                : [$"active-job-card-{producer.Id}", $"active-job-card-{consumer.Id}"];
+            Assert.Equal(expected, cardTestIds);
+        });
+    }
+
+    [Fact]
+    public async Task TaskQueues_ActiveJobCard_ShowsDeterminateProgressFromHeartbeat()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        await using TestFixture fixture = await CreateFixtureAsync(_ => { }, ct);
+
+        fixture.Scheduler.RegisterWorker(
+            new WorkerRegistration
+            {
+                WorkerId = "local-io-test",
+                GroupId = "io-test",
+                Kind = WorkerKind.Local,
+                Capabilities = new HashSet<string> { TaskCapabilities.LocalIo },
+            }
+        );
+
+        TaskJob job = await fixture.Scheduler.EnqueueJobAsync(
+            kind: "Upscale",
+            origin: "Test",
+            steps: [new NewTaskSpec(new LoggingTask { Message = "progress" })],
+            cancellationToken: ct
+        );
+
+        ClaimedTaskLease? lease = await fixture.Scheduler.TryClaimForWorkerAsync(
+            "local-io-test",
+            ct
+        );
+        Assert.NotNull(lease);
+        Assert.True(
+            fixture.Scheduler.Heartbeat(lease.Task.Id, total: 10, current: 4, phase: "Working")
+        );
+
+        Render<MudPopoverProvider>();
+        IRenderedComponent<TaskQueues> cut = Render<TaskQueues>();
+
+        cut.WaitForAssertion(() =>
+        {
+            IElement processingSection = cut.Find("[data-testid='section-processing']");
+            Assert.NotNull(
+                processingSection.QuerySelector($"[data-testid='active-job-card-{job.Id}']")
+            );
+
+            IRenderedComponent<MudProgressLinear> determinate = Assert.Single(
+                cut.FindComponents<MudProgressLinear>()
+                    .Where(bar => bar.Instance.Indeterminate == false)
+                    .ToList()
+            );
+            // Heartbeat reported 4 of 10 pages: the bar must be determinate at 40%, not the
+            // indeterminate fallback a Total=0 snapshot would render.
+            Assert.Equal(40.0, determinate.Instance.GetState(x => x.Value));
         });
     }
 }

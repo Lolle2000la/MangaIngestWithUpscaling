@@ -1,4 +1,6 @@
+using System.ComponentModel;
 using MangaIngestWithUpscaling.Data.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Shared.Configuration;
 using MangaIngestWithUpscaling.Shared.Services.Analysis;
 using MangaIngestWithUpscaling.Shared.Services.QuietHours;
@@ -36,6 +38,8 @@ public sealed class LocalWorkerHost(
     public const string LocalIoGroupId = "server-local";
     public const string LocalGpuGroupId = "local-gpu-0";
     public const string LocalGpuWorkerId = "local-gpu-0";
+
+    private static readonly TimeSpan ProgressHeartbeatInterval = TimeSpan.FromMilliseconds(200);
 
     private readonly List<WorkerRegistration> _registeredWorkers = [];
     private WorkerEffectiveSettingsDto? _localGpuTuningBaseline;
@@ -299,6 +303,34 @@ public sealed class LocalWorkerHost(
         using IServiceScope scope = scopeFactory.CreateScope();
         using IDisposable execContext = TaskExecutionContext.Begin(lease.ExecutionScope);
 
+        // ProgressInfo is in-memory only; job-card snapshots alias it, but without a periodic
+        // TaskChanged notification local in-flight progress would never re-render (the remote
+        // path already notifies via KeepAlive/ApplyProgress).
+        ProgressInfo progress = lease.Task.Data.Progress;
+        int[] progressDirty = [0];
+        void OnProgressChanged(object? sender, PropertyChangedEventArgs e)
+        {
+            if (
+                e.PropertyName
+                is nameof(ProgressInfo.Current)
+                    or nameof(ProgressInfo.Total)
+                    or nameof(ProgressInfo.Phase)
+            )
+            {
+                Interlocked.Exchange(ref progressDirty[0], 1);
+            }
+        }
+
+        progress.PropertyChanged += OnProgressChanged;
+        using var progressNotifyCts = CancellationTokenSource.CreateLinkedTokenSource(
+            linkedCts.Token
+        );
+        Task progressNotifyTask = RunProgressHeartbeatLoopAsync(
+            lease,
+            progressDirty,
+            progressNotifyCts.Token
+        );
+
         try
         {
             TaskOutcome outcome = await scheduler
@@ -369,6 +401,10 @@ public sealed class LocalWorkerHost(
         }
         finally
         {
+            progressNotifyCts.Cancel();
+            await progressNotifyTask.ConfigureAwait(false);
+            progress.PropertyChanged -= OnProgressChanged;
+
             if (isLocalGpu)
             {
                 lock (_drainLock)
@@ -380,6 +416,28 @@ public sealed class LocalWorkerHost(
                 }
             }
         }
+    }
+
+    private async Task RunProgressHeartbeatLoopAsync(
+        ClaimedTaskLease lease,
+        int[] progressDirty,
+        CancellationToken cancellationToken
+    )
+    {
+        using var timer = new PeriodicTimer(ProgressHeartbeatInterval);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(cancellationToken).ConfigureAwait(false))
+            {
+                if (Interlocked.Exchange(ref progressDirty[0], 0) == 0)
+                {
+                    continue;
+                }
+
+                scheduler.Heartbeat(lease.Task.Id, lease.Worker.WorkerId);
+            }
+        }
+        catch (OperationCanceledException) { }
     }
 
     private async Task RunReaperLoopAsync(CancellationToken stoppingToken)
