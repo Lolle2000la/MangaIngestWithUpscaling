@@ -793,7 +793,17 @@ public class PageStreamClientTests
             server.FailUploadForPage.Add(0);
             var client = server.CreateClient();
             var worker = new FakeWorkerClient();
-            var sut = CreateClient(worker);
+            // Serialize uploads so the page 0 rejection cannot race the other upload workers
+            // draining the whole chapter before the cancellation is observed.
+            var sut = CreateClient(
+                worker,
+                scopeFactory: CreateScopeFactory(
+                    workerConfig: new MangaIngestWithUpscaling.RemoteWorker.Configuration.WorkerConfig
+                    {
+                        ConcurrentUploads = 1,
+                    }
+                )
+            );
 
             var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
                 sut.RunAsync(client, 1, Profile, CancellationToken.None)
@@ -1117,6 +1127,71 @@ public class PageStreamClientTests
 
     [Fact]
     [Trait("Category", "Unit")]
+    public async Task RunAsync_SurfacesTheUploadFailureWhenCancellingASiblingInline()
+    {
+        // Regression: a worker that fails cancels loopCts, and that cancellation can run a sibling
+        // worker's continuation inline while it is parked in its cancellation-aware chunk write.
+        // The sibling then faults with OperationCanceledException before the failing worker
+        // rethrows, and Task.WhenAll picked that first completed fault, so RunAsync surfaced a
+        // cancellation that RemoteTaskProcessor treats as a normal interruption and the server's
+        // terminal rejection was lost. The real upload failure must win over the sibling's
+        // consequential cancellation.
+        string directory = Directory.CreateTempSubdirectory("page_stream_inline_cancel").FullName;
+        try
+        {
+            string source = CreateSourceCbz(directory);
+            string destination = Path.Combine(directory, "out.cbz");
+            var server = new FakePageServer(source, destination)
+            {
+                BlockUploads = true,
+                HoldUploadWriteForPage = 1,
+            };
+            server.FailUploadForPage.Add(0);
+            var client = server.CreateClient();
+            var sut = CreateClient(
+                new FakeWorkerClient(),
+                scopeFactory: CreateScopeFactory(
+                    workerConfig: new MangaIngestWithUpscaling.RemoteWorker.Configuration.WorkerConfig
+                    {
+                        ConcurrentUploads = 2,
+                    }
+                )
+            );
+
+            Task run = sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+            // Page 0 is parked in CompleteAsync (rejection not yet produced) and page 1 is parked
+            // in its cancellation-aware chunk write. Releasing page 0 deterministically makes the
+            // rejection cancel page 1's write before the rejection itself is rethrown.
+            await server.FirstUploadStarted.Task.WaitAsync(
+                TimeSpan.FromSeconds(30),
+                TestContext.Current.CancellationToken
+            );
+            await server.UploadWriteHeld.Task.WaitAsync(
+                TimeSpan.FromSeconds(30),
+                TestContext.Current.CancellationToken
+            );
+            server.ReleaseUploads.TrySetResult();
+
+            InvalidOperationException error = await Assert.ThrowsAsync<InvalidOperationException>(
+                () =>
+                    run.WaitAsync(TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken)
+            );
+
+            Assert.Contains("simulated rejection", error.Message);
+            Assert.Equal(
+                PageStreamDisposition.Terminal,
+                RemoteTaskProcessor.ClassifyStreamingDisposition(error)
+            );
+            Assert.Empty(server.Uploaded);
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
     public async Task RunAsync_PausesTheWorkerWhenTheUploadBacklogIsFull()
     {
         string directory = Directory.CreateTempSubdirectory("page_stream_backlog").FullName;
@@ -1183,11 +1258,17 @@ public class PageStreamClientTests
                     Arg.Any<IProgress<UpscaleProgress>?>(),
                     Arg.Any<CancellationToken>()
                 )
-                .Returns(ci =>
+                .Returns(async ci =>
                 {
                     detectionCalls++;
                     if (detectionCalls == 2)
                     {
+                        // Wait for page 0's detection upload to complete before simulating the drop,
+                        // so the test pins that page 0 was uploaded rather than racing the uploader.
+                        await server.FirstDetectionUpload.Task.WaitAsync(
+                            TimeSpan.FromSeconds(30),
+                            ci.ArgAt<CancellationToken>(2)
+                        );
                         throw new InvalidOperationException("simulated detection drop");
                     }
 
@@ -2242,7 +2323,19 @@ public class PageStreamClientTests
                     SpoolMaxTaskBytes = 4,
                 };
                 var client = server.CreateClient();
-                var sut = CreateClient(new FakeWorkerClient());
+                // The test pins page 0 being accepted before page 1 is rejected, so uploads must be
+                // serialized: with the default concurrent upload workers whichever page reserves the
+                // 4-byte budget first is accepted, the other throws the terminal budget error and
+                // cancels the in-flight sibling, and page 0 may never reach the server.
+                var sut = CreateClient(
+                    new FakeWorkerClient(),
+                    scopeFactory: CreateScopeFactory(
+                        workerConfig: new MangaIngestWithUpscaling.RemoteWorker.Configuration.WorkerConfig
+                        {
+                            ConcurrentUploads = 1,
+                        }
+                    )
+                );
 
                 InvalidOperationException error =
                     await Assert.ThrowsAsync<InvalidOperationException>(() =>
@@ -2258,6 +2351,133 @@ public class PageStreamClientTests
                 Assert.Contains(0, server.Completed);
                 Assert.DoesNotContain(1, server.Completed);
                 Assert.False(File.Exists(destination));
+            }
+            finally
+            {
+                ServerCapabilities.Reset();
+            }
+        }
+        finally
+        {
+            Directory.Delete(directory, true);
+        }
+    }
+
+    [Fact]
+    [Trait("Category", "Unit")]
+    public async Task RunAsync_WithSessionMetrics_InFlightReservationIsChargedForAConcurrentPage()
+    {
+        // A page already admitted by one upload worker must be charged against the spool budget
+        // while its upload is still in flight, so a second 3-byte page under the 4-byte budget is
+        // rejected terminally before sending bytes. The controlled worker yields page 1 only once
+        // page 0's upload has recorded its reservation and parked in CompleteAsync past its
+        // cancellation-sensitive writes, making the two workers' view deterministic.
+        string directory = Directory
+            .CreateTempSubdirectory("page_stream_metrics_concurrent")
+            .FullName;
+        try
+        {
+            ServerCapabilities.Reset();
+            try
+            {
+                ServerCapabilities.Negotiate((int)UpscalingCapabilities.SessionMetrics);
+                string source = CreateSourceCbz(directory);
+                string destination = Path.Combine(directory, "out.cbz");
+                var server = new FakePageServer(source, destination)
+                {
+                    SpoolCommittedBytes = 0,
+                    SpoolMaxTaskBytes = 4,
+                    BlockUploads = true,
+                };
+                var client = server.CreateClient();
+                var worker = Substitute.For<IMangaJaNaiWorkerClient>();
+                worker
+                    .RunChapterAsync(
+                        Arg.Any<ChapterJobRequest>(),
+                        Arg.Any<IAsyncEnumerable<ChapterPage>>(),
+                        Arg.Any<IProgress<UpscaleProgress>?>(),
+                        Arg.Any<Action<UpscaleJobFile>>(),
+                        Arg.Any<CancellationToken>(),
+                        Arg.Any<TimeSpan?>()
+                    )
+                    .Returns(async ci =>
+                    {
+                        ChapterJobRequest request = ci.ArgAt<ChapterJobRequest>(0);
+                        IAsyncEnumerable<ChapterPage> pages = ci.ArgAt<
+                            IAsyncEnumerable<ChapterPage>
+                        >(1);
+                        Action<UpscaleJobFile> onPageDone = ci.ArgAt<Action<UpscaleJobFile>>(3);
+                        CancellationToken cancellationToken = ci.ArgAt<CancellationToken>(4);
+                        await foreach (
+                            ChapterPage page in pages.WithCancellation(cancellationToken)
+                        )
+                        {
+                            byte[] sourceBytes = await File.ReadAllBytesAsync(
+                                page.Path,
+                                cancellationToken
+                            );
+                            string outputPath = Path.Combine(
+                                request.OutputFolder,
+                                $"{Path.GetFileNameWithoutExtension(page.Name)}.webp"
+                            );
+                            await File.WriteAllBytesAsync(
+                                outputPath,
+                                sourceBytes,
+                                cancellationToken
+                            );
+                            onPageDone(
+                                new UpscaleJobFile(page.Name, outputPath, UpscaleJobStatus.Success)
+                            );
+
+                            if (page.Index == 0)
+                            {
+                                // Page 1 is not queued until page 0's upload has reserved the
+                                // budget and reached CompleteAsync, which ignores cancellation.
+                                await server.FirstUploadStarted.Task.WaitAsync(
+                                    TimeSpan.FromSeconds(30),
+                                    cancellationToken
+                                );
+                                server.ReleaseUploads.TrySetResult();
+                            }
+                        }
+
+                        return new UpscaleJobResult(
+                            request.Id,
+                            "ok",
+                            new List<UpscaleJobFile>(),
+                            0
+                        );
+                    });
+                var sut = CreateClient(
+                    worker,
+                    scopeFactory: CreateScopeFactory(
+                        workerConfig: new MangaIngestWithUpscaling.RemoteWorker.Configuration.WorkerConfig
+                        {
+                            ConcurrentUploads = 2,
+                        }
+                    )
+                );
+
+                Task run = sut.RunAsync(client, 1, Profile, TestContext.Current.CancellationToken);
+
+                InvalidOperationException error =
+                    await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                        run.WaitAsync(
+                            TimeSpan.FromSeconds(30),
+                            TestContext.Current.CancellationToken
+                        )
+                    );
+
+                Assert.Contains("per-task budget", error.Message);
+                Assert.Equal(
+                    PageStreamDisposition.Terminal,
+                    RemoteTaskProcessor.ClassifyStreamingDisposition(error)
+                );
+                int accepted = Assert.Single(server.Uploaded.Keys);
+                Assert.Equal(3, server.Uploaded[accepted].Length);
+                Assert.Contains(accepted, server.Completed);
+                Assert.DoesNotContain(1 - accepted, server.Completed);
+                Assert.Contains($"Uploading page {1 - accepted}", error.Message);
             }
             finally
             {
@@ -3272,6 +3492,23 @@ public class PageStreamClientTests
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         /// <summary>
+        /// When set, the upload for this page parks inside its first chunk write until the write's
+        /// cancellation token is cancelled. The wait completes synchronously on the cancelling
+        /// thread (no RunContinuationsAsynchronously), reproducing a cancellation-aware write whose
+        /// fault runs inline inside the cancellation that triggered it.
+        /// </summary>
+        public int? HoldUploadWriteForPage { get; set; }
+        public TaskCompletionSource UploadWriteHeld { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>
+        /// Completes with the page index of the first successful detection upload the client sent,
+        /// so a test can order work after it without polling the non-thread-safe Completed set.
+        /// </summary>
+        public TaskCompletionSource<int> FirstDetectionUpload { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>
         /// When set, the page stream holds open after the first page's terminating chunk until
         /// <see cref="ReleaseFetch" />, so a test can deterministically race an upload failure against
         /// an in-flight fetch (the stream is still open when the upload fails, and the cancellation
@@ -3340,6 +3577,7 @@ public class PageStreamClientTests
                     }
 
                     Completed.Add(request.PageIndex);
+                    FirstDetectionUpload.TrySetResult(request.PageIndex);
                     return Unary(new UploadDetectionResultResponse { Success = true });
                 });
             client
@@ -3509,109 +3747,122 @@ public class PageStreamClientTests
             var response = new TaskCompletionSource<UploadPageResponse>(
                 TaskCreationOptions.RunContinuationsAsynchronously
             );
-            var writer = new FakeClientStreamWriter<UploadPageChunk>(async chunks =>
-            {
-                if (chunks.Count == 0)
+            var writer = new FakeClientStreamWriter<UploadPageChunk>(
+                async chunks =>
                 {
+                    if (chunks.Count == 0)
+                    {
+                        response.TrySetResult(new UploadPageResponse { Success = true });
+                        return;
+                    }
+
+                    if (BlockUploads)
+                    {
+                        FirstUploadStarted.TrySetResult();
+                        await ReleaseUploads.Task;
+                    }
+
+                    int pageIndex = chunks[0].PageIndex;
+                    // Capture the per-page metadata: the final chunk is the only legitimate carrier.
+                    ProtoPageUpscaleMetadata? finalMetadata = chunks[
+                        chunks.Count - 1
+                    ].PageUpscaleMetadata;
+                    int metadataChunkCount = chunks.Count(c => c.PageUpscaleMetadata is not null);
+                    lock (_uploadLock)
+                    {
+                        UploadEngineIdentities.Add(chunks[0].EngineIdentity);
+                        UploadChunkAttemptIds.AddRange(chunks.Select(c => c.AttemptId));
+                        if (finalMetadata is not null)
+                        {
+                            UploadMetadataByPage[pageIndex] = finalMetadata;
+                        }
+
+                        // A message field has no generated Has* property; presence is the null check.
+                        ChunksCarryingMetadata += metadataChunkCount;
+                    }
+                    OnUploadPage?.Invoke(pageIndex);
+                    if (
+                        ExpectedUploadAttemptId is string expected
+                        && chunks[0].AttemptId != expected
+                    )
+                    {
+                        response.TrySetResult(
+                            new UploadPageResponse
+                            {
+                                Success = false,
+                                Message = "stale attempt",
+                                Terminal = false,
+                            }
+                        );
+                        return;
+                    }
+
+                    if (FailUploadForPage.Contains(pageIndex))
+                    {
+                        response.TrySetResult(
+                            new UploadPageResponse
+                            {
+                                Success = false,
+                                Message = "simulated rejection",
+                                Terminal = true,
+                            }
+                        );
+                        return;
+                    }
+
+                    if (RestartUploadForPage.Contains(pageIndex))
+                    {
+                        // With the stream held open, wait until the fetch is parked inside the read before
+                        // reporting the rejection, so the cancellation it triggers is guaranteed to hit an
+                        // in-flight read instead of racing a page boundary.
+                        if (HoldFetchAfterFirstPage)
+                        {
+                            await FetchHeld.Task;
+                        }
+
+                        response.TrySetResult(
+                            new UploadPageResponse
+                            {
+                                Success = false,
+                                Message = "simulated restart",
+                                Terminal = false,
+                            }
+                        );
+                        return;
+                    }
+
+                    byte[] pageBytes = chunks
+                        .Where(c => !c.Chunk.IsEmpty)
+                        .SelectMany(c => c.Chunk.ToByteArray())
+                        .ToArray();
+                    bool shouldAssemble = false;
+                    lock (_uploadLock)
+                    {
+                        Uploaded[pageIndex] = pageBytes;
+                        Completed.Add(pageIndex);
+                        if (!_assembled && Completed.Count >= Pages.Count)
+                        {
+                            _assembled = true;
+                            shouldAssemble = true;
+                        }
+                    }
+
+                    if (shouldAssemble)
+                    {
+                        Assemble();
+                    }
+
                     response.TrySetResult(new UploadPageResponse { Success = true });
-                    return;
-                }
-
-                if (BlockUploads)
+                },
+                onWrite: async (chunk, cancellationToken) =>
                 {
-                    FirstUploadStarted.TrySetResult();
-                    await ReleaseUploads.Task;
-                }
-
-                int pageIndex = chunks[0].PageIndex;
-                // Capture the per-page metadata: the final chunk is the only legitimate carrier.
-                ProtoPageUpscaleMetadata? finalMetadata = chunks[
-                    chunks.Count - 1
-                ].PageUpscaleMetadata;
-                int metadataChunkCount = chunks.Count(c => c.PageUpscaleMetadata is not null);
-                lock (_uploadLock)
-                {
-                    UploadEngineIdentities.Add(chunks[0].EngineIdentity);
-                    UploadChunkAttemptIds.AddRange(chunks.Select(c => c.AttemptId));
-                    if (finalMetadata is not null)
+                    if (HoldUploadWriteForPage is int held && chunk.PageIndex == held)
                     {
-                        UploadMetadataByPage[pageIndex] = finalMetadata;
-                    }
-
-                    // A message field has no generated Has* property; presence is the null check.
-                    ChunksCarryingMetadata += metadataChunkCount;
-                }
-                OnUploadPage?.Invoke(pageIndex);
-                if (ExpectedUploadAttemptId is string expected && chunks[0].AttemptId != expected)
-                {
-                    response.TrySetResult(
-                        new UploadPageResponse
-                        {
-                            Success = false,
-                            Message = "stale attempt",
-                            Terminal = false,
-                        }
-                    );
-                    return;
-                }
-
-                if (FailUploadForPage.Contains(pageIndex))
-                {
-                    response.TrySetResult(
-                        new UploadPageResponse
-                        {
-                            Success = false,
-                            Message = "simulated rejection",
-                            Terminal = true,
-                        }
-                    );
-                    return;
-                }
-
-                if (RestartUploadForPage.Contains(pageIndex))
-                {
-                    // With the stream held open, wait until the fetch is parked inside the read before
-                    // reporting the rejection, so the cancellation it triggers is guaranteed to hit an
-                    // in-flight read instead of racing a page boundary.
-                    if (HoldFetchAfterFirstPage)
-                    {
-                        await FetchHeld.Task;
-                    }
-
-                    response.TrySetResult(
-                        new UploadPageResponse
-                        {
-                            Success = false,
-                            Message = "simulated restart",
-                            Terminal = false,
-                        }
-                    );
-                    return;
-                }
-
-                byte[] pageBytes = chunks
-                    .Where(c => !c.Chunk.IsEmpty)
-                    .SelectMany(c => c.Chunk.ToByteArray())
-                    .ToArray();
-                bool shouldAssemble = false;
-                lock (_uploadLock)
-                {
-                    Uploaded[pageIndex] = pageBytes;
-                    Completed.Add(pageIndex);
-                    if (!_assembled && Completed.Count >= Pages.Count)
-                    {
-                        _assembled = true;
-                        shouldAssemble = true;
+                        UploadWriteHeld.TrySetResult();
+                        await HoldUntilCancelledAsync(cancellationToken);
                     }
                 }
-
-                if (shouldAssemble)
-                {
-                    Assemble();
-                }
-
-                response.TrySetResult(new UploadPageResponse { Success = true });
-            });
+            );
 
             return new AsyncClientStreamingCall<UploadPageChunk, UploadPageResponse>(
                 writer,
@@ -3678,6 +3929,30 @@ public class PageStreamClientTests
             FetchHeld.TrySetResult();
             await ReleaseFetch.Task.WaitAsync(cancellationToken);
         }
+
+        private static async Task HoldUntilCancelledAsync(CancellationToken cancellationToken)
+        {
+            // RunContinuationsAsynchronously is deliberately NOT set: the continuation must run
+            // inline on the thread that cancels the token, so the awaiting upload faults inside the
+            // sibling's cancellation before that sibling rethrows its own failure.
+            var cancelled = new TaskCompletionSource(TaskCreationOptions.None);
+            using CancellationTokenRegistration registration = cancellationToken.Register(
+                static state => ((TaskCompletionSource)state!).TrySetCanceled(),
+                cancelled
+            );
+            try
+            {
+                await cancelled.Task;
+            }
+            catch (OperationCanceledException)
+            {
+                // grpc-dotnet reports a cancelled client write as RpcException(StatusCode.Cancelled),
+                // a faulted task rather than a canceled one, so mirror that shape.
+                throw new RpcException(
+                    new Status(StatusCode.Cancelled, "Call canceled by the client.")
+                );
+            }
+        }
     }
 
     private sealed class FakeAsyncStreamReader<T> : IAsyncStreamReader<T>
@@ -3738,10 +4013,15 @@ public class PageStreamClientTests
     {
         private readonly List<T> _items = new();
         private readonly Func<List<T>, Task> _onComplete;
+        private readonly Func<T, CancellationToken, Task>? _onWrite;
 
-        public FakeClientStreamWriter(Func<List<T>, Task> onComplete)
+        public FakeClientStreamWriter(
+            Func<List<T>, Task> onComplete,
+            Func<T, CancellationToken, Task>? onWrite = null
+        )
         {
             _onComplete = onComplete;
+            _onWrite = onWrite;
         }
 
         public WriteOptions? WriteOptions { get; set; }
@@ -3752,12 +4032,17 @@ public class PageStreamClientTests
             return Task.CompletedTask;
         }
 
-        Task IAsyncStreamWriter<T>.WriteAsync(T message, CancellationToken cancellationToken)
+        async Task IAsyncStreamWriter<T>.WriteAsync(T message, CancellationToken cancellationToken)
         {
             // The real grpc-dotnet writer implements the token overload; mirror it so the test
             // exercises the same path instead of the default interface method that throws.
             cancellationToken.ThrowIfCancellationRequested();
-            return WriteAsync(message);
+            if (_onWrite is not null)
+            {
+                await _onWrite(message, cancellationToken);
+            }
+
+            await WriteAsync(message);
         }
 
         public Task CompleteAsync() => _onComplete(_items);
