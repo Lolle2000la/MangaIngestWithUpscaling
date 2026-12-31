@@ -98,10 +98,12 @@ public sealed record WorkerStatusSnapshot(
 /// </summary>
 public class UnifiedTaskScheduler : IDisposable
 {
-    public const int PriorityMaintenance = -10;
-    public const int PriorityNormal = 0;
-    public const int PriorityRunNow = 100;
-    public const int SpoolDrainPriorityBoost = 50;
+    // Aliases of the shared ordering contract so existing scheduler/UI references stay valid
+    // while TaskQueueOrdering remains the single source of truth for queue order.
+    public const int PriorityMaintenance = TaskQueueOrdering.PriorityMaintenance;
+    public const int PriorityNormal = TaskQueueOrdering.PriorityNormal;
+    public const int PriorityRunNow = TaskQueueOrdering.PriorityRunNow;
+    public const int SpoolDrainPriorityBoost = TaskQueueOrdering.SpoolDrainPriorityBoost;
 
     /// <summary>
     ///     How long a resumed spool task prefers a worker matching its previous
@@ -2634,16 +2636,20 @@ public class UnifiedTaskScheduler : IDisposable
 
                 lock (_snapshotLock)
                 {
-                    _trackedJobs.Clear();
-                    foreach (TaskJob job in activeJobs)
-                    {
-                        _trackedJobs[job.Id] = CloneJobSnapshot(job);
-                    }
-
+                    // Seed _trackedTasks first so job snapshots can graft live Data from it.
+                    // Startup recovery normally converts Processing rows to Pending above, but
+                    // keeping the construction identical to NotifyJobChangedAsync avoids a
+                    // second divergent snapshot path.
                     _trackedTasks.Clear();
                     foreach (PersistedTask task in activeTasks)
                     {
                         _trackedTasks[task.Id] = CloneTaskShallow(task);
+                    }
+
+                    _trackedJobs.Clear();
+                    foreach (TaskJob job in activeJobs)
+                    {
+                        _trackedJobs[job.Id] = CloneJobSnapshot(job, _trackedTasks);
                     }
 
                     _activeJobsSnapshot = _trackedJobs
@@ -2774,6 +2780,85 @@ public class UnifiedTaskScheduler : IDisposable
         SignalWorkAvailable();
     }
 
+    /// <summary>
+    ///     Refreshes the ordering fields of tracked job snapshot steps after pending rows were
+    ///     re-prioritized or reordered. Merges into the current in-memory snapshot under
+    ///     <see cref="_snapshotLock" /> instead of re-reading the DB so a concurrent claim or
+    ///     completion notification can never be overwritten by a stale query result.
+    /// </summary>
+    private async Task NotifyJobStepOrderingChangedAsync(
+        IReadOnlyCollection<PersistedTask> updatedTasks
+    )
+    {
+        if (updatedTasks.Count == 0)
+        {
+            return;
+        }
+
+        Dictionary<int, PersistedTask> updatedById = updatedTasks
+            .GroupBy(t => t.Id)
+            .ToDictionary(g => g.Key, g => g.First());
+
+        List<TaskJob> changedSnapshots = [];
+        lock (_snapshotLock)
+        {
+            foreach (
+                int jobId in updatedTasks
+                    .Select(t => t.JobId)
+                    .Where(jobId => jobId.HasValue)
+                    .Select(jobId => jobId!.Value)
+                    .Distinct()
+            )
+            {
+                if (!_trackedJobs.TryGetValue(jobId, out TaskJob? tracked))
+                {
+                    continue;
+                }
+
+                // CloneJobSnapshot re-grafts live Data from the latest _trackedTasks; the callers
+                // run NotifyTaskChangedAsync first so the tracked rows carry the new scalars.
+                TaskJob updated = CloneJobSnapshot(tracked, _trackedTasks);
+                if (updated.Tasks is null)
+                {
+                    continue;
+                }
+
+                foreach (PersistedTask step in updated.Tasks)
+                {
+                    if (updatedById.TryGetValue(step.Id, out PersistedTask? row))
+                    {
+                        // Copy only the ordering fields: the updated row may predate a newer
+                        // Processing/Completed transition, so Status/Data/WaitingReason/
+                        // AssignedWorkerId must stay whatever the live snapshot carries.
+                        step.Priority = row.Priority;
+                        step.Order = row.Order;
+                        step.NotBeforeUtc = row.NotBeforeUtc;
+                    }
+                }
+
+                _trackedJobs[jobId] = updated;
+                changedSnapshots.Add(updated);
+            }
+
+            if (changedSnapshots.Count > 0)
+            {
+                _activeJobsSnapshot = _trackedJobs
+                    .Values.OrderByDescending(j => j.CreatedAt)
+                    .ThenByDescending(j => j.Id)
+                    .ToArray();
+            }
+        }
+
+        Func<TaskJob, Task>? handler = JobChanged;
+        if (handler is not null)
+        {
+            foreach (TaskJob snapshot in changedSnapshots)
+            {
+                await handler(snapshot).ConfigureAwait(false);
+            }
+        }
+    }
+
     public async Task MoveToFrontAsync(
         PersistedTask task,
         CancellationToken cancellationToken = default
@@ -2801,6 +2886,8 @@ public class UnifiedTaskScheduler : IDisposable
         await dbContext.SaveChangesAsync(cancellationToken).ConfigureAwait(false);
 
         await NotifyTaskChangedAsync(row).ConfigureAwait(false);
+        await NotifyJobStepOrderingChangedAsync([row]).ConfigureAwait(false);
+
         SignalWorkAvailable();
     }
 
@@ -2863,6 +2950,8 @@ public class UnifiedTaskScheduler : IDisposable
         {
             await NotifyTaskChangedAsync(row).ConfigureAwait(false);
         }
+
+        await NotifyJobStepOrderingChangedAsync(orderedRows).ConfigureAwait(false);
 
         SignalWorkAvailable();
         return orderedRows.Count;
@@ -3055,6 +3144,8 @@ public class UnifiedTaskScheduler : IDisposable
         {
             await NotifyTaskChangedAsync(row).ConfigureAwait(false);
         }
+
+        await NotifyJobStepOrderingChangedAsync(changedRows).ConfigureAwait(false);
 
         SignalWorkAvailable();
         return changedRows.Count;
@@ -3960,42 +4051,11 @@ public class UnifiedTaskScheduler : IDisposable
         }
     }
 
-    private static int CompareCandidates(PersistedTask a, PersistedTask b, bool boostConsumers)
-    {
-        int aPrio =
-            a.Priority
-            + (boostConsumers && a.SpoolRole == SpoolRole.Consumer ? SpoolDrainPriorityBoost : 0);
-        int bPrio =
-            b.Priority
-            + (boostConsumers && b.SpoolRole == SpoolRole.Consumer ? SpoolDrainPriorityBoost : 0);
-        int byPrio = bPrio.CompareTo(aPrio);
-        if (byPrio != 0)
-        {
-            return byPrio;
-        }
-
-        bool aManual = TaskJob.IsManualOrigin(a.Job?.Origin);
-        bool bManual = TaskJob.IsManualOrigin(b.Job?.Origin);
-        if (aManual != bManual)
-        {
-            return aManual ? -1 : 1;
-        }
-
-        if (
-            !string.IsNullOrEmpty(a.GroupKey)
-            && string.Equals(a.GroupKey, b.GroupKey, StringComparison.Ordinal)
-        )
-        {
-            int bySort = a.SortOrder.CompareTo(b.SortOrder);
-            if (bySort != 0)
-            {
-                return bySort;
-            }
-        }
-
-        int byOrder = a.Order.CompareTo(b.Order);
-        return byOrder != 0 ? byOrder : a.Id.CompareTo(b.Id);
-    }
+    private static int CompareCandidates(PersistedTask a, PersistedTask b, bool boostConsumers) =>
+        TaskQueueOrdering.Compare(
+            TaskQueueOrdering.GetTaskKey(a, a.Job?.Origin, boostConsumers),
+            TaskQueueOrdering.GetTaskKey(b, b.Job?.Origin, boostConsumers)
+        );
 
     private static bool AreDependenciesSatisfied(PersistedTask task, out string? reason)
     {
@@ -4599,7 +4659,9 @@ public class UnifiedTaskScheduler : IDisposable
                     or TaskJobStatus.Failed;
             if (active)
             {
-                _trackedJobs[job.Id] = CloneJobSnapshot(job);
+                // Graft live Data from the tracked tasks so in-flight ProgressInfo (not
+                // persisted) survives into the job snapshot the /tasks page renders.
+                _trackedJobs[job.Id] = CloneJobSnapshot(job, _trackedTasks);
             }
             else
             {
@@ -4619,9 +4681,15 @@ public class UnifiedTaskScheduler : IDisposable
     /// <summary>
     ///     Builds a detached snapshot clone of a <see cref="TaskJob" /> graph (including steps,
     ///     dependencies, and locks) so UI circuits never share mutable or EF-tracked job objects
-    ///     with the scheduler or each other.
+    ///     with the scheduler or each other. When <paramref name="liveTasks" /> is supplied, steps
+    ///     that are currently executing have their in-memory <c>Data</c> grafted from the live
+    ///     tracked instance, because freshly deserialized snapshots lose the un-persisted
+    ///     <c>ProgressInfo</c>.
     /// </summary>
-    internal static TaskJob CloneJobSnapshot(TaskJob src)
+    internal static TaskJob CloneJobSnapshot(
+        TaskJob src,
+        IReadOnlyDictionary<int, PersistedTask>? liveTasks = null
+    )
     {
         var copy = new TaskJob
         {
@@ -4641,6 +4709,25 @@ public class UnifiedTaskScheduler : IDisposable
             foreach (PersistedTask step in src.Tasks)
             {
                 PersistedTask stepCopy = CloneTaskShallow(step);
+                if (
+                    liveTasks is not null
+                    && step.Status == PersistedTaskStatus.Processing
+                    && liveTasks.TryGetValue(step.Id, out PersistedTask? live)
+                    && live.Status == PersistedTaskStatus.Processing
+                )
+                {
+                    // ProgressInfo is [NotMapped] on BaseTask, so the executing lease task's
+                    // Data is the only live instance carrying real progress; a re-deserialized
+                    // snapshot would show Total=0. Both sides must still be Processing:
+                    // _trackedTasks holds shallow clones whose Status is not refreshed when
+                    // lease.Task.Status is mutated in place (CompleteAsync updates the job
+                    // aggregate before NotifyTaskChangedAsync), so a live row can still read
+                    // Processing while the step has already moved on. Pending/Failed steps are
+                    // deliberately not grafted: a failed/retried step is re-deserialized fresh,
+                    // and grafting its old instance would resurrect stale progress.
+                    stepCopy.Data = live.Data;
+                }
+
                 if (step.Dependencies is { Count: > 0 })
                 {
                     stepCopy.Dependencies = step

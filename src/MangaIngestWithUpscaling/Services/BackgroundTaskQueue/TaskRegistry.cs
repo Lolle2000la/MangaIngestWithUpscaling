@@ -132,6 +132,12 @@ public class TaskRegistry : IHostedService, IDisposable
     /// <summary>Returns current spool pressure state from the unified scheduler.</summary>
     public SpoolPressureLevel GetSpoolPressure() => _scheduler.SpoolAdmission.GetPressureLevel();
 
+    /// <summary>
+    ///     Whether consumer-role tasks currently receive the spool-drain priority boost, so
+    ///     pending-queue views order rows exactly like the scheduler's claim order.
+    /// </summary>
+    public bool ShouldBoostConsumers() => _scheduler.SpoolAdmission.ShouldBoostConsumers();
+
     /// <summary>Cancels all pending or running cancellable tasks belonging to <paramref name="jobId" />.</summary>
     public Task CancelJobAsync(int jobId, CancellationToken cancellationToken = default) =>
         _scheduler.CancelJobAsync(jobId, cancellationToken);

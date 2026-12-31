@@ -303,7 +303,8 @@
                     <div data-testid="active-jobs-panel">
                     <div class="tq-toolbar">
                         <MudTextField T="string"
-                                      @bind-Value="_activeSearchText"
+                                      Value="_activeSearchText"
+                                      ValueChanged="OnSearchTextChanged"
                                       Placeholder="@Loc["Search_Placeholder"]"
                                       Adornment="Adornment.Start"
                                       AdornmentIcon="@Icons.Material.Filled.Search"
@@ -319,7 +320,7 @@
                                 bool selected = string.Equals(_kindFilter, kindKey, StringComparison.Ordinal);
                                 <button type="button"
                                         class="@($"tq-filter-chip {(selected ? "tq-filter-chip-active" : string.Empty)}")"
-                                        @onclick="@(() => _kindFilter = kindKey)">
+                                        @onclick="@(() => OnKindFilterChanged(kindKey))">
                                     @LocalizeKindFilter(kindKey)
                                 </button>
                             }
@@ -331,7 +332,7 @@
                                 bool selected = string.Equals(_statusFilter, statusKey, StringComparison.Ordinal);
                                 <button type="button"
                                         class="@($"tq-filter-chip {(selected ? "tq-filter-chip-active" : string.Empty)}")"
-                                        @onclick="@(() => _statusFilter = statusKey)">
+                                        @onclick="@(() => OnStatusFilterChanged(statusKey))">
                                     @LocalizeStatusFilter(statusKey)
                                 </button>
                             }
@@ -437,26 +438,17 @@
                     }
                     else
                     {
-                        bool boostConsumers = _spoolPressure == SpoolPressureLevel.HighWater;
+                        bool boostConsumers = _boostConsumers;
                         var processingJobs = filteredJobs.Where(j => GetJobSortRank(j) == 0).ToList();
                         var processingOrphans = filteredOrphans.Where(t => GetTaskSortRank(t) == 0).ToList();
                         var failedJobs = filteredJobs.Where(j => GetJobSortRank(j) == 1).ToList();
                         var failedOrphans = filteredOrphans.Where(t => GetTaskSortRank(t) == 1).ToList();
-                        var pendingJobs = filteredJobs
-                            .Where(j => GetJobSortRank(j) >= 2)
-                            .OrderByDescending(j => GetEffectiveJobPriority(j, boostConsumers))
-                            .ThenByDescending(j => TaskJob.IsManualOrigin(j.Origin))
-                            .ThenBy(j => GetEffectiveJobOrder(j))
-                            .ThenBy(j => j.CreatedAt)
-                            .ThenBy(j => j.Id)
-                            .ToList();
-                        var pendingOrphans = filteredOrphans
-                            .Where(t => GetTaskSortRank(t) >= 2)
-                            .OrderByDescending(t => GetEffectiveTaskPriority(t, boostConsumers))
-                            .ThenBy(t => t.Order)
-                            .ThenBy(t => t.CreatedAt)
-                            .ThenBy(t => t.Id)
-                            .ToList();
+                        List<PendingQueueEntry> pendingEntries = BuildPendingQueueEntries(
+                            filteredJobs.Where(j => GetJobSortRank(j) >= 2).ToList(),
+                            filteredOrphans.Where(t => GetTaskSortRank(t) >= 2).ToList(),
+                            boostConsumers
+                        );
+                        int pendingCount = pendingEntries.Sum(e => e.Group?.Jobs.Count ?? 1);
 
                         <div class="tq-job-sections">
                             @if (processingJobs.Count > 0 || processingOrphans.Count > 0)
@@ -480,29 +472,29 @@
                                 </section>
                             }
 
-                            @if (pendingJobs.Count > 0 || pendingOrphans.Count > 0)
+                            @if (pendingEntries.Count > 0)
                             {
                                 <section class="tq-job-section" data-testid="section-pending">
                                     <header class="tq-job-section-head tq-job-section-head-pending">
                                         <MudIcon Icon="@Icons.Material.Filled.Schedule" Size="Size.Small" />
                                         <span>@Loc["JobStatus_Pending"]</span>
-                                        <span class="tq-job-section-count tq-tabular">@(pendingJobs.Count + pendingOrphans.Count)</span>
+                                        <span class="tq-job-section-count tq-tabular">@pendingCount</span>
                                     </header>
                                     <div class="tq-job-list">
-                                        @foreach (JobGroup group in GroupAdjacentJobs(pendingJobs))
+                                        @foreach (PendingQueueEntry entry in pendingEntries)
                                         {
-                                            if (group.Jobs.Count == 1)
+                                            if (entry.Orphan is not null)
                                             {
-                                                @RenderActiveJobCard(group.Jobs[0])
+                                                @RenderOrphanTaskCard(entry.Orphan)
                                             }
-                                            else
+                                            else if (entry.Group is { Jobs.Count: 1 } single)
+                                            {
+                                                @RenderActiveJobCard(single.Jobs[0])
+                                            }
+                                            else if (entry.Group is { } group)
                                             {
                                                 @RenderJobGroupCard(group)
                                             }
-                                        }
-                                        @foreach (PersistedTask orphan in pendingOrphans)
-                                        {
-                                            @RenderOrphanTaskCard(orphan)
                                         }
                                     </div>
                                 </section>
@@ -735,6 +727,7 @@
     private bool _globalMlPaused;
     private bool _globalManualBypass;
     private SpoolPressureLevel _spoolPressure = SpoolPressureLevel.Normal;
+    private bool _boostConsumers;
     private MudTable<TaskJob>? _historyTable;
     private TaskJobStatus? _historyStatusFilter;
     private int _activeTabIndex;
@@ -779,6 +772,24 @@
         }
     }
 
+    private void OnSearchTextChanged(string value)
+    {
+        _activeSearchText = value;
+        ReconcileExpandedGroups();
+    }
+
+    private void OnKindFilterChanged(string kind)
+    {
+        _kindFilter = kind;
+        ReconcileExpandedGroups();
+    }
+
+    private void OnStatusFilterChanged(string status)
+    {
+        _statusFilter = status;
+        ReconcileExpandedGroups();
+    }
+
     private void ReconcileExpandedGroups()
     {
         if (_expandedGroupMemberSets.Count == 0)
@@ -792,37 +803,26 @@
             expandedIds.UnionWith(oldSet);
         }
 
-        var failedUnsorted = new List<TaskJob>();
-        var pendingUnsorted = new List<TaskJob>();
-        foreach (TaskJob job in _activeJobs)
-        {
-            int rank = GetJobSortRank(job);
-            if (rank == 1)
-            {
-                failedUnsorted.Add(job);
-            }
-            else if (rank >= 2)
-            {
-                pendingUnsorted.Add(job);
-            }
-        }
+        // Reconcile against the same filtered inputs the render path uses, so hidden jobs can
+        // never keep an expanded group alive (or drop one the user can see).
+        List<TaskJob> filteredJobs = GetFilteredActiveJobs();
+        List<PersistedTask> filteredOrphans = GetFilteredUnparentedTasks();
 
-        bool boostConsumers = _spoolPressure == SpoolPressureLevel.HighWater;
-        List<TaskJob> failedJobs = failedUnsorted
-            .OrderBy(j => j.CreatedAt)
-            .ThenBy(j => j.Id)
-            .ToList();
-        List<TaskJob> pendingJobs = pendingUnsorted
-            .OrderByDescending(j => GetEffectiveJobPriority(j, boostConsumers))
-            .ThenByDescending(j => TaskJob.IsManualOrigin(j.Origin))
-            .ThenBy(j => GetEffectiveJobOrder(j))
-            .ThenBy(j => j.CreatedAt)
-            .ThenBy(j => j.Id)
+        bool boostConsumers = _boostConsumers;
+        // GetFilteredActiveJobs already orders by rank -> CreatedAt -> Id, so the failed list
+        // keeps that exact render order; pending jobs are re-sorted by key inside
+        // BuildPendingQueueEntries.
+        List<TaskJob> failedJobs = filteredJobs.Where(j => GetJobSortRank(j) == 1).ToList();
+        List<TaskJob> pendingJobs = filteredJobs.Where(j => GetJobSortRank(j) >= 2).ToList();
+        List<PersistedTask> pendingOrphans = filteredOrphans
+            .Where(t => GetTaskSortRank(t) >= 2)
             .ToList();
 
         var nextSets = new List<HashSet<int>>();
         foreach (
-            JobGroup group in GroupAdjacentJobs(pendingJobs)
+            JobGroup group in BuildPendingQueueEntries(pendingJobs, pendingOrphans, boostConsumers)
+                .Where(entry => entry.Group is not null)
+                .Select(entry => entry.Group!)
                 .Concat(GroupAdjacentJobs(failedJobs))
         )
         {
@@ -852,7 +852,7 @@
     private void JumpToActiveFilter(string statusFilter)
     {
         _activeTabIndex = 0;
-        _statusFilter = statusFilter;
+        OnStatusFilterChanged(statusFilter);
     }
 
     private RenderFragment RenderActiveJobCard(TaskJob job) =>
@@ -1661,46 +1661,6 @@
         return job.Status == TaskJobStatus.Pending ? 2 : 3;
     }
 
-    private static int GetEffectiveTaskPriority(PersistedTask task, bool boostConsumers) =>
-        task.Priority
-        + (
-            boostConsumers && task.SpoolRole == SpoolRole.Consumer
-                ? UnifiedTaskScheduler.SpoolDrainPriorityBoost
-                : 0
-        );
-
-    private static int GetEffectiveJobPriority(TaskJob job, bool boostConsumers)
-    {
-        int best = int.MinValue;
-        foreach (PersistedTask task in job.Tasks)
-        {
-            if (task.Status == PersistedTaskStatus.Pending)
-            {
-                int eff = GetEffectiveTaskPriority(task, boostConsumers);
-                if (eff > best)
-                {
-                    best = eff;
-                }
-            }
-        }
-
-        return best == int.MinValue ? UnifiedTaskScheduler.PriorityNormal : best;
-    }
-
-    private static int GetEffectiveJobOrder(TaskJob job)
-    {
-        int best = int.MaxValue;
-        foreach (PersistedTask task in job.Tasks)
-        {
-            if (task.Status == PersistedTaskStatus.Pending && task.Order < best)
-            {
-                best = task.Order;
-            }
-        }
-
-        return best;
-    }
-
     private List<PersistedTask> GetFilteredUnparentedTasks()
     {
         string search = _activeSearchText?.Trim() ?? string.Empty;
@@ -1897,6 +1857,7 @@
             ? _scheduler.GetAllWorkerStatusesIncludingOffline()
             : TaskRegistry.GetWorkersSnapshot();
         _spoolPressure = TaskRegistry.GetSpoolPressure();
+        _boostConsumers = TaskRegistry.ShouldBoostConsumers();
         if (_workerSettings is not null)
         {
             _globalMlPaused = _workerSettings.PauseAllMlWorkers;
@@ -3025,6 +2986,73 @@
         }
 
         return groups;
+    }
+
+    private sealed record PendingQueueEntry(JobGroup? Group, PersistedTask? Orphan);
+
+    // Merges pending jobs and orphan tasks into one scheduler-ordered sequence and
+    // run-length groups adjacent same-manga+kind jobs exactly like GroupAdjacentJobs,
+    // so orphan tasks render at their true queue position instead of after all jobs.
+    private List<PendingQueueEntry> BuildPendingQueueEntries(
+        IReadOnlyList<TaskJob> jobs,
+        IReadOnlyList<PersistedTask> orphans,
+        bool boostConsumers
+    )
+    {
+        var entries = new List<(
+            TaskQueueOrderKey Key,
+            TaskJob? Job,
+            PersistedTask? Orphan,
+            int Sequence
+        )>(jobs.Count + orphans.Count);
+        for (int i = 0; i < jobs.Count; i++)
+        {
+            entries.Add((TaskQueueOrdering.GetJobKey(jobs[i], boostConsumers), jobs[i], null, i));
+        }
+
+        for (int i = 0; i < orphans.Count; i++)
+        {
+            entries.Add((
+                TaskQueueOrdering.GetTaskKey(orphans[i], jobOrigin: null, boostConsumers),
+                null,
+                orphans[i],
+                jobs.Count + i
+            ));
+        }
+
+        entries.Sort((a, b) =>
+        {
+            int byKey = TaskQueueOrdering.Compare(a.Key, b.Key);
+            return byKey != 0 ? byKey : a.Sequence.CompareTo(b.Sequence);
+        });
+
+        var result = new List<PendingQueueEntry>();
+        List<TaskJob> pendingRun = [];
+
+        foreach (var entry in entries)
+        {
+            if (entry.Orphan is { } orphan)
+            {
+                // An orphan renders at its true queue position and breaks the adjacency run.
+                foreach (JobGroup group in GroupAdjacentJobs(pendingRun))
+                {
+                    result.Add(new PendingQueueEntry(group, null));
+                }
+
+                pendingRun = [];
+                result.Add(new PendingQueueEntry(null, orphan));
+                continue;
+            }
+
+            pendingRun.Add(entry.Job!);
+        }
+
+        foreach (JobGroup group in GroupAdjacentJobs(pendingRun))
+        {
+            result.Add(new PendingQueueEntry(group, null));
+        }
+
+        return result;
     }
 
     private List<TaskJob> GetActiveJobsForManga(int mangaId) =>
