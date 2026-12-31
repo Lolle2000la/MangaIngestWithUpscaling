@@ -122,6 +122,12 @@ jobs:
   # `push: false` and no `load`: nothing runs these images on `main`; the PR jobs still build (now
   # cache-backed) and smoke-test them. The `file`, `runs-on`, and cache scopes must stay in sync with
   # the `containers-*` jobs in dotnet.yml, or the cache misses silently.
+  #
+  # `cache-to` uses `mode=min`, not `mode=max`: `mode=min` exports only the final-stage layers (the
+  # aspnet base, its apt packages, and the published app), which are what the PR jobs' `cache-from`
+  # benefits from. `mode=max` would also export the multi-GB SDK base and intermediate restore/build
+  # layers, which do not survive `.git/HEAD` changing per commit anyway and would fill the
+  # repository's 10 GB Actions cache quota.
   containers-app:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -136,7 +142,7 @@ jobs:
           file: Dockerfile
           push: false
           cache-from: type=gha,scope=app
-          cache-to: type=gha,mode=max,scope=app,ignore-error=true
+          cache-to: type=gha,mode=min,scope=app,ignore-error=true
 
   containers-worker:
     runs-on: ubuntu-latest
@@ -152,7 +158,7 @@ jobs:
           file: src/MangaIngestWithUpscaling.RemoteWorker/Dockerfile
           push: false
           cache-from: type=gha,scope=worker
-          cache-to: type=gha,mode=max,scope=worker,ignore-error=true
+          cache-to: type=gha,mode=min,scope=worker,ignore-error=true
 
   containers-compose:
     runs-on: ubuntu-latest
@@ -168,7 +174,7 @@ jobs:
           file: src/MangaIngestWithUpscaling/Dockerfile
           push: false
           cache-from: type=gha,scope=compose
-          cache-to: type=gha,mode=max,scope=compose,ignore-error=true
+          cache-to: type=gha,mode=min,scope=compose,ignore-error=true
 
   # The arm64 runner is a different machine, so its cache scopes are separate too; the PR job reads
   # `app-arm64` from `ubuntu-26.04-arm`, which is why this job uses the same runner label.
@@ -186,4 +192,4 @@ jobs:
           file: Dockerfile
           push: false
           cache-from: type=gha,scope=app-arm64
-          cache-to: type=gha,mode=max,scope=app-arm64,ignore-error=true
+          cache-to: type=gha,mode=min,scope=app-arm64,ignore-error=true

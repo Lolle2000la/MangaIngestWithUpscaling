@@ -131,9 +131,14 @@ jobs:
   # that no longer copies, restores or publishes is first noticed when a release is cut. The migration
   # rewrote both of them (the app image now also carries the migrator, the worker's copy list and its
   # base stage changed), so the two WebGPU images are built on every PR. Each image gets its own job
-  # so the three builds run in parallel instead of serially; BuildKit's GHA cache (`scope` keeps the
-  # three apart) lets re-runs reuse unchanged layers, and `ignore-error=true` keeps a refused cache
-  # export (for example from a fork PR) from failing an otherwise successful image build.
+  # so the three builds run in parallel instead of serially.
+  #
+  # PR jobs only read (`cache-from`) the default-branch scopes warmed by dotnet-main.yml; they do not
+  # export (`cache-to`) the cache. BuildKit's GHA caches are branch-scoped, so a cache written on a PR
+  # branch only helps re-runs on that same branch and does not cross to other PRs, while the export
+  # itself took ~80–108 s per image (the multi-GB SDK/intermediate layers) and filled the repository's
+  # 10 GB cache quota. The `cache-from` layers still include the useful base/apt layers from main; the
+  # build and publish layers are invalidated per commit by `.git/HEAD` in the build context anyway.
   #
   # The arm64 application image gets its own job below rather than a line in `containers-app`: the
   # arm64 runner is a different machine, and only the application image is published for arm64 — the
@@ -166,7 +171,6 @@ jobs:
           load: true
           tags: mangaingestwithupscaling:ci
           cache-from: type=gha,scope=app
-          cache-to: type=gha,mode=max,scope=app,ignore-error=true
       # The release workflows only build and push, so nothing has ever run the image: a Dockerfile
       # that builds but whose entrypoint exits at startup passed CI. RemoteOnly skips the startup
       # model download, so the boot needs no GPU and no network, the image's anonymous `/data` and
@@ -213,7 +217,6 @@ jobs:
           file: src/MangaIngestWithUpscaling.RemoteWorker/Dockerfile
           push: false
           cache-from: type=gha,scope=worker
-          cache-to: type=gha,mode=max,scope=worker,ignore-error=true
 
   containers-compose:
     runs-on: ubuntu-latest
@@ -233,7 +236,6 @@ jobs:
           file: src/MangaIngestWithUpscaling/Dockerfile
           push: false
           cache-from: type=gha,scope=compose
-          cache-to: type=gha,mode=max,scope=compose,ignore-error=true
       # The core service lives in the `default` profile and Compose never auto-enables a profile, so
       # the tracked `.env` (COMPOSE_PROFILES=default) is what makes a plain `docker compose up` start
       # it. Untracking that file once already left a fresh clone running only kavita while the header
@@ -292,7 +294,6 @@ jobs:
           load: true
           tags: mangaingestwithupscaling:ci-arm64
           cache-from: type=gha,scope=app-arm64
-          cache-to: type=gha,mode=max,scope=app-arm64,ignore-error=true
       - name: Smoke-test the application image
         run: |
           set -euo pipefail
