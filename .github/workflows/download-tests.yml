@@ -24,16 +24,21 @@ jobs:
         uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 10.0.x
-          cache: true
-          cache-dependency-path: |
-            **/*.csproj
-            **/*.props
-            **/*.targets
-            MangaIngestWithUpscaling.sln
-            global.json
-            .config/dotnet-tools.json
+      - name: Restore NuGet cache
+        id: nuget-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', 'MangaIngestWithUpscaling.sln', 'global.json', '.config/dotnet-tools.json') }}-${{ github.job }}
+          restore-keys: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', 'MangaIngestWithUpscaling.sln', 'global.json', '.config/dotnet-tools.json') }}-
       - name: Restore
         run: dotnet restore test/MangaIngestWithUpscaling.Shared.Tests/MangaIngestWithUpscaling.Shared.Tests.csproj
+      - name: Save NuGet cache
+        if: steps.nuget-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', 'MangaIngestWithUpscaling.sln', 'global.json', '.config/dotnet-tools.json') }}-${{ github.job }}
       - name: Build
         run: dotnet build --no-restore test/MangaIngestWithUpscaling.Shared.Tests/MangaIngestWithUpscaling.Shared.Tests.csproj
       # `--filter-trait` is xUnit v3's Microsoft.Testing.Platform trait selector — the inverse of the
