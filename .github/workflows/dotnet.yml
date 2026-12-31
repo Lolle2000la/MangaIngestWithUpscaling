@@ -63,7 +63,15 @@ jobs:
       - name: Build
         run: dotnet build --no-restore MangaIngestWithUpscaling.sln /warnaserror
       - name: Test (Unit Tests Only)
-        run: dotnet test --no-build --verbosity normal --solution MangaIngestWithUpscaling.sln --filter-not-trait Category=Download
+        run: dotnet test --no-build --verbosity normal --solution MangaIngestWithUpscaling.sln --filter-not-trait Category=Download --results-directory test-results/test-sqlite --report-xunit-trx
+      - name: Upload test results (TRX)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ github.job }}
+          path: test-results/test-sqlite/
+          retention-days: 7
+          if-no-files-found: ignore
 
   test-pg:
     runs-on: ubuntu-latest
@@ -82,7 +90,15 @@ jobs:
       - name: Test against PostgreSQL (Testcontainers)
         env:
           TEST_DB_PROVIDER: postgres
-        run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Tests/MangaIngestWithUpscaling.Tests.csproj --runtime linux-x64 --filter-not-trait Category=Download
+        run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Tests/MangaIngestWithUpscaling.Tests.csproj --runtime linux-x64 --filter-not-trait Category=Download --results-directory test-results/test-pg --report-xunit-trx
+      - name: Upload test results (TRX)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ github.job }}
+          path: test-results/test-pg/
+          retention-days: 7
+          if-no-files-found: ignore
 
   test-pg-ui:
     runs-on: ubuntu-latest
@@ -101,7 +117,15 @@ jobs:
       - name: Test UI against PostgreSQL (Testcontainers)
         env:
           TEST_DB_PROVIDER: postgres
-        run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Tests.UI/MangaIngestWithUpscaling.Tests.UI.csproj --runtime linux-x64 --filter-not-trait Category=Download
+        run: dotnet test --no-build --verbosity normal --project test/MangaIngestWithUpscaling.Tests.UI/MangaIngestWithUpscaling.Tests.UI.csproj --runtime linux-x64 --filter-not-trait Category=Download --results-directory test-results/test-pg-ui --report-xunit-trx
+      - name: Upload test results (TRX)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ github.job }}
+          path: test-results/test-pg-ui/
+          retention-days: 7
+          if-no-files-found: ignore
 
   # The images are only built by the release workflows, which run after the merge — so a Dockerfile
   # that no longer copies, restores or publishes is first noticed when a release is cut. The migration
