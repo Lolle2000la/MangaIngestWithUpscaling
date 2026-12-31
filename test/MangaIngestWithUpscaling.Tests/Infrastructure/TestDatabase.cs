@@ -486,6 +486,41 @@ public sealed class TestDatabase : IAsyncDisposable
     public ApplicationDbContext CreateContext() =>
         CreateContextAsync(CancellationToken.None).GetAwaiter().GetResult();
 
+    /// <summary>
+    /// Creates a context with the shared template schema and applies
+    /// <paramref name="configureExtras" /> (for example interceptors) to the options builder.
+    /// Unlike <see cref="Configure" /> this does not mark the database as externally accessed, so a
+    /// schema-backed context still clones the template schema instead of falling back to
+    /// <c>EnsureCreated</c>. A database that was already provisioned empty or accessed directly
+    /// still falls back to <c>EnsureCreated</c>.
+    /// </summary>
+    public ApplicationDbContext CreateContext(Action<DbContextOptionsBuilder> configureExtras)
+    {
+        ArgumentNullException.ThrowIfNull(configureExtras);
+
+        // Run on the thread pool for the same reason as EnsureDatabaseProvisionedSync: callers may
+        // be on a synchronization context, and blocking it while the Npgsql continuations need it
+        // would deadlock.
+        return Task.Run(() => CreateContextWithExtrasAsync(configureExtras, CancellationToken.None))
+            .GetAwaiter()
+            .GetResult();
+    }
+
+    private async Task<ApplicationDbContext> CreateContextWithExtrasAsync(
+        Action<DbContextOptionsBuilder> configureExtras,
+        CancellationToken cancellationToken
+    )
+    {
+        await ProvisionDatabaseAsync(wantsSchema: true, cancellationToken).ConfigureAwait(false);
+
+        var builder = new DbContextOptionsBuilder<ApplicationDbContext>();
+        _configure(builder);
+        configureExtras(builder);
+        var context = new ApplicationDbContext(builder.Options);
+        await EnsureCreatedAsync(context, cancellationToken).ConfigureAwait(false);
+        return context;
+    }
+
     public async ValueTask DisposeAsync()
     {
         // Taking the init lock makes a dispose that races a lazy provision wait for the create, so it

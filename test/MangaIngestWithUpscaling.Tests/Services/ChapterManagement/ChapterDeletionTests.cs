@@ -1175,7 +1175,6 @@ public class ChapterDeletionTests : IAsyncDisposable
             _database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         (_, Chapter chapter) = await SeedMangaAndChapterAsync(
             library,
             "Test Manga",

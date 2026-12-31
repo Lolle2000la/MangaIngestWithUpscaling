@@ -55,6 +55,31 @@ public class PostgresTemplateDatabaseTests
     }
 
     [Fact]
+    public async Task ExtraConfiguredContext_ClonesTemplateAndInvokesInterceptor()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        Assert.SkipWhen(TestDatabaseFactory.Backend != TestDatabaseBackend.Postgres, SkipReason);
+
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        int bumps = 0;
+        var interceptor = new MutationGateTestSupport.LibraryVersionBumpInterceptor(() =>
+            Interlocked.Increment(ref bumps)
+        )
+        {
+            Enabled = true,
+        };
+
+        await using ApplicationDbContext context = database.CreateContext(builder =>
+            builder.AddInterceptors(interceptor)
+        );
+
+        Assert.True(database.SchemaFromTemplate);
+        Assert.Equal(0, await context.Libraries.CountAsync(ct));
+        Assert.Equal(1, interceptor.TriggerCount);
+        Assert.Equal(1, Volatile.Read(ref bumps));
+    }
+
+    [Fact]
     public async Task EmptyDatabase_StaysEmptyUntilMigrated()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

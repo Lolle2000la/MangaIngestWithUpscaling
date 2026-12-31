@@ -857,7 +857,6 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         Manga manga = CreateTestManga(sourceLibrary, "Test Manga");
         Chapter chapter = CreateTestChapter(manga, "chapter1.cbz");
         manga.Chapters.Add(chapter);
@@ -971,7 +970,6 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         Manga manga = CreateTestManga(sourceLibrary, "Test Manga");
         Chapter chapter = CreateTestChapter(manga, "chapter1.cbz");
         manga.Chapters.Add(chapter);
@@ -1088,7 +1086,6 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         Manga manga = CreateTestManga(sourceLibrary, "Test Manga");
         Chapter chapter = CreateTestChapter(manga, "chapter1.cbz");
         manga.Chapters.Add(chapter);
@@ -1204,7 +1201,6 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         Manga manga = CreateTestManga(sourceLibrary, "Test Manga");
         Chapter chapter = CreateTestChapter(manga, "chapter1.cbz");
         manga.Chapters.Add(chapter);
@@ -1295,7 +1291,6 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         Manga manga = CreateTestManga(sourceLibrary, "Original Title");
         Chapter chapter = CreateTestChapter(manga, "chapter1.cbz");
         manga.Chapters.Add(chapter);
@@ -1492,7 +1487,6 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         Manga manga = CreateTestManga(sourceLibrary, "Test Manga");
         Chapter chapter = CreateTestChapter(manga, "chapter1.cbz");
         chapter.RelativePath = Path.Combine("Legacy Folder", chapter.FileName);
@@ -1608,7 +1602,6 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         Manga manga = CreateTestManga(sourceLibrary, "Test Manga");
         Chapter chapter = CreateTestChapter(manga, "chapter1.cbz");
         manga.Chapters.Add(chapter);
@@ -1719,7 +1712,6 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         Manga manga = CreateTestManga(sourceLibrary, "Test Manga");
         Chapter chapter = CreateTestChapter(manga, "chapter1.cbz");
         manga.Chapters.Add(chapter);
@@ -2011,7 +2003,6 @@ public class MangaLibraryMoverTests : IAsyncDisposable
             database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
 
         Manga manga = CreateTestManga(sourceLibrary, "Test Manga");
         Chapter[] chapters =

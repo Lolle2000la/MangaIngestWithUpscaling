@@ -51,6 +51,30 @@ public class SqliteTemplateDatabaseTests
     }
 
     [Fact]
+    public async Task ExtraConfiguredContext_ClonesTemplateAndInvokesInterceptor()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        await using TestDatabase database = TestDatabaseFactory.Create(TestDatabaseBackend.Sqlite);
+        int bumps = 0;
+        var interceptor = new MutationGateTestSupport.LibraryVersionBumpInterceptor(() =>
+            Interlocked.Increment(ref bumps)
+        )
+        {
+            Enabled = true,
+        };
+
+        await using ApplicationDbContext context = database.CreateContext(builder =>
+            builder.AddInterceptors(interceptor)
+        );
+
+        Assert.True(database.SchemaFromTemplate);
+        Assert.Equal(0, await context.Libraries.CountAsync(ct));
+        Assert.Equal(1, interceptor.TriggerCount);
+        Assert.Equal(1, Volatile.Read(ref bumps));
+    }
+
+    [Fact]
     public async Task DatabaseTouchedBeforeSchema_IsNotOverwritten()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

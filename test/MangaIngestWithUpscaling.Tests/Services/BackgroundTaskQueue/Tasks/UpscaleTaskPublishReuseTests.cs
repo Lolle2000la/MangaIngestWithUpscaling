@@ -45,7 +45,6 @@ public class UpscaleTaskPublishReuseTests : IAsyncDisposable
             _database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         (Library library, Manga manga, Chapter chapter, UpscalerProfile profile) = await SeedAsync(
             db,
             ct
@@ -81,7 +80,6 @@ public class UpscaleTaskPublishReuseTests : IAsyncDisposable
             _database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         (Library library, Manga manga, Chapter chapter, UpscalerProfile profile) = await SeedAsync(
             db,
             ct
@@ -118,7 +116,6 @@ public class UpscaleTaskPublishReuseTests : IAsyncDisposable
             _database,
             interceptor
         );
-        await db.Database.EnsureCreatedAsync(ct);
         (Library library, Manga manga, Chapter chapter, UpscalerProfile profile) = await SeedAsync(
             db,
             ct

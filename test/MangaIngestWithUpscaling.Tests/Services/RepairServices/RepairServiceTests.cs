@@ -1108,7 +1108,6 @@ public class RepairServiceTests
             var interceptor = new IndexLoadCountingInterceptor();
             await using ApplicationDbContext db =
                 MutationGateTestSupport.CreateContextWithInterceptor(database, interceptor);
-            await db.Database.EnsureCreatedAsync(ct);
 
             string relativePath = Path.Combine("Series", "Ch1.cbz");
             var library = new Library
