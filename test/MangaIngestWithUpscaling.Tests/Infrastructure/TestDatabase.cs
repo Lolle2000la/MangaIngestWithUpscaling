@@ -177,40 +177,27 @@ public static class TestDatabaseFactory
             .Build();
 
         await container.StartAsync().ConfigureAwait(false);
-        NpgsqlDataSource? adminDataSource = null;
         try
         {
             string baseConnectionString = container.GetConnectionString();
-            adminDataSource = NpgsqlDataSource.Create(baseConnectionString);
             await PostgresTemplateDatabase
-                .EnsureCreatedAsync(baseConnectionString, adminDataSource)
+                .EnsureCreatedAsync(baseConnectionString)
                 .ConfigureAwait(false);
-            return new PostgresTestServer(container, baseConnectionString, adminDataSource);
+            return new PostgresTestServer(container, baseConnectionString);
         }
         catch
         {
             // Never leak a container whose template could not be built; the retry starts a fresh
-            // one. The admin data source is owned by the server record, so dispose it here too.
-            if (adminDataSource is not null)
-            {
-                await adminDataSource.DisposeAsync().ConfigureAwait(false);
-            }
-
+            // one.
             await container.DisposeAsync().ConfigureAwait(false);
             throw;
         }
     }
 }
 
-/// <summary>
-/// The shared PostgreSQL container and its admin data source. The data source lives as long as the
-/// process (like the container itself) and is shared by template setup, per-test database creation
-/// and drops, so those paths do not build a fresh connection pool for every attempt.
-/// </summary>
 internal sealed record PostgresTestServer(
     PostgreSqlContainer Container,
-    string BaseConnectionString,
-    NpgsqlDataSource AdminDataSource
+    string BaseConnectionString
 );
 
 /// <summary>
@@ -223,15 +210,10 @@ internal static class PostgresTemplateDatabase
 {
     internal const string Name = "tests_template";
 
-    internal static async Task EnsureCreatedAsync(
-        string baseConnectionString,
-        NpgsqlDataSource adminDataSource
-    )
+    internal static async Task EnsureCreatedAsync(string baseConnectionString)
     {
-        await CreateTemplateDatabaseAsync(adminDataSource).ConfigureAwait(false);
+        await CreateTemplateDatabaseAsync(baseConnectionString).ConfigureAwait(false);
 
-        // The template context gets its own password-bearing connection string: Npgsql redacts the
-        // password from NpgsqlDataSource.ConnectionString.
         string templateConnectionString = new NpgsqlConnectionStringBuilder(baseConnectionString)
         {
             Database = Name,
@@ -249,6 +231,7 @@ internal static class PostgresTemplateDatabase
 
         NpgsqlConnection.ClearAllPools();
 
+        await using var adminDataSource = NpgsqlDataSource.Create(baseConnectionString);
         await using var adminConnection = await adminDataSource
             .OpenConnectionAsync(CancellationToken.None)
             .ConfigureAwait(false);
@@ -267,8 +250,9 @@ internal static class PostgresTemplateDatabase
             npgsql.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
         });
 
-    private static async Task CreateTemplateDatabaseAsync(NpgsqlDataSource adminDataSource)
+    private static async Task CreateTemplateDatabaseAsync(string baseConnectionString)
     {
+        await using var adminDataSource = NpgsqlDataSource.Create(baseConnectionString);
         await using var adminConnection = await adminDataSource
             .OpenConnectionAsync(CancellationToken.None)
             .ConfigureAwait(false);
@@ -539,7 +523,7 @@ public sealed class TestDatabase : IAsyncDisposable
         async Task<bool> ProvisionPostgres(bool wantsSchema, CancellationToken token)
         {
             await CreateDatabaseWithRetryAsync(
-                    server.AdminDataSource,
+                    baseConnectionString,
                     databaseName,
                     wantsSchema ? PostgresTemplateDatabase.Name : null,
                     token
@@ -554,8 +538,9 @@ public sealed class TestDatabase : IAsyncDisposable
             // ephemeral (WithCleanUp(true)), so any leftovers are reclaimed with it.
             try
             {
-                await using var adminConnection = await server
-                    .AdminDataSource.OpenConnectionAsync(token)
+                await using var adminDataSource = NpgsqlDataSource.Create(baseConnectionString);
+                await using var adminConnection = await adminDataSource
+                    .OpenConnectionAsync(token)
                     .ConfigureAwait(false);
                 await using var dropDatabase = adminConnection.CreateCommand();
                 dropDatabase.CommandText =
@@ -575,7 +560,7 @@ public sealed class TestDatabase : IAsyncDisposable
     }
 
     private static async Task CreateDatabaseWithRetryAsync(
-        NpgsqlDataSource adminDataSource,
+        string baseConnectionString,
         string databaseName,
         string? templateDatabaseName,
         CancellationToken cancellationToken
@@ -589,6 +574,7 @@ public sealed class TestDatabase : IAsyncDisposable
         {
             try
             {
+                await using var adminDataSource = NpgsqlDataSource.Create(baseConnectionString);
                 await using var adminConnection = await adminDataSource
                     .OpenConnectionAsync(cancellationToken)
                     .ConfigureAwait(false);
