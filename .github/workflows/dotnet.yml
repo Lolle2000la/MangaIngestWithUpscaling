@@ -72,6 +72,11 @@ jobs:
           path: test-results/test-sqlite/
           retention-days: 7
           if-no-files-found: ignore
+      # Non-gating reporting: the script exits 0 even on missing/malformed TRX, and
+      # `|| true` covers a runner without $GITHUB_STEP_SUMMARY.
+      - name: Summarise slowest tests
+        if: always()
+        run: python3 scripts/ci/slowest_tests.py test-results/test-sqlite --top 25 >> "$GITHUB_STEP_SUMMARY" || true
 
   test-pg:
     runs-on: ubuntu-latest
@@ -99,6 +104,11 @@ jobs:
           path: test-results/test-pg/
           retention-days: 7
           if-no-files-found: ignore
+      # Non-gating reporting: the script exits 0 even on missing/malformed TRX, and
+      # `|| true` covers a runner without $GITHUB_STEP_SUMMARY.
+      - name: Summarise slowest tests
+        if: always()
+        run: python3 scripts/ci/slowest_tests.py test-results/test-pg --top 25 >> "$GITHUB_STEP_SUMMARY" || true
 
   test-pg-ui:
     runs-on: ubuntu-latest
@@ -126,6 +136,11 @@ jobs:
           path: test-results/test-pg-ui/
           retention-days: 7
           if-no-files-found: ignore
+      # Non-gating reporting: the script exits 0 even on missing/malformed TRX, and
+      # `|| true` covers a runner without $GITHUB_STEP_SUMMARY.
+      - name: Summarise slowest tests
+        if: always()
+        run: python3 scripts/ci/slowest_tests.py test-results/test-pg-ui --top 25 >> "$GITHUB_STEP_SUMMARY" || true
 
   # The images are only built by the release workflows, which run after the merge — so a Dockerfile
   # that no longer copies, restores or publishes is first noticed when a release is cut. The migration
