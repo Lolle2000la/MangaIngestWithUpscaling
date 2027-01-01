@@ -224,6 +224,9 @@ internal sealed class QueryGate
     private readonly TaskCompletionSource<bool> _released = new(
         TaskCreationOptions.RunContinuationsAsynchronously
     );
+    private readonly TaskCompletionSource<bool> _canceled = new(
+        TaskCreationOptions.RunContinuationsAsynchronously
+    );
 
     public QueryGate(Func<DbCommand, bool> predicate)
     {
@@ -236,11 +239,25 @@ internal sealed class QueryGate
 
     public Task Started => _started.Task;
 
+    /// <summary>
+    /// Completes when the query waiting on this gate observes its cancellation token, proving the
+    /// token was linked through to the database call rather than the wait being left dangling.
+    /// </summary>
+    public Task Canceled => _canceled.Task;
+
     public void Release() => _released.TrySetResult(true);
 
     internal async Task WaitAsync(CancellationToken cancellationToken)
     {
         _started.TrySetResult(true);
-        await _released.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            await _released.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            _canceled.TrySetResult(true);
+            throw;
+        }
     }
 }

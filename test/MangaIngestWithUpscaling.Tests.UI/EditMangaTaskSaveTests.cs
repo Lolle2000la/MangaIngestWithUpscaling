@@ -46,6 +46,7 @@ namespace MangaIngestWithUpscaling.Tests.UI;
 /// </summary>
 public class EditMangaTaskSaveTests : BunitContext
 {
+    private readonly BlockingQueryInterceptor _interceptor = new();
     private TestDatabaseHelper.TestDbContext _testDb = null!;
     private ApplicationDbContext _dbContext = null!;
     private IMangaMetadataChanger _metadataChanger = null!;
@@ -90,7 +91,7 @@ public class EditMangaTaskSaveTests : BunitContext
         _manualSplitService = Substitute.For<IManualSplitService>();
         _taskRegistry = TaskQueueUiTestSupport.CreateUnstartedRegistry();
 
-        _testDb = TestDatabaseHelper.CreateDatabase();
+        _testDb = TestDatabaseHelper.CreateDatabase(_interceptor);
         _dbContext = _testDb.Context;
 
         Services.AddMudServices();
@@ -762,6 +763,41 @@ public class EditMangaTaskSaveTests : BunitContext
             },
             TimeSpan.FromSeconds(10)
         );
+    }
+
+    [Fact]
+    public async Task LockRelease_DisposingRenderer_CancelsInFlightReload()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        await SeedMangaAsync();
+        IRenderedComponent<EditManga> component = RenderEditManga();
+        PersistedTask task = await QueuePendingRenameLockAsync();
+        component.WaitForAssertion(
+            () => Assert.Contains("A background task is modifying this manga.", component.Markup),
+            TimeSpan.FromSeconds(10)
+        );
+
+        _interceptor.ResetObservedQueries();
+        QueryGate gate = _interceptor.Block(c =>
+            c.CommandText.Contains("MangaSeries", StringComparison.OrdinalIgnoreCase)
+        );
+        await ReleaseMangaLockAsync(task);
+
+        // The release drops the lock and renders, then starts the detached reload gated on the
+        // circuit context. Wait until its query is in flight before disposing the component.
+        await gate.Started.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        Assert.Equal(1, _interceptor.ActiveQueries);
+
+        await DisposeComponentsAsync();
+
+        // The reload query must observe the component's disposal cancellation instead of
+        // outliving the renderer and racing the shared context's teardown.
+        await gate.Canceled.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        for (int attempt = 0; attempt < 200 && _interceptor.ActiveQueries > 0; attempt++)
+        {
+            await Task.Delay(10, ct);
+        }
+        Assert.Equal(0, _interceptor.ActiveQueries);
     }
 
     [Fact]

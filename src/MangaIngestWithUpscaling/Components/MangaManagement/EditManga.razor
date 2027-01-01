@@ -338,6 +338,11 @@ else
     private TaskResourceEntry? _lockEntry;
     private volatile bool _disposed;
 
+    // Cancelled by Dispose so detached work this component started (the reload-on-lock-release
+    // and its queries) stops with the component instead of outliving the renderer and racing
+    // the shared context's teardown.
+    private readonly CancellationTokenSource _disposeCts = new();
+
     private bool _mangaLocked => _lockEntry is not null;
 
     // A queued/running delete task removes the manga: upscaling must stop too, while a
@@ -370,26 +375,34 @@ else
     protected override async Task OnInitializedAsync()
     {
         bool notFound = false;
-        await _dbGate.RunAsync(async () =>
+        try
         {
-            manga = await DbContext.MangaSeries
-            .Include(m => m.Library)
-            .Include(m => m.Chapters)
-            .ThenInclude(c => c.UpscalerProfile)
-            .Include(m => m.OtherTitles)
-            .Include(m => m.UpscalerProfilePreference)
-            .FirstOrDefaultAsync(m => m.Id == MangaId);
-
-            if (manga == null)
+            await _dbGate.RunAsync(async cancellationToken =>
             {
-                notFound = true;
-                return;
-            }
+                manga = await DbContext.MangaSeries
+                .Include(m => m.Library)
+                .Include(m => m.Chapters)
+                .ThenInclude(c => c.UpscalerProfile)
+                .Include(m => m.OtherTitles)
+                .Include(m => m.UpscalerProfilePreference)
+                .FirstOrDefaultAsync(m => m.Id == MangaId, cancellationToken);
 
-            originalTitle = manga.PrimaryTitle;
-            InitializeDraftsFromManga();
-            await LoadUpscalerProfilesAsync(manga);
-        });
+                if (manga == null)
+                {
+                    notFound = true;
+                    return;
+                }
+
+                originalTitle = manga.PrimaryTitle;
+                InitializeDraftsFromManga();
+                await LoadUpscalerProfilesAsync(manga, cancellationToken);
+            }, _disposeCts.Token);
+        }
+        catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
+        {
+            // The component was disposed while its initial load was queued or running.
+            return;
+        }
 
         if (notFound || _disposed)
         {
@@ -453,7 +466,9 @@ else
                     // after a completed rename), even when the user has unsaved drafts — the
                     // reload intentionally replaces them with the committed state.
                     bool found = await _dbGate.RunAsync(
-                        async () => await ReloadPersistedMangaAsync()
+                        async cancellationToken =>
+                            await ReloadPersistedMangaAsync(cancellationToken),
+                        _disposeCts.Token
                     );
                     if (_disposed)
                     {
@@ -469,6 +484,7 @@ else
                     StateHasChanged();
                 }
             }
+            catch (OperationCanceledException) { }
             catch (ObjectDisposedException) { }
             catch (InvalidOperationException) { }
         });
@@ -558,6 +574,10 @@ else
     public void Dispose()
     {
         _disposed = true;
+        // Cancel detached work (the lock-release reload and any query already running) so it
+        // does not outlive the renderer. The source is not disposed: linked tokens may still be
+        // in use by an in-flight query unwinding.
+        _disposeCts.Cancel();
         _lockSubscription?.Dispose();
         _lockSubscription = null;
     }
@@ -610,7 +630,9 @@ else
     ///     Reloads the persisted row and resets the drafts to it. Returns <c>false</c> when the
     ///     row no longer exists (a delete task completed), so the caller can navigate away.
     /// </summary>
-    private async Task<bool> ReloadPersistedMangaAsync()
+    private async Task<bool> ReloadPersistedMangaAsync(
+        CancellationToken cancellationToken = default
+    )
     {
         if (manga is null)
         {
@@ -654,7 +676,7 @@ else
                 .ThenInclude(c => c.UpscalerProfile)
                 .Include(m => m.OtherTitles)
                 .Include(m => m.UpscalerProfilePreference)
-                .FirstOrDefaultAsync(m => m.Id == MangaId);
+                .FirstOrDefaultAsync(m => m.Id == MangaId, cancellationToken);
 
             if (reloaded is null)
             {
@@ -668,7 +690,13 @@ else
             manga = reloaded;
             originalTitle = manga.PrimaryTitle;
             InitializeDraftsFromManga();
-            await LoadUpscalerProfilesAsync(manga);
+            await LoadUpscalerProfilesAsync(manga, cancellationToken);
+            return true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // The component was disposed while the reload was in flight: the caller checks
+            // _disposed and does nothing with the result.
             return true;
         }
         catch (Exception ex)
@@ -682,9 +710,12 @@ else
         }
     }
 
-    private async Task LoadUpscalerProfilesAsync(Manga target)
+    private async Task LoadUpscalerProfilesAsync(
+        Manga target,
+        CancellationToken cancellationToken = default
+    )
     {
-        upscalerProfiles = await DbContext.UpscalerProfiles.ToListAsync();
+        upscalerProfiles = await DbContext.UpscalerProfiles.ToListAsync(cancellationToken);
         // Keep deleted profiles out of the selectable list so they cannot be newly assigned,
         // but load an already-referenced deleted profile so the UI shows it and warns that
         // upscaling falls back to the default until changed or cleared.
@@ -696,7 +727,7 @@ else
             deletedPreferredProfile = await DbContext
                 .UpscalerProfiles.IgnoreQueryFilters()
                 .AsNoTracking()
-                .FirstOrDefaultAsync(p => p.Id == preferredProfileId);
+                .FirstOrDefaultAsync(p => p.Id == preferredProfileId, cancellationToken);
         }
         else
         {
@@ -749,11 +780,14 @@ else
                 // still holds its original value: the rename itself runs as a background task and
                 // must not race the draft save. SaveCore never touches the tracked PrimaryTitle.
                 bool saved = false;
-                await _dbGate.RunAsync(async () =>
-                {
-                    saved = await SaveCore();
-                });
-                if (!saved)
+                await _dbGate.RunAsync(
+                    async cancellationToken =>
+                    {
+                        saved = await SaveCore(cancellationToken);
+                    },
+                    _disposeCts.Token
+                );
+                if (_disposed || !saved)
                 {
                     return;
                 }
@@ -765,8 +799,13 @@ else
                 {
                     collision = await MetadataChanger.ResolveTitleCollisionAsync(
                         manga.Id,
-                        editPrimaryTitle
+                        editPrimaryTitle,
+                        _disposeCts.Token
                     );
+                }
+                catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
+                {
+                    return;
                 }
                 catch (Exception e)
                 {
@@ -774,7 +813,11 @@ else
                     // persisted state and stay on the details view.
                     Snackbar.Add($"Error: {e.Message}", Severity.Error);
                     Logger.LogError(e, Loc["Error_Saving"], manga.Id);
-                    await _dbGate.RunAsync(async () => await ReloadPersistedMangaAsync());
+                    await _dbGate.RunAsync(
+                        async cancellationToken =>
+                            await ReloadPersistedMangaAsync(cancellationToken),
+                        _disposeCts.Token
+                    );
                     return;
                 }
 
@@ -824,21 +867,36 @@ else
                 // background task, so reload the persisted state (the title is still the old
                 // one) and reset the drafts to it. The lock subscription shows the queued task
                 // and its completion/cancellation reloads again when the task finishes.
-                await _dbGate.RunAsync(async () => await ReloadPersistedMangaAsync());
+                await _dbGate.RunAsync(
+                    async cancellationToken =>
+                        await ReloadPersistedMangaAsync(cancellationToken),
+                    _disposeCts.Token
+                );
             }
             else
             {
                 bool navigate = false;
-                await _dbGate.RunAsync(async () =>
+                await _dbGate.RunAsync(
+                    async cancellationToken =>
+                    {
+                        navigate = await SaveCore(cancellationToken);
+                    },
+                    _disposeCts.Token
+                );
+                if (_disposed)
                 {
-                    navigate = await SaveCore();
-                });
+                    return;
+                }
                 if (navigate)
                 {
                     Snackbar.Add(Loc["Success_Update"], Severity.Success);
                     NavigationManager.NavigateTo("/mangas");
                 }
             }
+        }
+        catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
+        {
+            // The component was disposed while the save was waiting on the gate or the database.
         }
         catch (Exception e)
         {
@@ -852,7 +910,7 @@ else
         }
     }
 
-    private async Task<bool> SaveCore()
+    private async Task<bool> SaveCore(CancellationToken cancellationToken = default)
     {
         EditSnapshot? snapshot = null;
         try
@@ -864,8 +922,12 @@ else
             // rename task changes it through the journaled rename service, never through this
             // save. ApplyDraftsToTrackedManga still needs to know about the pending rename so a
             // same-titled alternative title is not removed from the tracked graph.
-            await DbContext.SaveChangesAsync();
+            await DbContext.SaveChangesAsync(cancellationToken);
             return true;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception e)
         {

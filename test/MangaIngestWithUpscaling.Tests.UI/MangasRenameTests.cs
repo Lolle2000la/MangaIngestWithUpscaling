@@ -31,6 +31,7 @@ namespace MangaIngestWithUpscaling.Tests.UI;
 
 public class MangasRenameTests : BunitContext
 {
+    private readonly BlockingQueryInterceptor _interceptor = new();
     private TestDatabaseHelper.TestDbContext _testDb = null!;
     private ApplicationDbContext _dbContext = null!;
     private IMangaMetadataChanger _metadataChanger = null!;
@@ -51,7 +52,7 @@ public class MangasRenameTests : BunitContext
         _snackbar = Substitute.For<ISnackbar>();
         _taskRegistry = TaskQueueUiTestSupport.CreateUnstartedRegistry();
 
-        _testDb = TestDatabaseHelper.CreateDatabase();
+        _testDb = TestDatabaseHelper.CreateDatabase(_interceptor);
         _dbContext = _testDb.Context;
 
         Services.AddMudServices();
@@ -394,6 +395,77 @@ public class MangasRenameTests : BunitContext
             },
             TimeSpan.FromSeconds(10)
         );
+    }
+
+    [Fact]
+    public async Task Mangas_DisposingRenderer_CancelsInFlightCommitCleanupQuery()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        await SeedMangaAsync(shouldUpscale: false);
+        _metadataChanger
+            .ResolveTitleCollisionAsync(
+                Arg.Any<int>(),
+                Arg.Any<string>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(_ =>
+                Task.FromException<RenameResult?>(new InvalidOperationException("preflight boom"))
+            );
+
+        IRenderedComponent<Mangas> component = RenderMangas();
+        component.WaitForAssertion(
+            () =>
+                Assert.Contains(component.FindAll("td"), td =>
+                    td.TextContent.Contains("Old Title")
+                ),
+            TimeSpan.FromSeconds(10)
+        );
+
+        IElement row = component
+            .FindAll("tr")
+            .First(tr => tr.QuerySelectorAll("td").Any() && tr.TextContent.Contains("Old Title"));
+        await component.InvokeAsync(() => row.ClickAsync(new MouseEventArgs()));
+        component.WaitForAssertion(
+            () =>
+                Assert.True(
+                    component.FindComponents<MudTextField<string>>().Count >= 2,
+                    "Expected the row title editor to appear"
+                ),
+            TimeSpan.FromSeconds(10)
+        );
+        IRenderedComponent<MudTextField<string>> titleField = component
+            .FindComponents<MudTextField<string>>()
+            .Last();
+        await component.InvokeAsync(() =>
+            titleField.Instance.ValueChanged.InvokeAsync("New Title")
+        );
+
+        IElement? commitButton = component
+            .FindAll("button")
+            .FirstOrDefault(b => b.GetAttribute("aria-label")?.Contains("Commit edit") == true);
+        Assert.NotNull(commitButton);
+
+        // Hold the cleanup query the failed commit starts after the prompt throws, so the
+        // component is disposed while that detached reconciling query is genuinely in flight.
+        _interceptor.ResetObservedQueries();
+        QueryGate gate = _interceptor.Block(c =>
+            c.CommandText.Contains("MangaSeries", StringComparison.OrdinalIgnoreCase)
+        );
+        await component.InvokeAsync(() => commitButton!.Click(new MouseEventArgs()));
+
+        await gate.Started.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        Assert.Equal(1, _interceptor.ActiveQueries);
+
+        await DisposeComponentsAsync();
+
+        // The cleanup query must observe the component's disposal cancellation instead of
+        // outliving the renderer and racing the shared context's teardown.
+        await gate.Canceled.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        for (int attempt = 0; attempt < 200 && _interceptor.ActiveQueries > 0; attempt++)
+        {
+            await Task.Delay(10, ct);
+        }
+        Assert.Equal(0, _interceptor.ActiveQueries);
     }
 
     [Fact]
