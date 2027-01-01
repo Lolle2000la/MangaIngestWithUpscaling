@@ -534,4 +534,3 @@ if (app.Configuration.GetValue<bool>("OIDC:Enabled"))
 }
 
 app.Run();
-// temporary CI source-change probe
