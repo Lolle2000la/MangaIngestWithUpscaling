@@ -39,8 +39,14 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - name: Test changed-area classifier
-        run: python3 scripts/ci/test_changed_areas.py
+      # Unit tests for the CI helper scripts: the changed-area classifier and
+      # the advisory impact predictor/report (they gate nothing — the predictor
+      # runs in shadow mode — but a broken helper must fail here, not later).
+      - name: Test CI helper scripts
+        run: |
+          python3 scripts/ci/test_changed_areas.py
+          python3 scripts/ci/test_test_impact.py
+          python3 scripts/ci/test_impact_report.py
       - name: Classify changed files
         id: classify
         env:
@@ -85,6 +91,64 @@ jobs:
           fi
 
           python3 scripts/ci/changed_areas.py --changed-files changed-files.z --github-output "$GITHUB_OUTPUT"
+
+      # Advisory shadow-mode prediction (scripts/ci/test_impact.py): computes the
+      # over-eager set of test methods a future test filter might select, writes
+      # it to the step summary and uploads it for the impact-report job below.
+      # This NEVER filters or skips tests — every test job still runs its full
+      # suite — so a predictor failure must not affect the job: the step is
+      # continue-on-error and the classifier outputs above were already written.
+      - name: Predict impacted tests (advisory, shadow mode)
+        continue-on-error: true
+        # Bounded well below the job's 10-minute timeout so a hung predictor
+        # cannot consume the whole job.
+        timeout-minutes: 3
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+
+          # A 40-hex-digit SHA that is not the all-zero (deleted/created-branch) SHA.
+          valid_sha() {
+            [[ "$1" =~ ^[0-9a-fA-F]{40}$ ]] && [[ "$1" =~ [1-9a-fA-F] ]]
+          }
+
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "::warning::Impact prediction only supports pull_request events; skipping."
+            exit 0
+          fi
+          if ! valid_sha "${PR_BASE_SHA:-}" || ! valid_sha "${PR_HEAD_SHA:-}"; then
+            echo "::warning::PR base/head SHA missing or invalid; skipping impact prediction."
+            exit 0
+          fi
+
+          # The pull_request checkout is the merge commit; the prediction must
+          # scan the PR head. fetch-depth: 0 above fetched every commit, so the
+          # head SHA is present. Nothing later in this job reads the worktree.
+          git checkout --quiet --detach "$PR_HEAD_SHA"
+
+          python3 scripts/ci/test_impact.py \
+            --repo . \
+            --base "$PR_BASE_SHA" \
+            --head "$PR_HEAD_SHA" \
+            --output impact-prediction.json \
+            --summary "$GITHUB_STEP_SUMMARY"
+
+      # Runs even when the prediction step above soft-failed (!cancelled()); the
+      # artifact is only uploaded when impact-prediction.json exists. A
+      # transient upload failure must not fail an otherwise-green PR either, so
+      # the step is continue-on-error too.
+      - name: Upload impact prediction artifact
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: impact-prediction
+          path: impact-prediction.json
+          retention-days: 7
+          if-no-files-found: ignore
 
   # Job gating: `changes` classifies the changed paths and each job below only
   # runs when its output is not explicitly 'false'. The condition is
@@ -419,3 +483,47 @@ jobs:
 
           echo "::error::/health did not answer within 60 s on arm64."
           exit 1
+
+  # Advisory shadow-mode report: runs only when a test job failed (green PRs pay
+  # no extra wall time), compares the predicted impact set (uploaded by the
+  # changes job) against the failing tests in the TRX artifacts, and reports
+  # which failures a filter would have skipped (would-be false negatives). It
+  # never gates anything: every step is continue-on-error, so a checkout,
+  # artifact or script failure leaves the job's conclusion green — and no job
+  # depends on it. Artifact download within the same run uses the default
+  # token, consistent with the upload steps in the test jobs above, which
+  # declare no permissions block either.
+  impact-report:
+    needs: [changes, test-sqlite, test-pg, test-pg-ui]
+    if: ${{ always() && !cancelled() && (needs.test-sqlite.result == 'failure' || needs.test-pg.result == 'failure' || needs.test-pg-ui.result == 'failure') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        continue-on-error: true
+      - name: Download impact prediction
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/download-artifact@v7
+        with:
+          name: impact-prediction
+          path: impact
+      # test-results-* covers the per-job TRX artifacts of the test jobs above
+      # (test-results-test-sqlite / -test-pg / -test-pg-ui). pattern is a
+      # documented input of download-artifact v7; without merge-multiple each
+      # artifact extracts into its own subdirectory, which impact_report.py
+      # searches recursively.
+      - name: Download test results
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        uses: actions/download-artifact@v7
+        with:
+          pattern: test-results-*
+          path: test-results
+      - name: Report would-have-skipped failures (advisory)
+        continue-on-error: true
+        run: |
+          python3 scripts/ci/impact_report.py \
+            --prediction impact/impact-prediction.json \
+            --trx-dir test-results \
+            --summary "$GITHUB_STEP_SUMMARY"

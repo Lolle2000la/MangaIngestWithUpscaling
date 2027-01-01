@@ -432,8 +432,9 @@ The project uses GitHub Actions for continuous integration:
 
 PR job gating is path-based: the `changes` job classifies the diff with
 `scripts/ci/changed_areas.py` (a closed-world rule list — unrecognized paths force all jobs to run) and
-each job runs only when its output is not explicitly `false`; a classifier failure or missing output
-fails open and runs everything. `dotnet-main.yml` gates only the four `containers-*` cache warmers the
+each gated job runs only when its output is not explicitly `false` — the advisory `impact-report` job
+below is the exception, keying off test-job results, never classifier outputs; a classifier failure or
+missing output fails open and runs everything. `dotnet-main.yml` gates only the four `containers-*` cache warmers the
 same way — its test jobs stay the unconditional full post-merge gate. The workflow definition files
 (`.github/workflows/dotnet.yml`, `.github/workflows/dotnet-main.yml`) are deliberately not skipped:
 the classifier maps them to all outputs so a workflow edit runs every job, while other `.github/`
@@ -441,6 +442,23 @@ metadata (actionlint config, copilot instructions, other workflows) is ignored. 
 unit tests (`scripts/ci/test_changed_areas.py`) run inside the `changes` job; when adding projects,
 test projects or Dockerfile inputs, update the rules in `scripts/ci/changed_areas.py` and its tests
 together.
+
+The `changes` job additionally runs an **advisory** PR-impact prediction in shadow mode:
+`scripts/ci/test_impact.py` computes an over-eager set of test methods a future test filter might
+select — a fast token heuristic, **not** a gate — appends it to the step summary and uploads it as
+the `impact-prediction` artifact. It never filters or skips tests; every test job still runs its full
+suite. A final `impact-report` job runs only when a test job failed: the job's download-artifact steps
+fetch the prediction and the TRX artifacts, `scripts/ci/impact_report.py` reads them from local paths
+and reports which failing tests the prediction would have skipped (would-be false negatives). Its unit
+tests (`scripts/ci/test_test_impact.py`,
+`scripts/ci/test_impact_report.py`) run in the `changes` job. `dotnet-main.yml` is untouched — main
+stays the full post-merge gate. If this prediction is ever turned into a gate, the residual
+false-negative modes a mutation audit found must be addressed first. The heuristic carries broadening
+policies for migrations/DbContext changes, top-level `Program.cs` startup wiring, `.resx` keys and
+test infrastructure, but the audit still observed misses for: EF entity members outside those broad
+paths (entities live under `LibraryManagement/`), DI/startup wiring outside `Program.cs`, `.resx` key
+renames (old-side keys), test infrastructure used indirectly via constructors/helpers, and
+test-class constructor wiring.
 
 **Always ensure your changes pass:**
 ```bash

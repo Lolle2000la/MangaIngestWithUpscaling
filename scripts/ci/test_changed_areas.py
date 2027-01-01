@@ -488,8 +488,13 @@ WORKFLOWS_DIR = REPO_ROOT / ".github" / "workflows"
 # names are lower-case/digit/dash per the GitHub Actions schema.
 JOB_KEY_RE = re.compile(r"^  ([a-z0-9-]+):\s*$")
 NEEDS_RE = re.compile(r"^    needs:\s*(\S+)\s*$", re.MULTILINE)
+# Inline-array form of the same key, e.g. ``needs: [changes, test-sqlite]``.
+NEEDS_ARRAY_RE = re.compile(r"^    needs:\s*\[([^\]]*)\]\s*$", re.MULTILINE)
 JOB_IF_RE = re.compile(r"^    if:\s*(.+)$", re.MULTILINE)
 OUTPUT_REF_RE = re.compile(r"needs\.changes\.outputs\.([A-Za-z0-9_]+)")
+# Any ``needs.<job>.outputs.<key>`` reference — used to pin that an advisory
+# job's condition never reads a classifier output (which would gate it).
+ANY_OUTPUTS_REF_RE = re.compile(r"needs\.[A-Za-z0-9_-]+\.outputs\.[A-Za-z0-9_]+")
 
 
 def parse_workflow_jobs(text: str) -> dict[str, str]:
@@ -540,12 +545,89 @@ def parse_job_outputs(block: str) -> list[tuple[str, str]]:
     return pairs
 
 
+def parse_job_needs(block: str) -> list[str]:
+    """The dependencies declared by a job's ``needs:`` key.
+
+    Handles all three forms GitHub Actions accepts — a single token
+    (``needs: changes``), an inline array (``needs: [a, b]``) and block-style
+    list items on the following lines — plus no ``needs:`` at all. A job block
+    declares at most one job-level needs key. Block style must parse too: a
+    needs list rewritten in that form would otherwise read as "no
+    dependencies", silently weakening the invariant that no job depends on an
+    advisory job.
+    """
+    lines = block.splitlines()
+    for i, line in enumerate(lines):
+        match = NEEDS_RE.match(line)
+        if match:
+            return [match.group(1)]
+        match = NEEDS_ARRAY_RE.match(line)
+        if match:
+            return [dep.strip() for dep in match.group(1).split(",") if dep.strip()]
+        if re.fullmatch(r"    needs:\s*", line):
+            deps: list[str] = []
+            for cont in lines[i + 1:]:
+                item = re.match(r"^      - (\S+)\s*$", cont)
+                if item:
+                    deps.append(item.group(1))
+                elif cont.strip():
+                    break  # first non-blank content that is not a list item ends the sequence
+            return deps
+    return []
+
+
+def parse_job_steps(block: str) -> list[list[str]]:
+    """The steps of a job block: one list of lines per ``- `` entry under ``steps:``."""
+    steps: list[list[str]] = []
+    in_steps = False
+    for line in block.splitlines():
+        if line == "    steps:":
+            in_steps = True
+        elif in_steps and re.match(r"^      - ", line):
+            steps.append([line])
+        elif in_steps and steps and line.startswith("      ") and line.strip():
+            steps[-1].append(line)
+    return steps
+
+
+class ParseJobNeedsTests(unittest.TestCase):
+    """parse_job_needs must handle every ``needs:`` form GitHub Actions accepts.
+
+    The advisory-job invariant ("no job depends on impact-report") is only as
+    strong as this parser: if a needs list were rewritten in block style and
+    the parser returned [], the invariant test would silently pass.
+    """
+
+    def test_single_token_form(self) -> None:
+        self.assertEqual(parse_job_needs("    needs: changes\n"), ["changes"])
+
+    def test_inline_array_form(self) -> None:
+        self.assertEqual(
+            parse_job_needs("    needs: [changes, test-sqlite, test-pg]\n"),
+            ["changes", "test-sqlite", "test-pg"],
+        )
+
+    def test_block_style_form(self) -> None:
+        block = (
+            "    needs:\n"
+            "      - changes\n"
+            "      - impact-report\n"
+            "    runs-on: ubuntu-latest\n"
+            "    if: always()\n"
+        )
+        self.assertEqual(parse_job_needs(block), ["changes", "impact-report"])
+
+    def test_absent_needs_returns_empty(self) -> None:
+        self.assertEqual(parse_job_needs("    runs-on: ubuntu-latest\n    if: always()\n"), [])
+
+
 class WorkflowContractTests(unittest.TestCase):
     """Pin the textual contract between the workflows and the classifier.
 
     Stdlib only (no PyYAML): reads .github/workflows/dotnet.yml and
     dotnet-main.yml relative to the repo root and checks that every gated job
-    is wired to exactly one known classifier output.
+    is wired to exactly one known classifier output, and that the deliberate
+    ungated jobs (advisory shadow mode) can never gate anything.
     """
 
     # dotnet.yml: gated job -> the changes output its `if:` must reference.
@@ -559,6 +641,12 @@ class WorkflowContractTests(unittest.TestCase):
         "containers-compose": "containers_compose",
         "containers-arm64": "containers_arm64",
     }
+
+    # dotnet.yml: jobs that deliberately run regardless of the classifier
+    # outputs (advisory shadow mode). Pinned explicitly so an arbitrary new
+    # ungated job cannot slip in unnoticed; their own contract is pinned by
+    # test_advisory_job_cannot_gate_and_stays_advisory.
+    PR_ADVISORY_JOBS = {"impact-report"}
 
     # dotnet-main.yml: the container cache warmers are gated; the test jobs are
     # the unconditional full post-merge gate.
@@ -582,7 +670,10 @@ class WorkflowContractTests(unittest.TestCase):
 
     def test_every_pr_job_needs_changes_and_gates_on_its_own_output(self) -> None:
         jobs = load_workflow("dotnet.yml")
-        self.assertEqual(set(jobs) - {"changes"}, set(self.PR_JOB_TO_OUTPUT))
+        self.assertEqual(
+            set(jobs) - {"changes"},
+            set(self.PR_JOB_TO_OUTPUT) | self.PR_ADVISORY_JOBS,
+        )
         for job, key in self.PR_JOB_TO_OUTPUT.items():
             with self.subTest(job=job):
                 block = jobs[job]
@@ -590,6 +681,98 @@ class WorkflowContractTests(unittest.TestCase):
                 if_lines = JOB_IF_RE.findall(block)
                 self.assertEqual(len(if_lines), 1, f"{job} must have exactly one job-level if:")
                 self.assertEqual(set(OUTPUT_REF_RE.findall(if_lines[0])), {key})
+
+    def test_advisory_job_cannot_gate_and_stays_advisory(self) -> None:
+        # The advisory shadow-mode job must never become a gate: nothing may
+        # depend on it, its condition must not read classifier outputs, and a
+        # broken advisory input must leave its conclusion green.
+        jobs = load_workflow("dotnet.yml")
+        for job in self.PR_ADVISORY_JOBS:
+            block = jobs[job]
+
+            for name in ("dotnet.yml", "dotnet-main.yml"):
+                for other_name, other in load_workflow(name).items():
+                    if other_name == job:
+                        continue
+                    with self.subTest(workflow=name, job=other_name):
+                        self.assertNotIn(job, parse_job_needs(other), f"{other_name} must not depend on {job}")
+
+            if_lines = JOB_IF_RE.findall(block)
+            self.assertEqual(len(if_lines), 1, f"{job} must have exactly one job-level if:")
+            # Gating on a classifier output would silently turn it into a gated
+            # job; it may reference test-job results, never outputs.
+            self.assertEqual(ANY_OUTPUTS_REF_RE.findall(if_lines[0]), [], f"{job} must not gate on classifier outputs")
+            for test_job in ("test-sqlite", "test-pg", "test-pg-ui"):
+                self.assertIn(f"needs.{test_job}.result == 'failure'", if_lines[0])
+
+            # The job's comment promises every step is continue-on-error, so a
+            # checkout, artifact or script failure cannot fail CI on an
+            # otherwise-green PR: pin that for every step, including the bare
+            # checkout (which the loop used to skip).
+            steps = parse_job_steps(block)
+            self.assertTrue(steps, f"{job} must have steps")
+            for step in steps:
+                with self.subTest(step=step[0].strip()):
+                    self.assertTrue(
+                        any(re.fullmatch(r"\s*continue-on-error:\s*true\s*", line) for line in step),
+                        f"{job}: every step must carry continue-on-error: true:\n" + "\n".join(step),
+                    )
+
+    def test_changes_prediction_and_upload_steps_stay_advisory(self) -> None:
+        # The shadow-mode predictor and its artifact upload must never be able
+        # to fail the changes job on an otherwise-green PR: the prediction
+        # step is continue-on-error with a step-level timeout bounded below the
+        # job timeout (a hang cannot consume the whole job), and the upload is
+        # continue-on-error too (a transient upload failure must not mark CI
+        # failed).
+        jobs = load_workflow("dotnet.yml")
+        steps = parse_job_steps(jobs["changes"])
+
+        # Match the invocation, not a comment that merely mentions the script:
+        # parse_job_steps attaches inter-step comments to the preceding step.
+        predict_call = re.compile(r"\bpython3 scripts/ci/test_impact\.py\b")
+        prediction = [s for s in steps if any(predict_call.search(line) for line in s)]
+        self.assertEqual(len(prediction), 1, "exactly one step may invoke scripts/ci/test_impact.py")
+        for pattern, what in [
+            (r"\s*continue-on-error:\s*true\s*", "continue-on-error: true"),
+            (r"\s*timeout-minutes:\s*\d+\s*", "a step-level timeout-minutes"),
+        ]:
+            with self.subTest(setting=what):
+                self.assertTrue(
+                    any(re.fullmatch(pattern, line) for line in prediction[0]),
+                    f"prediction step must carry {what}:\n" + "\n".join(prediction[0]),
+                )
+
+        uploads = [
+            s
+            for s in steps
+            if any("actions/upload-artifact" in line for line in s)
+            and any("name: impact-prediction" in line for line in s)
+        ]
+        self.assertEqual(len(uploads), 1, "exactly one step may upload the impact-prediction artifact")
+        with self.subTest(step="upload impact prediction artifact"):
+            self.assertTrue(
+                any(re.fullmatch(r"\s*continue-on-error:\s*true\s*", line) for line in uploads[0]),
+                "upload step must carry continue-on-error: true:\n" + "\n".join(uploads[0]),
+            )
+
+    def test_no_job_passes_a_test_filtering_flag(self) -> None:
+        # Shadow mode must never filter tests. The only permitted test flag in
+        # dotnet.yml is --filter-not-trait (it excludes the long-running
+        # Download category — a superset exclusion, never a selection). Any
+        # other --filter form (--filter-class/-method/-namespace/-display-name/
+        # -query/-uid, or a bare --filter) could select a subset and silently
+        # skip tests, which would break the advisory-only contract.
+        text = (WORKFLOWS_DIR / "dotnet.yml").read_text(encoding="utf-8")
+        tokens = re.findall(r"--filter[-A-Za-z0-9_]*", text)
+        self.assertTrue(tokens, "expected the --filter-not-trait Download exclusion in dotnet.yml")
+        for token in tokens:
+            with self.subTest(token=token):
+                self.assertEqual(
+                    token,
+                    "--filter-not-trait",
+                    f"{token!r} could skip tests; shadow mode must never filter",
+                )
 
     def test_main_test_jobs_are_unconditional(self) -> None:
         jobs = load_workflow("dotnet-main.yml")
