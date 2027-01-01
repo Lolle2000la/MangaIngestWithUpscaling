@@ -426,9 +426,21 @@ dotnet test --no-build --solution MangaIngestWithUpscaling.sln --filter-not-trai
 ## CI/CD Information
 
 The project uses GitHub Actions for continuous integration:
-- `.github/workflows/dotnet.yml` - Build validation for PRs, fanned out into the `format`, `test-sqlite`, `test-pg` and `test-pg-ui` test jobs plus the Docker image jobs (`containers-app`, `containers-worker`, `containers-compose`, `containers-arm64`). Each job restores and builds only what it runs (build artifacts are not uploaded between jobs) and NuGet packages are cached through `actions/setup-dotnet`.
+- `.github/workflows/dotnet.yml` - Build validation for PRs, fanned out into the `format`, `test-sqlite`, `test-pg` and `test-pg-ui` test jobs plus the Docker image jobs (`containers-app`, `containers-worker`, `containers-compose`, `containers-arm64`). Each job restores and builds only what it runs (build artifacts are not uploaded between jobs) and NuGet packages are cached through `actions/setup-dotnet`. A first `changes` job classifies the PR's changed paths and gates every other job on them — with the exception of the workflow definition files themselves, which are never skipped (see below).
 - `.github/workflows/dotnet-main.yml` - Main branch builds, using the same parallel layout (`test-shared`, `test-sqlite`, `test-pg`, `test-pg-ui`). `.github/workflows/remote-worker-main.yml` stays a single build job.
 - `.github/workflows/*-release.yml` - Release builds
+
+PR job gating is path-based: the `changes` job classifies the diff with
+`scripts/ci/changed_areas.py` (a closed-world rule list — unrecognized paths force all jobs to run) and
+each job runs only when its output is not explicitly `false`; a classifier failure or missing output
+fails open and runs everything. `dotnet-main.yml` gates only the four `containers-*` cache warmers the
+same way — its test jobs stay the unconditional full post-merge gate. The workflow definition files
+(`.github/workflows/dotnet.yml`, `.github/workflows/dotnet-main.yml`) are deliberately not skipped:
+the classifier maps them to all outputs so a workflow edit runs every job, while other `.github/`
+metadata (actionlint config, copilot instructions, other workflows) is ignored. The classifier's own
+unit tests (`scripts/ci/test_changed_areas.py`) run inside the `changes` job; when adding projects,
+test projects or Dockerfile inputs, update the rules in `scripts/ci/changed_areas.py` and its tests
+together.
 
 **Always ensure your changes pass:**
 ```bash

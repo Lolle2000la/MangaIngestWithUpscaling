@@ -12,7 +12,91 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Classifies the PR's changed paths (scripts/ci/changed_areas.py) into the
+  # nine job-gating outputs below. Fail-open by design: unknown paths force
+  # every job, and a classifier failure leaves the outputs unset so the gated
+  # jobs still run.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    outputs:
+      format: ${{ steps.classify.outputs.format }}
+      test_sqlite: ${{ steps.classify.outputs.test_sqlite }}
+      test_pg: ${{ steps.classify.outputs.test_pg }}
+      test_pg_ui: ${{ steps.classify.outputs.test_pg_ui }}
+      test_shared: ${{ steps.classify.outputs.test_shared }}
+      containers_app: ${{ steps.classify.outputs.containers_app }}
+      containers_arm64: ${{ steps.classify.outputs.containers_arm64 }}
+      containers_worker: ${{ steps.classify.outputs.containers_worker }}
+      containers_compose: ${{ steps.classify.outputs.containers_compose }}
+
+    steps:
+      # fetch-depth: 0 so both the base and head SHAs are present for the diff;
+      # the repo is small and this job runs no build.
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Test changed-area classifier
+        run: python3 scripts/ci/test_changed_areas.py
+      - name: Classify changed files
+        id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.event.after }}
+        run: |
+          set -euo pipefail
+
+          # A 40-hex-digit SHA that is not the all-zero (deleted/created-branch) SHA.
+          valid_sha() {
+            [[ "$1" =~ ^[0-9a-fA-F]{40}$ ]] && [[ "$1" =~ [1-9a-fA-F] ]]
+          }
+
+          fail_open() {
+            echo "::warning::$1"
+            python3 scripts/ci/changed_areas.py --all --github-output "$GITHUB_OUTPUT"
+            exit 0
+          }
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if ! valid_sha "${PR_BASE_SHA:-}" || ! valid_sha "${PR_HEAD_SHA:-}"; then
+              fail_open "PR base/head SHA missing or invalid; running every job."
+            fi
+            if ! git diff --name-only --no-renames -z "$PR_BASE_SHA...$PR_HEAD_SHA" > changed-files.z; then
+              fail_open "git diff failed (unreachable revision?); running every job."
+            fi
+          elif [ "$EVENT_NAME" = "push" ]; then
+            if ! valid_sha "${PUSH_BEFORE:-}"; then
+              fail_open "Push before-SHA missing or zero (new branch or force-push); running every job."
+            fi
+            if ! valid_sha "${PUSH_AFTER:-}"; then
+              fail_open "Push after-SHA missing or invalid; running every job."
+            fi
+            if ! git diff --name-only --no-renames -z "$PUSH_BEFORE" "$PUSH_AFTER" > changed-files.z; then
+              fail_open "git diff failed (unreachable revision?); running every job."
+            fi
+          else
+            fail_open "Unsupported event '$EVENT_NAME'; running every job."
+          fi
+
+          python3 scripts/ci/changed_areas.py --changed-files changed-files.z --github-output "$GITHUB_OUTPUT"
+
+  # Job gating: `changes` classifies the changed paths and each job below only
+  # runs when its output is not explicitly 'false'. The condition is
+  # deliberately fail-open: a classifier failure (result != 'success'), a
+  # missing output, or any error runs the job anyway — a false skip would be a
+  # false green — and `!cancelled()` keeps cancelled runs quiet. Unknown paths
+  # also force every job (closed-world classifier). When the project graph or
+  # Dockerfiles change, update the rules in scripts/ci/changed_areas.py and its
+  # tests (scripts/ci/test_changed_areas.py); the changes job runs them.
   format:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.format != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -46,6 +130,8 @@ jobs:
   # parallel builds save. The SQLite job builds the full solution so `/warnaserror` covers every
   # project; the PostgreSQL jobs build just the test project they run.
   test-sqlite:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.test_sqlite != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -74,6 +160,8 @@ jobs:
           if-no-files-found: ignore
 
   test-pg:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.test_pg != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -101,6 +189,8 @@ jobs:
           if-no-files-found: ignore
 
   test-pg-ui:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.test_pg_ui != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -152,6 +242,8 @@ jobs:
   # stage is a different base (nvidia/cuda with the .NET runtime copied in and a CUDA-defaulting
   # PreferredGpuBackend), so a break there is not covered by the WebGPU builds above.
   containers-app:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.containers_app != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -204,6 +296,8 @@ jobs:
           exit 1
 
   containers-worker:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.containers_worker != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -219,6 +313,8 @@ jobs:
           cache-from: type=gha,scope=worker
 
   containers-compose:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.containers_compose != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -277,6 +373,8 @@ jobs:
   # model — so what this adds is the architecture itself: the arm64 native payload of every dependency
   # in a real container, and an entrypoint that reaches /health on it.
   containers-arm64:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.containers_arm64 != 'false') }}
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 30
     steps:
