@@ -445,8 +445,7 @@ public class MangasRenameTests : BunitContext
             .FirstOrDefault(b => b.GetAttribute("aria-label")?.Contains("Commit edit") == true);
         Assert.NotNull(commitButton);
 
-        // Hold the cleanup query the failed commit starts after the prompt throws, so the
-        // component is disposed while that detached reconciling query is genuinely in flight.
+        // Hold the cleanup query so disposal lands while it is in flight.
         _interceptor.ResetObservedQueries();
         QueryGate gate = _interceptor.Block(c =>
             c.CommandText.Contains("MangaSeries", StringComparison.OrdinalIgnoreCase)
@@ -458,8 +457,7 @@ public class MangasRenameTests : BunitContext
 
         await DisposeComponentsAsync();
 
-        // The cleanup query must observe the component's disposal cancellation instead of
-        // outliving the renderer and racing the shared context's teardown.
+        // The cleanup query must observe disposal instead of outliving the renderer.
         await gate.Canceled.WaitAsync(TimeSpan.FromSeconds(10), ct);
         for (int attempt = 0; attempt < 200 && _interceptor.ActiveQueries > 0; attempt++)
         {
@@ -483,8 +481,8 @@ public class MangasRenameTests : BunitContext
             shouldUpscaleField.Instance.ValueChanged.InvokeAsync(true)
         );
 
-        // Hold the pre-save's UPDATE in flight, then dispose the renderer while it is running:
-        // an interactive save must not observe the component's disposal token.
+        // Hold the pre-save's UPDATE and dispose during it: a user save must not observe the
+        // disposal token.
         QueryGate gate = _interceptor.Block(c =>
             c.CommandText.Contains("UPDATE", StringComparison.OrdinalIgnoreCase)
             && c.CommandText.Contains("MangaSeries", StringComparison.OrdinalIgnoreCase)
@@ -525,6 +523,97 @@ public class MangasRenameTests : BunitContext
             "The in-flight commit save must persist after the renderer is disposed"
         );
         Assert.Equal(0, _interceptor.ActiveQueries);
+    }
+
+    [Fact]
+    public async Task Mangas_DisposingRenderer_DiscardsDirtyRowFromFailedCommitCleanup()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        await SeedMangaAsync(shouldUpscale: false);
+
+        bool failSaves = false;
+        EventHandler<SavingChangesEventArgs> failSaveHandler = (_, _) =>
+        {
+            if (failSaves)
+            {
+                throw new InvalidOperationException("save boom");
+            }
+        };
+        _dbContext.SavingChanges += failSaveHandler;
+        // Let the save-failure snackbar throw so the failure escapes into the outer commit catch
+        // and reaches the cleanup reconcile.
+        _snackbar
+            .When(s =>
+                s.Add("Error: save boom", Severity.Error, Arg.Any<Action<SnackbarOptions>?>())
+            )
+            .Do(_ =>
+            {
+                throw new InvalidOperationException("snackbar boom");
+            });
+
+        QueryGate? cleanupGate = null;
+        try
+        {
+            failSaves = true;
+            IRenderedComponent<Mangas> component = RenderMangas();
+            await OpenRowEditorAsync(component, "Old Title");
+            IRenderedComponent<MudTextField<string>> titleField = component
+                .FindComponents<MudTextField<string>>()
+                .Last();
+            await component.InvokeAsync(() =>
+                titleField.Instance.ValueChanged.InvokeAsync("New Title")
+            );
+            IRenderedComponent<MudCheckBox<bool?>> shouldUpscaleField = component
+                .FindComponents<MudCheckBox<bool?>>()
+                .Last();
+            await component.InvokeAsync(() =>
+                shouldUpscaleField.Instance.ValueChanged.InvokeAsync(true)
+            );
+
+            // Hold the cleanup reconcile SELECT so disposal lands while it is in flight.
+            _interceptor.ResetObservedQueries();
+            cleanupGate = _interceptor.Block(c =>
+                c.CommandText.Contains("MangaSeries", StringComparison.OrdinalIgnoreCase)
+            );
+
+            IElement? commitButton = component
+                .FindAll("button")
+                .FirstOrDefault(b => b.GetAttribute("aria-label")?.Contains("Commit edit") == true);
+            Assert.NotNull(commitButton);
+            await component.InvokeAsync(() => commitButton!.Click(new MouseEventArgs()));
+
+            await cleanupGate.Started.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            Assert.Equal(1, _interceptor.ActiveQueries);
+            Assert.True(_dbContext.ChangeTracker.HasChanges());
+
+            CircuitDbContextGate dbGate = Services.GetRequiredService<CircuitDbContextGate>();
+            await DisposeComponentsAsync();
+            await cleanupGate.Canceled.WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            // Wait for the cleanup to leave the gate: its discard runs while holding it.
+            await dbGate
+                .RunDetachedAsync(() => Task.CompletedTask, ct)
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            Assert.Equal(0, _interceptor.ActiveQueries);
+            Assert.False(_dbContext.ChangeTracker.HasChanges());
+            Assert.DoesNotContain(_dbContext.ChangeTracker.Entries<Manga>(), entry =>
+                entry.Entity.Id == 1
+            );
+
+            await using ApplicationDbContext verify = _testDb.CreateContext();
+            Manga persisted = await verify
+                .MangaSeries.AsNoTracking()
+                .SingleAsync(m => m.Id == 1, ct);
+            Assert.Equal("Old Title", persisted.PrimaryTitle);
+            Assert.False(persisted.ShouldUpscale);
+        }
+        finally
+        {
+            cleanupGate?.Release();
+            failSaves = false;
+            _dbContext.SavingChanges -= failSaveHandler;
+        }
     }
 
     [Fact]
@@ -968,6 +1057,67 @@ public class MangasRenameTests : BunitContext
             .SingleAsync(m => m.Id == 1, CancellationToken.None);
         Assert.Equal("Old Title", persistedManga.PrimaryTitle);
         Assert.True(persistedManga.ShouldUpscale);
+    }
+
+    [Fact]
+    public async Task Mangas_DisposeWhileRowEditCancelQueued_DiscardsDirtyTrackedRow()
+    {
+        await SeedMangaAsync(shouldUpscale: false);
+
+        IRenderedComponent<Mangas> component = RenderMangas();
+        await OpenRowEditorAsync(component, "Old Title");
+        IRenderedComponent<MudTextField<string>> titleField = component
+            .FindComponents<MudTextField<string>>()
+            .Last();
+        await component.InvokeAsync(() =>
+            titleField.Instance.ValueChanged.InvokeAsync("New Title")
+        );
+
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        CircuitDbContextGate gate = Services.GetRequiredService<CircuitDbContextGate>();
+        (Task holder, TaskCompletionSource<bool> releaseGate) = await HoldGateAsync(gate, ct);
+        try
+        {
+            IElement? cancelButton = FindCancelEditButton(component);
+            Assert.NotNull(cancelButton);
+            await component.InvokeAsync(() => cancelButton!.Click(new MouseEventArgs()));
+
+            // The restore is queued behind the held gate, leaving the row dirty.
+            Assert.Equal(
+                "New Title",
+                _dbContext.MangaSeries.Local.Single(m => m.Id == 1).PrimaryTitle
+            );
+            Assert.True(_dbContext.ChangeTracker.HasChanges());
+
+            await DisposeComponentsAsync();
+        }
+        finally
+        {
+            releaseGate.TrySetResult(true);
+        }
+
+        await holder.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        for (
+            int attempt = 0;
+            attempt < 200
+                && (
+                    _dbContext.ChangeTracker.HasChanges()
+                    || _dbContext.ChangeTracker.Entries<Manga>().Any(e => e.Entity.Id == 1)
+                );
+            attempt++
+        )
+        {
+            await Task.Delay(10, ct);
+        }
+
+        Assert.False(_dbContext.ChangeTracker.HasChanges());
+        Assert.DoesNotContain(_dbContext.ChangeTracker.Entries<Manga>(), entry =>
+            entry.Entity.Id == 1
+        );
+
+        await using ApplicationDbContext verify = _testDb.CreateContext();
+        Manga persisted = await verify.MangaSeries.AsNoTracking().SingleAsync(m => m.Id == 1, ct);
+        Assert.Equal("Old Title", persisted.PrimaryTitle);
     }
 
     [Fact]

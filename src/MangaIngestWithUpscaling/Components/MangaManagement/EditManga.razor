@@ -338,9 +338,7 @@ else
     private TaskResourceEntry? _lockEntry;
     private volatile bool _disposed;
 
-    // Cancelled by Dispose so detached work this component started (the reload-on-lock-release
-    // and its queries) stops with the component instead of outliving the renderer and racing
-    // the shared context's teardown.
+    // Cancelled by Dispose so detached work stops with the component.
     private readonly CancellationTokenSource _disposeCts = new();
 
     private bool _mangaLocked => _lockEntry is not null;
@@ -574,9 +572,7 @@ else
     public void Dispose()
     {
         _disposed = true;
-        // Cancel detached work (the lock-release reload and any query already running) so it
-        // does not outlive the renderer. The source is not disposed: linked tokens may still be
-        // in use by an in-flight query unwinding.
+        // Not disposed: an in-flight query may still hold a linked token while unwinding.
         _disposeCts.Cancel();
         _lockSubscription?.Dispose();
         _lockSubscription = null;
@@ -695,8 +691,7 @@ else
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            // The component was disposed while the reload was in flight: the caller checks
-            // _disposed and does nothing with the result.
+            // Disposed during the reload; the caller checks _disposed.
             return true;
         }
         catch (Exception ex)
@@ -779,9 +774,7 @@ else
                 // Persist the non-title drafts first, under the gate, while the tracked title
                 // still holds its original value: the rename itself runs as a background task and
                 // must not race the draft save. SaveCore never touches the tracked PrimaryTitle.
-                // The save is user-initiated, so it is never cancelled by component disposal:
-                // abandoning it mid-save could drop the queued rename after the other edits were
-                // already persisted.
+                // User-initiated: never cancelled on disposal, or the queued rename could be dropped.
                 bool saved = false;
                 await _dbGate.RunAsync(async () =>
                 {
@@ -894,10 +887,7 @@ else
     }
 
     /// <summary>
-    ///     Refreshes the persisted form state after an interactive save. This is a detached read:
-    ///     unlike the save itself it carries the disposal token, so a refresh that is only queued
-    ///     or in flight when the user navigates away does not outlive the component and race the
-    ///     shared context's teardown.
+    ///     Refreshes persisted state after a save; carries the disposal token as a detached read.
     /// </summary>
     private async Task RefreshPersistedMangaAsync()
     {
@@ -925,17 +915,14 @@ else
             // The tracked title keeps its original value even when a rename was queued: the
             // rename task changes it through the journaled rename service, never through this
             // save. ApplyDraftsToTrackedManga still needs to know about the pending rename so a
-            // same-titled alternative title is not removed from the tracked graph. The save is
-            // user-initiated and is persisted (or rolled back by EF's transaction) regardless of
-            // component disposal, so it never observes a disposal token.
+            // same-titled alternative title is not removed from the tracked graph. User-initiated:
+            // never observes a disposal token.
             await DbContext.SaveChangesAsync(CancellationToken.None);
             return true;
         }
         catch (Exception e)
         {
-            // Any failure, including a cancellation that unwound out of SaveChangesAsync, must
-            // undo the tracked mutations so no dirty state is left on the circuit-scoped context
-            // for an unrelated SaveChangesAsync to persist later.
+            // Undo tracked mutations so no dirty state is left on the shared context.
             if (snapshot is not null && manga is not null)
             {
                 RestoreSnapshot(manga, snapshot);

@@ -42,23 +42,15 @@ public static class TestDatabaseHelper
         {
             _database = database;
             _inFlightWork = new SharedContextInFlightWorkTracker();
-            // The shared context carries an in-flight-work tracker so DisposeAsync can wait for a
-            // component's asynchronous database work to finish before the database is torn down.
-            // Callers may attach extra interceptors (for example a query gate) on top of it.
-            Context = database.CreateContext(builder =>
-            {
-                builder.AddInterceptors(_inFlightWork);
-                if (interceptors.Length > 0)
-                {
-                    builder.AddInterceptors(interceptors);
-                }
-            });
+            // Register one composite connection interceptor: EF 10.0.16 drops the cancellation
+            // hooks when it builds its own composite over several connection interceptors.
+            IInterceptor[] composed = ComposeInterceptors(_inFlightWork, interceptors);
+            Context = database.CreateContext(builder => builder.AddInterceptors(composed));
         }
 
         /// <summary>
-        /// Creates an additional independent context against the same database. Use this when a test
-        /// needs to simulate another writer (for example a background service) without racing the
-        /// component-scoped context that the renderer shares.
+        /// Creates an additional independent context against the same database (for another writer
+        /// such as a background service) without racing the renderer's shared context.
         /// </summary>
         public ApplicationDbContext CreateContext() => _database.CreateContext();
 
@@ -68,10 +60,7 @@ public static class TestDatabaseHelper
         /// </summary>
         public TestDbContextFactory CreateFactory() => new(_database);
 
-        /// <summary>
-        /// Connection work currently counted by the teardown tracker. Exposed so tests can assert
-        /// that a failed or cancelled open released its count.
-        /// </summary>
+        /// <summary>Connection work currently counted by the teardown tracker.</summary>
         internal int InFlightOperations => _inFlightWork.InFlightOperations;
 
         /// <summary>Runs the bounded idle wait the teardown uses, without disposing the database.</summary>
@@ -82,25 +71,13 @@ public static class TestDatabaseHelper
 
         public async ValueTask DisposeAsync()
         {
-            // Close the tracker to new opens first. A detached task can reach its next query in the
-            // gap where the tracker observes idle (between two queries of the same operation, or
-            // after the renderer is disposed without awaiting its lifecycle): that open would then
-            // race the drop and context disposal below. Marking the tracker closing before the
-            // wait linearizes "in-flight and awaited" against "late and rejected": every counted
-            // open still finishes and is waited for, while any later open is refused by the
-            // interceptor before a connection enters Connecting. Components also cancel their
-            // detached work on Dispose, so the rejected path is a safety net.
+            // Refuse new opens before waiting, so a detached task cannot start one in the idle gap
+            // and race the drop and context disposal below.
             _inFlightWork.BeginClosing();
 
-            // Wait for any asynchronous database work the renderer started to finish before the
-            // database is torn down. Components now cancel their detached work on Dispose, so the
-            // wait normally observes no in-flight connection at all; it stays as a safety net for
-            // any detached query that still outlived its component. A bUnit test can finish while
-            // such work is still opening or using the shared context's connection. Dropping the
-            // database and disposing the context then races that work: PostgreSQL teardown can
-            // hang on the in-flight reader, and disposing the context while its connection is
-            // still opening throws "Can't close, connection is in state Connecting" (see AGENTS.md
-            // "UI tests").
+            // Wait for detached component queries that outlived the renderer: disposing the context
+            // while a connection is still opening throws "Can't close, connection is in state
+            // Connecting" (see AGENTS.md "UI tests").
             bool idle = await _inFlightWork.WaitForIdleAsync().ConfigureAwait(false);
 
             // Drop the database before disposing the context. Dropping it terminates the context's
@@ -115,40 +92,85 @@ public static class TestDatabaseHelper
             catch (InvalidOperationException exception)
                 when (!idle && exception.Message.Contains("Connecting", StringComparison.Ordinal))
             {
-                // The bounded idle wait expired with a connection still opening. Dropping the
-                // database above already terminated its backend connection; the local connection
-                // can still report "Connecting", which makes EF's close throw. Do not fail the
-                // test in teardown for a tracking gap that the wait could not resolve.
+                // The wait expired with a connection still opening; dropping the database already
+                // cut its backend, so do not fail the test on the local "Connecting" close error.
             }
         }
     }
 
     /// <summary>
-    /// Tracks asynchronous EF work in flight on the shared circuit context so test teardown can wait
-    /// for it. BUnit disposes the renderer without awaiting the component's unawaited database work,
-    /// and an open that is still in progress when the context is disposed makes Npgsql throw
-    /// "Can't close, connection is in state Connecting". The tracker counts connection opens and
-    /// releases on the terminal connection hooks, so <see cref="WaitForIdleAsync"/> returns once the
-    /// shared context has no connection work outstanding. <see cref="BeginClosing"/> closes the
-    /// tracker to new opens at the start of teardown so an open cannot start after the idle check
-    /// (the gap between two queries of a detached operation) and race the context disposal.
+    /// Wraps the tracker and any extra connection interceptors in one
+    /// <see cref="CompositeDbConnectionInterceptor"/> and passes all other interceptors through.
+    /// </summary>
+    internal static IInterceptor[] ComposeInterceptors(
+        SharedContextInFlightWorkTracker tracker,
+        IEnumerable<IInterceptor> extra
+    )
+    {
+        var connectionInterceptors = new List<IDbConnectionInterceptor> { tracker };
+        var otherInterceptors = new List<IInterceptor>();
+        foreach (IInterceptor interceptor in extra)
+        {
+            if (ReferenceEquals(interceptor, tracker))
+            {
+                continue;
+            }
+
+            if (interceptor is IDbConnectionInterceptor connectionInterceptor)
+            {
+                if (ImplementsOtherInterceptorInterface(connectionInterceptor))
+                {
+                    // The composite only forwards connection hooks; folding an interceptor that
+                    // also implements another hook interface would silently drop those hooks.
+                    throw new NotSupportedException(
+                        $"Interceptor {interceptor.GetType().Name} implements IDbConnectionInterceptor "
+                            + "together with another interceptor interface; the composite cannot forward "
+                            + "the other hooks. Register the hooks on separate interceptors."
+                    );
+                }
+
+                connectionInterceptors.Add(connectionInterceptor);
+            }
+            else
+            {
+                otherInterceptors.Add(interceptor);
+            }
+        }
+
+        var composed = new List<IInterceptor>
+        {
+            new CompositeDbConnectionInterceptor(connectionInterceptors),
+        };
+        composed.AddRange(otherInterceptors);
+        return composed.ToArray();
+    }
+
+    private static bool ImplementsOtherInterceptorInterface(IDbConnectionInterceptor interceptor)
+    {
+        foreach (Type implemented in interceptor.GetType().GetInterfaces())
+        {
+            if (
+                implemented != typeof(IDbConnectionInterceptor)
+                && implemented != typeof(IInterceptor)
+                && typeof(IInterceptor).IsAssignableFrom(implemented)
+            )
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Tracks connection work in flight on the shared test context so teardown can wait for it
+    /// before dropping the database. <see cref="BeginClosing"/> refuses new opens once teardown
+    /// starts.
     /// </summary>
     /// <remarks>
-    /// Both the synchronous and the asynchronous connection hooks are overridden, because EF's
-    /// dispatch is not symmetric: <c>RelationalConnectionDiagnosticsLogger.ConnectionCanceledAsync</c>
-    /// calls the synchronous <c>ConnectionCanceled</c> interceptor hook, while
-    /// <c>ConnectionClosedAsync</c> and <c>ConnectionFailedAsync</c> call their asynchronous hooks
-    /// (verified against Microsoft.EntityFrameworkCore.Relational 10.0.16). An open cancelled
-    /// mid-flight therefore only ever reached the synchronous hook; overriding only the
-    /// asynchronous pair leaked the count and made teardown burn the full bounded wait.
-    /// This relies on the tracker being the only <see cref="DbConnectionInterceptor"/> registered
-    /// on the context: with several, EF wraps them in a composite interceptor that in
-    /// Microsoft.EntityFrameworkCore.Relational 10.0.16 does not forward the cancellation hooks at
-    /// all (the test helper registers only this tracker; other test interceptors are command
-    /// interceptors or the UI helper's own database). The count is kept per connection so an extra
-    /// terminal hook on one connection (for example a path that dispatches both the synchronous and
-    /// the asynchronous cancellation hook) cannot decrement the count of another connection's
-    /// in-flight open.
+    /// Both sync and async hooks are overridden because EF 10.0.16 dispatches cancellation to the
+    /// synchronous <c>ConnectionCanceled</c> hook. Counting is per connection so a duplicate
+    /// terminal hook cannot release another connection's open.
     /// </remarks>
     internal sealed class SharedContextInFlightWorkTracker : DbConnectionInterceptor
     {
@@ -263,9 +285,8 @@ public static class TestDatabaseHelper
         }
 
         /// <summary>
-        /// Stops accepting new connection opens. Counted opens still finish and are waited for by
-        /// <see cref="WaitForIdleAsync"/>; an open that starts afterwards is rejected before the
-        /// underlying connection is touched.
+        /// Refuses new connection opens. Counted opens still finish and are waited for; an open
+        /// that starts afterwards is rejected before the connection is touched.
         /// </summary>
         internal void BeginClosing()
         {
@@ -281,9 +302,8 @@ public static class TestDatabaseHelper
             {
                 if (_closing)
                 {
-                    // Reject before EF touches the connection, so it never enters Connecting after
-                    // teardown started. The exception is the standard cancellation signal and
-                    // matches the cancellation paths the tracker already expects.
+                    // Refuse before EF touches the connection, so it never enters Connecting after
+                    // teardown started.
                     throw new OperationCanceledException(
                         "The shared test context is shutting down; no new database connection work "
                             + "may start."
@@ -307,9 +327,8 @@ public static class TestDatabaseHelper
             {
                 if (!_inFlightByConnection.TryGetValue(connection, out int count) || count == 0)
                 {
-                    // A terminal hook for an open this tracker never counted (for example a
-                    // synchronous open that completed before counting, or a duplicate hook for
-                    // the same open): keep the other connections' counts intact.
+                    // A terminal hook for an open this tracker never counted; keep other
+                    // connections' counts intact.
                     return;
                 }
 
@@ -332,9 +351,8 @@ public static class TestDatabaseHelper
         }
 
         /// <summary>
-        /// Waits until the shared context has no connection work in flight. Returns <c>false</c>
-        /// when the bounded wait expires (a tracking gap); the caller then proceeds with the
-        /// normal best-effort teardown instead of stalling the whole test run.
+        /// Waits until no connection work is in flight, or returns <c>false</c> when the bounded
+        /// wait expires.
         /// </summary>
         public async Task<bool> WaitForIdleAsync()
         {
@@ -364,6 +382,255 @@ public static class TestDatabaseHelper
             {
                 return false;
             }
+        }
+    }
+}
+
+/// <summary>
+/// Forwards every <see cref="IDbConnectionInterceptor"/> hook to an ordered list of children,
+/// including the connection-canceled hooks.
+/// </summary>
+/// <remarks>
+/// EF Core 10.0.16's own composite connection interceptor omits <c>ConnectionCanceled</c> and
+/// <c>ConnectionCanceledAsync</c>; registering this single composite with EF keeps the forwarding
+/// under our control.
+/// </remarks>
+internal sealed class CompositeDbConnectionInterceptor : DbConnectionInterceptor
+{
+    private readonly IDbConnectionInterceptor[] _children;
+
+    public CompositeDbConnectionInterceptor(IEnumerable<IDbConnectionInterceptor> children)
+    {
+        _children = new List<IDbConnectionInterceptor>(children).ToArray();
+    }
+
+    public override InterceptionResult<DbConnection> ConnectionCreating(
+        ConnectionCreatingEventData eventData,
+        InterceptionResult<DbConnection> result
+    )
+    {
+        foreach (IDbConnectionInterceptor child in _children)
+        {
+            result = child.ConnectionCreating(eventData, result);
+        }
+
+        return result;
+    }
+
+    public override DbConnection ConnectionCreated(
+        ConnectionCreatedEventData eventData,
+        DbConnection result
+    )
+    {
+        foreach (IDbConnectionInterceptor child in _children)
+        {
+            result = child.ConnectionCreated(eventData, result);
+        }
+
+        return result;
+    }
+
+    public override InterceptionResult ConnectionOpening(
+        DbConnection connection,
+        ConnectionEventData eventData,
+        InterceptionResult result
+    )
+    {
+        foreach (IDbConnectionInterceptor child in _children)
+        {
+            result = child.ConnectionOpening(connection, eventData, result);
+        }
+
+        return result;
+    }
+
+    public override async ValueTask<InterceptionResult> ConnectionOpeningAsync(
+        DbConnection connection,
+        ConnectionEventData eventData,
+        InterceptionResult result,
+        CancellationToken cancellationToken = default
+    )
+    {
+        foreach (IDbConnectionInterceptor child in _children)
+        {
+            result = await child
+                .ConnectionOpeningAsync(connection, eventData, result, cancellationToken)
+                .ConfigureAwait(false);
+        }
+
+        return result;
+    }
+
+    public override void ConnectionOpened(DbConnection connection, ConnectionEndEventData eventData)
+    {
+        foreach (IDbConnectionInterceptor child in _children)
+        {
+            child.ConnectionOpened(connection, eventData);
+        }
+    }
+
+    public override async Task ConnectionOpenedAsync(
+        DbConnection connection,
+        ConnectionEndEventData eventData,
+        CancellationToken cancellationToken = default
+    )
+    {
+        foreach (IDbConnectionInterceptor child in _children)
+        {
+            await child
+                .ConnectionOpenedAsync(connection, eventData, cancellationToken)
+                .ConfigureAwait(false);
+        }
+    }
+
+    public override InterceptionResult ConnectionClosing(
+        DbConnection connection,
+        ConnectionEventData eventData,
+        InterceptionResult result
+    )
+    {
+        foreach (IDbConnectionInterceptor child in _children)
+        {
+            result = child.ConnectionClosing(connection, eventData, result);
+        }
+
+        return result;
+    }
+
+    public override async ValueTask<InterceptionResult> ConnectionClosingAsync(
+        DbConnection connection,
+        ConnectionEventData eventData,
+        InterceptionResult result
+    )
+    {
+        foreach (IDbConnectionInterceptor child in _children)
+        {
+            result = await child
+                .ConnectionClosingAsync(connection, eventData, result)
+                .ConfigureAwait(false);
+        }
+
+        return result;
+    }
+
+    public override void ConnectionClosed(DbConnection connection, ConnectionEndEventData eventData)
+    {
+        foreach (IDbConnectionInterceptor child in _children)
+        {
+            child.ConnectionClosed(connection, eventData);
+        }
+    }
+
+    public override async Task ConnectionClosedAsync(
+        DbConnection connection,
+        ConnectionEndEventData eventData
+    )
+    {
+        foreach (IDbConnectionInterceptor child in _children)
+        {
+            await child.ConnectionClosedAsync(connection, eventData).ConfigureAwait(false);
+        }
+    }
+
+    public override InterceptionResult ConnectionDisposing(
+        DbConnection connection,
+        ConnectionEventData eventData,
+        InterceptionResult result
+    )
+    {
+        foreach (IDbConnectionInterceptor child in _children)
+        {
+            result = child.ConnectionDisposing(connection, eventData, result);
+        }
+
+        return result;
+    }
+
+    public override async ValueTask<InterceptionResult> ConnectionDisposingAsync(
+        DbConnection connection,
+        ConnectionEventData eventData,
+        InterceptionResult result
+    )
+    {
+        foreach (IDbConnectionInterceptor child in _children)
+        {
+            result = await child
+                .ConnectionDisposingAsync(connection, eventData, result)
+                .ConfigureAwait(false);
+        }
+
+        return result;
+    }
+
+    public override void ConnectionDisposed(
+        DbConnection connection,
+        ConnectionEndEventData eventData
+    )
+    {
+        foreach (IDbConnectionInterceptor child in _children)
+        {
+            child.ConnectionDisposed(connection, eventData);
+        }
+    }
+
+    public override async Task ConnectionDisposedAsync(
+        DbConnection connection,
+        ConnectionEndEventData eventData
+    )
+    {
+        foreach (IDbConnectionInterceptor child in _children)
+        {
+            await child.ConnectionDisposedAsync(connection, eventData).ConfigureAwait(false);
+        }
+    }
+
+    public override void ConnectionFailed(
+        DbConnection connection,
+        ConnectionErrorEventData eventData
+    )
+    {
+        foreach (IDbConnectionInterceptor child in _children)
+        {
+            child.ConnectionFailed(connection, eventData);
+        }
+    }
+
+    public override async Task ConnectionFailedAsync(
+        DbConnection connection,
+        ConnectionErrorEventData eventData,
+        CancellationToken cancellationToken = default
+    )
+    {
+        foreach (IDbConnectionInterceptor child in _children)
+        {
+            await child
+                .ConnectionFailedAsync(connection, eventData, cancellationToken)
+                .ConfigureAwait(false);
+        }
+    }
+
+    public override void ConnectionCanceled(
+        DbConnection connection,
+        ConnectionEndEventData eventData
+    )
+    {
+        foreach (IDbConnectionInterceptor child in _children)
+        {
+            child.ConnectionCanceled(connection, eventData);
+        }
+    }
+
+    public override async Task ConnectionCanceledAsync(
+        DbConnection connection,
+        ConnectionEndEventData eventData,
+        CancellationToken cancellationToken = default
+    )
+    {
+        foreach (IDbConnectionInterceptor child in _children)
+        {
+            await child
+                .ConnectionCanceledAsync(connection, eventData, cancellationToken)
+                .ConfigureAwait(false);
         }
     }
 }

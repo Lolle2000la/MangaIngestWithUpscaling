@@ -74,8 +74,7 @@ jobs:
           path: test-results/test-sqlite/
           retention-days: 7
           if-no-files-found: ignore
-      # Non-gating reporting: the script exits 0 even on missing/malformed TRX, and
-      # `|| true` covers a runner without $GITHUB_STEP_SUMMARY.
+      # Non-gating reporting: exits 0 even on bad TRX; `|| true` covers a missing step summary.
       - name: Summarise slowest tests
         if: always()
         run: python3 scripts/ci/slowest_tests.py test-results/test-sqlite --top 25 >> "$GITHUB_STEP_SUMMARY" || true
@@ -106,8 +105,7 @@ jobs:
           path: test-results/test-pg/
           retention-days: 7
           if-no-files-found: ignore
-      # Non-gating reporting: the script exits 0 even on missing/malformed TRX, and
-      # `|| true` covers a runner without $GITHUB_STEP_SUMMARY.
+      # Non-gating reporting: exits 0 even on bad TRX; `|| true` covers a missing step summary.
       - name: Summarise slowest tests
         if: always()
         run: python3 scripts/ci/slowest_tests.py test-results/test-pg --top 25 >> "$GITHUB_STEP_SUMMARY" || true
@@ -138,8 +136,7 @@ jobs:
           path: test-results/test-pg-ui/
           retention-days: 7
           if-no-files-found: ignore
-      # Non-gating reporting: the script exits 0 even on missing/malformed TRX, and
-      # `|| true` covers a runner without $GITHUB_STEP_SUMMARY.
+      # Non-gating reporting: exits 0 even on bad TRX; `|| true` covers a missing step summary.
       - name: Summarise slowest tests
         if: always()
         run: python3 scripts/ci/slowest_tests.py test-results/test-pg-ui --top 25 >> "$GITHUB_STEP_SUMMARY" || true

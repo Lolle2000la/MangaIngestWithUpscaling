@@ -14,17 +14,11 @@ FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble AS dotnet-runtime
 
 # Stage 1: Build service
 #
-# TARGETARCH is passed explicitly to every restore/publish (-a $TARGETARCH) so restore and publish
-# resolve the same RuntimeIdentifier: the csprojs pick the NetVips native package from the RID, so a
-# restore without it pulls the all-platform NetVips.Native metapackage and publish then has to run a
-# second, different restore graph.
+# TARGETARCH is passed to restore and publish so both resolve the same RuntimeIdentifier (the
+# csprojs pick the NetVips native package from the RID, so a mismatched restore runs twice).
 #
-# The NuGet global-packages folder is a BuildKit cache mount shared by restore and publish (same id
-# across stages), so the ~1.5 GB package folder is not written into image layers. When a restore RUN
-# is reused from the layer cache on a fresh runner the mount is empty; publish runs without
-# --no-restore, and NuGet re-downloads any package missing from the mount (it checks every expected
-# package file before considering the restore a no-op), so the cache repopulates even when the
-# restore layer was cached.
+# The NuGet global-packages folder is a BuildKit cache mount shared by restore and publish, keeping
+# it out of image layers; publish without --no-restore repopulates a cached-restore empty mount.
 FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0-noble AS build
 ARG BUILD_CONFIGURATION=Release
 ARG TARGETARCH
@@ -39,11 +33,7 @@ COPY ["src/MangaIngestWithUpscaling.Data.Postgres/MangaIngestWithUpscaling.Data.
 COPY ["tools/MangaIngestWithUpscaling.DbMigrator/MangaIngestWithUpscaling.DbMigrator.csproj", "tools/MangaIngestWithUpscaling.DbMigrator/"]
 RUN --mount=type=cache,id=nuget-packages,target=/root/.nuget/packages,sharing=locked dotnet restore "./src/MangaIngestWithUpscaling/MangaIngestWithUpscaling.csproj" -a $TARGETARCH -p:OnnxRuntimeFlavor=Cuda
 RUN --mount=type=cache,id=nuget-packages,target=/root/.nuget/packages,sharing=locked dotnet restore "./tools/MangaIngestWithUpscaling.DbMigrator/MangaIngestWithUpscaling.DbMigrator.csproj" -a $TARGETARCH -p:OnnxRuntimeFlavor=Cuda
-# Only the projects the app and migrator reference are copied, not the whole context. `.git` is
-# included because the SDK reads HEAD/refs/packed-refs (the only files .dockerignore lets through)
-# to stamp SourceRevisionId into AssemblyInformationalVersion. Its HEAD changes every commit, so the
-# layers from this COPY down (and the publish layer) invalidate per commit while the restore layer
-# above, keyed on the csproj files, stays cached.
+# Only the referenced projects are copied, not the whole context; `.git` is needed for SourceRevisionId.
 COPY ["src/MangaIngestWithUpscaling", "src/MangaIngestWithUpscaling"]
 COPY ["src/MangaIngestWithUpscaling.Shared", "src/MangaIngestWithUpscaling.Shared"]
 COPY ["src/MangaIngestWithUpscaling.Data", "src/MangaIngestWithUpscaling.Data"]
@@ -53,17 +43,12 @@ COPY ["tools/MangaIngestWithUpscaling.DbMigrator", "tools/MangaIngestWithUpscali
 COPY [".git", ".git"]
 WORKDIR "/src/src/MangaIngestWithUpscaling"
 
-# This stage is used to publish the service project to be copied to the final stage. There is no
-# separate `dotnet build`: its /app/build output was never consumed, and publish compiles anyway.
+# This stage publishes the service project; there is no separate `dotnet build` (publish compiles).
 FROM build AS publish
 ARG BUILD_CONFIGURATION=Release
 RUN --mount=type=cache,id=nuget-packages,target=/root/.nuget/packages,sharing=locked dotnet publish "./MangaIngestWithUpscaling.csproj" -c $BUILD_CONFIGURATION -a $TARGETARCH -o /app/publish /p:UseAppHost=false -p:OnnxRuntimeFlavor=Cuda
-# SQLite<->PostgreSQL migration CLI. It is framework-dependent (same runtime and shared deps as the
-# app), so publishing it into the same image adds only ~0.2 MB. It was once much larger because the
-# migrator csproj stripped the web app's bundled Python backend; that backend is gone, so the two
-# now overlap almost completely and `cp -rn` only adds the migrator entrypoint. Run it by overriding
-# the entrypoint, e.g.:
-#   docker run --rm --entrypoint dotnet <image> MangaIngestWithUpscaling.DbMigrator.dll <arguments>
+# SQLite<->PostgreSQL migration CLI (~0.2 MB); run it with --entrypoint dotnet <image>
+# MangaIngestWithUpscaling.DbMigrator.dll <arguments>.
 RUN --mount=type=cache,id=nuget-packages,target=/root/.nuget/packages,sharing=locked dotnet publish "/src/tools/MangaIngestWithUpscaling.DbMigrator/MangaIngestWithUpscaling.DbMigrator.csproj" -c $BUILD_CONFIGURATION -a $TARGETARCH -o /app/migrator /p:UseAppHost=false -p:OnnxRuntimeFlavor=Cuda
 RUN cp -rn /app/migrator/. /app/publish/
 

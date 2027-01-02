@@ -402,10 +402,8 @@ dotnet test --no-build --solution MangaIngestWithUpscaling.sln --filter-not-trai
 - Test databases are cloned from a schema template (see below), and the throwaway PostgreSQL
   container skips `initdb`'s fsync pass; avoid reintroducing per-test schema setup or durability
   work.
-- `--results-directory <dir> --report-xunit-trx` writes one TRX file per test assembly into
-  `<dir>`; `python3 scripts/ci/slowest_tests.py <dir>` summarises the slowest tests per assembly
-  from those files (`--top N` changes the list size). The PR test jobs in `dotnet.yml` run the
-  same script and append its output to the job summary.
+- `--results-directory <dir> --report-xunit-trx` writes TRX per assembly; `python3 scripts/ci/slowest_tests.py <dir>`
+  summarises the slowest tests (`--top N`). The PR test jobs in `dotnet.yml` append it to the job summary.
 
 ## Troubleshooting
 

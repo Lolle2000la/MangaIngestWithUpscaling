@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/ci/slowest_tests.py (stdlib unittest, no pytest).
+"""Unit tests for scripts/ci/slowest_tests.py.
 
-Run with:
-    python3 -m unittest discover -s scripts/ci -p 'test_*.py'
+Run with: python3 -m unittest discover -s scripts/ci -p 'test_*.py'
 """
 
 import contextlib
@@ -28,17 +27,8 @@ REAL_FIXTURE = os.path.join(HERE, "fixtures", "xunit_v3_sample.trx")
 def build_trx(tests, with_result_summary=False):
     """Build a TRX document shaped like real xUnit v3 output.
 
-    Each entry in `tests` is a dict with keys:
-      id          - UnitTest id / UnitTestResult testId
-      name        - UnitTestResult testName (full xUnit display name)
-      outcome     - Passed / Failed / NotExecuted
-      duration    - TimeSpan string, e.g. "00:00:01.5000000"
-      class_name  - TestMethod className
-      method      - TestMethod name
-      assembly    - assembly display name; used to build a DLL path for storage/codeBase
-      storage     - optional explicit UnitTest storage attribute (overrides assembly)
-      code_base   - optional explicit TestMethod codeBase attribute
-      no_method   - when True, omit the TestMethod element entirely
+    Each `tests` dict supplies id/name/outcome/duration/class_name/method/assembly,
+    plus optional storage, code_base and no_method.
     """
     definitions = []
     results = []
@@ -108,8 +98,7 @@ def method_sequence(output):
 
 class DurationParsingTests(unittest.TestCase):
     def test_parses_timespan_formats(self):
-        # Catches a duration parser that mis-handles the fractional part, the day
-        # prefix, or the missing-fraction case.
+        # Catches mis-parsing of fractional parts, the day prefix, or no fraction.
         self.assertAlmostEqual(st.parse_duration("00:00:00.0930000"), 0.093)
         self.assertAlmostEqual(st.parse_duration("00:00:09.3810000"), 9.381)
         self.assertEqual(st.parse_duration("00:00:02"), 2.0)
@@ -130,8 +119,7 @@ class DurationParsingTests(unittest.TestCase):
 
 class OutcomeTests(unittest.TestCase):
     def test_normalize_outcome(self):
-        # xUnit v3 reports skipped tests as NotExecuted; a mapper that forgets this
-        # would hide skips in the totals.
+        # xUnit v3 reports skipped tests as NotExecuted.
         self.assertEqual(st.normalize_outcome("Passed"), "passed")
         self.assertEqual(st.normalize_outcome("Failed"), "failed")
         self.assertEqual(st.normalize_outcome("NotExecuted"), "skipped")
@@ -196,8 +184,7 @@ class GroupingTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
 
     def test_grouping_by_assembly_across_files(self):
-        # File 1 carries two assemblies, file 2 a third: grouping must follow the
-        # TRX storage/codeBase, not the file it came from.
+        # Grouping follows TRX storage/codeBase, not the file.
         file1 = [
             {"id": "b1", "name": "B.Tests.X.Slow", "outcome": "Passed", "duration": "00:00:02.0000000",
              "class_name": "B.Tests.X", "method": "Slow", "assembly": "B.Tests"},
@@ -262,8 +249,7 @@ class ExtractionTests(unittest.TestCase):
         self.assertEqual(row[2], "Do_Thing(arg: 1)")  # theory parameters stay visible
 
     def test_fallback_without_test_method(self):
-        # Some TRX writers omit TestMethod; the class/method must still come from the
-        # testName instead of collapsing to "?".
+        # Without TestMethod, class/method fall back to testName instead of "?".
         tests = [
             {"id": "t1", "name": "Ns.Other.Class.Method_Name", "outcome": "Passed",
              "duration": "00:00:01.0000000", "assembly": "T.Tests", "no_method": True},
@@ -293,8 +279,7 @@ class DeduplicationTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
 
     def test_same_test_id_keeps_slowest_attempt(self):
-        # A retried test reported twice under one testId must count once, with the
-        # slowest attempt's duration.
+        # A retry under one testId counts once, with the slowest attempt's duration.
         tests = [
             {"id": "same", "name": "A.Tests.C.T", "outcome": "Failed", "duration": "00:00:00.5000000",
              "class_name": "A.Tests.C", "method": "T", "assembly": "A.Tests"},
@@ -308,9 +293,7 @@ class DeduplicationTests(unittest.TestCase):
         self.assertEqual(len(table_rows(out)), 1)
 
     def test_distinct_theory_rows_sharing_a_name_stay_separate(self):
-        # Regression: xUnit theory rows can share an identical testName (e.g. two
-        # argument values rendering the same display name) while carrying distinct
-        # testIds. Deduping by name would silently drop real test executions.
+        # Theory rows sharing a testName but with distinct testIds must not merge.
         tests = [
             {"id": "row-1", "name": "A.Tests.C.T(value: Auto)", "outcome": "Passed",
              "duration": "00:00:01.0000000", "class_name": "A.Tests.C", "method": "T",
@@ -360,8 +343,7 @@ class NonFatalTests(unittest.TestCase):
 
 class RealShapedFixtureTests(unittest.TestCase):
     def test_realistic_trx_end_to_end(self):
-        # Mirrors a real xUnit v3 TRX: ResultSummary counters, storage attribute,
-        # adapterTypeName, parameterised testName, seven-digit TimeSpan durations.
+        # Shaped like real xUnit v3 TRX: summary counters, adapterTypeName, params.
         tests = [
             {"id": "a8516d2f-a4dd-4537-8b17-08031468fdf9",
              "name": "MangaIngestWithUpscaling.Tests.Services.X.SlowTests.Slow_One",
@@ -397,12 +379,7 @@ class RealShapedFixtureTests(unittest.TestCase):
 
 
 class CommittedRealTrxFixtureTests(unittest.TestCase):
-    """Pin the parser against a fixture trimmed from a real xUnit v3 TRX run.
-
-    `build_trx()` below encodes this script's assumptions about the TRX shape; only a
-    real producer's file can catch an assumption that does not match xUnit v3 (a
-    different attribute, nesting or outcome spelling).
-    """
+    """Pin the parser against a fixture trimmed from a real xUnit v3 TRX run."""
 
     def test_real_fixture_parses_into_exact_records(self):
         records = st.extract_records(REAL_FIXTURE)
@@ -467,8 +444,7 @@ class CommittedRealTrxFixtureTests(unittest.TestCase):
         self.assertEqual(rows[2][2], rows[3][2].replace("950", "800"))
 
     def test_real_fixture_parses_the_not_executed_output_block(self):
-        # The skipped test carries <Output><StdOut>…</StdOut></Output>; the parser must
-        # still read that UnitTestResult (a child element, not a self-closing one).
+        # The skipped result has a child element, not a self-closing tag.
         records = st.extract_records(REAL_FIXTURE)
         key, record = records[-1]
         self.assertEqual(key[1], "46afd9ab-8e66-4d61-93fe-79efb1f0f4df")
@@ -478,10 +454,8 @@ class CommittedRealTrxFixtureTests(unittest.TestCase):
 
 class MarkdownEscapingTests(unittest.TestCase):
     def test_pipes_and_line_breaks_cannot_break_the_table(self):
-        # A theory parameter carrying `|` or a line break must stay inside its cell;
-        # unescaped, `|` adds columns and a newline splits the row in the rendered
-        # $GITHUB_STEP_SUMMARY table. XML character references keep the newline/tab
-        # through the XML parser (literal ones would be normalised to spaces).
+        # `|` and newlines in a parameter must stay inside the table cell; XML
+        # character references keep the newline/tab through the parser.
         trx = (
             f'<TestRun xmlns="{TRX_NS}"><TestDefinitions>'
             '<UnitTest id="e1" name="Ns.Cl|ass.Theory(param: &quot;a|b&quot;)" '
@@ -530,8 +504,7 @@ class OtherOutcomeTests(unittest.TestCase):
         write_trx(self.dir, "other.trx", build_trx(tests))
 
     def test_other_outcomes_are_counted_in_the_markdown_header(self):
-        # Catches outcomes outside Passed/Failed/NotExecuted disappearing from the
-        # totals: an `Error` must not be reported only as "0 failed".
+        # Outcomes outside Passed/Failed/NotExecuted must appear as `other`.
         code, out = run_main(self.dir)
         self.assertEqual(code, 0)
         self.assertIn("5 tests, 5.00 s total, 0 failed, 0 skipped, 4 other", out)

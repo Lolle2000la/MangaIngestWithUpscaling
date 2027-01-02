@@ -783,15 +783,13 @@ public class EditMangaTaskSaveTests : BunitContext
         );
         await ReleaseMangaLockAsync(task);
 
-        // The release drops the lock and renders, then starts the detached reload gated on the
-        // circuit context. Wait until its query is in flight before disposing the component.
+        // Wait until the detached reload query is in flight before disposing.
         await gate.Started.WaitAsync(TimeSpan.FromSeconds(10), ct);
         Assert.Equal(1, _interceptor.ActiveQueries);
 
         await DisposeComponentsAsync();
 
-        // The reload query must observe the component's disposal cancellation instead of
-        // outliving the renderer and racing the shared context's teardown.
+        // The reload query must observe the disposal cancellation instead of outliving the renderer.
         await gate.Canceled.WaitAsync(TimeSpan.FromSeconds(10), ct);
         for (int attempt = 0; attempt < 200 && _interceptor.ActiveQueries > 0; attempt++)
         {
@@ -1138,8 +1136,7 @@ public class EditMangaTaskSaveTests : BunitContext
         IRenderedComponent<EditManga> component = RenderEditManga();
         await SetMergeChapterPartsAsync(component, true);
 
-        // Hold the save's UPDATE in flight, then dispose the renderer while it is running: an
-        // interactive save must not observe the component's disposal token.
+        // Dispose while the save's UPDATE is in flight: an interactive save must not be cancelled.
         QueryGate gate = _interceptor.Block(c =>
             c.CommandText.Contains("UPDATE", StringComparison.OrdinalIgnoreCase)
             && c.CommandText.Contains("MangaSeries", StringComparison.OrdinalIgnoreCase)

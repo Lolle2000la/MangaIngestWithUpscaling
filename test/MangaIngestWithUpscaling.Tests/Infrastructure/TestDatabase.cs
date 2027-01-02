@@ -189,9 +189,7 @@ public static class TestDatabaseFactory
             await PostgresTemplateDatabase
                 .EnsureCreatedAsync(baseConnectionString)
                 .ConfigureAwait(false);
-            // Created after the template build, whose ClearAllPools would otherwise drop this
-            // pool. Reusing one pooled data source for the admin database avoids opening a fresh
-            // physical connection for every test database create and drop.
+            // Created after the template build, whose ClearAllPools would drop it.
             NpgsqlDataSource adminDataSource = NpgsqlDataSource.Create(baseConnectionString);
             return new PostgresTestServer(container, baseConnectionString, adminDataSource);
         }
@@ -681,9 +679,7 @@ public sealed class TestDatabase : IAsyncDisposable
 
         async Task Dispose(CancellationToken token)
         {
-            // A database that was never provisioned has nothing to drop: skip the pool clear and
-            // the admin checkout/round-trip entirely. DisposeAsync holds the init lock, so a
-            // provision cannot race this read.
+            // Never provisioned: nothing to drop (DisposeAsync holds the init lock).
             if (database is { IsProvisioned: false })
             {
                 return;
@@ -731,9 +727,7 @@ public sealed class TestDatabase : IAsyncDisposable
     )
     {
         const int maxAttempts = 3;
-        // FILE_COPY copies the template's files at the filesystem level instead of streaming the
-        // template through the WAL as WAL_LOG does (the PostgreSQL 15+ default), which is a large
-        // part of the clone cost for a schema template.
+        // FILE_COPY clones the template at filesystem level instead of streaming it through the WAL.
         string createSql = templateDatabaseName is null
             ? $"CREATE DATABASE \"{databaseName}\""
             : $"CREATE DATABASE \"{databaseName}\" TEMPLATE \"{templateDatabaseName}\" STRATEGY = FILE_COPY";

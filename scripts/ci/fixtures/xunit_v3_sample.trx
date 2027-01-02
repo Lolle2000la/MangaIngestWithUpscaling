@@ -1,11 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Trimmed from a real `dotnet test` run that used the report-xunit-trx option
-     (xUnit v3 4.0.4, test/MangaIngestWithUpscaling.Tests.UI, 2027-01-01): five of the
-     301 UnitTestResult/UnitTest pairs, copied verbatim except for the build paths
-     (rewritten to /home/runner/work/...) and the runner identity (TestRun runUser/name,
-     normalised to ci), with ResultSummary counters adjusted to the kept subset.
-     TestMethod/@adapterTypeName repeating TestRun/@id as its executor GUID is what
-     xUnit v3 4.0.4 itself emitted, not a trimming artefact. -->
+<!-- Trimmed real xUnit v3 4.0.4 TRX sample (report-xunit-trx): five tests, build paths
+     and runner identity rewritten to CI values, counters adjusted to the kept subset. -->
 <TestRun id="01fc455a-7cb6-4a7d-b7b0-6e543aabb8c3" name="ci@unknown 2027-01-01T23:19:26.8980902+00:00" runUser="ci" xmlns="http://microsoft.com/schemas/VisualStudio/TeamTest/2010">
 <Times creation="2027-01-01T23:19:26.8980902+00:00" queuing="2027-01-01T23:19:26.8980902+00:00" start="2027-01-01T23:19:26.8980902+00:00" finish="2027-01-01T23:19:40.8857005+00:00" />
 <TestSettings name="default" id="6c4d5628-128d-4c3b-a1a4-ab366a4594ad" />

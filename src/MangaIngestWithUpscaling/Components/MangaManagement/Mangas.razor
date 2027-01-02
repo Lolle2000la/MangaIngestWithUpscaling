@@ -203,10 +203,8 @@
     // not marshal work into the dead circuit.
     private volatile bool _disposed;
 
-    // Cancelled by Dispose so detached work this component started (lock-triggered table
-    // reloads, row-edit restores) and any query already running under it stop instead of
-    // outliving the renderer. BUnit disposes the renderer without awaiting detached tasks, so
-    // without this the shared context's connection stays in flight into test teardown.
+    // Cancelled by Dispose so detached row-edit work and queries stop with the component
+    // instead of outliving the renderer into teardown.
     private readonly CancellationTokenSource _disposeCts = new();
 
     [Parameter]
@@ -404,9 +402,8 @@
             return Task.FromResult(EmptyTable());
         }
 
-        // Link the table's own token with the component's disposal token so a load that is still
-        // in flight when the renderer is disposed cancels at EF/Npgsql instead of outliving the
-        // component and racing the test teardown.
+        // Link disposal so a load still in flight cancels at EF instead of outliving the
+        // component.
         CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(
             cancellationToken,
             _disposeCts.Token
@@ -1136,7 +1133,9 @@
         }
         catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
         {
-            // The component was disposed before the queued restore acquired the gate.
+            // Disposed before the restore acquired the gate: discard the row's dirty state
+            // without the disposal token so it cannot persist on a later unrelated save.
+            await DiscardRowEditTrackedStateAsync(session.Manga);
         }
         catch (Exception e)
         {
@@ -1434,6 +1433,20 @@
 
     private void DetachDeletedRow(Manga manga, EntityEntry<Manga> entry)
     {
+        DetachRowGraph(manga, entry);
+
+        foreach (Manga selected in selectedMangas
+            .Where(selected => ReferenceEquals(selected, manga) || selected.Id == manga.Id)
+            .ToList())
+        {
+            selectedMangas.Remove(selected);
+        }
+    }
+
+    // Detaches the tracked Manga and its related entries so a stale edit cannot persist on the
+    // shared context.
+    private void DetachRowGraph(Manga manga, EntityEntry<Manga> entry)
+    {
         foreach (
             EntityEntry<MangaAlternativeTitle> titleEntry in DbContext
                 .ChangeTracker.Entries<MangaAlternativeTitle>()
@@ -1474,12 +1487,36 @@
         {
             entry.State = EntityState.Detached;
         }
+    }
 
-        foreach (Manga selected in selectedMangas
-            .Where(selected => ReferenceEquals(selected, manga) || selected.Id == manga.Id)
-            .ToList())
+    private void TryDiscardRowEditTrackedState(Manga manga)
+    {
+        try
         {
-            selectedMangas.Remove(selected);
+            EntityEntry<Manga> entry = DbContext.Entry(manga);
+            DetachRowGraph(manga, entry);
+        }
+        catch (ObjectDisposedException) { }
+        catch (InvalidOperationException e)
+        {
+            Logger.LogWarning(e, "Failed to discard row edit state for manga {MangaId}", manga.Id);
+        }
+    }
+
+    private async Task DiscardRowEditTrackedStateAsync(Manga manga)
+    {
+        try
+        {
+            await _dbGate.RunDetachedAsync(() =>
+            {
+                TryDiscardRowEditTrackedState(manga);
+                return Task.CompletedTask;
+            });
+        }
+        catch (ObjectDisposedException) { }
+        catch (InvalidOperationException e)
+        {
+            Logger.LogWarning(e, "Failed to discard row edit state for manga {MangaId}", manga.Id);
         }
     }
 
@@ -1523,9 +1560,8 @@
             // the persisted old value: the rename runs as a background task and must not write
             // the title inline. Saved non-title edits then survive a declined merge, a failed
             // prompt or a rejected enqueue. A failed save must not queue the rename at all.
-            // The commit is user-initiated, so neither the pre-save nor the prompt observes the
-            // component's disposal token: navigating away must not abandon a save mid-flight or
-            // drop the queued rename after the other edits were persisted.
+            // User-initiated: navigating away must not abandon the pre-save or the queued rename,
+            // so neither this call nor the prompt observes the disposal token.
             RowCommitPreSaveOutcome preSave = await _dbGate.RunAsync(
                 () => OnCommitEditPreSaveAsync(manga, session, draftTitle)
             );
@@ -1574,12 +1610,8 @@
         }
         catch (Exception e)
         {
-            // A real failure (including a cancellation raised by the collision service) must
-            // still attempt to reconcile the tracked row against the persisted state. Only the
-            // commit's interactive work (pre-save and collision preflight) ignores the disposal
-            // token so navigating away cannot abandon a save; the detached cleanup reconcile
-            // still uses the disposal token and stops with the component, whose reloaded
-            // persisted row is then the authority.
+            // Failure recovery must still reconcile the tracked row; only the interactive save
+            // and preflight ignore disposal, so this cleanup stops with the component.
             await CleanupFailedRowEditAsync(session);
             if (!_disposed)
             {
@@ -1609,17 +1641,27 @@
                     // Reconcile even when a newer session replaced this one while the failed commit
                     // was awaiting preflight: the row may still carry the failed edit's field values,
                     // and leaving them dirty would persist on the next unrelated save.
-                    await ReconcileRowEditWithPersistedStateAsync(
-                        session,
-                        cancellationToken: _disposeCts.Token
-                    );
+                    try
+                    {
+                        await ReconcileRowEditWithPersistedStateAsync(
+                            session,
+                            cancellationToken: _disposeCts.Token
+                        );
+                    }
+                    catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
+                    {
+                        // Disposal cancelled the reconcile: discard the tracked state while the
+                        // gate is still held so no stale edit survives on the shared context.
+                        TryDiscardRowEditTrackedState(session.Manga);
+                    }
                 },
                 _disposeCts.Token
             );
         }
         catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
         {
-            // The component was disposed before the cleanup could acquire the gate.
+            // Disposed before the gate was acquired: discard without the disposal token.
+            await DiscardRowEditTrackedStateAsync(session.Manga);
         }
         catch (Exception e)
         {
@@ -1686,8 +1728,8 @@
 
             try
             {
-                // User-initiated save: it must persist (or roll back) and run its failure
-                // cleanup regardless of component disposal, so it never observes a disposal token.
+                // User-initiated: never observe the disposal token so navigating away cannot
+                // abandon the save.
                 await DbContext.SaveChangesAsync(CancellationToken.None);
                 RecordRowFullSave(manga.Id);
             }
@@ -1695,11 +1737,8 @@
             {
                 Snackbar.Add($"Error: {e.Message}", Severity.Error);
                 Logger.LogError(e, Loc["Error_Saving"], manga.Id);
-                // A failed save must not queue the rename: reconcile the tracked state against
-                // the persisted row so no dirty mutation from this edit is left behind. The
-                // reconcile is interactive failure recovery on the shared context, not detached
-                // cleanup, so it runs unconditionally (a disposal token here could leave the row
-                // dirty for the next unrelated SaveChangesAsync).
+                // A failed save must not queue the rename: reconcile unconditionally so the row
+                // cannot be left dirty for the next unrelated SaveChangesAsync.
                 await ReconcileRowEditWithPersistedStateAsync(
                     session,
                     cancellationToken: CancellationToken.None
@@ -1709,10 +1748,8 @@
 
             if (!IsCurrentRowEditSession(session) && HasActiveRowEditSession(manga.Id))
             {
-                // A new edit began on the same row while this commit was saving: move that
-                // session's baseline onto the committed persisted state without discarding
-                // edits the user made in the newer editor. Like the save, this is not detached
-                // cleanup and must not be skipped on disposal.
+                // A new edit began during the save: move its baseline onto the committed state
+                // without discarding its edits, and do not skip this on disposal.
                 await ReconcileRowEditWithPersistedStateAsync(
                     session,
                     cancellationToken: CancellationToken.None
@@ -1757,10 +1794,8 @@
     public void Dispose()
     {
         _disposed = true;
-        // Cancel any detached database work this component started (a lock-triggered table
-        // reload, a queued row-edit restore) so its query/connection stops with the component
-        // instead of staying in flight into the renderer teardown. The source is deliberately not
-        // disposed: a concurrent table load may still link to its token.
+        // Cancel detached row-edit work and queries so they stop with the component; the
+        // source is not disposed because a concurrent table load may still link to its token.
         _disposeCts.Cancel();
         NavigationManager.LocationChanged -= OnLocationChanged;
         disposables.Dispose();

@@ -1,22 +1,9 @@
 #!/usr/bin/env python3
-"""Print a compact summary of the slowest tests from TRX result files.
-
-`dotnet test --results-directory <dir> --report-xunit-trx` drops one TRX file per
-test assembly into <dir>. This script walks a results directory (or explicit file
-paths), joins each `UnitTestResult` back to its `UnitTest`/`TestMethod` definition
-(by `testId`) to recover the class name and assembly, and prints — per assembly —
-the totals and the N slowest tests as a compact markdown block, ready to append to
-`$GITHUB_STEP_SUMMARY`.
-
-Deliberately non-fatal: a missing/empty directory or an unreadable/malformed TRX
-produces a short note and the script still exits 0, so the CI step that runs it can
-never fail the job. Output is capped well below the ~1 MB GitHub step-summary limit.
+"""Print the slowest tests from TRX result files, per test assembly.
 
 Usage:
     python3 scripts/ci/slowest_tests.py <results-dir> [more dirs or .trx files] \
         [--top N] [--format markdown|plain]
-
-Stdlib only; no third-party dependencies.
 """
 
 import argparse
@@ -36,10 +23,7 @@ class TrxError(Exception):
 
 
 def parse_duration(text):
-    """Parse a .NET TimeSpan duration ('[-][d.]hh:mm:ss[.fffffff]') into seconds.
-
-    Returns None when the value is missing or malformed; callers treat that as 0.
-    """
+    """Parse a .NET TimeSpan ('[-][d.]hh:mm:ss[.fffffff]') into seconds; None if malformed."""
     if not text:
         return None
     s = text.strip()
@@ -50,9 +34,8 @@ def parse_duration(text):
         s = s[1:]
     days = 0
     head, sep, rest = s.partition(".")
-    # A "." starts the day prefix only when the part before it has no ":" — in
-    # "hh:mm:ss.fffffff" the part before the "." contains a ":", so this never eats
-    # the fractional seconds.
+    # A "." starts the day prefix only when the part before it has no ":" (so it
+    # never eats the fractional seconds of "hh:mm:ss.fffffff").
     if sep and ":" not in head:
         try:
             days = int(head)
@@ -81,10 +64,7 @@ def format_duration(seconds):
 
 
 def normalize_outcome(outcome):
-    """Map a TRX outcome onto passed/failed/skipped/other.
-
-    xUnit v3 reports skipped tests as `NotExecuted`.
-    """
+    """Map a TRX outcome onto passed/failed/skipped/other (`NotExecuted` is skipped)."""
     o = (outcome or "").strip().lower()
     if o == "passed":
         return "passed"
@@ -117,11 +97,7 @@ def _flatten(value):
 
 
 def escape_markdown_cell(value):
-    """Render a value safely inside a markdown table cell.
-
-    A bare `|` would split the row into extra columns and a newline would end the
-    row, so both are neutralised; `<`/`>`/`&` are entity-escaped as before.
-    """
+    """Escape a value for a markdown table cell (`|` and newlines would break the row)."""
     return escape(_flatten(value)).replace("|", "\\|")
 
 
@@ -138,19 +114,14 @@ class Record:
 
     @property
     def outcome_label(self):
-        """Display form of the outcome.
-
-        Outcomes outside passed/failed/skipped keep their raw TRX name (error,
-        timeout, aborted, inconclusive, …) so the table shows what happened even
-        though they are counted together as `other`.
-        """
+        """Display outcome; outcomes counted as `other` keep their raw TRX name."""
         if self.outcome == "other" and self.raw_outcome:
             return self.raw_outcome.lower()
         return self.outcome
 
 
 def extract_records(path):
-    """Parse one TRX file into ([(key, Record), ...]), where key dedupes retries.
+    """Parse one TRX file into [(key, Record), ...]; key dedupes retries.
 
     Raises TrxError when the file is unreadable or malformed.
     """
@@ -161,8 +132,7 @@ def extract_records(path):
     except OSError as exc:
         raise TrxError(f"unreadable: {exc}") from exc
 
-    # UnitTest definitions live under TestDefinitions and carry the metadata the
-    # results lack: className/codeBase on TestMethod, the assembly path on `storage`.
+    # UnitTest definitions carry the class/assembly metadata the results lack.
     definitions = {}
     for element in root.iter():
         if _local_name(element.tag) != "UnitTest":
@@ -215,21 +185,19 @@ def extract_records(path):
             normalize_outcome(raw_outcome),
             raw_outcome,
         )
-        # Key on testId (the per-execution identity in xUnit TRX) so retries of one
-        # test merge, while distinct theory rows that happen to share a display name
-        # stay separate; testName is only the fallback when testId is missing.
+        # Key on testId so retries merge while distinct theory rows sharing a display
+        # name stay separate; testName is only the fallback when testId is missing.
         key = (record.assembly, test_id or test_name or "")
         records.append((key, record))
     return records
 
 
 def collect_records(inputs):
-    """Expand directories/files, parse every TRX, and group the records by assembly.
+    """Expand inputs, parse each TRX and group the records by assembly.
 
-    Prints a short note for any input that could not be used (missing path, empty
-    directory, malformed TRX) instead of failing. Returns groups, which maps an
-    assembly name to {key: Record}. TRX elements are matched by local name, so a
-    file written without the standard TRX namespace still parses.
+    Unusable inputs (missing path, empty directory, malformed TRX) print a note
+    instead of failing. Tags are matched by local name, so a file without the
+    standard TRX namespace still parses.
     """
     files = []
     for path in inputs:

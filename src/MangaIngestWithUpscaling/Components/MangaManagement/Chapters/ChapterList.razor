@@ -286,9 +286,7 @@
     private CancellationTokenSource? _integrityGeneration;
     private volatile bool _disposed;
 
-    // Cancelled by Dispose so detached lifecycle reads this component started stop at EF instead
-    // of outliving the renderer and racing the shared context's teardown. User-initiated
-    // mutations (merge, revert, rename, save) deliberately do not take this token.
+    // Lifecycle reads take this token; user-initiated mutations deliberately do not.
     private readonly CancellationTokenSource _disposeCts = new();
     private int _activeIntegrityGenerations;
     private TaskCompletionSource? _integrityGenerationsCompleted;
@@ -1233,7 +1231,7 @@
         EnsureChaptersBound();
 
         // Force initial cache update and UI state refresh to ensure merge buttons appear
-        await ForceUpdateMergePossibilitiesAsync();
+        await ForceUpdateMergePossibilitiesAsync(cancellationToken);
     }
 
     private void EnsureChaptersBound()
@@ -1511,7 +1509,7 @@
                     await LoadChapters(cancellationToken);
                     cancellationToken.ThrowIfCancellationRequested();
                     InvalidateMergePossibilitiesCache();
-                    await UpdateMergePossibilitiesAsync();
+                    await UpdateMergePossibilitiesAsync(cancellationToken);
                     StateHasChanged();
                 }, cancellationToken));
             }
@@ -1631,9 +1629,7 @@
         }
         catch (ObjectDisposedException) { }
 
-        // Cancel queued/running lifecycle reads and let them unwind before the renderer and shared
-        // context are torn down. The source is deliberately not disposed: a query already holding
-        // its token may still be unwinding.
+        // Not disposed: a query already holding the token may still be unwinding.
         _disposeCts.Cancel();
     }
 
@@ -1709,7 +1705,7 @@
                 cancellationToken.ThrowIfCancellationRequested();
 
                 // Check if this chapter is a merged chapter
-                var isMerged = await ChapterMergeRevertService.CanRevertChapterAsync(chapter);
+                var isMerged = await ChapterMergeRevertService.CanRevertChapterAsync(chapter, cancellationToken);
 
                 Logger.LogDebug("LoadChapters: Chapter {FileName} (ID: {ChapterId}) - IsMerged: {IsMerged}",
                     chapter.FileName, chapter.Id, isMerged);
@@ -1792,15 +1788,15 @@
         Logger.LogDebug("InvalidateMergePossibilitiesCache: Cache invalidated for manga {MangaId}", Manga?.Id);
     }
 
-    private async Task ForceUpdateMergePossibilitiesAsync()
+    private async Task ForceUpdateMergePossibilitiesAsync(CancellationToken cancellationToken = default)
     {
         Logger.LogDebug("ForceUpdateMergePossibilitiesAsync: Forcing cache update for manga {MangaId}", Manga?.Id);
         InvalidateMergePossibilitiesCache();
-        await UpdateMergePossibilitiesAsync();
+        await UpdateMergePossibilitiesAsync(cancellationToken);
         StateHasChanged();
     }
 
-    private async Task UpdateMergePossibilitiesAsync()
+    private async Task UpdateMergePossibilitiesAsync(CancellationToken cancellationToken = default)
     {
         if (DateTime.UtcNow - _lastMergePossibilitiesUpdate < _mergePossibilitiesCacheTimeout)
         {
@@ -1829,7 +1825,7 @@
                 Logger.LogDebug("UpdateMergePossibilitiesAsync: Calling GetPossibleMergeActionsAsync with {ChapterCount} chapters",
                     allChapters.Count);
                 _cachedMergePossibilities = await ChapterMergeCoordinator.GetPossibleMergeActionsAsync(allChapters,
-                    includeLatestChapters: true);
+                    includeLatestChapters: true, cancellationToken);
 
                 Logger.LogDebug("Updated merge possibilities cache: {NewMergeGroups} new merge groups, {AdditionsToExisting} additions to existing, HasAnyMergePossibilities: {HasAny}",
                     _cachedMergePossibilities.NewMergeGroups.Count, _cachedMergePossibilities.AdditionsToExistingMerged.Count,
@@ -1855,6 +1851,10 @@
             }
 
             _lastMergePossibilitiesUpdate = DateTime.UtcNow;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
         }
         catch (Exception ex)
         {

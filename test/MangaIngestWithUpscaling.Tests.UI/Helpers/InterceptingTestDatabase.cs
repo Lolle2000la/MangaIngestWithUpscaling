@@ -62,9 +62,7 @@ internal sealed class InterceptingTestDatabase : IAsyncDisposable
 }
 
 /// <summary>
-/// DbCommand interceptor that can hold matching reader queries or non-query write commands until
-/// a gate is released, and can throw for unexpected queries so a test fails loudly if a component
-/// starts querying.
+/// DbCommand interceptor that holds matching queries or writes on a gate and can throw on unexpected queries.
 /// </summary>
 internal sealed class BlockingQueryInterceptor : DbCommandInterceptor
 {
@@ -83,16 +81,10 @@ internal sealed class BlockingQueryInterceptor : DbCommandInterceptor
 
     public int QueryCount => Volatile.Read(ref _queryCount);
 
-    /// <summary>
-    /// Reader or non-query interceptions currently between entry and exit of their executing hook.
-    /// </summary>
+    /// <summary>Reader or non-query interceptions currently in flight.</summary>
     public int ActiveQueries => Volatile.Read(ref _activeQueries);
 
-    /// <summary>
-    /// Highest number of reader and non-query interceptions that overlapped at the same time. It
-    /// stays 1 when a serialization gate keeps the second operation from starting until the first
-    /// finishes.
-    /// </summary>
+    /// <summary>Highest number of reader and non-query interceptions that overlapped at once.</summary>
     public int MaxConcurrentQueries => Volatile.Read(ref _maxConcurrentQueries);
 
     public IReadOnlyList<string> CommandTexts
@@ -116,10 +108,7 @@ internal sealed class BlockingQueryInterceptor : DbCommandInterceptor
         }
     }
 
-    /// <summary>
-    /// Holds the first reader query or non-query command matching <paramref name="predicate" />
-    /// until the returned gate is released.
-    /// </summary>
+    /// <summary>Holds the first matching query or non-query command until the returned gate is released.</summary>
     public QueryGate Block(Func<DbCommand, bool> predicate)
     {
         var gate = new QueryGate(predicate);
@@ -281,10 +270,7 @@ internal sealed class QueryGate
 
     public Task Started => _started.Task;
 
-    /// <summary>
-    /// Completes when the query waiting on this gate observes its cancellation token, proving the
-    /// token was linked through to the database call rather than the wait being left dangling.
-    /// </summary>
+    /// <summary>Completes when the waiting query observes its cancellation token.</summary>
     public Task Canceled => _canceled.Task;
 
     public void Release() => _released.TrySetResult(true);
