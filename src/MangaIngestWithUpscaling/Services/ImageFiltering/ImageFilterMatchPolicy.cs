@@ -12,7 +12,10 @@ namespace MangaIngestWithUpscaling.Services.ImageFiltering;
 /// </summary>
 /// <remarks>
 /// Exact MD5 (<c>ContentHash</c>) matching is unconditional and is always checked before the
-/// perceptual check. Only the perceptual fallback is gated here.
+/// perceptual checks. Only the perceptual fallback is gated here. The third matching layer is the
+/// dense luminance gate, implemented in <see cref="DenseImageMatchPolicy" /> (which exposes the
+/// measured thresholds, <c>IsDenseMatch</c>/<see cref="DenseImageMatchPolicy.TryMatchDense" /> and
+/// the coarse fast-path candidate predicate). Both paths call the same methods and constants.
 /// </remarks>
 public static class ImageFilterMatchPolicy
 {
@@ -123,4 +126,15 @@ public static class ImageFilterMatchPolicy
 
         return TryMatchPerceptualHash(pageHash, filterHash, out distance);
     }
+
+    /// <summary>
+    /// Convenience entry point for the dense luminance gate, forwarding to
+    /// <see cref="DenseImageMatchPolicy.TryMatchDense" /> so callers that already use this policy
+    /// class for MD5/pHash decisions find the dense decision in the same place.
+    /// </summary>
+    public static bool IsDenseMatch(
+        PreparedDenseDescriptor page,
+        PreparedDenseDescriptor filter,
+        out DenseMatchResult result
+    ) => DenseImageMatchPolicy.TryMatchDense(page, filter, out result);
 }

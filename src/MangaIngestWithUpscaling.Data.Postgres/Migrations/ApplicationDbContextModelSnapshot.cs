@@ -589,6 +589,9 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                     b.Property<int>("ChapterId")
                         .HasColumnType("integer");
 
+                    b.Property<byte[]>("CoarseDescriptor")
+                        .HasColumnType("bytea");
+
                     b.Property<string>("ContentHash")
                         .HasColumnType("text");
 
@@ -740,6 +743,9 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
 
                     b.Property<DateTime>("DateAdded")
                         .HasColumnType("timestamp with time zone");
+
+                    b.Property<byte[]>("DenseDescriptor")
+                        .HasColumnType("bytea");
 
                     b.Property<string>("Description")
                         .HasColumnType("text");

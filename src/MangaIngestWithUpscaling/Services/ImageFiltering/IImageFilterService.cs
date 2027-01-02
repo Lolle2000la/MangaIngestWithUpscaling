@@ -263,6 +263,15 @@ public interface IImageFilterService
     ulong CalculatePerceptualHash(byte[] imageBytes);
 
     /// <summary>
+    /// Computes the page-side indexing fingerprint from a single decode: the 64-bit perceptual hash
+    /// plus the raw 258-byte coarse dense descriptor (<see cref="CoarseDescriptorCodec" />). Indexing
+    /// uses this instead of separate pHash and descriptor decodes.
+    /// </summary>
+    /// <param name="imageBytes">Image bytes</param>
+    /// <returns>Perceptual hash and coarse descriptor of the page.</returns>
+    PageFingerprint CalculatePageFingerprint(byte[] imageBytes);
+
+    /// <summary>
     /// Calculates similarity percentage between two perceptual hashes
     /// </summary>
     /// <param name="hash1">First hash</param>

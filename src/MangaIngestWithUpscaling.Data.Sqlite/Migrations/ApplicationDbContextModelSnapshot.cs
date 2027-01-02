@@ -568,6 +568,9 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                     b.Property<int>("ChapterId")
                         .HasColumnType("INTEGER");
 
+                    b.Property<byte[]>("CoarseDescriptor")
+                        .HasColumnType("BLOB");
+
                     b.Property<string>("ContentHash")
                         .HasColumnType("TEXT");
 
@@ -717,6 +720,9 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
 
                     b.Property<DateTime>("DateAdded")
                         .HasColumnType("TEXT");
+
+                    b.Property<byte[]>("DenseDescriptor")
+                        .HasColumnType("BLOB");
 
                     b.Property<string>("Description")
                         .HasColumnType("TEXT");

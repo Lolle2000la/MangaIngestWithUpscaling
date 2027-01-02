@@ -12,9 +12,11 @@ namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 
 /// <summary>
 /// Background task to retroactively apply image filters to existing chapters in a library using
-/// pre-indexed <see cref="MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage" /> hashes.
-/// Discovery is strictly DB-only: chapters that are not yet indexed or have zero matching hashes
-/// are skipped without opening their CBZ archives.
+/// pre-indexed <see cref="MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage" /> hashes
+/// and coarse dense descriptors. Discovery is strictly DB-only: chapters that are not yet indexed
+/// or have zero matching hash/dense candidates are skipped without opening their CBZ archives.
+/// Coarse dense screening only proposes candidate pages; the archive scan remains the authority
+/// that decides whether a page is actually removed.
 /// </summary>
 public class ApplyImageFiltersTask : BaseTask
 {
@@ -162,6 +164,38 @@ public class ApplyImageFiltersTask : BaseTask
             );
         }
 
+        // Dense screening only runs when the library has at least one usable dense filter
+        // descriptor (Original provenance, supported version, non-Empty); otherwise no extra query
+        // touches the ChapterPages table at all.
+        IReadOnlyList<PreparedCoarseFilter> denseCoarseFilters =
+            DenseImageMatchPolicy.PrepareUsableCoarseFilters(libraryFilters);
+        DenseCoarseScreenResult? denseScreen = null;
+        if (denseCoarseFilters.Count > 0)
+        {
+            if (dbContextFactory is not null)
+            {
+                await using ApplicationDbContext denseContext =
+                    await dbContextFactory.CreateDbContextAsync(cancellationToken);
+                denseScreen = await LoadDenseCandidatePageIdsAsync(
+                    denseContext,
+                    LibraryId,
+                    denseCoarseFilters,
+                    logger,
+                    cancellationToken
+                );
+            }
+            else
+            {
+                denseScreen = await LoadDenseCandidatePageIdsAsync(
+                    dbContext,
+                    LibraryId,
+                    denseCoarseFilters,
+                    logger,
+                    cancellationToken
+                );
+            }
+        }
+
         var filterMatchCounts = new ConcurrentDictionary<FilteredImage, int>(
             ReferenceEqualityComparer.Instance
         );
@@ -257,11 +291,32 @@ public class ApplyImageFiltersTask : BaseTask
                         }
                         else
                         {
+                            HashSet<int>? knownEmptyPageIds = null;
+                            denseScreen?.EmptyPageIdsByChapter.TryGetValue(
+                                chapter.Id,
+                                out knownEmptyPageIds
+                            );
                             List<int> matchedPageIds = FindMatchedPageIds(
                                 chapterPages,
                                 libraryFilters,
-                                logger
+                                logger,
+                                knownEmptyPageIds
                             );
+                            if (
+                                denseScreen is not null
+                                && denseScreen.CandidatePageIdsByChapter.TryGetValue(
+                                    chapter.Id,
+                                    out HashSet<int>? denseCandidateIds
+                                )
+                                && denseCandidateIds.Count > 0
+                            )
+                            {
+                                matchedPageIds = MergeMatchedPageIds(
+                                    chapterPages,
+                                    matchedPageIds,
+                                    denseCandidateIds
+                                );
+                            }
 
                             if (matchedPageIds.Count == 0)
                             {
@@ -308,35 +363,14 @@ public class ApplyImageFiltersTask : BaseTask
                                     result.ErrorMessages.Count == result.DecodeErrorMessages.Count;
                                 if (onlyDecodeErrors && result.FilteredCount > 0)
                                 {
-                                    List<int> pageIdsToDelete;
-                                    if (
-                                        result.ErrorMessages.Count == 0
-                                        && result.FilteredCount >= matchedPageIds.Count
-                                    )
-                                    {
-                                        pageIdsToDelete = matchedPageIds;
-                                    }
-                                    else
-                                    {
-                                        // A sibling broken page failed to decode while healthy
-                                        // matched entries were still removed from the CBZ; drop
-                                        // only the rows whose normalized entry names were removed.
-                                        var removedNames = new HashSet<string>(
-                                            result.FilteredImageNames.Select(n =>
-                                                n.Replace('\\', '/')
-                                            ),
-                                            StringComparer.Ordinal
-                                        );
-                                        pageIdsToDelete = chapterPages
-                                            .Where(p =>
-                                                p.EntryName is not null
-                                                && removedNames.Contains(
-                                                    p.EntryName.Replace('\\', '/')
-                                                )
-                                            )
-                                            .Select(p => p.Id)
-                                            .ToList();
-                                    }
+                                    // Delete rows for the entries the scan actually removed, never
+                                    // blindly for coarse-screen candidates: a coarse false positive
+                                    // must not delete a different page's row.
+                                    List<int> pageIdsToDelete = ResolveRemovedPageIds(
+                                        chapterPages,
+                                        result,
+                                        matchedPageIds
+                                    );
 
                                     if (pageIdsToDelete.Count > 0)
                                     {
@@ -489,7 +523,8 @@ public class ApplyImageFiltersTask : BaseTask
     internal static List<int> FindMatchedPageIds(
         IReadOnlyCollection<ChapterPageHashProjection> chapterPages,
         IReadOnlyCollection<FilteredImage> filters,
-        ILogger? logger = null
+        ILogger? logger = null,
+        IReadOnlySet<int>? knownEmptyPageIds = null
     )
     {
         var matched = new List<int>();
@@ -514,7 +549,11 @@ public class ApplyImageFiltersTask : BaseTask
                 }
             }
 
-            if (!isMatch && page.PerceptualHash.HasValue)
+            if (
+                !isMatch
+                && page.PerceptualHash.HasValue
+                && !(knownEmptyPageIds?.Contains(page.Id) ?? false)
+            )
             {
                 ulong pageHash = page.PerceptualHash.Value;
                 foreach (FilteredImage filter in filters)
@@ -582,6 +621,215 @@ public class ApplyImageFiltersTask : BaseTask
         }
 
         return matched;
+    }
+
+    /// <summary>
+    /// Unions hash-matched and dense-candidate page ids in the chapter's page order without
+    /// duplicates so the candidate list stays deterministic.
+    /// </summary>
+    internal static List<int> MergeMatchedPageIds(
+        IReadOnlyCollection<ChapterPageHashProjection> chapterPages,
+        IReadOnlyCollection<int> hashMatchedPageIds,
+        IReadOnlyCollection<int> denseCandidatePageIds
+    )
+    {
+        var orderedCandidates = new HashSet<int>(hashMatchedPageIds);
+        orderedCandidates.UnionWith(denseCandidatePageIds);
+        var merged = new List<int>(orderedCandidates.Count);
+        foreach (ChapterPageHashProjection page in chapterPages)
+        {
+            if (orderedCandidates.Contains(page.Id))
+            {
+                merged.Add(page.Id);
+            }
+        }
+
+        return merged;
+    }
+
+    /// <summary>
+    /// Maps the entries actually removed by the archive scan to their <see cref="ChapterPage" />
+    /// ids. Falls back to the screened candidates only when the scan result carries no removed
+    /// entry names (legacy/mocked caller) or when the chapter contains legacy rows without an
+    /// <see cref="ChapterPageHashProjection.EntryName" /> that cannot be mapped.
+    /// </summary>
+    internal static List<int> ResolveRemovedPageIds(
+        IReadOnlyCollection<ChapterPageHashProjection> chapterPages,
+        ImageFilterResult result,
+        IReadOnlyCollection<int> candidateMatchedPageIds
+    )
+    {
+        if (result.FilteredImageNames.Count == 0)
+        {
+            return candidateMatchedPageIds.ToList();
+        }
+
+        var removedNames = new HashSet<string>(
+            result.FilteredImageNames.Select(n => n.Replace('\\', '/')),
+            StringComparer.Ordinal
+        );
+        List<int> mapped = chapterPages
+            .Where(p =>
+                p.EntryName is not null && removedNames.Contains(p.EntryName.Replace('\\', '/'))
+            )
+            .Select(p => p.Id)
+            .ToList();
+        if (mapped.Count > 0)
+        {
+            return mapped;
+        }
+
+        if (chapterPages.Any(p => p.EntryName is null))
+        {
+            return candidateMatchedPageIds.ToList();
+        }
+
+        return mapped;
+    }
+
+    /// <summary>
+    /// Streams the library's ChapterPages in keyset batches (by ascending Id) and returns the
+    /// chapter-id to page-id map of coarse dense candidates. Only the Id, ChapterId and
+    /// CoarseDescriptor columns are projected so the whole-library hash projection never carries
+    /// the descriptor blob. Null/unsupported descriptors are skipped; LowInk pages fail open as
+    /// candidates, Empty pages never become candidates.
+    /// </summary>
+    /// <summary>Screen result of the coarse dense fast path, keyed by chapter id.</summary>
+    /// <param name="CandidatePageIdsByChapter">Pages selected as coarse candidates for scanning.</param>
+    /// <param name="EmptyPageIdsByChapter">
+    /// Pages whose stored coarse descriptor class is <see cref="DenseImageClass.Empty" />; their
+    /// pHash matches are rejected in the fast path too because blank pages are exact-MD5 only.
+    /// </param>
+    internal sealed record DenseCoarseScreenResult(
+        Dictionary<int, HashSet<int>> CandidatePageIdsByChapter,
+        Dictionary<int, HashSet<int>> EmptyPageIdsByChapter
+    );
+
+    internal static async Task<DenseCoarseScreenResult> LoadDenseCandidatePageIdsAsync(
+        ApplicationDbContext dbContext,
+        int libraryId,
+        IReadOnlyList<PreparedCoarseFilter> denseFilters,
+        ILogger logger,
+        CancellationToken cancellationToken
+    )
+    {
+        var candidatesByChapter = new Dictionary<int, HashSet<int>>();
+        var emptyPagesByChapter = new Dictionary<int, HashSet<int>>();
+        var screenResult = new DenseCoarseScreenResult(candidatesByChapter, emptyPagesByChapter);
+        if (denseFilters.Count == 0)
+        {
+            return screenResult;
+        }
+
+        int missingCoarseCount = await dbContext
+            .ChapterPages.AsNoTracking()
+            .CountAsync(
+                p => p.Chapter.Manga.LibraryId == libraryId && p.CoarseDescriptor == null,
+                cancellationToken
+            );
+        if (missingCoarseCount > 0)
+        {
+            logger.LogWarning(
+                "{MissingCount} indexed chapter pages have no coarse dense descriptor; run the library integrity scan/re-index to enable dense filter screening for them ({DenseFilterCount} usable dense filters are configured)",
+                missingCoarseCount,
+                denseFilters.Count
+            );
+        }
+
+        const int BatchSize = 2048;
+        int lastId = 0;
+        while (true)
+        {
+            var batch = await dbContext
+                .ChapterPages.AsNoTracking()
+                .Where(p =>
+                    p.Chapter.Manga.LibraryId == libraryId
+                    && p.CoarseDescriptor != null
+                    && p.Id > lastId
+                )
+                .OrderBy(p => p.Id)
+                .Select(p => new
+                {
+                    p.Id,
+                    p.ChapterId,
+                    p.CoarseDescriptor,
+                })
+                .Take(BatchSize)
+                .ToListAsync(cancellationToken);
+
+            if (batch.Count == 0)
+            {
+                break;
+            }
+
+            foreach (var row in batch)
+            {
+                lastId = row.Id;
+                if (
+                    !CoarseDescriptorCodec.TryParse(
+                        row.CoarseDescriptor,
+                        out DenseImageClass pageClass,
+                        out byte[]? grid16
+                    ) || grid16 is null
+                )
+                {
+                    logger.LogDebug(
+                        "Skipping chapter page {PageId}: unsupported or corrupt coarse dense descriptor.",
+                        row.Id
+                    );
+                    continue;
+                }
+
+                if (pageClass == DenseImageClass.Empty)
+                {
+                    if (
+                        !emptyPagesByChapter.TryGetValue(
+                            row.ChapterId,
+                            out HashSet<int>? chapterEmptyIds
+                        )
+                    )
+                    {
+                        chapterEmptyIds = [];
+                        emptyPagesByChapter[row.ChapterId] = chapterEmptyIds;
+                    }
+
+                    chapterEmptyIds.Add(row.Id);
+                    continue;
+                }
+
+                ByteGridStats pageStats = DenseImageMetrics.ComputeByteStats(grid16);
+                foreach (PreparedCoarseFilter filter in denseFilters)
+                {
+                    if (
+                        DenseImageMatchPolicy.IsCoarseCandidate(
+                            pageClass,
+                            grid16,
+                            pageStats,
+                            filter.Class,
+                            filter.Coarse16Normalized,
+                            out _
+                        )
+                    )
+                    {
+                        if (
+                            !candidatesByChapter.TryGetValue(
+                                row.ChapterId,
+                                out HashSet<int>? chapterCandidateIds
+                            )
+                        )
+                        {
+                            chapterCandidateIds = [];
+                            candidatesByChapter[row.ChapterId] = chapterCandidateIds;
+                        }
+
+                        chapterCandidateIds.Add(row.Id);
+                        break;
+                    }
+                }
+            }
+        }
+
+        return screenResult;
     }
 
     private static async Task DeleteChapterPagesAsync(

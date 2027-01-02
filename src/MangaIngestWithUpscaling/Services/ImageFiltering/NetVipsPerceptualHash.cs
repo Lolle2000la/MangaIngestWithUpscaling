@@ -34,6 +34,19 @@ public class NetVipsPerceptualHash
         }
 
         using var image = Image.NewFromBuffer(imageBytes);
+        return Hash(image, logger);
+    }
+
+    /// <summary>
+    /// Calculates the 64-bit perceptual hash of an already decoded image (caller keeps ownership),
+    /// so callers that also need other decoded-image descriptors share one decode.
+    /// </summary>
+    /// <param name="image">Decoded image; not disposed by this method.</param>
+    /// <param name="logger">Logger for error reporting.</param>
+    /// <returns>A 64-bit perceptual hash.</returns>
+    public ulong Hash(Image image, ILogger logger)
+    {
+        ArgumentNullException.ThrowIfNull(image);
 
         // Force a 64x64 resize and auto-orient to match the reference algorithm.
         using Image? resized = image

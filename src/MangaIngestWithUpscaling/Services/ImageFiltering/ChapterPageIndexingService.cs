@@ -18,10 +18,11 @@ public sealed record ChapterPageIndexResult(
 );
 
 /// <summary>
-/// Indexes original chapter CBZ entries into <see cref="ChapterPage" /> rows with both
-/// <see cref="ChapterPage.PerceptualHash" /> and <see cref="ChapterPage.ContentHash" /> so
-/// downstream tasks such as <see cref="BackgroundTaskQueue.Tasks.ApplyImageFiltersTask" /> can
-/// match purely against the database without opening CBZ archives.
+/// Indexes original chapter CBZ entries into <see cref="ChapterPage" /> rows with
+/// <see cref="ChapterPage.PerceptualHash" />, <see cref="ChapterPage.CoarseDescriptor" /> and
+/// <see cref="ChapterPage.ContentHash" /> so downstream tasks such as
+/// <see cref="BackgroundTaskQueue.Tasks.ApplyImageFiltersTask" /> can match purely against the
+/// database without opening CBZ archives.
 /// </summary>
 public interface IChapterPageIndexingService
 {
@@ -51,10 +52,12 @@ public interface IChapterPageIndexingService
     }
 
     /// <summary>
-    /// Checks whether all existing <see cref="ChapterPage" /> rows for
-    /// <paramref name="chapterId" /> already carry both <see cref="ChapterPage.PerceptualHash" />
-    /// and <see cref="ChapterPage.ContentHash" />. If so, returns immediately without opening
-    /// <paramref name="originalCbzPath" />; otherwise delegates to <see cref="IndexChapterAsync" />.
+    /// Checks whether all healthy existing <see cref="ChapterPage" /> rows for
+    /// <paramref name="chapterId" /> already carry <see cref="ChapterPage.PerceptualHash" />,
+    /// <see cref="ChapterPage.ContentHash" /> and <see cref="ChapterPage.CoarseDescriptor" />.
+    /// If so, returns immediately without opening <paramref name="originalCbzPath" />; otherwise
+    /// delegates to <see cref="IndexChapterAsync" /> so library integrity scans re-index legacy
+    /// pages that predate the coarse descriptor.
     /// </summary>
     Task IndexChapterIfMissingHashesAsync(
         int chapterId,
@@ -211,6 +214,7 @@ public sealed class ChapterPageIndexingService(
                                     normalizedEntryName,
                                     null,
                                     null,
+                                    null,
                                     0,
                                     format,
                                     ChapterPageErrorKind.EmptyFile,
@@ -240,6 +244,7 @@ public sealed class ChapterPageIndexingService(
                             results[i] = new ComputedChapterPage(
                                 i,
                                 normalizedEntryName,
+                                null,
                                 null,
                                 null,
                                 ms.Length,
@@ -334,11 +339,14 @@ public sealed class ChapterPageIndexingService(
     {
         try
         {
+            // One decode produces both the perceptual hash and the coarse dense descriptor.
+            PageFingerprint fingerprint = imageFilterService.CalculatePageFingerprint(bytes);
             return new ComputedChapterPage(
                 pageIndex,
                 normalizedEntryName,
-                imageFilterService.CalculatePerceptualHash(bytes),
+                fingerprint.PerceptualHash,
                 imageFilterService.CalculateContentHash(bytes),
+                fingerprint.CoarseDescriptor,
                 bytes.Length,
                 format,
                 null,
@@ -357,6 +365,7 @@ public sealed class ChapterPageIndexingService(
             return new ComputedChapterPage(
                 pageIndex,
                 normalizedEntryName,
+                null,
                 null,
                 null,
                 bytes.Length,
@@ -387,7 +396,11 @@ public sealed class ChapterPageIndexingService(
                 .AnyAsync(
                     p =>
                         p.ChapterId == chapterId
-                        && (!p.PerceptualHash.HasValue || p.ContentHash == null)
+                        && (
+                            !p.PerceptualHash.HasValue
+                            || p.ContentHash == null
+                            || p.CoarseDescriptor == null
+                        )
                         && !p.ErrorKind.HasValue,
                     cancellationToken
                 );
@@ -434,6 +447,7 @@ public sealed class ChapterPageIndexingService(
                             EntryName = item.EntryName,
                             PerceptualHash = item.PerceptualHash,
                             ContentHash = item.ContentHash,
+                            CoarseDescriptor = item.CoarseDescriptor,
                             FileSizeBytes = item.FileSizeBytes,
                             Format = item.Format,
                             ErrorKind = item.ErrorKind,
@@ -446,6 +460,7 @@ public sealed class ChapterPageIndexingService(
                     page.EntryName = item.EntryName;
                     page.PerceptualHash = item.PerceptualHash;
                     page.ContentHash = item.ContentHash;
+                    page.CoarseDescriptor = item.CoarseDescriptor;
                     page.FileSizeBytes = item.FileSizeBytes;
                     page.Format = item.Format;
                     page.ErrorKind = item.ErrorKind;
@@ -497,6 +512,7 @@ public sealed class ChapterPageIndexingService(
         string EntryName,
         ulong? PerceptualHash,
         string? ContentHash,
+        byte[]? CoarseDescriptor,
         long FileSizeBytes,
         string? Format,
         ChapterPageErrorKind? ErrorKind,

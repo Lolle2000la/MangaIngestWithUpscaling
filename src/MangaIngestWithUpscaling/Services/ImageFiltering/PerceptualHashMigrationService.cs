@@ -10,16 +10,21 @@ namespace MangaIngestWithUpscaling.Services.ImageFiltering;
 /// <summary>
 /// Outcome of <see cref="PerceptualHashMigrationService.UpdateExistingFilteredImagesAsync" />.
 /// </summary>
-/// <param name="Candidates">Filters that lacked a verified original-source perceptual hash.</param>
-/// <param name="Updated">Filters whose hash was recomputed from a verified original page.</param>
+/// <param name="Candidates">
+/// Filters that lacked a verified original-source perceptual hash or dense descriptor.
+/// </param>
+/// <param name="Updated">
+/// Filters whose hash/dense descriptor was recomputed from a verified original page.
+/// </param>
 /// <param name="Unresolved">
-/// Filters for which no verified original page could be found; their hash/provenance was left
-/// unchanged.
+/// Filters for which no verified original page could be found; their hash/provenance/dense
+/// descriptor was left unchanged.
 /// </param>
 public sealed record PerceptualHashBackfillResult(int Candidates, int Updated, int Unresolved);
 
 /// <summary>
-/// Backfills <see cref="FilteredImage.PerceptualHash" /> from a verified original page.
+/// Backfills <see cref="FilteredImage.PerceptualHash" /> and
+/// <see cref="FilteredImage.DenseDescriptor" /> from a verified original page.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -57,14 +62,18 @@ public class PerceptualHashMigrationService
 
     /// <summary>
     /// Upgrades filtered images whose perceptual hash is missing or not backed by a verified
-    /// original page (null, <see cref="PerceptualHashProvenance.LegacyUnknown" /> or
-    /// <see cref="PerceptualHashProvenance.ThumbnailDerived" />) by rehashing the verified original
+    /// original page, or that lack a dense descriptor (null,
+    /// <see cref="PerceptualHashProvenance.LegacyUnknown" /> or
+    /// <see cref="PerceptualHashProvenance.ThumbnailDerived" /> provenance or missing
+    /// <see cref="FilteredImage.DenseDescriptor" />) by rehashing the verified original
     /// page bytes.
     /// </summary>
     /// <remarks>
-    /// Filters without a verified source keep their existing hash and provenance untouched (a
-    /// missing hash stays null; a legacy hash stays usable; a thumbnail-derived hash stays
-    /// excluded). This service never writes a thumbnail-derived hash.
+    /// Filters without a verified source keep their existing hash, dense descriptor and provenance
+    /// untouched (a missing hash stays null; a legacy hash stays usable; a thumbnail-derived hash
+    /// stays excluded; a legacy filter keeps <see cref="FilteredImage.DenseDescriptor" /> null and
+    /// therefore stays out of dense auto-delete). This service never writes a thumbnail-derived
+    /// hash or a provisional dense descriptor.
     /// </remarks>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <param name="reportProgress">
@@ -81,12 +90,13 @@ public class PerceptualHashMigrationService
                 (
                     !f.PerceptualHash.HasValue
                     || f.PerceptualHashProvenance != PerceptualHashProvenance.Original
+                    || f.DenseDescriptor == null
                 ) && !string.IsNullOrEmpty(f.ContentHash)
             )
             .ToListAsync(cancellationToken);
 
         _logger.LogInformation(
-            "Found {Count} filtered images without a verified original-source perceptual hash",
+            "Found {Count} filtered images without a verified original-source perceptual hash or dense descriptor",
             candidates.Count
         );
 
@@ -165,8 +175,8 @@ public class PerceptualHashMigrationService
     /// <summary>
     ///     Computes the fingerprints that require the real decoded original page bytes and marks
     ///     their source as verified. Callers must have verified <paramref name="verifiedOriginalBytes" />
-    ///     against the filter's content hash. Future dense descriptors are computed from these same
-    ///     bytes here so they share one provenance.
+    ///     against the filter's content hash. The perceptual hash and the dense luminance descriptor
+    ///     are computed from these same bytes here so they share one provenance.
     /// </summary>
     private void ApplyVerifiedOriginalFingerprints(
         FilteredImage filter,
@@ -175,6 +185,9 @@ public class PerceptualHashMigrationService
     {
         filter.PerceptualHash = _imageFilterService.CalculatePerceptualHash(verifiedOriginalBytes);
         filter.PerceptualHashProvenance = PerceptualHashProvenance.Original;
+        filter.DenseDescriptor = DenseDescriptorCodec.Encode(
+            DenseImageDescriptorFactory.CreateFromImageBytes(verifiedOriginalBytes)
+        );
     }
 
     /// <summary>

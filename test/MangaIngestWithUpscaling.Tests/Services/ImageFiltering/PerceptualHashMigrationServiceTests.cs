@@ -89,6 +89,14 @@ public class PerceptualHashMigrationServiceTests : IDisposable
             saved.PerceptualHash
         );
         Assert.Equal(PerceptualHashProvenance.Original, saved.PerceptualHashProvenance);
+        Assert.NotNull(saved.DenseDescriptor);
+        Assert.True(DenseDescriptorCodec.TryDecode(saved.DenseDescriptor, out var savedDescriptor));
+        DenseImageDescriptor expected = DenseImageDescriptorFactory.CreateFromImageBytes(
+            originalBytes
+        );
+        Assert.Equal(expected.Class, savedDescriptor!.Class);
+        Assert.Equal(expected.Coarse16, savedDescriptor.Coarse16);
+        Assert.Equal(expected.Luma512, savedDescriptor.Luma512);
     }
 
     [Fact]
@@ -135,6 +143,7 @@ public class PerceptualHashMigrationServiceTests : IDisposable
             .FilteredImages.AsNoTracking()
             .SingleAsync(f => f.Id == filter.Id, ct);
         Assert.Null(saved.PerceptualHash);
+        Assert.Null(saved.DenseDescriptor);
         Assert.Equal(PerceptualHashProvenance.LegacyUnknown, saved.PerceptualHashProvenance);
     }
 
@@ -173,6 +182,7 @@ public class PerceptualHashMigrationServiceTests : IDisposable
             .FilteredImages.AsNoTracking()
             .SingleAsync(f => f.Id == filter.Id, ct);
         Assert.Null(saved.PerceptualHash);
+        Assert.Null(saved.DenseDescriptor);
         Assert.Equal(PerceptualHashProvenance.LegacyUnknown, saved.PerceptualHashProvenance);
     }
 
@@ -255,6 +265,55 @@ public class PerceptualHashMigrationServiceTests : IDisposable
             .SingleAsync(f => f.Id == filter.Id, ct);
         Assert.Equal(thumbnailHash, saved.PerceptualHash);
         Assert.Equal(PerceptualHashProvenance.ThumbnailDerived, saved.PerceptualHashProvenance);
+    }
+
+    [Fact]
+    public async Task UpdateExistingFilteredImagesAsync_OriginalHashWithoutDenseDescriptor_BackfillsDenseDescriptor()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabaseHelper.TestDbContext testDb = TestDatabaseHelper.CreateDatabase();
+        ApplicationDbContext db = testDb.Context;
+
+        byte[] originalBytes = CreateNoisePng(seed: 501);
+        string contentHash = _imageFilterService.CalculateContentHash(originalBytes);
+        Library library = await SeedLibraryAsync(db, _tempDir, ct);
+        await SeedIndexedOriginalPageAsync(
+            db,
+            library,
+            "Series/ch1.cbz",
+            "001.png",
+            originalBytes,
+            contentHash,
+            ct
+        );
+        FilteredImage filter = AddFilter(
+            db,
+            library,
+            "001.png",
+            contentHash,
+            _imageFilterService.CalculatePerceptualHash(originalBytes),
+            PerceptualHashProvenance.Original
+        );
+        await db.SaveChangesAsync(ct);
+
+        var service = new PerceptualHashMigrationService(db, _imageFilterService, _logger);
+        PerceptualHashBackfillResult result = await service.UpdateExistingFilteredImagesAsync(ct);
+
+        Assert.Equal(1, result.Candidates);
+        Assert.Equal(1, result.Updated);
+        Assert.Equal(0, result.Unresolved);
+
+        await using ApplicationDbContext verify = testDb.CreateContext();
+        FilteredImage saved = await verify
+            .FilteredImages.AsNoTracking()
+            .SingleAsync(f => f.Id == filter.Id, ct);
+        Assert.Equal(PerceptualHashProvenance.Original, saved.PerceptualHashProvenance);
+        Assert.NotNull(saved.DenseDescriptor);
+        Assert.True(DenseDescriptorCodec.TryDecode(saved.DenseDescriptor, out var descriptor));
+        Assert.Equal(
+            DenseImageDescriptorFactory.CreateFromImageBytes(originalBytes).Coarse16,
+            descriptor!.Coarse16
+        );
     }
 
     [Fact]
