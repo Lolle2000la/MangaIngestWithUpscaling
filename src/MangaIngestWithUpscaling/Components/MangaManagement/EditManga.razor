@@ -779,33 +779,30 @@ else
                 // Persist the non-title drafts first, under the gate, while the tracked title
                 // still holds its original value: the rename itself runs as a background task and
                 // must not race the draft save. SaveCore never touches the tracked PrimaryTitle.
+                // The save is user-initiated, so it is never cancelled by component disposal:
+                // abandoning it mid-save could drop the queued rename after the other edits were
+                // already persisted.
                 bool saved = false;
-                await _dbGate.RunAsync(
-                    async cancellationToken =>
-                    {
-                        saved = await SaveCore(cancellationToken);
-                    },
-                    _disposeCts.Token
-                );
-                if (_disposed || !saved)
+                await _dbGate.RunAsync(async () =>
+                {
+                    saved = await SaveCore();
+                });
+                if (!saved)
                 {
                     return;
                 }
 
                 // Resolve the title-collision prompt outside the gate: it awaits the user, and
-                // the gate is not re-entrant and must not be held across dialogs.
+                // the gate is not re-entrant and must not be held across dialogs. Like the save,
+                // it carries no disposal token so navigating away does not drop the rename.
                 RenameResult? collision;
                 try
                 {
                     collision = await MetadataChanger.ResolveTitleCollisionAsync(
                         manga.Id,
                         editPrimaryTitle,
-                        _disposeCts.Token
+                        CancellationToken.None
                     );
-                }
-                catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
-                {
-                    return;
                 }
                 catch (Exception e)
                 {
@@ -813,11 +810,7 @@ else
                     // persisted state and stay on the details view.
                     Snackbar.Add($"Error: {e.Message}", Severity.Error);
                     Logger.LogError(e, Loc["Error_Saving"], manga.Id);
-                    await _dbGate.RunAsync(
-                        async cancellationToken =>
-                            await ReloadPersistedMangaAsync(cancellationToken),
-                        _disposeCts.Token
-                    );
+                    await RefreshPersistedMangaAsync();
                     return;
                 }
 
@@ -867,22 +860,16 @@ else
                 // background task, so reload the persisted state (the title is still the old
                 // one) and reset the drafts to it. The lock subscription shows the queued task
                 // and its completion/cancellation reloads again when the task finishes.
-                await _dbGate.RunAsync(
-                    async cancellationToken =>
-                        await ReloadPersistedMangaAsync(cancellationToken),
-                    _disposeCts.Token
-                );
+                await RefreshPersistedMangaAsync();
             }
             else
             {
                 bool navigate = false;
-                await _dbGate.RunAsync(
-                    async cancellationToken =>
-                    {
-                        navigate = await SaveCore(cancellationToken);
-                    },
-                    _disposeCts.Token
-                );
+                await _dbGate.RunAsync(async () =>
+                {
+                    navigate = await SaveCore();
+                });
+                // The save is already persisted; disposal only skips the UI follow-up.
                 if (_disposed)
                 {
                     return;
@@ -893,10 +880,6 @@ else
                     NavigationManager.NavigateTo("/mangas");
                 }
             }
-        }
-        catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
-        {
-            // The component was disposed while the save was waiting on the gate or the database.
         }
         catch (Exception e)
         {
@@ -910,7 +893,28 @@ else
         }
     }
 
-    private async Task<bool> SaveCore(CancellationToken cancellationToken = default)
+    /// <summary>
+    ///     Refreshes the persisted form state after an interactive save. This is a detached read:
+    ///     unlike the save itself it carries the disposal token, so a refresh that is only queued
+    ///     or in flight when the user navigates away does not outlive the component and race the
+    ///     shared context's teardown.
+    /// </summary>
+    private async Task RefreshPersistedMangaAsync()
+    {
+        try
+        {
+            await _dbGate.RunAsync(
+                async cancellationToken => await ReloadPersistedMangaAsync(cancellationToken),
+                _disposeCts.Token
+            );
+        }
+        catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
+        {
+            // The component was disposed before the refresh could acquire the gate.
+        }
+    }
+
+    private async Task<bool> SaveCore()
     {
         EditSnapshot? snapshot = null;
         try
@@ -921,16 +925,17 @@ else
             // The tracked title keeps its original value even when a rename was queued: the
             // rename task changes it through the journaled rename service, never through this
             // save. ApplyDraftsToTrackedManga still needs to know about the pending rename so a
-            // same-titled alternative title is not removed from the tracked graph.
-            await DbContext.SaveChangesAsync(cancellationToken);
+            // same-titled alternative title is not removed from the tracked graph. The save is
+            // user-initiated and is persisted (or rolled back by EF's transaction) regardless of
+            // component disposal, so it never observes a disposal token.
+            await DbContext.SaveChangesAsync(CancellationToken.None);
             return true;
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
         }
         catch (Exception e)
         {
+            // Any failure, including a cancellation that unwound out of SaveChangesAsync, must
+            // undo the tracked mutations so no dirty state is left on the circuit-scoped context
+            // for an unrelated SaveChangesAsync to persist later.
             if (snapshot is not null && manga is not null)
             {
                 RestoreSnapshot(manga, snapshot);

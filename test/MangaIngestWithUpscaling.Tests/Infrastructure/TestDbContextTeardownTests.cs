@@ -1,7 +1,11 @@
+using System;
 using System.Data;
+using System.Net;
+using System.Net.Sockets;
 using System.Threading;
 using System.Threading.Tasks;
 using MangaIngestWithUpscaling.Data;
+using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Xunit;
 
@@ -79,5 +83,95 @@ public class TestDbContextTeardownTests
                 catch (Exception) { }
             }
         }
+    }
+
+    /// <summary>
+    /// An open that is cancelled mid-flight must release its in-flight-work count. EF's
+    /// <c>ConnectionCanceledAsync</c> logger method dispatches the <b>synchronous</b>
+    /// <c>ConnectionCanceled</c> interceptor hook (while the close/failure paths dispatch their
+    /// asynchronous hooks), so a tracker that only overrides the asynchronous cancellation hook
+    /// leaks the count and makes teardown wait out its bounded timeout.
+    /// </summary>
+    /// <remarks>
+    /// The tracker is the only connection interceptor registered here, matching
+    /// <see cref="TestDatabaseHelper.TestDbContext"/>: with several connection interceptors EF
+    /// wraps them in a composite, and in Microsoft.EntityFrameworkCore.Relational 10.0.16 that
+    /// composite does not forward the cancellation hooks at all. A local TCP listener that
+    /// accepts and never replies stalls the Npgsql open so the token can cancel it
+    /// deterministically without Docker or an external network.
+    /// </remarks>
+    [Fact]
+    public async Task CancelledAsyncOpen_ReleasesTrackedWork()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var tracker = new TestDatabaseHelper.SharedContextInFlightWorkTracker();
+
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        try
+        {
+            int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+            var options = new DbContextOptionsBuilder<ApplicationDbContext>()
+                .UseNpgsql(
+                    $"Host=127.0.0.1;Port={port};Database=test;Username=test;Password=test;"
+                        + "Pooling=false;SSL Mode=Disable"
+                )
+                .AddInterceptors(tracker)
+                .Options;
+            await using var context = new ApplicationDbContext(options);
+
+            using var openCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            Task openTask = context.Database.OpenConnectionAsync(openCts.Token);
+            using TcpClient client = await listener
+                .AcceptTcpClientAsync(ct)
+                .AsTask()
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+            Assert.Equal(1, tracker.InFlightOperations);
+
+            // Cancel the open while Npgsql is waiting for the server's authentication
+            // response, so EF's OpenInternalAsync takes its cancellation path and logs
+            // ConnectionCanceledAsync.
+            openCts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                openTask.WaitAsync(TimeSpan.FromSeconds(10), ct)
+            );
+
+            Assert.Equal(0, tracker.InFlightOperations);
+            Assert.True(
+                await tracker.WaitForIdleAsync().WaitAsync(TimeSpan.FromSeconds(1), ct),
+                "WaitForIdleAsync must complete promptly once a cancelled open has released its count."
+            );
+        }
+        finally
+        {
+            listener.Stop();
+        }
+    }
+
+    /// <summary>
+    /// A duplicate terminal hook for one connection must not decrement another connection's
+    /// tracked open. Some EF versions dispatch both the synchronous and the asynchronous
+    /// cancellation hook for a single cancelled open; without per-connection accounting the
+    /// second hook consumes another in-flight connection's count and <c>WaitForIdleAsync</c>
+    /// reports idle while a query is still opening.
+    /// </summary>
+    [Fact]
+    public async Task DuplicateTerminalHooks_ReleaseOnlyTheConnectionsOpen()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var tracker = new TestDatabaseHelper.SharedContextInFlightWorkTracker();
+        await using var first = new SqliteConnection("Data Source=:memory:");
+        await using var second = new SqliteConnection("Data Source=:memory:");
+
+        await tracker.ConnectionOpeningAsync(first, null!, default, ct);
+        await tracker.ConnectionOpeningAsync(second, null!, default, ct);
+        Assert.Equal(2, tracker.InFlightOperations);
+
+        tracker.ConnectionCanceled(first, null!);
+        await tracker.ConnectionCanceledAsync(first, null!, ct);
+        Assert.Equal(1, tracker.InFlightOperations);
+
+        await tracker.ConnectionClosedAsync(second, null!);
+        Assert.Equal(0, tracker.InFlightOperations);
     }
 }

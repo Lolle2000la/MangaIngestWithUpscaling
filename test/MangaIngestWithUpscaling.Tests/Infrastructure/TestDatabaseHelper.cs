@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Data;
 using System.Data.Common;
 using System.Threading;
@@ -67,6 +68,15 @@ public static class TestDatabaseHelper
         /// </summary>
         public TestDbContextFactory CreateFactory() => new(_database);
 
+        /// <summary>
+        /// Connection work currently counted by the teardown tracker. Exposed so tests can assert
+        /// that a failed or cancelled open released its count.
+        /// </summary>
+        internal int InFlightOperations => _inFlightWork.InFlightOperations;
+
+        /// <summary>Runs the bounded idle wait the teardown uses, without disposing the database.</summary>
+        internal Task<bool> WaitForIdleAsync() => _inFlightWork.WaitForIdleAsync();
+
         public async ValueTask DisposeAsync()
         {
             // Wait for any asynchronous database work the renderer started to finish before the
@@ -109,17 +119,30 @@ public static class TestDatabaseHelper
     /// shared context has no connection work outstanding.
     /// </summary>
     /// <remarks>
-    /// Only the asynchronous connection hooks are overridden. EF invokes the synchronous hooks for
-    /// synchronous operations, and those complete before the calling line returns, so they can never
-    /// be in flight at teardown; the asynchronous hooks are the ones a detached component task can
-    /// leave outstanding. The base asynchronous hooks do not call the synchronous ones, so counting
-    /// only the asynchronous pair cannot double count.
+    /// Both the synchronous and the asynchronous connection hooks are overridden, because EF's
+    /// dispatch is not symmetric: <c>RelationalConnectionDiagnosticsLogger.ConnectionCanceledAsync</c>
+    /// calls the synchronous <c>ConnectionCanceled</c> interceptor hook, while
+    /// <c>ConnectionClosedAsync</c> and <c>ConnectionFailedAsync</c> call their asynchronous hooks
+    /// (verified against Microsoft.EntityFrameworkCore.Relational 10.0.16). An open cancelled
+    /// mid-flight therefore only ever reached the synchronous hook; overriding only the
+    /// asynchronous pair leaked the count and made teardown burn the full bounded wait.
+    /// This relies on the tracker being the only <see cref="DbConnectionInterceptor"/> registered
+    /// on the context: with several, EF wraps them in a composite interceptor that in
+    /// Microsoft.EntityFrameworkCore.Relational 10.0.16 does not forward the cancellation hooks at
+    /// all (the test helper registers only this tracker; other test interceptors are command
+    /// interceptors or the UI helper's own database). The count is kept per connection so an extra
+    /// terminal hook on one connection (for example a path that dispatches both the synchronous and
+    /// the asynchronous cancellation hook) cannot decrement the count of another connection's
+    /// in-flight open.
     /// </remarks>
     internal sealed class SharedContextInFlightWorkTracker : DbConnectionInterceptor
     {
         private const int IdleWaitTimeoutMilliseconds = 5_000;
 
         private readonly object _sync = new();
+        private readonly Dictionary<DbConnection, int> _inFlightByConnection = new(
+            ReferenceEqualityComparer.Instance
+        );
         private int _inFlightOperations;
         private TaskCompletionSource? _idle;
 
@@ -134,6 +157,16 @@ public static class TestDatabaseHelper
             }
         }
 
+        public override InterceptionResult ConnectionOpening(
+            DbConnection connection,
+            ConnectionEventData eventData,
+            InterceptionResult result
+        )
+        {
+            Track(connection);
+            return base.ConnectionOpening(connection, eventData, result);
+        }
+
         public override ValueTask<InterceptionResult> ConnectionOpeningAsync(
             DbConnection connection,
             ConnectionEventData eventData,
@@ -141,16 +174,17 @@ public static class TestDatabaseHelper
             CancellationToken cancellationToken = default
         )
         {
-            lock (_sync)
-            {
-                _inFlightOperations++;
-                // Nothing is awaited yet: a fresh signal lets the next WaitForIdleAsync wait for
-                // this operation without polling.
-                _idle ??= new TaskCompletionSource(
-                    TaskCreationOptions.RunContinuationsAsynchronously
-                );
-            }
+            Track(connection);
             return base.ConnectionOpeningAsync(connection, eventData, result, cancellationToken);
+        }
+
+        public override void ConnectionClosed(
+            DbConnection connection,
+            ConnectionEndEventData eventData
+        )
+        {
+            Release(connection);
+            base.ConnectionClosed(connection, eventData);
         }
 
         public override Task ConnectionClosedAsync(
@@ -158,8 +192,17 @@ public static class TestDatabaseHelper
             ConnectionEndEventData eventData
         )
         {
-            Release();
+            Release(connection);
             return base.ConnectionClosedAsync(connection, eventData);
+        }
+
+        public override void ConnectionFailed(
+            DbConnection connection,
+            ConnectionErrorEventData eventData
+        )
+        {
+            Release(connection);
+            base.ConnectionFailed(connection, eventData);
         }
 
         public override Task ConnectionFailedAsync(
@@ -168,8 +211,17 @@ public static class TestDatabaseHelper
             CancellationToken cancellationToken = default
         )
         {
-            Release();
+            Release(connection);
             return base.ConnectionFailedAsync(connection, eventData, cancellationToken);
+        }
+
+        public override void ConnectionCanceled(
+            DbConnection connection,
+            ConnectionEndEventData eventData
+        )
+        {
+            Release(connection);
+            base.ConnectionCanceled(connection, eventData);
         }
 
         public override Task ConnectionCanceledAsync(
@@ -178,19 +230,44 @@ public static class TestDatabaseHelper
             CancellationToken cancellationToken = default
         )
         {
-            Release();
+            Release(connection);
             return base.ConnectionCanceledAsync(connection, eventData, cancellationToken);
         }
 
-        private void Release()
+        private void Track(DbConnection connection)
         {
             lock (_sync)
             {
-                if (_inFlightOperations == 0)
+                _inFlightByConnection.TryGetValue(connection, out int count);
+                _inFlightByConnection[connection] = count + 1;
+                _inFlightOperations++;
+                // Nothing is awaited yet: a fresh signal lets the next WaitForIdleAsync wait for
+                // this operation without polling.
+                _idle ??= new TaskCompletionSource(
+                    TaskCreationOptions.RunContinuationsAsynchronously
+                );
+            }
+        }
+
+        private void Release(DbConnection connection)
+        {
+            lock (_sync)
+            {
+                if (!_inFlightByConnection.TryGetValue(connection, out int count) || count == 0)
                 {
-                    // A terminal hook for an open this tracker never counted (for example an open
-                    // that failed before opening began): keep the count non-negative.
+                    // A terminal hook for an open this tracker never counted (for example a
+                    // synchronous open that completed before counting, or a duplicate hook for
+                    // the same open): keep the other connections' counts intact.
                     return;
+                }
+
+                if (count == 1)
+                {
+                    _inFlightByConnection.Remove(connection);
+                }
+                else
+                {
+                    _inFlightByConnection[connection] = count - 1;
                 }
 
                 _inFlightOperations--;

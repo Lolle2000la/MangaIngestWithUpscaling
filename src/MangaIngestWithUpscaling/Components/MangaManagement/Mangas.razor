@@ -1523,14 +1523,12 @@
             // the persisted old value: the rename runs as a background task and must not write
             // the title inline. Saved non-title edits then survive a declined merge, a failed
             // prompt or a rejected enqueue. A failed save must not queue the rename at all.
+            // The commit is user-initiated, so neither the pre-save nor the prompt observes the
+            // component's disposal token: navigating away must not abandon a save mid-flight or
+            // drop the queued rename after the other edits were persisted.
             RowCommitPreSaveOutcome preSave = await _dbGate.RunAsync(
-                () => OnCommitEditPreSaveAsync(manga, session, draftTitle),
-                _disposeCts.Token
+                () => OnCommitEditPreSaveAsync(manga, session, draftTitle)
             );
-            if (_disposed)
-            {
-                return;
-            }
             if (preSave != RowCommitPreSaveOutcome.Saved)
             {
                 // Locked/busy row (snapshot restored, nothing saved) or a failed save (error
@@ -1548,12 +1546,8 @@
                     await MangaMetadataChanger.ResolveTitleCollisionAsync(
                         manga.Id,
                         draftTitle,
-                        _disposeCts.Token
+                        CancellationToken.None
                     );
-                if (_disposed)
-                {
-                    return;
-                }
 
                 switch (collisionResolution)
                 {
@@ -1578,12 +1572,12 @@
             // on navigation.
             await ReloadTableAsync();
         }
-        catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
-        {
-            // The component was disposed while the commit was gated, prompting, or reloading.
-        }
         catch (Exception e)
         {
+            // A real failure (including a cancellation raised by the collision service) must
+            // still reconcile the tracked row against the persisted state; the component's own
+            // disposal token is not used by the commit's interactive work, so a disposed
+            // component cannot skip this cleanup.
             await CleanupFailedRowEditAsync(session);
             if (!_disposed)
             {
@@ -1690,21 +1684,24 @@
 
             try
             {
-                await DbContext.SaveChangesAsync(_disposeCts.Token);
+                // User-initiated save: it must persist (or roll back) and run its failure
+                // cleanup regardless of component disposal, so it never observes a disposal token.
+                await DbContext.SaveChangesAsync(CancellationToken.None);
                 RecordRowFullSave(manga.Id);
-            }
-            catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
-            {
-                // The component was disposed while the save was in flight.
-                throw;
             }
             catch (Exception e)
             {
                 Snackbar.Add($"Error: {e.Message}", Severity.Error);
                 Logger.LogError(e, Loc["Error_Saving"], manga.Id);
                 // A failed save must not queue the rename: reconcile the tracked state against
-                // the persisted row so no dirty mutation from this edit is left behind.
-                await ReconcileRowEditWithPersistedStateAsync(session);
+                // the persisted row so no dirty mutation from this edit is left behind. The
+                // reconcile is interactive failure recovery on the shared context, not detached
+                // cleanup, so it runs unconditionally (a disposal token here could leave the row
+                // dirty for the next unrelated SaveChangesAsync).
+                await ReconcileRowEditWithPersistedStateAsync(
+                    session,
+                    cancellationToken: CancellationToken.None
+                );
                 return RowCommitPreSaveOutcome.SaveFailed;
             }
 
@@ -1712,8 +1709,12 @@
             {
                 // A new edit began on the same row while this commit was saving: move that
                 // session's baseline onto the committed persisted state without discarding
-                // edits the user made in the newer editor.
-                await ReconcileRowEditWithPersistedStateAsync(session);
+                // edits the user made in the newer editor. Like the save, this is not detached
+                // cleanup and must not be skipped on disposal.
+                await ReconcileRowEditWithPersistedStateAsync(
+                    session,
+                    cancellationToken: CancellationToken.None
+                );
             }
 
             // The caller reloads the table after the gate is released so the table reflects
