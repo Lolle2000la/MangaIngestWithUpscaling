@@ -9,6 +9,7 @@ import contextlib
 import io
 import os
 import re
+import shutil
 import sys
 import tempfile
 import unittest
@@ -142,6 +143,7 @@ class OutcomeTests(unittest.TestCase):
 class RankingAndTotalsTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         tests = [
             {"id": "t1", "name": "A.Tests.C.Slow", "outcome": "Passed", "duration": "00:00:03.0000000",
              "class_name": "A.Tests.C", "method": "Slow", "assembly": "A.Tests"},
@@ -191,6 +193,7 @@ class RankingAndTotalsTests(unittest.TestCase):
 class GroupingTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
 
     def test_grouping_by_assembly_across_files(self):
         # File 1 carries two assemblies, file 2 a third: grouping must follow the
@@ -243,6 +246,7 @@ class GroupingTests(unittest.TestCase):
 class ExtractionTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
 
     def test_class_and_method_from_test_method_and_params(self):
         tests = [
@@ -286,6 +290,7 @@ class ExtractionTests(unittest.TestCase):
 class DeduplicationTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
 
     def test_same_test_id_keeps_slowest_attempt(self):
         # A retried test reported twice under one testId must count once, with the
@@ -504,6 +509,7 @@ class MarkdownEscapingTests(unittest.TestCase):
 class OtherOutcomeTests(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         tests = [
             {"id": "o1", "name": "A.Tests.C.Errs", "outcome": "Error",
              "duration": "00:00:01.0000000", "class_name": "A.Tests.C", "method": "Errs",
