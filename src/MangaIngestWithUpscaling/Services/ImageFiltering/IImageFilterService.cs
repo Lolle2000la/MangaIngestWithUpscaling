@@ -191,7 +191,18 @@ public interface IImageFilterService
     );
 
     /// <summary>
-    /// Creates a filtered image entry from an image within a CBZ file
+    /// Creates a filtered image entry from an image within a CBZ file.
+    /// <para>
+    /// When <paramref name="cbzPath" /> lies under the library's upscaled library root, the
+    /// same relative archive path under the library's not-upscaled root is tried first and, when
+    /// that original CBZ and its counterpart page exist, the filter is built from the ORIGINAL page
+    /// (its bytes, entry name and extension MIME type). The upscaler re-encodes pages and shifts
+    /// the perceptual hash, so sourcing the filter from the original page keeps exact
+    /// <see cref="FilteredImage.ContentHash" /> matching working. The counterpart page is the same
+    /// entry name, or the same filename stem ignoring the extension. If anything fails the supplied
+    /// archive page is used unchanged. Loose/uploaded upscaled files have no original archive
+    /// counterpart and are never resolved.
+    /// </para>
     /// </summary>
     /// <param name="cbzPath">Path to the CBZ file</param>
     /// <param name="imageEntryName">Name of the image entry within the CBZ</param>
@@ -208,7 +219,12 @@ public interface IImageFilterService
     );
 
     /// <summary>
-    /// Creates a filtered image entry from raw image bytes
+    /// Creates a filtered image entry from raw image bytes.
+    /// <see cref="FilteredImage.PerceptualHashProvenance" /> is set to
+    /// <see cref="MangaIngestWithUpscaling.Data.LibraryManagement.PerceptualHashProvenance.Original" />
+    /// because the hash is computed from the real image bytes. A non-empty
+    /// <paramref name="mimeType" /> that is not a plausible <c>image/...</c> MIME type (for example
+    /// note-like text) is discarded and inferred from <paramref name="fileName" /> instead.
     /// </summary>
     /// <param name="imageBytes">Raw image bytes</param>
     /// <param name="fileName">Original filename</param>

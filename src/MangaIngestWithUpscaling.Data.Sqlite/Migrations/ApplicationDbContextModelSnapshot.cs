@@ -743,6 +743,9 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                     b.Property<ulong?>("PerceptualHash")
                         .HasColumnType("INTEGER");
 
+                    b.Property<int>("PerceptualHashProvenance")
+                        .HasColumnType("INTEGER");
+
                     b.Property<string>("ThumbnailBase64")
                         .HasColumnType("TEXT");
 

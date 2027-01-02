@@ -519,16 +519,10 @@ public class ApplyImageFiltersTask : BaseTask
                 ulong pageHash = page.PerceptualHash.Value;
                 foreach (FilteredImage filter in filters)
                 {
-                    if (!filter.PerceptualHash.HasValue)
-                    {
-                        continue;
-                    }
-
-                    ulong filterHash = filter.PerceptualHash.Value;
                     if (
                         ImageFilterMatchPolicy.TryMatchPerceptualHash(
                             pageHash,
-                            filterHash,
+                            filter,
                             out int distance
                         )
                     )
@@ -544,6 +538,26 @@ public class ApplyImageFiltersTask : BaseTask
                         break;
                     }
 
+                    if (!filter.PerceptualHash.HasValue)
+                    {
+                        continue;
+                    }
+
+                    if (
+                        filter.PerceptualHashProvenance == PerceptualHashProvenance.ThumbnailDerived
+                    )
+                    {
+                        logger?.LogDebug(
+                            "Skipping perceptual hash match for chapter page {PageId} ({EntryName}) against filter {FilterFileName}: hash was derived from the lossy thumbnail (provenance={Provenance})",
+                            page.Id,
+                            page.EntryName,
+                            filter.OriginalFileName,
+                            filter.PerceptualHashProvenance
+                        );
+                        continue;
+                    }
+
+                    ulong filterHash = filter.PerceptualHash.Value;
                     if (
                         !ImageFilterMatchPolicy.IsUsablePerceptualHash(pageHash)
                         || !ImageFilterMatchPolicy.IsUsablePerceptualHash(filterHash)

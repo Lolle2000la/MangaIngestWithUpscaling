@@ -15,7 +15,7 @@
                 <MudCard Elevation="2">
                     <MudCardContent>
                         <MudStack AlignItems="AlignItems.Center" Spacing="2">
-                            <MudImage Src="@($"data:{FilteredImage.MimeType};base64,{FilteredImage.ThumbnailBase64}")"
+                            <MudImage Src="@($"data:image/jpeg;base64,{FilteredImage.ThumbnailBase64}")"
                                 Width="150" Height="150" ObjectFit="ObjectFit.Cover" Class="rounded" />
                             <MudText Typo="Typo.body2" Align="Align.Center">
                                 @FilteredImage.OriginalFileName

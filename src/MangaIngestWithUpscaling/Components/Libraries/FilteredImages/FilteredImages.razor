@@ -103,7 +103,10 @@
                         <MudTd DataLabel="@Loc["Header_Preview"]">
                             @if (!string.IsNullOrEmpty(context.ThumbnailBase64))
                             {
-                                <MudImage Src="@($"data:{context.MimeType};base64,{context.ThumbnailBase64}")" Width="64"
+                                @* Thumbnails are always generated as JPEG (GenerateThumbnailBase64Async),
+                                   while MimeType describes the original image (png/avif/...); the data
+                                   URI must always advertise the thumbnail's real format. *@
+                                <MudImage Src="@($"data:image/jpeg;base64,{context.ThumbnailBase64}")" Width="64"
                                     Height="64" ObjectFit="ObjectFit.Cover" Class="rounded cursor-pointer"
                                     @onclick="() => ShowImagePreview(context)" />
                             }

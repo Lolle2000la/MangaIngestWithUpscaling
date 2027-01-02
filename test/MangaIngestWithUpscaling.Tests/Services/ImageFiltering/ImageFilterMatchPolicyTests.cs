@@ -1,4 +1,5 @@
 using System.Numerics;
+using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.ImageFiltering;
 
 namespace MangaIngestWithUpscaling.Tests.Services.ImageFiltering;
@@ -186,4 +187,78 @@ public class ImageFilterMatchPolicyTests
             ImageFilterMatchPolicy.TryMatchPerceptualHash(BlankPageHash, NormalHash, out _)
         );
     }
+
+    [Fact]
+    public void TryMatchPerceptualHash_FilterAware_RejectsThumbnailDerivedEvenWhenHashIsIdentical()
+    {
+        FilteredImage filter = CreateFilter(NormalHash, PerceptualHashProvenance.ThumbnailDerived);
+
+        bool matched = ImageFilterMatchPolicy.TryMatchPerceptualHash(
+            NormalHash,
+            filter,
+            out int distance
+        );
+
+        Assert.False(matched);
+        Assert.Equal(0, distance);
+        Assert.False(ImageFilterMatchPolicy.IsPerceptualMatchEligible(filter));
+    }
+
+    [Theory]
+    [InlineData(PerceptualHashProvenance.LegacyUnknown)]
+    [InlineData(PerceptualHashProvenance.Original)]
+    public void TryMatchPerceptualHash_FilterAware_AcceptsLegacyAndOriginalAtDistanceZeroAndTwo(
+        PerceptualHashProvenance provenance
+    )
+    {
+        FilteredImage filter = CreateFilter(NormalHash, provenance);
+
+        Assert.True(ImageFilterMatchPolicy.IsPerceptualMatchEligible(filter));
+        Assert.True(
+            ImageFilterMatchPolicy.TryMatchPerceptualHash(NormalHash, filter, out int distance0)
+        );
+        Assert.Equal(0, distance0);
+
+        Assert.True(
+            ImageFilterMatchPolicy.TryMatchPerceptualHash(
+                NormalHashAtDistanceTwo,
+                filter,
+                out int distance2
+            )
+        );
+        Assert.Equal(2, distance2);
+
+        Assert.False(
+            ImageFilterMatchPolicy.TryMatchPerceptualHash(
+                NormalHashAtDistanceFour,
+                filter,
+                out int distance4
+            )
+        );
+        Assert.Equal(4, distance4);
+    }
+
+    [Fact]
+    public void TryMatchPerceptualHash_FilterAware_RejectsFilterWithoutHash()
+    {
+        FilteredImage filter = CreateFilter(null, PerceptualHashProvenance.LegacyUnknown);
+
+        Assert.False(ImageFilterMatchPolicy.IsPerceptualMatchEligible(filter));
+        Assert.False(
+            ImageFilterMatchPolicy.TryMatchPerceptualHash(NormalHash, filter, out int distance)
+        );
+        Assert.Equal(-1, distance);
+    }
+
+    private static FilteredImage CreateFilter(
+        ulong? perceptualHash,
+        PerceptualHashProvenance provenance
+    ) =>
+        new()
+        {
+            Library = new Library { Name = "L", NotUpscaledLibraryPath = "/orig" },
+            OriginalFileName = "ad.png",
+            PerceptualHash = perceptualHash,
+            PerceptualHashProvenance = provenance,
+        };
 }

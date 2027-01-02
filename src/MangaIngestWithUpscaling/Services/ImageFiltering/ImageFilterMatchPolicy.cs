@@ -1,4 +1,5 @@
 using System.Numerics;
+using MangaIngestWithUpscaling.Data.LibraryManagement;
 
 namespace MangaIngestWithUpscaling.Services.ImageFiltering;
 
@@ -77,5 +78,49 @@ public static class ImageFilterMatchPolicy
         return IsUsablePerceptualHash(pageHash)
             && IsUsablePerceptualHash(filterHash)
             && IsWithinPerceptualThreshold(distance);
+    }
+
+    /// <summary>
+    /// Returns true when a <paramref name="filter" /> may take part in perceptual matching: it
+    /// must carry a perceptual hash and that hash must not be
+    /// <see cref="PerceptualHashProvenance.ThumbnailDerived" />. A thumbnail's lossy 150 px JPEG
+    /// shifts the pHash, so such a hash is not a reliable visual fingerprint.
+    /// </summary>
+    public static bool IsPerceptualMatchEligible(FilteredImage filter) =>
+        filter.PerceptualHash.HasValue
+        && filter.PerceptualHashProvenance != PerceptualHashProvenance.ThumbnailDerived;
+
+    /// <summary>
+    /// Filter-aware full perceptual match decision: requires the filter to be
+    /// <see cref="IsPerceptualMatchEligible" /> and then applies
+    /// <see cref="TryMatchPerceptualHash(ulong, ulong, out int)" /> (degenerate-hash guard plus
+    /// Hamming distance threshold).
+    /// </summary>
+    /// <param name="pageHash">Perceptual hash of the chapter page image.</param>
+    /// <param name="filter">Filtered image candidate.</param>
+    /// <param name="distance">
+    /// Hamming distance between the page hash and the filter's hash when it has one; <c>-1</c>
+    /// when the filter carries no perceptual hash.
+    /// </param>
+    public static bool TryMatchPerceptualHash(
+        ulong pageHash,
+        FilteredImage filter,
+        out int distance
+    )
+    {
+        if (!filter.PerceptualHash.HasValue)
+        {
+            distance = -1;
+            return false;
+        }
+
+        ulong filterHash = filter.PerceptualHash.Value;
+        distance = NetVipsPerceptualHash.CalculateHammingDistance(pageHash, filterHash);
+        if (!IsPerceptualMatchEligible(filter))
+        {
+            return false;
+        }
+
+        return TryMatchPerceptualHash(pageHash, filterHash, out distance);
     }
 }

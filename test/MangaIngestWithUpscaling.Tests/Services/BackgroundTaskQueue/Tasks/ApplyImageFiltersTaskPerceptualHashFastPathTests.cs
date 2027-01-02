@@ -172,10 +172,86 @@ public class ApplyImageFiltersTaskPerceptualHashFastPathTests
         Assert.Equal([11], matched);
     }
 
+    [Fact]
+    public void FindMatchedPageIds_RejectsThumbnailDerivedFilterEvenAtDistanceZero()
+    {
+        FilteredImage filter = CreateFilter(
+            "thumb.png",
+            "unrelated",
+            FilterHash,
+            PerceptualHashProvenance.ThumbnailDerived
+        );
+        var pages = new[]
+        {
+            new ApplyImageFiltersTask.ChapterPageHashProjection(
+                11,
+                10,
+                "011.jpg",
+                FilterHash,
+                "page-content"
+            ),
+        };
+
+        Assert.Empty(ApplyImageFiltersTask.FindMatchedPageIds(pages, [filter]));
+    }
+
+    [Theory]
+    [InlineData(PerceptualHashProvenance.LegacyUnknown)]
+    [InlineData(PerceptualHashProvenance.Original)]
+    public void FindMatchedPageIds_AcceptsLegacyUnknownAndOriginalPerceptualMatch(
+        PerceptualHashProvenance provenance
+    )
+    {
+        FilteredImage filter = CreateFilter("ad.png", "unrelated", FilterHash, provenance);
+        var pages = new[]
+        {
+            new ApplyImageFiltersTask.ChapterPageHashProjection(
+                11,
+                10,
+                "011.jpg",
+                FilterHash,
+                "page-content"
+            ),
+        };
+
+        Assert.Equal([11], ApplyImageFiltersTask.FindMatchedPageIds(pages, [filter]));
+    }
+
+    [Fact]
+    public void FindMatchedPageIds_ExactContentHashStillMatchesThumbnailDerivedFilter()
+    {
+        FilteredImage filter = CreateFilter(
+            "thumb.png",
+            "exact-md5",
+            FilterHash,
+            PerceptualHashProvenance.ThumbnailDerived
+        );
+        var pages = new[]
+        {
+            new ApplyImageFiltersTask.ChapterPageHashProjection(
+                11,
+                10,
+                "011.jpg",
+                FilterHash,
+                "exact-md5"
+            ),
+            new ApplyImageFiltersTask.ChapterPageHashProjection(12, 10, "012.jpg", 0UL, "other"),
+        };
+
+        Assert.Equal([11], ApplyImageFiltersTask.FindMatchedPageIds(pages, [filter]));
+    }
+
     private static FilteredImage CreateFilter(
         string name,
         string contentHash,
         ulong perceptualHash
+    ) => CreateFilter(name, contentHash, perceptualHash, PerceptualHashProvenance.LegacyUnknown);
+
+    private static FilteredImage CreateFilter(
+        string name,
+        string contentHash,
+        ulong perceptualHash,
+        PerceptualHashProvenance provenance
     ) =>
         new()
         {
@@ -183,6 +259,7 @@ public class ApplyImageFiltersTaskPerceptualHashFastPathTests
             OriginalFileName = name,
             ContentHash = contentHash,
             PerceptualHash = perceptualHash,
+            PerceptualHashProvenance = provenance,
         };
 
     [Fact]

@@ -59,6 +59,14 @@ public class FilteredImage
     public ulong? PerceptualHash { get; set; }
 
     /// <summary>
+    /// How <see cref="PerceptualHash" /> was obtained. Filters whose hash is
+    /// <see cref="PerceptualHashProvenance.ThumbnailDerived" /> are never perceptually auto-matched;
+    /// exact <see cref="ContentHash" /> matching still applies to every filter.
+    /// </summary>
+    public PerceptualHashProvenance PerceptualHashProvenance { get; set; } =
+        PerceptualHashProvenance.LegacyUnknown;
+
+    /// <summary>
     /// Number of times this filtered image has been found and removed
     /// </summary>
     public int OccurrenceCount

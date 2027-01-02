@@ -766,6 +766,9 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                     b.Property<decimal?>("PerceptualHash")
                         .HasColumnType("numeric(20,0)");
 
+                    b.Property<int>("PerceptualHashProvenance")
+                        .HasColumnType("integer");
+
                     b.Property<string>("ThumbnailBase64")
                         .HasColumnType("text");
 

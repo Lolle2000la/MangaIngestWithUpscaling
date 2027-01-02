@@ -1363,6 +1363,26 @@ public class ImageFilterService : IImageFilterService
             throw new FileNotFoundException(_localizer["Error_CbzFileNotFound", cbzPath]);
         }
 
+        // A filter added from a page of an upscaled archive must fingerprint the ORIGINAL page:
+        // the upscaler shifts the perceptual hash and re-encodes the bytes, so hashing the upscaled
+        // entry would produce a filter that only fuzzily matches original pages.
+        ResolvedOriginalPage? original = await TryResolveOriginalArchivePageAsync(
+            cbzPath,
+            imageEntryName,
+            library,
+            cancellationToken
+        );
+        if (original is not null)
+        {
+            return await CreateFilteredImageFromBytesInternalAsync(
+                original.Bytes,
+                original.EntryName,
+                library,
+                original.MimeType,
+                description
+            );
+        }
+
         await using ZipArchive archive = await ZipFile.OpenAsync(
             cbzPath,
             ZipArchiveMode.Read,
@@ -1396,6 +1416,157 @@ public class ImageFilterService : IImageFilterService
             mimeType,
             description
         );
+    }
+
+    private sealed record ResolvedOriginalPage(string EntryName, byte[] Bytes, string? MimeType);
+
+    /// <summary>
+    ///     When <paramref name="cbzPath" /> lies strictly under the library's upscaled root,
+    ///     maps the same relative path into <see cref="Library.NotUpscaledLibraryPath" /> and reads
+    ///     the counterpart page from the original CBZ (exact entry name first, then filename stem
+    ///     ignoring the extension - for example original <c>002.jpg</c> for upscaled
+    ///     <c>002.avif</c>). Returns null for any path not under the upscaled root, for a missing
+    ///     original archive/page, or on a read error, so the caller falls back to the supplied
+    ///     archive bytes. Loose uploaded or otherwise unarchived upscaled files are never resolved.
+    /// </summary>
+    private async Task<ResolvedOriginalPage?> TryResolveOriginalArchivePageAsync(
+        string cbzPath,
+        string imageEntryName,
+        Library library,
+        CancellationToken cancellationToken
+    )
+    {
+        if (
+            string.IsNullOrWhiteSpace(library.UpscaledLibraryPath)
+            || string.IsNullOrWhiteSpace(library.NotUpscaledLibraryPath)
+        )
+        {
+            return null;
+        }
+
+        if (
+            !PhysicalPathResolver.TryNormalizeFullPath(
+                library.UpscaledLibraryPath,
+                out string normalizedUpscaledRoot
+            )
+            || !PhysicalPathResolver.TryNormalizeFullPath(
+                library.NotUpscaledLibraryPath,
+                out string normalizedOriginalRoot
+            )
+            || !PhysicalPathResolver.TryNormalizeFullPath(cbzPath, out string normalizedCbzPath)
+        )
+        {
+            return null;
+        }
+
+        if (
+            !ArchiveFileSafety.IsStrictlyUnderNormalizedDirectory(
+                normalizedCbzPath,
+                normalizedUpscaledRoot
+            )
+        )
+        {
+            return null;
+        }
+
+        string relativeCbzPath = Path.GetRelativePath(normalizedUpscaledRoot, normalizedCbzPath);
+        if (
+            relativeCbzPath.StartsWith("..", StringComparison.Ordinal)
+            || Path.IsPathRooted(relativeCbzPath)
+        )
+        {
+            return null;
+        }
+
+        string originalCbzPath;
+        try
+        {
+            originalCbzPath = Path.GetFullPath(
+                Path.Combine(normalizedOriginalRoot, relativeCbzPath)
+            );
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            _logger.LogDebug(
+                ex,
+                "Could not build the original CBZ path for upscaled archive {UpscaledCbz}; falling back to the supplied page bytes.",
+                cbzPath
+            );
+            return null;
+        }
+
+        if (
+            !ArchiveFileSafety.IsStrictlyUnderNormalizedDirectory(
+                originalCbzPath,
+                normalizedOriginalRoot
+            )
+        )
+        {
+            return null;
+        }
+
+        if (!File.Exists(originalCbzPath))
+        {
+            _logger.LogDebug(
+                "Original CBZ {OriginalCbz} for upscaled archive {UpscaledCbz} does not exist; falling back to the supplied page bytes.",
+                originalCbzPath,
+                cbzPath
+            );
+            return null;
+        }
+
+        try
+        {
+            using ZipArchive originalArchive = ZipFile.OpenRead(originalCbzPath);
+            ZipArchiveEntry? originalEntry = FilterArchiveEntries.FindPageEntry(
+                originalArchive,
+                imageEntryName,
+                _logger
+            );
+            if (originalEntry is null)
+            {
+                _logger.LogWarning(
+                    "Could not resolve the original page for upscaled entry {EntryName} in {UpscaledCbz}: no matching entry exists in {OriginalCbz}. Falling back to the supplied page bytes.",
+                    imageEntryName,
+                    cbzPath,
+                    originalCbzPath
+                );
+                return null;
+            }
+
+            byte[] originalBytes = await FilterArchiveEntries.ReadEntryBytesAsync(
+                originalEntry,
+                cancellationToken
+            );
+            string originalEntryName = originalEntry.FullName;
+            string? originalMimeType = GetMimeTypeFromExtension(
+                Path.GetExtension(originalEntryName)
+            );
+
+            _logger.LogInformation(
+                "Resolved image filter page {UpscaledEntryName} from upscaled archive {UpscaledCbz} to the original page {OriginalEntryName} in {OriginalCbz}.",
+                imageEntryName,
+                cbzPath,
+                originalEntryName,
+                originalCbzPath
+            );
+
+            return new ResolvedOriginalPage(originalEntryName, originalBytes, originalMimeType);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(
+                ex,
+                "Failed to read the original page for upscaled entry {EntryName} from {OriginalCbz}; falling back to the supplied page bytes.",
+                imageEntryName,
+                originalCbzPath
+            );
+            return null;
+        }
     }
 
     public Task<string> GenerateThumbnailBase64Async(byte[] imageBytes, int maxSize = 150)
@@ -1496,11 +1667,6 @@ public class ImageFilterService : IImageFilterService
         string? description = null
     )
     {
-        if (string.IsNullOrEmpty(mimeType))
-        {
-            mimeType = GetMimeTypeFromExtension(Path.GetExtension(fileName));
-        }
-
         return await CreateFilteredImageFromBytesInternalAsync(
             imageBytes,
             fileName,
@@ -1518,6 +1684,7 @@ public class ImageFilterService : IImageFilterService
         string? description
     )
     {
+        mimeType = ResolveMimeType(mimeType, fileName);
         string contentHash = CalculateContentHash(imageBytes);
         ulong perceptualHash = CalculatePerceptualHash(imageBytes);
         string thumbnailBase64 = await GenerateThumbnailBase64Async(imageBytes);
@@ -1533,8 +1700,54 @@ public class ImageFilterService : IImageFilterService
             Description = description,
             ContentHash = contentHash,
             PerceptualHash = perceptualHash,
+            // Computed from the real decoded page bytes supplied to this method.
+            PerceptualHashProvenance = PerceptualHashProvenance.Original,
             DateAdded = DateTime.UtcNow,
         };
+    }
+
+    /// <summary>
+    ///     Keeps a valid image MIME type, otherwise infers one from <paramref name="fileName" />
+    ///     and logs a warning. Note-like text (for example a user's description) must never be
+    ///     stored in the MIME field.
+    /// </summary>
+    private string? ResolveMimeType(string? mimeType, string fileName)
+    {
+        if (string.IsNullOrWhiteSpace(mimeType))
+        {
+            return GetMimeTypeFromExtension(Path.GetExtension(fileName));
+        }
+
+        if (IsPlausibleImageMimeType(mimeType))
+        {
+            return mimeType.Trim();
+        }
+
+        string? inferred = GetMimeTypeFromExtension(Path.GetExtension(fileName));
+        _logger.LogWarning(
+            "Discarding non-MIME value '{InvalidMimeType}' supplied for {FileName}; inferred {InferredMimeType} from the file extension instead.",
+            mimeType,
+            fileName,
+            inferred ?? "(unknown)"
+        );
+        return inferred;
+    }
+
+    private static bool IsPlausibleImageMimeType(string mimeType)
+    {
+        string trimmed = mimeType.Trim();
+        if (!trimmed.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (trimmed.Any(char.IsWhiteSpace))
+        {
+            return false;
+        }
+
+        string subtype = trimmed["image/".Length..];
+        return subtype.Length > 0 && !subtype.Contains('/');
     }
 
     private Task<FilteredImage?> FindMatchingFilterAsync(
@@ -1559,17 +1772,17 @@ public class ImageFilterService : IImageFilterService
         // If no exact match, try perceptual hash matching for visually similar images
         var perceptualHash = CalculatePerceptualHash(imageBytes);
 
-        foreach (var filter in filters.Where(f => f.PerceptualHash.HasValue))
+        foreach (var filter in filters)
         {
-            ulong filterHash = filter.PerceptualHash!.Value;
             if (
                 ImageFilterMatchPolicy.TryMatchPerceptualHash(
                     perceptualHash,
-                    filterHash,
+                    filter,
                     out int distance
                 )
             )
             {
+                ulong filterHash = filter.PerceptualHash!.Value;
                 var similarity = CalculateImageSimilarity(perceptualHash, filterHash);
                 _logger.LogInformation(
                     "Found perceptual hash match for {ImageName}: distance={Distance}, similarity={Similarity:F1}%, filter={FilterFileName}",
@@ -1581,9 +1794,26 @@ public class ImageFilterService : IImageFilterService
                 return Task.FromResult<FilteredImage?>(filter);
             }
 
+            if (!filter.PerceptualHash.HasValue)
+            {
+                continue;
+            }
+
+            if (filter.PerceptualHashProvenance == PerceptualHashProvenance.ThumbnailDerived)
+            {
+                _logger.LogDebug(
+                    "Skipping perceptual hash match for {ImageName} against filter {FilterFileName}: hash was derived from the lossy thumbnail and is not reliable (provenance={Provenance})",
+                    imageName,
+                    filter.OriginalFileName,
+                    filter.PerceptualHashProvenance
+                );
+                continue;
+            }
+
+            ulong unrelatedFilterHash = filter.PerceptualHash.Value;
             if (
                 !ImageFilterMatchPolicy.IsUsablePerceptualHash(perceptualHash)
-                || !ImageFilterMatchPolicy.IsUsablePerceptualHash(filterHash)
+                || !ImageFilterMatchPolicy.IsUsablePerceptualHash(unrelatedFilterHash)
             )
             {
                 _logger.LogDebug(
@@ -1591,7 +1821,7 @@ public class ImageFilterService : IImageFilterService
                     imageName,
                     filter.OriginalFileName,
                     System.Numerics.BitOperations.PopCount(perceptualHash),
-                    System.Numerics.BitOperations.PopCount(filterHash)
+                    System.Numerics.BitOperations.PopCount(unrelatedFilterHash)
                 );
             }
             else if (distance <= NearMatchLogMaxHammingDistance)
