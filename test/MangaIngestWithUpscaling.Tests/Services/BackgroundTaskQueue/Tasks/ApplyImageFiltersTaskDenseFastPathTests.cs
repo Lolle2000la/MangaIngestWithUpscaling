@@ -8,6 +8,7 @@ using MangaIngestWithUpscaling.Tests.Services.ImageFiltering;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using NSubstitute;
 using ChapterPage = MangaIngestWithUpscaling.Data.LibraryManagement.ChapterPage;
 
@@ -66,13 +67,29 @@ public class ApplyImageFiltersTaskDenseFastPathTests : IAsyncDisposable
         // No removed names (legacy/mocked caller) -> fall back to screened candidates.
         Assert.Equal([1], ApplyImageFiltersTask.ResolveRemovedPageIds(namedPages, result, [1]));
 
-        // Legacy rows without EntryName cannot be mapped -> fall back to candidates.
-        var unnamedPages = new[]
+        // Names present + legacy unnamed row + named candidate that does not match the removed
+        // name -> only the unnamed candidate may be deleted, never the unrelated named candidate.
+        var mixedPages = new[]
         {
             new ApplyImageFiltersTask.ChapterPageHashProjection(1, 10, null, 0, "h1"),
+            new ApplyImageFiltersTask.ChapterPageHashProjection(2, 10, "candidate.png", 0, "h2"),
         };
         result.FilteredImageNames.Add("some-entry.png");
-        Assert.Equal([1], ApplyImageFiltersTask.ResolveRemovedPageIds(unnamedPages, result, [1]));
+        Assert.Equal([1], ApplyImageFiltersTask.ResolveRemovedPageIds(mixedPages, result, [1, 2]));
+
+        // Names present + unnamed row exists but is not a candidate -> delete nothing.
+        Assert.Empty(ApplyImageFiltersTask.ResolveRemovedPageIds(mixedPages, result, [2]));
+
+        // Names present + named row maps -> only the mapped row (unnamed rows stay untouched).
+        var matchingPages = new[]
+        {
+            new ApplyImageFiltersTask.ChapterPageHashProjection(1, 10, null, 0, "h1"),
+            new ApplyImageFiltersTask.ChapterPageHashProjection(2, 10, "some-entry.png", 0, "h2"),
+        };
+        Assert.Equal(
+            [2],
+            ApplyImageFiltersTask.ResolveRemovedPageIds(matchingPages, result, [1, 2])
+        );
 
         // Named rows with a removed name that matches no row -> delete nothing.
         Assert.Empty(ApplyImageFiltersTask.ResolveRemovedPageIds(namedPages, result, [1]));
@@ -421,7 +438,7 @@ public class ApplyImageFiltersTaskDenseFastPathTests : IAsyncDisposable
             db.Libraries.Add(library);
             db.Chapters.Add(chapter);
             await db.SaveChangesAsync(ct);
-            db.ChapterPages.Add(
+            db.ChapterPages.AddRange(
                 new ChapterPage
                 {
                     ChapterId = chapter.Id,
@@ -430,6 +447,17 @@ public class ApplyImageFiltersTaskDenseFastPathTests : IAsyncDisposable
                     ContentHash = "unrelated-content-hash",
                     PerceptualHash = 0UL,
                     CoarseDescriptor = null,
+                },
+                new ChapterPage
+                {
+                    ChapterId = chapter.Id,
+                    PageIndex = 1,
+                    EntryName = "broken.png",
+                    ContentHash = "broken-content-hash",
+                    PerceptualHash = 0UL,
+                    // Broken rows legitimately have no descriptor and must not count as missing.
+                    CoarseDescriptor = null,
+                    ErrorKind = ChapterPageErrorKind.UnreadableImage,
                 }
             );
             await db.SaveChangesAsync(ct);
@@ -438,7 +466,8 @@ public class ApplyImageFiltersTaskDenseFastPathTests : IAsyncDisposable
 
         IImageFilterService filterService = Substitute.For<IImageFilterService>();
         var counter = new CoarseQueryCounter();
-        await using ServiceProvider provider = BuildProvider(filterService, counter);
+        var taskLogger = new CapturingLogger<ApplyImageFiltersTask>();
+        await using ServiceProvider provider = BuildProvider(filterService, counter, taskLogger);
 
         var task = new ApplyImageFiltersTask
         {
@@ -448,6 +477,20 @@ public class ApplyImageFiltersTaskDenseFastPathTests : IAsyncDisposable
         await task.ProcessAsync(provider, ct);
 
         Assert.True(counter.Count > 0);
+        Assert.Contains(taskLogger.Entries, entry =>
+            entry.Level == LogLevel.Warning
+            && entry.Message.Contains(
+                "1 indexed chapter pages have no coarse dense descriptor",
+                StringComparison.Ordinal
+            )
+        );
+        Assert.DoesNotContain(taskLogger.Entries, entry =>
+            entry.Level == LogLevel.Warning
+            && entry.Message.Contains(
+                "2 indexed chapter pages have no coarse dense descriptor",
+                StringComparison.Ordinal
+            )
+        );
         await filterService
             .DidNotReceive()
             .ApplyFiltersToChapterAsync(
@@ -459,13 +502,112 @@ public class ApplyImageFiltersTaskDenseFastPathTests : IAsyncDisposable
             );
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task LoadDenseCandidatePageIdsAsync_PopulatesEmptyPageIdsByChapterAndSkipsEmptyCandidates()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        int libraryId;
+        int chapterId;
+        int emptyPageId;
+
+        await using (ApplicationDbContext db = _database.CreateContext())
+        {
+            var library = new Library { Name = "EmptyScreenLib", NotUpscaledLibraryPath = "/orig" };
+            var manga = new Manga { PrimaryTitle = "EmptySeries", Library = library };
+            var chapter = new Chapter
+            {
+                Manga = manga,
+                FileName = "c.cbz",
+                RelativePath = "EmptySeries/c.cbz",
+            };
+            db.Libraries.Add(library);
+            db.Chapters.Add(chapter);
+            await db.SaveChangesAsync(ct);
+
+            var emptyPage = new ChapterPage
+            {
+                ChapterId = chapter.Id,
+                PageIndex = 0,
+                EntryName = "empty.png",
+                ContentHash = "empty-hash",
+                PerceptualHash = 0,
+                CoarseDescriptor = CoarseDescriptorCodec.Encode(
+                    DenseImageClass.Empty,
+                    new byte[256]
+                ),
+            };
+            var normalPage = new ChapterPage
+            {
+                ChapterId = chapter.Id,
+                PageIndex = 1,
+                EntryName = "normal.png",
+                ContentHash = "normal-hash",
+                PerceptualHash = 0,
+                CoarseDescriptor = CoarseDescriptorCodec.Encode(
+                    DenseImageClass.Ordinary,
+                    Enumerable.Repeat((byte)100, 256).ToArray()
+                ),
+            };
+            db.ChapterPages.AddRange(emptyPage, normalPage);
+            await db.SaveChangesAsync(ct);
+            libraryId = library.Id;
+            chapterId = chapter.Id;
+            emptyPageId = emptyPage.Id;
+        }
+
+        var filter = new FilteredImage
+        {
+            Library = new Library { Name = "EmptyFilterLib", NotUpscaledLibraryPath = "/orig" },
+            OriginalFileName = "filter.png",
+            PerceptualHashProvenance = PerceptualHashProvenance.Original,
+            DenseDescriptor = DenseDescriptorCodec.Encode(
+                new DenseImageDescriptor(
+                    DenseImageClass.Ordinary,
+                    Enumerable.Repeat((byte)100, 256).ToArray(),
+                    new byte[256 * 256],
+                    new byte[512 * 512],
+                    new byte[512 * 512]
+                )
+            ),
+        };
+        IReadOnlyList<PreparedCoarseFilter> coarseFilters =
+            DenseImageMatchPolicy.PrepareUsableCoarseFilters([filter]);
+        Assert.Single(coarseFilters);
+
+        await using ApplicationDbContext queryDb = _database.CreateContext();
+        ApplyImageFiltersTask.DenseCoarseScreenResult result =
+            await ApplyImageFiltersTask.LoadDenseCandidatePageIdsAsync(
+                queryDb,
+                libraryId,
+                coarseFilters,
+                new CapturingLogger<ApplyImageFiltersTask>(),
+                ct
+            );
+
+        Assert.True(
+            result.EmptyPageIdsByChapter.TryGetValue(chapterId, out HashSet<int>? emptyIds)
+        );
+        Assert.Equal([emptyPageId], emptyIds!.ToArray());
+        Assert.False(
+            result.CandidatePageIdsByChapter.TryGetValue(chapterId, out HashSet<int>? candidates)
+                && candidates!.Contains(emptyPageId)
+        );
+    }
+
     private ServiceProvider BuildProvider(
         IImageFilterService imageFilterService,
-        DbCommandInterceptor? interceptor = null
+        DbCommandInterceptor? interceptor = null,
+        ILogger<ApplyImageFiltersTask>? taskLogger = null
     )
     {
         var services = new ServiceCollection();
         services.AddLogging();
+        if (taskLogger is not null)
+        {
+            services.AddSingleton(taskLogger);
+        }
+
         services.AddDbContext<ApplicationDbContext>(options =>
         {
             _database.Configure(options);
@@ -476,6 +618,30 @@ public class ApplyImageFiltersTaskDenseFastPathTests : IAsyncDisposable
         });
         services.AddSingleton(imageFilterService);
         return services.BuildServiceProvider();
+    }
+
+    private sealed class CapturingLogger<T> : ILogger<T>
+    {
+        public List<(LogLevel Level, string Message)> Entries { get; } = [];
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            LogLevel logLevel,
+            EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter
+        )
+        {
+            lock (Entries)
+            {
+                Entries.Add((logLevel, formatter(state, exception)));
+            }
+        }
     }
 
     private sealed class CoarseQueryCounter : DbCommandInterceptor

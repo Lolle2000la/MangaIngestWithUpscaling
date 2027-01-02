@@ -1799,6 +1799,7 @@ public class ImageFilterService : IImageFilterService
 
         // If no exact match, try perceptual hash matching for visually similar images
         var perceptualHash = CalculatePerceptualHash(imageBytes);
+        bool? pageIsEmpty = null;
 
         foreach (var filter in filters)
         {
@@ -1810,10 +1811,10 @@ public class ImageFilterService : IImageFilterService
                 )
             )
             {
-                if (
+                pageIsEmpty ??=
                     DenseImageDescriptorFactory.ClassifyImageBytes(imageBytes)
-                    == DenseImageClass.Empty
-                )
+                    == DenseImageClass.Empty;
+                if (pageIsEmpty.Value)
                 {
                     // A blank/information-free page must never be perceptually auto-deleted;
                     // only its exact MD5 match (checked above) may remove it. A flat image can

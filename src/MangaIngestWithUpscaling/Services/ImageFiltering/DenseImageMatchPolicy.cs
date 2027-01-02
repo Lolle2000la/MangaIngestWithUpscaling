@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 
 namespace MangaIngestWithUpscaling.Services.ImageFiltering;
@@ -25,23 +26,43 @@ public readonly record struct DenseMatchResult(
 
 /// <summary>
 /// Prepared in-memory view of a <see cref="DenseImageDescriptor" /> with lazily computed metric
-/// statistics so the 512 grids are normalized at most once per descriptor. Intended for
-/// single-threaded scan use; instances are not shared across threads.
+/// statistics so the 512 grids are normalized at most once per descriptor. The lazy fields are
+/// thread-safe because cached prepared descriptors are shared across parallel chapter scans.
 /// </summary>
 public sealed class PreparedDenseDescriptor
 {
     private readonly DenseImageDescriptor _descriptor;
-    private ByteGridStats? _lumaStats;
-    private ByteGridStats? _cropStats;
-    private TileStats? _tileStats;
-    private (float[] Magnitude, double InverseNorm)? _gradient;
-    private double[]? _collapse32Normalized;
-    private double[]? _coarse16Normalized;
+    private readonly Lazy<ByteGridStats> _lumaStats;
+    private readonly Lazy<ByteGridStats> _cropStats;
+    private readonly Lazy<TileStats> _tileStats;
+    private readonly Lazy<(float[] Magnitude, double InverseNorm)> _gradient;
+    private readonly Lazy<double[]> _collapse32Normalized;
+    private readonly Lazy<double[]> _coarse16Normalized;
 
     /// <summary>Wraps a full descriptor for matching.</summary>
     public PreparedDenseDescriptor(DenseImageDescriptor descriptor)
     {
         _descriptor = descriptor ?? throw new ArgumentNullException(nameof(descriptor));
+        _lumaStats = new Lazy<ByteGridStats>(() =>
+            DenseImageMetrics.ComputeByteStats(_descriptor.Luma512)
+        );
+        _cropStats = new Lazy<ByteGridStats>(() =>
+            DenseImageMetrics.ComputeByteStats(_descriptor.Luma512Crop)
+        );
+        _tileStats = new Lazy<TileStats>(() =>
+            DenseImageMetrics.ComputeTileStats(_descriptor.Luma512)
+        );
+        _gradient = new Lazy<(float[] Magnitude, double InverseNorm)>(() =>
+        {
+            float[] magnitude = DenseImageMetrics.ComputeGradientMagnitude(_descriptor.Luma512);
+            return (magnitude, DenseImageMetrics.ComputeInverseNorm(magnitude));
+        });
+        _collapse32Normalized = new Lazy<double[]>(() =>
+            DenseImageMetrics.ComputeCollapse32Normalized(_descriptor.Luma256)
+        );
+        _coarse16Normalized = new Lazy<double[]>(() =>
+            DenseImageMetrics.NormalizeBytesToUnitVector(_descriptor.Coarse16)
+        );
     }
 
     /// <summary>Content class of this image.</summary>
@@ -53,36 +74,17 @@ public sealed class PreparedDenseDescriptor
 
     internal byte[] Luma512Crop => _descriptor.Luma512Crop;
 
-    internal ByteGridStats Luma512Stats =>
-        _lumaStats ??= DenseImageMetrics.ComputeByteStats(_descriptor.Luma512);
+    internal ByteGridStats Luma512Stats => _lumaStats.Value;
 
-    internal ByteGridStats CropStats =>
-        _cropStats ??= DenseImageMetrics.ComputeByteStats(_descriptor.Luma512Crop);
+    internal ByteGridStats CropStats => _cropStats.Value;
 
-    internal TileStats TileStats =>
-        _tileStats ??= DenseImageMetrics.ComputeTileStats(_descriptor.Luma512);
+    internal TileStats TileStats => _tileStats.Value;
 
-    internal (float[] Magnitude, double InverseNorm) Gradient
-    {
-        get
-        {
-            if (_gradient is null)
-            {
-                float[] magnitude = DenseImageMetrics.ComputeGradientMagnitude(_descriptor.Luma512);
-                _gradient = (magnitude, DenseImageMetrics.ComputeInverseNorm(magnitude));
-            }
+    internal (float[] Magnitude, double InverseNorm) Gradient => _gradient.Value;
 
-            return _gradient.Value;
-        }
-    }
+    internal double[] Collapse32Normalized => _collapse32Normalized.Value;
 
-    internal double[] Collapse32Normalized =>
-        _collapse32Normalized ??= DenseImageMetrics.ComputeCollapse32Normalized(
-            _descriptor.Luma256
-        );
-
-    internal double[] Coarse16Normalized =>
-        _coarse16Normalized ??= DenseImageMetrics.NormalizeBytesToUnitVector(_descriptor.Coarse16);
+    internal double[] Coarse16Normalized => _coarse16Normalized.Value;
 }
 
 /// <summary>
@@ -112,6 +114,25 @@ public sealed record PreparedDenseFilter(FilteredImage Filter, PreparedDenseDesc
 /// </summary>
 public static class DenseImageMatchPolicy
 {
+    // Filter descriptor blobs are immutable arrays shared by reference across chapters; caching by
+    // reference avoids re-inflating and re-verifying ~590 KiB per candidate chapter. Failed decodes
+    // are never cached. The table holds keys weakly, so dropped blobs do not leak.
+    private static readonly ConditionalWeakTable<byte[], CachedDenseDescriptor> DescriptorCache =
+        new();
+
+    private sealed class CachedDenseDescriptor
+    {
+        public CachedDenseDescriptor(DenseImageDescriptor descriptor)
+        {
+            Descriptor = descriptor;
+            Prepared = new PreparedDenseDescriptor(descriptor);
+        }
+
+        public DenseImageDescriptor Descriptor { get; }
+
+        public PreparedDenseDescriptor Prepared { get; }
+    }
+
     // --- Class boundaries (Otsu ink fraction on the 256 grid, m = min(f, 1 - f)) ---
 
     /// <summary>
@@ -190,6 +211,21 @@ public static class DenseImageMatchPolicy
     )
     {
         descriptor = null;
+        if (!TryGetUsableCachedDescriptor(filter, out CachedDenseDescriptor? cached))
+        {
+            return false;
+        }
+
+        descriptor = cached!.Descriptor;
+        return true;
+    }
+
+    private static bool TryGetUsableCachedDescriptor(
+        FilteredImage filter,
+        out CachedDenseDescriptor? cached
+    )
+    {
+        cached = null;
         if (filter.DenseDescriptor is null)
         {
             return false;
@@ -200,29 +236,41 @@ public static class DenseImageMatchPolicy
             return false;
         }
 
-        if (
-            !DenseDescriptorCodec.TryDecode(
-                filter.DenseDescriptor,
-                out DenseImageDescriptor? decoded
-            )
-        )
+        CachedDenseDescriptor? entry = GetOrDecodeDenseDescriptor(filter.DenseDescriptor);
+        if (entry is null || entry.Descriptor.Class == DenseImageClass.Empty)
         {
             return false;
         }
 
-        if (decoded is null || decoded.Class == DenseImageClass.Empty)
-        {
-            return false;
-        }
-
-        descriptor = decoded;
+        cached = entry;
         return true;
     }
 
+    private static CachedDenseDescriptor? GetOrDecodeDenseDescriptor(byte[] blob)
+    {
+        if (DescriptorCache.TryGetValue(blob, out CachedDenseDescriptor? cached))
+        {
+            return cached;
+        }
+
+        if (
+            !DenseDescriptorCodec.TryDecode(blob, out DenseImageDescriptor? decoded)
+            || decoded is null
+        )
+        {
+            return null;
+        }
+
+        // GetValue guarantees one shared instance even when parallel chapter workers decode the
+        // same blob at the same time.
+        return DescriptorCache.GetValue(blob, _ => new CachedDenseDescriptor(decoded));
+    }
+
     /// <summary>
-    /// Prepares the usable full dense descriptors for the scan path, parsing each filter blob
-    /// once per scan call. Unusable filters (missing/unsupported blob, non-Original provenance or
-    /// an Empty class) are skipped and logged at debug level.
+    /// Prepares the usable full dense descriptors for the scan path, reusing the cached decode and
+    /// prepared view per filter blob reference so repeated scans never re-inflate a blob. Provenance
+    /// and class checks still run on every call. Unusable filters (missing/unsupported blob,
+    /// non-Original provenance or an Empty class) are skipped and logged at debug level.
     /// </summary>
     public static IReadOnlyList<PreparedDenseFilter> PrepareUsableDenseFilters(
         IEnumerable<FilteredImage> filters,
@@ -237,7 +285,7 @@ public static class DenseImageMatchPolicy
                 continue;
             }
 
-            if (!TryGetUsableDenseDescriptor(filter, out DenseImageDescriptor? descriptor))
+            if (!TryGetUsableCachedDescriptor(filter, out CachedDenseDescriptor? cached))
             {
                 logger?.LogDebug(
                     "Skipping dense descriptor for filter {FilterFileName}: present but not usable (provenance={Provenance}).",
@@ -247,7 +295,7 @@ public static class DenseImageMatchPolicy
                 continue;
             }
 
-            prepared.Add(new PreparedDenseFilter(filter, new PreparedDenseDescriptor(descriptor!)));
+            prepared.Add(new PreparedDenseFilter(filter, cached!.Prepared));
         }
 
         return prepared;

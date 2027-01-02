@@ -239,6 +239,46 @@ public class ImageFilterMatchPolicyTests
     }
 
     [Fact]
+    public void IsPerceptualMatchEligible_RejectsEmptyClassFilterButKeepsCorruptDescriptorEligible()
+    {
+        FilteredImage emptyFilter = CreateFilter(NormalHash, PerceptualHashProvenance.Original);
+        emptyFilter.DenseDescriptor = DenseDescriptorCodec.Encode(
+            new DenseImageDescriptor(
+                DenseImageClass.Empty,
+                new byte[256],
+                new byte[256 * 256],
+                new byte[512 * 512],
+                new byte[512 * 512]
+            )
+        );
+
+        Assert.True(ImageFilterMatchPolicy.IsUsablePerceptualHash(NormalHash));
+        Assert.False(ImageFilterMatchPolicy.IsPerceptualMatchEligible(emptyFilter));
+        Assert.False(
+            ImageFilterMatchPolicy.TryMatchPerceptualHash(NormalHash, emptyFilter, out int distance)
+        );
+        Assert.Equal(0, distance);
+        Assert.False(DenseImageMatchPolicy.TryGetUsableDenseDescriptor(emptyFilter, out _));
+
+        // A corrupt/unreadable descriptor must not newly disable a legacy hash; only a valid
+        // Empty header does.
+        FilteredImage corruptFilter = CreateFilter(
+            NormalHash,
+            PerceptualHashProvenance.LegacyUnknown
+        );
+        corruptFilter.DenseDescriptor = [1, 2, 3];
+        Assert.True(ImageFilterMatchPolicy.IsPerceptualMatchEligible(corruptFilter));
+        Assert.True(
+            ImageFilterMatchPolicy.TryMatchPerceptualHash(
+                NormalHash,
+                corruptFilter,
+                out int corruptDistance
+            )
+        );
+        Assert.Equal(0, corruptDistance);
+    }
+
+    [Fact]
     public void TryMatchPerceptualHash_FilterAware_RejectsFilterWithoutHash()
     {
         FilteredImage filter = CreateFilter(null, PerceptualHashProvenance.LegacyUnknown);

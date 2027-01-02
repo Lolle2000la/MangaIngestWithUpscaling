@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using MangaIngestWithUpscaling.Services.ImageFiltering;
 
 namespace MangaIngestWithUpscaling.Tests.Services.ImageFiltering;
@@ -385,6 +386,68 @@ public class DenseImageMetricsTests
         byte[] truncated = blob[..(blob.Length / 2)];
         Assert.False(DenseDescriptorCodec.TryDecode(truncated, out _));
         Assert.False(DenseDescriptorCodec.TryDecode(null, out _));
+    }
+
+    [Fact]
+    public void DenseDescriptorCodec_HeaderCarriesClassAndTryReadClassValidatesWithoutInflating()
+    {
+        foreach (DenseImageClass imageClass in Enum.GetValues<DenseImageClass>())
+        {
+            DenseImageDescriptor descriptor = CreateDescriptor(imageClass);
+            byte[] blob = DenseDescriptorCodec.Encode(descriptor);
+
+            // Header layout: magic (4) + version (1) + class (1) + length (4) + checksum (4).
+            Assert.Equal((byte)'M', blob[0]);
+            Assert.Equal((byte)'I', blob[1]);
+            Assert.Equal((byte)'D', blob[2]);
+            Assert.Equal((byte)'D', blob[3]);
+            Assert.Equal(DenseDescriptorCodec.FormatVersion, blob[4]);
+            Assert.Equal((byte)imageClass, blob[5]);
+            Assert.Equal(
+                DenseDescriptorCodec.PayloadLength,
+                BinaryPrimitives.ReadInt32LittleEndian(blob.AsSpan(6, 4))
+            );
+
+            Assert.True(DenseDescriptorCodec.TryReadClass(blob, out DenseImageClass readClass));
+            Assert.Equal(imageClass, readClass);
+            Assert.True(DenseDescriptorCodec.TryDecode(blob, out DenseImageDescriptor? decoded));
+            Assert.Equal(imageClass, decoded!.Class);
+        }
+
+        byte[] ordinary = DenseDescriptorCodec.Encode(CreateDescriptor(DenseImageClass.Ordinary));
+
+        // A header class that disagrees with the payload class is corrupt.
+        byte[] mismatched = (byte[])ordinary.Clone();
+        mismatched[5] = (byte)DenseImageClass.Empty;
+        Assert.True(DenseDescriptorCodec.TryReadClass(mismatched, out DenseImageClass headerClass));
+        Assert.Equal(DenseImageClass.Empty, headerClass);
+        Assert.False(DenseDescriptorCodec.TryDecode(mismatched, out _));
+
+        // Header-only validation rejects bad blobs without inflating the payload.
+        Assert.False(DenseDescriptorCodec.TryReadClass(null, out _));
+        Assert.False(DenseDescriptorCodec.TryReadClass([1, 2, 3], out _));
+        Assert.False(DenseDescriptorCodec.TryReadClass(ordinary[..10], out _));
+
+        byte[] wrongMagic = (byte[])ordinary.Clone();
+        wrongMagic[0] = (byte)'X';
+        Assert.False(DenseDescriptorCodec.TryReadClass(wrongMagic, out _));
+
+        byte[] wrongVersion = (byte[])ordinary.Clone();
+        wrongVersion[4] = (byte)(DenseDescriptorCodec.FormatVersion + 1);
+        Assert.False(DenseDescriptorCodec.TryReadClass(wrongVersion, out _));
+        Assert.False(DenseDescriptorCodec.TryDecode(wrongVersion, out _));
+
+        byte[] wrongLength = (byte[])ordinary.Clone();
+        BinaryPrimitives.WriteInt32LittleEndian(
+            wrongLength.AsSpan(6, 4),
+            DenseDescriptorCodec.PayloadLength - 1
+        );
+        Assert.False(DenseDescriptorCodec.TryReadClass(wrongLength, out _));
+
+        byte[] undefinedClass = (byte[])ordinary.Clone();
+        undefinedClass[5] = 99;
+        Assert.False(DenseDescriptorCodec.TryReadClass(undefinedClass, out _));
+        Assert.False(DenseDescriptorCodec.TryDecode(undefinedClass, out _));
     }
 
     [Fact]

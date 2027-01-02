@@ -10,6 +10,7 @@ using MangaIngestWithUpscaling.Components.Libraries.FilteredImages;
 using MangaIngestWithUpscaling.Data;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
 using MangaIngestWithUpscaling.Services.BackgroundTaskQueue;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ImageFiltering;
 using MangaIngestWithUpscaling.Tests.Infrastructure;
 using MangaIngestWithUpscaling.Tests.UI.Helpers;
@@ -1172,6 +1173,93 @@ public class FilteredImagesConcurrencyTests : BunitContext
             TimeSpan.FromSeconds(10)
         );
         Assert.True(factory.CreatedCount > contextsAfterLoad);
+    }
+
+    [Fact]
+    public async Task FilteredImages_UpdateFingerprints_EnqueuesTaskAndDoesNotMutateRows()
+    {
+        SeededLibrary seed = await SeedLibraryWithFilteredImageAsync();
+        TestDbContextFactory factory = UseFactory();
+        _taskQueue.EnqueueAsync(Arg.Any<UpdatePerceptualHashesTask>()).Returns(Task.CompletedTask);
+
+        IRenderedComponent<FilteredImages> component = Render<FilteredImages>(parameters =>
+            parameters.Add(p => p.LibraryId, seed.LibraryId)
+        );
+        component.WaitForAssertion(() => Assert.Contains("bad.png", component.Markup));
+        int contextsAfterLoad = factory.CreatedCount;
+
+        await component.InvokeAsync(() =>
+            ButtonByText(component, "Button_UpdateFilterFingerprints")
+                .Instance.OnClick.InvokeAsync(new MouseEventArgs())
+        );
+
+        component.WaitForAssertion(
+            () =>
+            {
+                _taskQueue.Received(1).EnqueueAsync(Arg.Any<UpdatePerceptualHashesTask>());
+                _snackbar.Received(1).Add("Snackbar_TaskQueued", Severity.Info);
+                Assert.False(
+                    ButtonByText(component, "Button_UpdateFilterFingerprints").Instance.Disabled
+                );
+            },
+            TimeSpan.FromSeconds(10)
+        );
+
+        // Enqueuing the task must not reload or save anything.
+        Assert.Equal(contextsAfterLoad, factory.CreatedCount);
+        await using (ApplicationDbContext db = await _database.CreateContextAsync(Ct))
+        {
+            FilteredImage row = await db.FilteredImages.SingleAsync(f => f.Id == seed.ImageId, Ct);
+            Assert.Equal("Old description", row.Description);
+        }
+
+        // The busy guard is released after completion so another click enqueues again.
+        await component.InvokeAsync(() =>
+            ButtonByText(component, "Button_UpdateFilterFingerprints")
+                .Instance.OnClick.InvokeAsync(new MouseEventArgs())
+        );
+        component.WaitForAssertion(
+            () => _taskQueue.Received(2).EnqueueAsync(Arg.Any<UpdatePerceptualHashesTask>()),
+            TimeSpan.FromSeconds(10)
+        );
+    }
+
+    [Fact]
+    public async Task FilteredImages_UpdateFingerprints_DisabledWhenLibraryHasNoFilters()
+    {
+        int libraryId;
+        await using (ApplicationDbContext db = await _database.CreateContextAsync(Ct))
+        {
+            var library = new Library
+            {
+                Name = "Empty Filter Library",
+                NotUpscaledLibraryPath = "/test/originals",
+                UpscaledLibraryPath = "/test/upscaled",
+            };
+            db.Libraries.Add(library);
+            await db.SaveChangesAsync(Ct);
+            libraryId = library.Id;
+        }
+
+        UseFactory();
+
+        IRenderedComponent<FilteredImages> component = Render<FilteredImages>(parameters =>
+            parameters.Add(p => p.LibraryId, libraryId)
+        );
+        component.WaitForAssertion(() =>
+            Assert.True(
+                ButtonByText(component, "Button_UpdateFilterFingerprints").Instance.Disabled
+            )
+        );
+
+        await component.InvokeAsync(() =>
+            ButtonByText(component, "Button_UpdateFilterFingerprints")
+                .Instance.OnClick.InvokeAsync(new MouseEventArgs())
+        );
+        await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<UpdatePerceptualHashesTask>());
+        Assert.DoesNotContain(_snackbar.ReceivedCalls(), call =>
+            call.GetMethodInfo().Name == nameof(ISnackbar.Add)
+        );
     }
 
     [Fact]

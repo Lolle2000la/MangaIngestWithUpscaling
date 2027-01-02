@@ -17,7 +17,10 @@ A page matches a filter through three layers, shared by the full archive scan
    `0xf1d1d0d02e280ed0`, popcount 27) and their Hamming distance is at most `2`. The threshold and
    guard live in `ImageFilterMatchPolicy`. Information-free (`Empty`) pages are additionally
    rejected from pHash auto-delete (a flat mid-grey page can produce a popcount-32 pHash that
-   collides across unrelated blanks), so only exact MD5 may remove them.
+   collides across unrelated blanks), so only exact MD5 may remove them. A filter created from an
+   `Empty` image is likewise rejected from pHash matching: its class is read from the uncompressed
+   descriptor header without inflating the payload. Corrupt or unreadable descriptor blobs do not
+   newly disable a legacy hash; only a valid `Empty` header does.
 3. **Dense luminance gate (new).** The page and filter are compared with content-normalized dense
    luminance descriptors and must pass the applicable branch below. Both paths use the same
    constants and `DenseImageMatchPolicy.TryMatchDense` / `PrepareUsableDenseFilters`.
@@ -43,6 +46,14 @@ full-res image (never box-averaged from another grid):
 | 256x256 luma | Otsu threshold, ink fraction, class, 32x32 collapse map (8x8 block means) |
 | 16x16 luma | coarse fast-path screen only |
 | 512x512 minority-ink bbox crop | near-black branch (full-res crop with 5% padding, resampled to 512) |
+
+**Resampling calibration caveat:** libvips/NetVips switches to a bicubic interpolator when a
+resize axis upscales (target 512 > source size), so upscaling a small image differs from the
+PIL-Lanczos reference (measured on study page 723 `scale_0.5`: NCC 0.847 vs PIL 0.972);
+downscale-only pairs agree to <= 7.2e-4. Every measured upscale-positive pair that the NetVips
+dense gate rejects has pHash distance <= 2, so the OR rule at the pHash layer still matches them.
+The residual risk is limited to a < 512 px filter image combined with pHash distance > 2 (not
+observed in the measured data; page images under 512 px are ~0.13% of sampled library pages).
 
 Per-image class from the Otsu ink fraction `f = fraction(luma256 < threshold)` and minority ink
 `m = min(f, 1 - f)` (threshold replicated exactly from the study's `otsu_threshold`, default 128):
@@ -82,20 +93,28 @@ projection never carries descriptor blobs) and proposes candidate pages:
 Any candidate chapter opens its original archive and the full scan is authoritative: it decides
 with MD5 -> pHash -> dense gate whether an entry is removed. Deletion of `ChapterPages` rows after
 the scan is mapped from the entries actually removed (`ImageFilterResult.FilteredImageNames`) to
-their page ids; the screened candidate list is only a fallback when entry names are unavailable or
-legacy null, so a coarse-screen false positive can never delete an unrelated page row. When a
-library has no usable dense filter descriptor, the fast path performs no coarse query at all.
+their page ids. The screened candidate list is only a fallback when the scan result carries no
+removed entry names at all (legacy/mocked caller); when removed names exist but map to no named
+row, only legacy unnamed (`EntryName is null`) candidate rows are returned (possibly none), never
+named candidate rows. A coarse-screen false positive therefore cannot delete an unrelated named
+page row. When a library has no usable dense filter descriptor, the fast path performs no coarse
+query at all.
 
 ### Dense descriptor storage and legacy data
 
-- Filter side: `FilteredImage.DenseDescriptor` is a Deflate-compressed blob with a magic marker, a
-  format version and a SHA-256 checksum (`DenseDescriptorCodec`, version 1). The uncompressed
-  payload is `[class byte][coarse16 256 B][luma256 65,536 B][luma512 262,144 B][luma512Crop
-  262,144 B]` (~590 KiB raw, compressed to avoid bloating UI queries). It is computed from the real
-  original image bytes at creation (upscaled-CBZ creation resolves the original archive page first)
-  and in the verified-source backfill (`PerceptualHashMigrationService`). A descriptor is usable
-  for auto-delete only when it is present, decodes under the supported version, has a non-`Empty`
-  class and the filter provenance is `Original`.
+- Filter side: `FilteredImage.DenseDescriptor` is a Deflate-compressed blob with a fixed-
+  length uncompressed header `[magic "MIDD" 4 B][version 1 B][class 1 B][uncompressed length 4 B]
+  [SHA-256 checksum 4 B]` (`DenseDescriptorCodec`, version 1). The class byte is in the header so
+  callers can reject `Empty` filters without inflating the payload; `TryDecode` also verifies the
+  payload class matches it. The uncompressed payload is `[class byte][coarse16 256 B][luma256
+  65,536 B][luma512 262,144 B][luma512Crop 262,144 B]` (~590 KiB raw, compressed to avoid
+  bloating UI queries). It is computed from the real original image bytes at creation
+  (upscaled-CBZ creation resolves the original archive page first) and in the verified-source
+  backfill (`PerceptualHashMigrationService`). Decoded descriptors and prepared statistics are
+  cached by blob array reference (`ConditionalWeakTable`) so parallel chapter scans do not
+  re-inflate the same blob; provenance and class checks are re-evaluated on every call, and failed
+  decodes are not cached. A descriptor is usable for auto-delete only when it is present, decodes
+  under the supported version, has a non-`Empty` class and the filter provenance is `Original`.
 - Page side: `ChapterPage.CoarseDescriptor` is the raw 258-byte page descriptor
   `[version byte][class byte][16x16 luma]` (uncompressed), computed during indexing from one
   decode alongside the pHash (`IImageFilterService.CalculatePageFingerprint`) with only the 16 and
@@ -174,3 +193,17 @@ When no verified original source exists, the filter is left unchanged: a missing
 unreliable pHash), a legacy hash remains usable, a `ThumbnailDerived` hash remains excluded, and a
 missing `DenseDescriptor` stays `null` (no provisional thumbnail descriptor is ever written). This
 service never writes `ThumbnailDerived`.
+
+**Running the backfill:** the backfill is **not** automatic at startup and does not run on a
+schedule. An operator runs it by clicking **Update Filter Fingerprints** (`Button_UpdateFilterFingerprints`)
+on the library's Filtered Images page, which enqueues an `UpdatePerceptualHashesTask` (deduplicated
+and locked by the task catalog). Until then, legacy filters keep their legacy hash/eligibility but
+no dense descriptor.
+
+**Legacy upscaled-derived filters:** filters previously added from an upscaled CBZ or uploaded
+upscaled page (the known legacy rows, e.g. #19/#20/#24) carry the upscaled page's `ContentHash`.
+That hash cannot be looked up in the original `ChapterPages` table, because those rows store the
+original page's MD5, not the upscaled page's. Such filters therefore remain legacy/provisional (no
+dense descriptor, legacy pHash eligibility) after the backfill runs. To upgrade them, recreate the
+filter via **Add Filter** from the upscaled CBZ (the service now resolves the matching original
+archive page and computes the fingerprint from it) or from the clean original CBZ page.

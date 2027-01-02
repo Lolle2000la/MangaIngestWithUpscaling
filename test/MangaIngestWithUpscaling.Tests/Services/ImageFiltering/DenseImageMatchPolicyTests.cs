@@ -374,45 +374,173 @@ public class DenseImageMatchPolicyTests
     [Fact]
     public void CoarseCandidate_AgreesWithFullDenseGateOnRealDescriptorPair()
     {
-        // A dense-positive pair must never be dropped by the coarse screen (when it is not in the
-        // LowInk fail-open band): if TryMatchDense accepts, IsCoarseCandidate must propose it.
-        DenseImageDescriptor descriptor = CreateDescriptor(DenseImageClass.Ordinary);
-        var page = new PreparedDenseDescriptor(descriptor);
-        var filter = new PreparedDenseDescriptor(descriptor);
-        Assert.True(DenseImageMatchPolicy.TryMatchDense(page, filter, out _));
-        double[] filterCoarse = DenseImageMetrics.NormalizeBytesToUnitVector(descriptor.Coarse16);
-        Assert.True(
-            DenseImageMatchPolicy.IsCoarseCandidate(
-                descriptor.Class,
-                descriptor.Coarse16,
-                descriptor.Class,
+        byte[] page = DenseImageMatchGateTests.CreatePage(900, 1200, seed: 42);
+        DenseImageDescriptor pageDescriptor = DenseImageDescriptorFactory.CreateFromImageBytes(
+            page
+        );
+        Assert.False(pageDescriptor.Class is DenseImageClass.LowInk or DenseImageClass.Empty);
+        var pagePrepared = new PreparedDenseDescriptor(pageDescriptor);
+        double[] pageCoarse = DenseImageMetrics.NormalizeBytesToUnitVector(pageDescriptor.Coarse16);
+
+        byte[][] variants =
+        [
+            page,
+            DenseImageMatchGateTests.ResizePng(page, 0.75),
+            DenseImageMatchGateTests.Jpeg(page, 20),
+            DenseImageMatchGateTests.AddCentralHomogeneousBlock(page, fraction: 0.01),
+            DenseImageMatchGateTests.CreatePage(900, 1200, seed: 99),
+        ];
+
+        int denseMatches = 0;
+        int denseRejects = 0;
+        foreach (byte[] variant in variants)
+        {
+            DenseImageDescriptor filterDescriptor =
+                DenseImageDescriptorFactory.CreateFromImageBytes(variant);
+            Assert.False(filterDescriptor.Class is DenseImageClass.LowInk or DenseImageClass.Empty);
+            double[] filterCoarse = DenseImageMetrics.NormalizeBytesToUnitVector(
+                filterDescriptor.Coarse16
+            );
+
+            bool dense = DenseImageMatchPolicy.TryMatchDense(
+                pagePrepared,
+                new PreparedDenseDescriptor(filterDescriptor),
+                out _
+            );
+            bool candidate = DenseImageMatchPolicy.IsCoarseCandidate(
+                pageDescriptor.Class,
+                pageDescriptor.Coarse16,
+                filterDescriptor.Class,
                 filterCoarse,
-                out double ncc16
+                out _
+            );
+
+            // Every full-gate positive must be proposed by the coarse screen.
+            if (dense)
+            {
+                Assert.True(candidate);
+                denseMatches++;
+            }
+            else
+            {
+                denseRejects++;
+            }
+        }
+
+        Assert.True(denseMatches >= 1);
+        Assert.True(denseRejects >= 1);
+    }
+
+    [Fact]
+    public void PrepareUsableDenseFilters_ReusesCachedDecodeAndPreparedDescriptorPerBlobReference()
+    {
+        byte[] blob = DenseDescriptorCodec.Encode(CreateDescriptor(DenseImageClass.Ordinary));
+        FilteredImage filter = CreateFilterWithDescriptor(PerceptualHashProvenance.Original, blob);
+
+        PreparedDenseFilter first = Assert.Single(
+            DenseImageMatchPolicy.PrepareUsableDenseFilters([filter])
+        );
+        PreparedDenseFilter second = Assert.Single(
+            DenseImageMatchPolicy.PrepareUsableDenseFilters([filter])
+        );
+        Assert.Same(first.Descriptor, second.Descriptor);
+
+        Assert.True(
+            DenseImageMatchPolicy.TryGetUsableDenseDescriptor(
+                filter,
+                out DenseImageDescriptor? firstDecoded
             )
         );
-        Assert.True(ncc16 >= DenseImageMatchPolicy.CoarseNcc16Threshold);
+        Assert.True(
+            DenseImageMatchPolicy.TryGetUsableDenseDescriptor(
+                filter,
+                out DenseImageDescriptor? secondDecoded
+            )
+        );
+        Assert.Same(firstDecoded, secondDecoded);
 
-        // Conversely, a pair the coarse screen rejects is never accepted by the full gate either
-        // (the full gate is strictly stricter for Ordinary/NearBlack pairs).
-        DenseImageDescriptor unrelated = CreateUnrelatedOrdinaryDescriptor();
-        double[] unrelatedCoarse = DenseImageMetrics.NormalizeBytesToUnitVector(unrelated.Coarse16);
-        bool candidate = DenseImageMatchPolicy.IsCoarseCandidate(
-            descriptor.Class,
-            descriptor.Coarse16,
-            unrelated.Class,
-            unrelatedCoarse,
-            out _
+        // A different filter entity sharing the same blob reference gets the same prepared view.
+        FilteredImage sibling = CreateFilterWithDescriptor(PerceptualHashProvenance.Original, blob);
+        Assert.Same(
+            first.Descriptor,
+            Assert.Single(DenseImageMatchPolicy.PrepareUsableDenseFilters([sibling])).Descriptor
         );
-        bool dense = DenseImageMatchPolicy.TryMatchDense(
-            page,
-            new PreparedDenseDescriptor(unrelated),
-            out _
+    }
+
+    [Fact]
+    public void TryGetUsableDenseDescriptor_RechecksProvenanceOnEveryCallForSameCachedBlob()
+    {
+        byte[] blob = DenseDescriptorCodec.Encode(CreateDescriptor(DenseImageClass.Ordinary));
+        FilteredImage filter = CreateFilterWithDescriptor(
+            PerceptualHashProvenance.LegacyUnknown,
+            blob
         );
-        Assert.False(dense);
-        if (!candidate)
+
+        Assert.False(DenseImageMatchPolicy.TryGetUsableDenseDescriptor(filter, out _));
+        Assert.Empty(DenseImageMatchPolicy.PrepareUsableDenseFilters([filter]));
+
+        filter.PerceptualHashProvenance = PerceptualHashProvenance.Original;
+        Assert.True(
+            DenseImageMatchPolicy.TryGetUsableDenseDescriptor(
+                filter,
+                out DenseImageDescriptor? descriptor
+            )
+        );
+        Assert.Equal(DenseImageClass.Ordinary, descriptor!.Class);
+        PreparedDenseDescriptor prepared = Assert
+            .Single(DenseImageMatchPolicy.PrepareUsableDenseFilters([filter]))
+            .Descriptor;
+        Assert.Equal(DenseImageClass.Ordinary, prepared.Class);
+    }
+
+    [Fact]
+    public void TryGetUsableDenseDescriptor_CorruptBlobIsRejectedAndNotCachedAsUsable()
+    {
+        byte[] valid = DenseDescriptorCodec.Encode(CreateDescriptor(DenseImageClass.Ordinary));
+        byte[] blob = (byte[])valid.Clone();
+        // Flip the first checksum byte (header offset 10) so the decode reaches checksum validation.
+        blob[10] ^= 0xFF;
+        FilteredImage filter = CreateFilterWithDescriptor(PerceptualHashProvenance.Original, blob);
+
+        Assert.False(DenseImageMatchPolicy.TryGetUsableDenseDescriptor(filter, out _));
+        Assert.False(DenseImageMatchPolicy.TryGetUsableDenseDescriptor(filter, out _));
+        Assert.Empty(DenseImageMatchPolicy.PrepareUsableDenseFilters([filter]));
+
+        // Repairing the same array reference must decode: the failed decode was not cached.
+        Array.Copy(valid, blob, valid.Length);
+        Assert.True(DenseImageMatchPolicy.TryGetUsableDenseDescriptor(filter, out _));
+    }
+
+    [Fact]
+    public async Task PreparedDenseDescriptor_SharedAcrossThreadsComputesStableStatistics()
+    {
+        var prepared = new PreparedDenseDescriptor(CreateDescriptor(DenseImageClass.Ordinary));
+
+        DenseMatchResult[] results = await Task.WhenAll(
+            Enumerable
+                .Range(0, 16)
+                .Select(_ =>
+                    Task.Run(() =>
+                    {
+                        Assert.True(
+                            DenseImageMatchPolicy.TryMatchDense(
+                                prepared,
+                                prepared,
+                                out DenseMatchResult result
+                            )
+                        );
+                        return result;
+                    })
+                )
+        );
+
+        Assert.All(results, result =>
         {
-            Assert.False(dense);
-        }
+            Assert.Equal("Ordinary", result.Reason);
+            Assert.Equal(1.0, result.GlobalNcc512, 10);
+            Assert.Equal(1.0, result.TileNccMedian, 10);
+            Assert.Equal(1.0, result.GradientCosine, 10);
+        });
     }
 
     private static FilteredImage CreateFilterWithDescriptor(

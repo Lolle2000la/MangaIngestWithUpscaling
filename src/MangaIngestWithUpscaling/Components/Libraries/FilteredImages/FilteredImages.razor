@@ -48,6 +48,11 @@
                             Disabled="@(!Library.FilteredImages.Any() || _isBusy)">
                             @Loc["Button_ApplyRetroactively"]
                         </MudButton>
+                        <MudButton StartIcon="@Icons.Material.Filled.Refresh" Variant="Variant.Outlined"
+                            Color="Color.Secondary" OnClick="UpdateFilterFingerprints"
+                            Disabled="@(!Library.FilteredImages.Any() || _isBusy)">
+                            @Loc["Button_UpdateFilterFingerprints"]
+                        </MudButton>
                         <MudSpacer />
                         <MudTextField @bind-Value="searchString" @bind-Value:after="@(() => table.ReloadServerData())"
                             Placeholder="@SharedLoc["Search"]" Adornment="Adornment.Start"
@@ -446,6 +451,34 @@
         catch (Exception ex)
         {
             Logger.LogError(ex, "Failed to queue image filter task for library {LibraryId}", LibraryId);
+            Snackbar.Add(Loc["Error_ApplyFailed"], Severity.Error);
+        }
+        finally
+        {
+            _isBusy = false;
+        }
+    }
+
+    private async Task UpdateFilterFingerprints()
+    {
+        if (_isBusy || Library == null || !Library.FilteredImages.Any())
+        {
+            return;
+        }
+
+        _isBusy = true;
+        try
+        {
+            await TaskQueue.EnqueueAsync(new UpdatePerceptualHashesTask());
+            Snackbar.Add(Loc["Snackbar_TaskQueued"], Severity.Info);
+        }
+        catch (Exception ex)
+        {
+            Logger.LogError(
+                ex,
+                "Failed to queue perceptual hash update task for library {LibraryId}",
+                LibraryId
+            );
             Snackbar.Add(Loc["Error_ApplyFailed"], Severity.Error);
         }
         finally

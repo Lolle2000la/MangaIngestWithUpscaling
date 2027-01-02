@@ -115,8 +115,10 @@ public static class CoarseDescriptorCodec
 /// Encodes and decodes the compressed filter-side
 /// <see cref="MangaIngestWithUpscaling.Data.LibraryManagement.FilteredImage.DenseDescriptor" />
 /// blob. The payload is Deflate-compressed (the raw grids are ~590 KiB per row) and guarded by a
-/// magic marker, a format version and a SHA-256 checksum so a version bump or corruption rejects
-/// old blobs cleanly instead of matching with stale descriptor semantics.
+/// magic marker, a format version, a header class byte and a SHA-256 checksum so a version bump or
+/// corruption rejects old blobs cleanly instead of matching with stale descriptor semantics. The
+/// class byte sits in the uncompressed header so callers can reject Empty filters without
+/// inflating the payload.
 /// </summary>
 public static class DenseDescriptorCodec
 {
@@ -128,8 +130,12 @@ public static class DenseDescriptorCodec
 
     private static readonly byte[] Magic = "MIDD"u8.ToArray();
 
-    // magic (4) + version (1) + uncompressed length (4) + checksum (4)
-    private const int HeaderLength = 4 + 1 + 4 + 4;
+    // magic (4) + version (1) + class (1) + uncompressed length (4) + checksum (4)
+    private const int HeaderLength = 4 + 1 + 1 + 4 + 4;
+    private const int VersionOffset = 4;
+    private const int ClassOffset = 5;
+    private const int LengthOffset = 6;
+    private const int ChecksumOffset = 10;
 
     private const int Coarse16Length = DenseImageMetrics.Grid16 * DenseImageMetrics.Grid16;
     private const int Luma256Length = DenseImageMetrics.Grid256 * DenseImageMetrics.Grid256;
@@ -165,6 +171,7 @@ public static class DenseDescriptorCodec
         using var output = new MemoryStream();
         output.Write(Magic, 0, Magic.Length);
         output.WriteByte(FormatVersion);
+        output.WriteByte((byte)descriptor.Class);
         Span<byte> lengthBytes = stackalloc byte[4];
         BinaryPrimitives.WriteInt32LittleEndian(lengthBytes, PayloadLength);
         output.Write(lengthBytes);
@@ -181,34 +188,66 @@ public static class DenseDescriptorCodec
     }
 
     /// <summary>
-    /// Parses and validates a stored blob. Returns false for null, an unknown magic/version, a
-    /// length mismatch, a corrupt Deflate stream, a checksum mismatch or an undefined class.
+    /// Reads the content class from the uncompressed blob header without inflating the payload.
+    /// Returns false for null, too-short, unknown magic/version, a length mismatch or an undefined
+    /// class byte. This is a fast header-only check: it cannot detect payload corruption, which
+    /// only <see cref="TryDecode" /> verifies via the checksum.
     /// </summary>
-    public static bool TryDecode(byte[]? blob, out DenseImageDescriptor? descriptor)
+    public static bool TryReadClass(byte[]? blob, out DenseImageClass imageClass) =>
+        TryReadHeader(blob, out imageClass);
+
+    private static bool TryReadHeader(byte[]? blob, out DenseImageClass imageClass)
     {
-        descriptor = null;
+        imageClass = DenseImageClass.Ordinary;
         if (blob is null || blob.Length <= HeaderLength)
         {
             return false;
         }
 
         ReadOnlySpan<byte> span = blob;
-        if (!span[..4].SequenceEqual(Magic) || span[4] != FormatVersion)
+        if (!span[..4].SequenceEqual(Magic) || span[VersionOffset] != FormatVersion)
         {
             return false;
         }
 
-        int payloadLength = BinaryPrimitives.ReadInt32LittleEndian(span.Slice(5, 4));
-        uint expectedChecksum = BinaryPrimitives.ReadUInt32LittleEndian(span.Slice(9, 4));
-        if (payloadLength != PayloadLength)
+        if (BinaryPrimitives.ReadInt32LittleEndian(span.Slice(LengthOffset, 4)) != PayloadLength)
         {
             return false;
         }
+
+        DenseImageClass parsedClass = (DenseImageClass)span[ClassOffset];
+        if (!Enum.IsDefined(parsedClass))
+        {
+            return false;
+        }
+
+        imageClass = parsedClass;
+        return true;
+    }
+
+    /// <summary>
+    /// Parses and validates a stored blob. Returns false for null, an unknown magic/version, a
+    /// length mismatch, a class header/payload mismatch, a corrupt Deflate stream, a checksum
+    /// mismatch or an undefined class.
+    /// </summary>
+    public static bool TryDecode(byte[]? blob, out DenseImageDescriptor? descriptor)
+    {
+        descriptor = null;
+        if (!TryReadHeader(blob, out DenseImageClass headerClass))
+        {
+            return false;
+        }
+
+        byte[] bytes = blob!;
+        ReadOnlySpan<byte> span = bytes;
+        uint expectedChecksum = BinaryPrimitives.ReadUInt32LittleEndian(
+            span.Slice(ChecksumOffset, 4)
+        );
 
         byte[] payload = new byte[PayloadLength];
         try
         {
-            using var input = new MemoryStream(blob, HeaderLength, blob.Length - HeaderLength);
+            using var input = new MemoryStream(bytes, HeaderLength, bytes.Length - HeaderLength);
             using var deflate = new DeflateStream(input, CompressionMode.Decompress);
             int read = 0;
             while (read < payload.Length)
@@ -240,7 +279,7 @@ public static class DenseDescriptorCodec
         }
 
         DenseImageClass imageClass = (DenseImageClass)payload[0];
-        if (!Enum.IsDefined(imageClass))
+        if (!Enum.IsDefined(imageClass) || imageClass != headerClass)
         {
             return false;
         }

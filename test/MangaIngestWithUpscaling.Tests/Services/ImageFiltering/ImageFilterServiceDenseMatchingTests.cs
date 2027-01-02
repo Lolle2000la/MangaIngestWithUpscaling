@@ -1,5 +1,6 @@
 using System.IO.Compression;
 using MangaIngestWithUpscaling.Data.LibraryManagement;
+using MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 using MangaIngestWithUpscaling.Services.ImageFiltering;
 using MangaIngestWithUpscaling.Shared.Services.FileSystem;
 using Microsoft.Extensions.Localization;
@@ -224,6 +225,125 @@ public class ImageFilterServiceDenseMatchingTests : IDisposable
         Assert.Equal(["blank.png"], exact.FilteredImageNames);
     }
 
+    [Fact]
+    public async Task ApplyFiltersToChapterAsync_EmptyClassFilterWithPageHashDoesNotMatchNonBlankPage()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] pageBytes = CreateNoiseTestImageBytes(seed: 12345);
+        ulong pageHash = _service.CalculatePerceptualHash(pageBytes);
+        Assert.True(ImageFilterMatchPolicy.IsUsablePerceptualHash(pageHash));
+
+        foreach (byte value in new byte[] { 128, 255 })
+        {
+            byte[] blankBytes = CreateFlatGrayPng(64, 64, value);
+            FilteredImage filter = await _service.CreateFilteredImageFromBytesAsync(
+                blankBytes,
+                "blank.png",
+                _library
+            );
+            Assert.Equal(DenseImageClass.Empty, DenseImageClassOf(filter));
+            Assert.False(ImageFilterMatchPolicy.IsPerceptualMatchEligible(filter));
+
+            // Give the blank-derived filter the non-blank page's normal popcount-32 pHash: without
+            // the Empty-class gate this would match the page at distance 0.
+            filter.PerceptualHash = pageHash;
+
+            string cbzPath = Path.Combine(_tempDir, $"scratch-empty-{value}", "chapter.cbz");
+            Directory.CreateDirectory(Path.GetDirectoryName(cbzPath)!);
+            CreateCbz(cbzPath, ("page.png", pageBytes));
+
+            ImageFilterResult result = await _service.ApplyFiltersToChapterAsync(
+                cbzPath,
+                null,
+                [filter],
+                CreateScratchScope(),
+                ct
+            );
+
+            Assert.Empty(result.ErrorMessages);
+            Assert.Equal(0, result.FilteredCount);
+            Assert.Empty(result.FilteredImageNames);
+            using ZipArchive archive = ZipFile.OpenRead(cbzPath);
+            Assert.Equal(["page.png"], archive.Entries.Select(e => e.FullName));
+        }
+    }
+
+    [Fact]
+    public async Task PerceptualHashThreshold_AgreesBetweenFastPathAndScanPath()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] pageBytes = CreateNoiseTestImageBytes(seed: 12345);
+        ulong pageHash = _service.CalculatePerceptualHash(pageBytes);
+        Assert.True(ImageFilterMatchPolicy.IsUsablePerceptualHash(pageHash));
+
+        ulong distanceTwoFilterHash = FlipOneSetAndOneClearBit(pageHash);
+        ulong distanceFourFilterHash = FlipTwoSetAndTwoClearBits(pageHash);
+        Assert.Equal(
+            2,
+            NetVipsPerceptualHash.CalculateHammingDistance(pageHash, distanceTwoFilterHash)
+        );
+        Assert.Equal(
+            4,
+            NetVipsPerceptualHash.CalculateHammingDistance(pageHash, distanceFourFilterHash)
+        );
+        Assert.True(ImageFilterMatchPolicy.IsUsablePerceptualHash(distanceTwoFilterHash));
+        Assert.True(ImageFilterMatchPolicy.IsUsablePerceptualHash(distanceFourFilterHash));
+
+        foreach (
+            (ulong filterHash, bool expectedMatch, string label) in new[]
+            {
+                (distanceTwoFilterHash, true, "d2"),
+                (distanceFourFilterHash, false, "d4"),
+            }
+        )
+        {
+            FilteredImage filter = new()
+            {
+                OriginalFileName = "page.png",
+                ContentHash = "unrelated-content-hash",
+                PerceptualHash = filterHash,
+                PerceptualHashProvenance = PerceptualHashProvenance.LegacyUnknown,
+                DenseDescriptor = null,
+                Library = _library,
+            };
+
+            string cbzPath = Path.Combine(_tempDir, $"scratch-parity-{label}", "chapter.cbz");
+            Directory.CreateDirectory(Path.GetDirectoryName(cbzPath)!);
+            CreateCbz(cbzPath, ("page.png", pageBytes));
+
+            List<int> fastPath = ApplyImageFiltersTask.FindMatchedPageIds(
+                [
+                    new ApplyImageFiltersTask.ChapterPageHashProjection(
+                        1,
+                        1,
+                        "page.png",
+                        pageHash,
+                        "page-content-hash"
+                    ),
+                ],
+                [filter]
+            );
+            ImageFilterResult scanResult = await _service.ApplyFiltersToChapterAsync(
+                cbzPath,
+                null,
+                [filter],
+                CreateScratchScope(),
+                ct
+            );
+
+            if (expectedMatch)
+            {
+                Assert.Equal([1], fastPath);
+                Assert.Equal(["page.png"], scanResult.FilteredImageNames);
+            }
+            else
+            {
+                Assert.Empty(fastPath);
+                Assert.Empty(scanResult.FilteredImageNames);
+            }
+        }
+    }
+
     private static DenseImageClass DenseImageClassOf(FilteredImage filter)
     {
         Assert.True(DenseDescriptorCodec.TryDecode(filter.DenseDescriptor, out var descriptor));
@@ -280,6 +400,15 @@ public class ImageFilterServiceDenseMatchingTests : IDisposable
         int setBit = FindBit(hash, set: true, skip: []);
         int clearBit = FindBit(hash, set: false, skip: []);
         return hash ^ (1UL << setBit) ^ (1UL << clearBit);
+    }
+
+    private static ulong FlipTwoSetAndTwoClearBits(ulong hash)
+    {
+        int setBit1 = FindBit(hash, set: true, skip: []);
+        int setBit2 = FindBit(hash, set: true, skip: [setBit1]);
+        int clearBit1 = FindBit(hash, set: false, skip: [setBit2]);
+        int clearBit2 = FindBit(hash, set: false, skip: [setBit2, clearBit1]);
+        return hash ^ (1UL << setBit1) ^ (1UL << setBit2) ^ (1UL << clearBit1) ^ (1UL << clearBit2);
     }
 
     private static int FindBit(ulong hash, bool set, IReadOnlyCollection<int> skip)

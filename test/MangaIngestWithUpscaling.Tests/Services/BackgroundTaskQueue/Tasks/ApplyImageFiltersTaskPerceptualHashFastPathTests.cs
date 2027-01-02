@@ -173,6 +173,80 @@ public class ApplyImageFiltersTaskPerceptualHashFastPathTests
     }
 
     [Fact]
+    public void FindMatchedPageIds_RejectsEmptyClassFilterByPerceptualHashButMatchesExactContentHash()
+    {
+        FilteredImage filter = CreateFilter(
+            "blank.png",
+            "exact-md5",
+            FilterHash,
+            PerceptualHashProvenance.Original
+        );
+        filter.DenseDescriptor = EncodeDescriptor(DenseImageClass.Empty);
+        Assert.True(
+            DenseDescriptorCodec.TryReadClass(filter.DenseDescriptor, out DenseImageClass cls)
+        );
+        Assert.Equal(DenseImageClass.Empty, cls);
+
+        var pages = new[]
+        {
+            new ApplyImageFiltersTask.ChapterPageHashProjection(
+                11,
+                10,
+                "011.jpg",
+                FilterHash,
+                "other"
+            ),
+            new ApplyImageFiltersTask.ChapterPageHashProjection(
+                12,
+                10,
+                "012.jpg",
+                FilterHash,
+                "exact-md5"
+            ),
+        };
+
+        Assert.Equal([12], ApplyImageFiltersTask.FindMatchedPageIds(pages, [filter]));
+    }
+
+    [Fact]
+    public void FindMatchedPageIds_KnownEmptyPageIdsRejectPerceptualHashButKeepExactContentHash()
+    {
+        FilteredImage filter = CreateFilter("normal.png", "exact-md5", FilterHash);
+        var pages = new[]
+        {
+            new ApplyImageFiltersTask.ChapterPageHashProjection(
+                11,
+                10,
+                "011.jpg",
+                FilterHash,
+                "other"
+            ),
+            new ApplyImageFiltersTask.ChapterPageHashProjection(
+                12,
+                10,
+                "012.jpg",
+                FilterHash,
+                "exact-md5"
+            ),
+            new ApplyImageFiltersTask.ChapterPageHashProjection(
+                13,
+                10,
+                "013.jpg",
+                FilterHash,
+                "other-2"
+            ),
+        };
+
+        List<int> matched = ApplyImageFiltersTask.FindMatchedPageIds(
+            pages,
+            [filter],
+            knownEmptyPageIds: new HashSet<int> { 11 }
+        );
+
+        Assert.Equal([12, 13], matched);
+    }
+
+    [Fact]
     public void FindMatchedPageIds_RejectsThumbnailDerivedFilterEvenAtDistanceZero()
     {
         FilteredImage filter = CreateFilter(
@@ -240,6 +314,17 @@ public class ApplyImageFiltersTaskPerceptualHashFastPathTests
 
         Assert.Equal([11], ApplyImageFiltersTask.FindMatchedPageIds(pages, [filter]));
     }
+
+    private static byte[] EncodeDescriptor(DenseImageClass imageClass) =>
+        DenseDescriptorCodec.Encode(
+            new DenseImageDescriptor(
+                imageClass,
+                new byte[256],
+                new byte[256 * 256],
+                new byte[512 * 512],
+                new byte[512 * 512]
+            )
+        );
 
     private static FilteredImage CreateFilter(
         string name,

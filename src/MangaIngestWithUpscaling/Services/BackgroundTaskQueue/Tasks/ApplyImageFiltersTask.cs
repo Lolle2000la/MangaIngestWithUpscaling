@@ -650,8 +650,10 @@ public class ApplyImageFiltersTask : BaseTask
     /// <summary>
     /// Maps the entries actually removed by the archive scan to their <see cref="ChapterPage" />
     /// ids. Falls back to the screened candidates only when the scan result carries no removed
-    /// entry names (legacy/mocked caller) or when the chapter contains legacy rows without an
-    /// <see cref="ChapterPageHashProjection.EntryName" /> that cannot be mapped.
+    /// entry names (legacy/mocked caller). When removed names exist but map to no named row, only
+    /// candidate rows that are legacy rows without an <see cref="ChapterPageHashProjection.EntryName" />
+    /// are returned (possibly none), so a coarse-screen false positive can never delete a named row
+    /// for a page that was not actually removed.
     /// </summary>
     internal static List<int> ResolveRemovedPageIds(
         IReadOnlyCollection<ChapterPageHashProjection> chapterPages,
@@ -679,12 +681,13 @@ public class ApplyImageFiltersTask : BaseTask
             return mapped;
         }
 
-        if (chapterPages.Any(p => p.EntryName is null))
-        {
-            return candidateMatchedPageIds.ToList();
-        }
-
-        return mapped;
+        // Legacy rows without EntryName cannot be mapped by name; restrict the fallback to those
+        // unnamed candidate rows rather than every candidate in the chapter.
+        var candidates = new HashSet<int>(candidateMatchedPageIds);
+        return chapterPages
+            .Where(p => p.EntryName is null && candidates.Contains(p.Id))
+            .Select(p => p.Id)
+            .ToList();
     }
 
     /// <summary>
@@ -721,10 +724,15 @@ public class ApplyImageFiltersTask : BaseTask
             return screenResult;
         }
 
+        // Broken (error-kind) pages legitimately have no descriptor and are excluded from indexing
+        // completeness checks, so they must not inflate the missing-descriptor warning.
         int missingCoarseCount = await dbContext
             .ChapterPages.AsNoTracking()
             .CountAsync(
-                p => p.Chapter.Manga.LibraryId == libraryId && p.CoarseDescriptor == null,
+                p =>
+                    p.Chapter.Manga.LibraryId == libraryId
+                    && p.CoarseDescriptor == null
+                    && p.ErrorKind == null,
                 cancellationToken
             );
         if (missingCoarseCount > 0)

@@ -85,13 +85,37 @@ public static class ImageFilterMatchPolicy
 
     /// <summary>
     /// Returns true when a <paramref name="filter" /> may take part in perceptual matching: it
-    /// must carry a perceptual hash and that hash must not be
-    /// <see cref="PerceptualHashProvenance.ThumbnailDerived" />. A thumbnail's lossy 150 px JPEG
-    /// shifts the pHash, so such a hash is not a reliable visual fingerprint.
+    /// must carry a perceptual hash, that hash must not be
+    /// <see cref="PerceptualHashProvenance.ThumbnailDerived" /> (a thumbnail's lossy 150 px JPEG
+    /// shifts the pHash, so such a hash is not a reliable visual fingerprint), and a filter created
+    /// from a blank/information-free image (<see cref="DenseImageClass.Empty" />, read from the
+    /// dense descriptor header without inflating it) must only match by exact MD5. A corrupt or
+    /// unreadable descriptor does not newly disable a legacy hash; only a valid Empty header does.
     /// </summary>
-    public static bool IsPerceptualMatchEligible(FilteredImage filter) =>
-        filter.PerceptualHash.HasValue
-        && filter.PerceptualHashProvenance != PerceptualHashProvenance.ThumbnailDerived;
+    public static bool IsPerceptualMatchEligible(FilteredImage filter)
+    {
+        if (
+            !filter.PerceptualHash.HasValue
+            || filter.PerceptualHashProvenance == PerceptualHashProvenance.ThumbnailDerived
+        )
+        {
+            return false;
+        }
+
+        if (
+            filter.DenseDescriptor is not null
+            && DenseDescriptorCodec.TryReadClass(
+                filter.DenseDescriptor,
+                out DenseImageClass filterClass
+            )
+            && filterClass == DenseImageClass.Empty
+        )
+        {
+            return false;
+        }
+
+        return true;
+    }
 
     /// <summary>
     /// Filter-aware full perceptual match decision: requires the filter to be
