@@ -59,6 +59,23 @@ public class FilteredImage
     public ulong? PerceptualHash { get; set; }
 
     /// <summary>
+    /// How <see cref="PerceptualHash" /> was obtained. Filters whose hash is
+    /// <see cref="PerceptualHashProvenance.ThumbnailDerived" /> are never perceptually auto-matched;
+    /// exact <see cref="ContentHash" /> matching still applies to every filter.
+    /// </summary>
+    public PerceptualHashProvenance PerceptualHashProvenance { get; set; } =
+        PerceptualHashProvenance.LegacyUnknown;
+
+    /// <summary>
+    /// Compressed dense luminance descriptor (DenseDescriptorCodec blob in the web app) computed
+    /// from the real original image bytes when the filter is created or backfilled from a verified
+    /// original page. Null for legacy filters that predate dense matching (and for filters that
+    /// only ever had a lossy thumbnail); such filters remain eligible for exact MD5 and pHash
+    /// matching, but never dense auto-delete.
+    /// </summary>
+    public byte[]? DenseDescriptor { get; set; }
+
+    /// <summary>
     /// Number of times this filtered image has been found and removed
     /// </summary>
     public int OccurrenceCount

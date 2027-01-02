@@ -12,7 +12,7 @@
         <MudStack Spacing="3" AlignItems="AlignItems.Center">
             @if (!string.IsNullOrEmpty(FilteredImage.ThumbnailBase64))
             {
-                <MudImage Src="@($"data:{FilteredImage.MimeType};base64,{FilteredImage.ThumbnailBase64}")" Class="rounded"
+                <MudImage Src="@($"data:image/jpeg;base64,{FilteredImage.ThumbnailBase64}")" Class="rounded"
                     Style="max-width: 100%; max-height: 500px;" />
             }
             else

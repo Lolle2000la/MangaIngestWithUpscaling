@@ -323,6 +323,138 @@ public class ImageFilterServiceTests : IDisposable
     }
 
     [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyFiltersToChapterAsync_PerceptualMatchAtHammingDistanceTwo_RemovesPage()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] pageBytes = CreateNoiseTestImageBytes(seed: 12345);
+        ulong pageHash = _service.CalculatePerceptualHash(pageBytes);
+        Assert.True(ImageFilterMatchPolicy.IsUsablePerceptualHash(pageHash));
+        ulong filterHash = FlipOneSetAndOneClearBit(pageHash);
+        Assert.Equal(2, NetVipsPerceptualHash.CalculateHammingDistance(pageHash, filterHash));
+
+        string cbzPath = CreatePerceptualTestCbz(pageBytes);
+
+        FilteredImage filter = new()
+        {
+            OriginalFileName = "blocked.png",
+            ContentHash = "unrelated-content-hash",
+            PerceptualHash = filterHash,
+            Library = CreateTestLibrary(),
+        };
+
+        ImageFilterResult result = await _service.ApplyFiltersToChapterAsync(
+            cbzPath,
+            null,
+            [filter],
+            CreatePerceptualMutationScope(),
+            ct
+        );
+
+        Assert.Empty(result.ErrorMessages);
+        Assert.Equal(["blocked.png"], result.FilteredImageNames);
+        using ZipArchive archive = ZipFile.OpenRead(cbzPath);
+        Assert.Equal(["keep.png"], archive.Entries.Select(e => e.FullName));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyFiltersToChapterAsync_PerceptualHashAtHammingDistanceFour_DoesNotRemovePage()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] pageBytes = CreateNoiseTestImageBytes(seed: 12345);
+        ulong pageHash = _service.CalculatePerceptualHash(pageBytes);
+        Assert.True(ImageFilterMatchPolicy.IsUsablePerceptualHash(pageHash));
+        ulong filterHash = FlipTwoSetAndTwoClearBits(pageHash);
+        Assert.Equal(4, NetVipsPerceptualHash.CalculateHammingDistance(pageHash, filterHash));
+
+        string cbzPath = CreatePerceptualTestCbz(pageBytes);
+
+        FilteredImage filter = new()
+        {
+            OriginalFileName = "blocked.png",
+            ContentHash = "unrelated-content-hash",
+            PerceptualHash = filterHash,
+            Library = CreateTestLibrary(),
+        };
+
+        ImageFilterResult result = await _service.ApplyFiltersToChapterAsync(
+            cbzPath,
+            null,
+            [filter],
+            CreatePerceptualMutationScope(),
+            ct
+        );
+
+        Assert.Empty(result.ErrorMessages);
+        Assert.Equal(0, result.FilteredCount);
+        using ZipArchive archive = ZipFile.OpenRead(cbzPath);
+        Assert.Equal(["blocked.png", "keep.png"], archive.Entries.Select(e => e.FullName));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyFiltersToChapterAsync_DegenerateFilterHashAtDistanceOne_DoesNotRemovePage()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] pageBytes = CreateNoiseTestImageBytes(seed: 12345);
+        ulong pageHash = _service.CalculatePerceptualHash(pageBytes);
+        Assert.True(ImageFilterMatchPolicy.IsUsablePerceptualHash(pageHash));
+        ulong filterHash = pageHash ^ 1UL;
+        Assert.False(ImageFilterMatchPolicy.IsUsablePerceptualHash(filterHash));
+        Assert.Equal(1, NetVipsPerceptualHash.CalculateHammingDistance(pageHash, filterHash));
+
+        string cbzPath = CreatePerceptualTestCbz(pageBytes);
+
+        FilteredImage filter = new()
+        {
+            OriginalFileName = "blocked.png",
+            ContentHash = "unrelated-content-hash",
+            PerceptualHash = filterHash,
+            Library = CreateTestLibrary(),
+        };
+
+        ImageFilterResult result = await _service.ApplyFiltersToChapterAsync(
+            cbzPath,
+            null,
+            [filter],
+            CreatePerceptualMutationScope(),
+            ct
+        );
+
+        Assert.Empty(result.ErrorMessages);
+        Assert.Equal(0, result.FilteredCount);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyFiltersToChapterAsync_ExactContentHashStillMatchesWhenPerceptualHashIsDegenerate()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] pageBytes = CreateNoiseTestImageBytes(seed: 12345);
+        string cbzPath = CreatePerceptualTestCbz(pageBytes);
+
+        FilteredImage filter = new()
+        {
+            OriginalFileName = "blocked.png",
+            ContentHash = _service.CalculateContentHash(pageBytes),
+            PerceptualHash = 0UL,
+            Library = CreateTestLibrary(),
+        };
+
+        ImageFilterResult result = await _service.ApplyFiltersToChapterAsync(
+            cbzPath,
+            null,
+            [filter],
+            CreatePerceptualMutationScope(),
+            ct
+        );
+
+        Assert.Empty(result.ErrorMessages);
+        Assert.Equal(["blocked.png"], result.FilteredImageNames);
+    }
+
+    [Fact]
     [Trait("Category", "Unit")]
     public void CalculateContentHash_WithValidImageBytes_ShouldReturnConsistentHash()
     {
@@ -645,6 +777,346 @@ public class ImageFilterServiceTests : IDisposable
         Assert.NotNull(result.ContentHash);
         Assert.NotNull(result.PerceptualHash);
         Assert.NotNull(result.ThumbnailBase64);
+        Assert.Equal(PerceptualHashProvenance.Original, result.PerceptualHashProvenance);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CreateFilteredImageFromBytesAsync_WithNoteLikeMimeType_InfersMimeAndKeepsDescription()
+    {
+        byte[] imageBytes = CreateTestImageBytes();
+        Library library = CreateTestLibrary();
+
+        FilteredImage result = await _service.CreateFilteredImageFromBytesAsync(
+            imageBytes,
+            "test.png",
+            library,
+            mimeType: "Spanish Manga Page ad",
+            description: "The note belongs in Description"
+        );
+
+        Assert.Equal("image/png", result.MimeType);
+        Assert.Equal("The note belongs in Description", result.Description);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CreateFilteredImageFromBytesAsync_WithNoteLikeMimeTypeAndUnknownExtension_LeavesMimeNull()
+    {
+        byte[] imageBytes = CreateTestImageBytes();
+        Library library = CreateTestLibrary();
+
+        FilteredImage result = await _service.CreateFilteredImageFromBytesAsync(
+            imageBytes,
+            "test.unknownext",
+            library,
+            mimeType: "A scam ad for youtube",
+            description: "still the description"
+        );
+
+        Assert.Null(result.MimeType);
+        Assert.Equal("still the description", result.Description);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CreateFilteredImageFromCbzAsync_FromUpscaledArchive_ResolvesOriginalPageByFilenameStem()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string originalRoot = Path.Combine(_tempDir, "resolve-orig");
+        string upscaledRoot = Path.Combine(_tempDir, "resolve-upscaled");
+        string relativeCbz = Path.Combine("Series", "chapter.cbz");
+        string originalCbz = Path.Combine(originalRoot, relativeCbz);
+        string upscaledCbz = Path.Combine(upscaledRoot, relativeCbz);
+        Directory.CreateDirectory(Path.GetDirectoryName(originalCbz)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(upscaledCbz)!);
+
+        byte[] originalBytes = CreateNoiseTestImageBytes(seed: 111);
+        byte[] upscaledBytes = CreateNoiseTestImageBytes(seed: 222);
+        CreateCbzWithEntries(originalCbz, ("002.jpg", originalBytes));
+        CreateCbzWithEntries(upscaledCbz, ("002.avif", upscaledBytes));
+
+        var library = new Library
+        {
+            Id = 1,
+            Name = "Resolve Library",
+            NotUpscaledLibraryPath = originalRoot,
+            UpscaledLibraryPath = upscaledRoot,
+        };
+
+        FilteredImage result = await _service.CreateFilteredImageFromCbzAsync(
+            upscaledCbz,
+            "002.avif",
+            library,
+            "note",
+            ct
+        );
+
+        Assert.Equal("002.jpg", result.OriginalFileName);
+        Assert.Equal(_service.CalculateContentHash(originalBytes), result.ContentHash);
+        Assert.Equal("image/jpeg", result.MimeType);
+        Assert.Equal(_service.CalculatePerceptualHash(originalBytes), result.PerceptualHash);
+        Assert.Equal(PerceptualHashProvenance.Original, result.PerceptualHashProvenance);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CreateFilteredImageFromCbzAsync_FromUpscaledArchive_PrefersExactEntryNameOverStem()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string originalRoot = Path.Combine(_tempDir, "resolve-exact-orig");
+        string upscaledRoot = Path.Combine(_tempDir, "resolve-exact-upscaled");
+        string relativeCbz = "chapter.cbz";
+        Directory.CreateDirectory(originalRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        string originalCbz = Path.Combine(originalRoot, relativeCbz);
+        string upscaledCbz = Path.Combine(upscaledRoot, relativeCbz);
+
+        byte[] originalBytes = CreateNoiseTestImageBytes(seed: 333);
+        byte[] exactOriginalBytes = CreateNoiseTestImageBytes(seed: 444);
+        CreateCbzWithEntries(
+            originalCbz,
+            ("scans/002.avif", exactOriginalBytes),
+            ("scans/002.jpg", originalBytes)
+        );
+        CreateCbzWithEntries(upscaledCbz, ("scans/002.avif", originalBytes));
+
+        var library = new Library
+        {
+            Id = 1,
+            Name = "Resolve Library",
+            NotUpscaledLibraryPath = originalRoot,
+            UpscaledLibraryPath = upscaledRoot,
+        };
+
+        FilteredImage result = await _service.CreateFilteredImageFromCbzAsync(
+            upscaledCbz,
+            "scans/002.avif",
+            library,
+            null,
+            ct
+        );
+
+        Assert.Equal("scans/002.avif", result.OriginalFileName);
+        Assert.Equal(_service.CalculateContentHash(exactOriginalBytes), result.ContentHash);
+        Assert.Equal("image/avif", result.MimeType);
+        Assert.Equal(_service.CalculatePerceptualHash(exactOriginalBytes), result.PerceptualHash);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CreateFilteredImageFromCbzAsync_FromUpscaledArchive_FallsBackWhenOriginalArchiveMissing()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string originalRoot = Path.Combine(_tempDir, "fallback-orig");
+        string upscaledRoot = Path.Combine(_tempDir, "fallback-upscaled");
+        Directory.CreateDirectory(originalRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        string upscaledCbz = Path.Combine(upscaledRoot, "chapter.cbz");
+
+        byte[] upscaledBytes = CreateNoiseTestImageBytes(seed: 555);
+        CreateCbzWithEntries(upscaledCbz, ("002.avif", upscaledBytes));
+
+        var library = new Library
+        {
+            Id = 1,
+            Name = "Fallback Library",
+            NotUpscaledLibraryPath = originalRoot,
+            UpscaledLibraryPath = upscaledRoot,
+        };
+
+        FilteredImage result = await _service.CreateFilteredImageFromCbzAsync(
+            upscaledCbz,
+            "002.avif",
+            library,
+            null,
+            ct
+        );
+
+        Assert.Equal("002.avif", result.OriginalFileName);
+        Assert.Equal(_service.CalculateContentHash(upscaledBytes), result.ContentHash);
+        Assert.Equal("image/avif", result.MimeType);
+        Assert.Equal(_service.CalculatePerceptualHash(upscaledBytes), result.PerceptualHash);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task CreateFilteredImageFromCbzAsync_FromOriginalArchive_UsesSuppliedPage()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        string originalRoot = Path.Combine(_tempDir, "nonscaled-orig");
+        string upscaledRoot = Path.Combine(_tempDir, "nonscaled-upscaled");
+        Directory.CreateDirectory(originalRoot);
+        Directory.CreateDirectory(upscaledRoot);
+        string originalCbz = Path.Combine(originalRoot, "chapter.cbz");
+
+        byte[] originalBytes = CreateNoiseTestImageBytes(seed: 666);
+        CreateCbzWithEntries(originalCbz, ("002.jpg", originalBytes));
+
+        var library = new Library
+        {
+            Id = 1,
+            Name = "Original Library",
+            NotUpscaledLibraryPath = originalRoot,
+            UpscaledLibraryPath = upscaledRoot,
+        };
+
+        FilteredImage result = await _service.CreateFilteredImageFromCbzAsync(
+            originalCbz,
+            "002.jpg",
+            library,
+            null,
+            ct
+        );
+
+        Assert.Equal("002.jpg", result.OriginalFileName);
+        Assert.Equal(_service.CalculateContentHash(originalBytes), result.ContentHash);
+        Assert.Equal("image/jpeg", result.MimeType);
+        Assert.Equal(_service.CalculatePerceptualHash(originalBytes), result.PerceptualHash);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyFiltersToChapterAsync_ThumbnailDerivedFilterHash_DoesNotRemovePage()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] pageBytes = CreateNoiseTestImageBytes(seed: 12345);
+        ulong pageHash = _service.CalculatePerceptualHash(pageBytes);
+        Assert.True(ImageFilterMatchPolicy.IsUsablePerceptualHash(pageHash));
+
+        string cbzPath = CreatePerceptualTestCbz(pageBytes);
+
+        FilteredImage filter = new()
+        {
+            OriginalFileName = "blocked.png",
+            ContentHash = "unrelated-content-hash",
+            PerceptualHash = pageHash,
+            PerceptualHashProvenance = PerceptualHashProvenance.ThumbnailDerived,
+            Library = CreateTestLibrary(),
+        };
+
+        ImageFilterResult result = await _service.ApplyFiltersToChapterAsync(
+            cbzPath,
+            null,
+            [filter],
+            CreatePerceptualMutationScope(),
+            ct
+        );
+
+        Assert.Empty(result.ErrorMessages);
+        Assert.Equal(0, result.FilteredCount);
+        using ZipArchive archive = ZipFile.OpenRead(cbzPath);
+        Assert.Equal(["blocked.png", "keep.png"], archive.Entries.Select(e => e.FullName));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyFiltersToChapterAsync_ThumbnailDerivedFilter_ExactContentHashStillRemovesPage()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] pageBytes = CreateNoiseTestImageBytes(seed: 12345);
+        string cbzPath = CreatePerceptualTestCbz(pageBytes);
+
+        FilteredImage filter = new()
+        {
+            OriginalFileName = "blocked.png",
+            ContentHash = _service.CalculateContentHash(pageBytes),
+            PerceptualHash = _service.CalculatePerceptualHash(pageBytes),
+            PerceptualHashProvenance = PerceptualHashProvenance.ThumbnailDerived,
+            Library = CreateTestLibrary(),
+        };
+
+        ImageFilterResult result = await _service.ApplyFiltersToChapterAsync(
+            cbzPath,
+            null,
+            [filter],
+            CreatePerceptualMutationScope(),
+            ct
+        );
+
+        Assert.Empty(result.ErrorMessages);
+        Assert.Equal(["blocked.png"], result.FilteredImageNames);
+    }
+
+    private ImageFilterLibraryMutationScope CreatePerceptualMutationScope()
+    {
+        string libraryRoot = Path.Combine(_tempDir, "library-root");
+        Directory.CreateDirectory(libraryRoot);
+        return new ImageFilterLibraryMutationScope
+        {
+            Mode = ImageFilterMutationScopeMode.ScratchOutsideLibraryRoots,
+            LibraryRoots = [libraryRoot],
+        };
+    }
+
+    private string CreatePerceptualTestCbz(byte[] pageBytes)
+    {
+        string cbzPath = Path.Combine(_tempDir, $"perceptual-{Guid.NewGuid():N}.cbz");
+        CreateCbzWithEntries(
+            cbzPath,
+            ("blocked.png", pageBytes),
+            ("keep.png", CreateNoiseTestImageBytes(seed: 67890))
+        );
+        return cbzPath;
+    }
+
+    private static byte[] CreateNoiseTestImageBytes(int seed)
+    {
+        // Deterministic pseudo-random 64x64 grayscale image: distinct DCT coefficients produce a
+        // normal pHash with popcount 32, unlike flat or banded synthetic images.
+        const int width = 64;
+        const int height = 64;
+        byte[] pixels = new byte[width * height];
+        uint state = (uint)seed;
+        for (int i = 0; i < pixels.Length; i++)
+        {
+            state = unchecked((state * 1664525u) + 1013904223u);
+            pixels[i] = (byte)(state >> 24);
+        }
+
+        using Image image = Image.NewFromMemory(pixels, width, height, 1, Enums.BandFormat.Uchar);
+        return image.PngsaveBuffer();
+    }
+
+    private static ulong FlipOneSetAndOneClearBit(ulong hash)
+    {
+        // Flipping one set and one clear bit keeps the hash at popcount 32 while changing two bits.
+        int setBit = FindBit(hash, set: true, skip: []);
+        int clearBit = FindBit(hash, set: false, skip: []);
+        return hash ^ (1UL << setBit) ^ (1UL << clearBit);
+    }
+
+    private static ulong FlipTwoSetAndTwoClearBits(ulong hash)
+    {
+        // Flipping two set and two clear bits keeps the hash at popcount 32 while changing four
+        // bits, the smallest distance above the threshold reachable by two normal pHashes.
+        int firstSet = FindBit(hash, set: true, skip: []);
+        int secondSet = FindBit(hash, set: true, skip: [firstSet]);
+        int firstClear = FindBit(hash, set: false, skip: []);
+        int secondClear = FindBit(hash, set: false, skip: [firstClear]);
+        return hash
+            ^ (1UL << firstSet)
+            ^ (1UL << secondSet)
+            ^ (1UL << firstClear)
+            ^ (1UL << secondClear);
+    }
+
+    private static int FindBit(ulong hash, bool set, IReadOnlyCollection<int> skip)
+    {
+        for (int i = 0; i < 64; i++)
+        {
+            if (skip.Contains(i))
+            {
+                continue;
+            }
+
+            if (((hash >> i) & 1UL) == (set ? 1UL : 0UL))
+            {
+                return i;
+            }
+        }
+
+        throw new InvalidOperationException("Hash is missing a bit with the requested value.");
     }
 
     private ImageFilterLibraryMutationScope CreateMutationScope() =>

@@ -42,6 +42,14 @@ public class ChapterPage
     /// <summary>Optional hex digest (e.g. MD5/SHA-256) for exact dedup or change detection.</summary>
     public string? ContentHash { get; set; }
 
+    /// <summary>
+    /// Compact raw page-side dense descriptor: <c>[version byte][class byte][16x16 luminance]</c>
+    /// (258 bytes, parsed by the web app's CoarseDescriptorCodec). Computed during indexing
+    /// alongside the pHash. Null for pages indexed before dense matching existed until a library
+    /// integrity scan re-indexes them; dense fast-path screening simply skips null rows.
+    /// </summary>
+    public byte[]? CoarseDescriptor { get; set; }
+
     /// <summary>Decoded width of the original page in pixels, when known.</summary>
     public int? Width { get; set; }
 

@@ -426,6 +426,8 @@ public class ApplicationDbContext(DbContextOptions<ApplicationDbContext> options
         {
             entity.HasIndex(e => new { e.ChapterId, e.PageIndex }).IsUnique();
             entity.HasIndex(e => e.PerceptualHash);
+            // Hash-provenance backfill looks up ChapterPages by ContentHash per filter.
+            entity.HasIndex(e => e.ContentHash);
             // Filtered index covers only broken entries so listing them stays fast as the table
             // grows into the hundreds of thousands of pages.
             entity.HasIndex(e => e.ErrorKind).HasFilter("\"ErrorKind\" IS NOT NULL");

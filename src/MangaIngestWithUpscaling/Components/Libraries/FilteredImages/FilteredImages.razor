@@ -48,6 +48,11 @@
                             Disabled="@(!Library.FilteredImages.Any() || _isBusy)">
                             @Loc["Button_ApplyRetroactively"]
                         </MudButton>
+                        <MudButton StartIcon="@Icons.Material.Filled.Refresh" Variant="Variant.Outlined"
+                            Color="Color.Secondary" OnClick="UpdateFilterFingerprints"
+                            Disabled="@_isBusy">
+                            @Loc["Button_UpdateFilterFingerprints"]
+                        </MudButton>
                         <MudSpacer />
                         <MudTextField @bind-Value="searchString" @bind-Value:after="@(() => table.ReloadServerData())"
                             Placeholder="@SharedLoc["Search"]" Adornment="Adornment.Start"
@@ -103,7 +108,10 @@
                         <MudTd DataLabel="@Loc["Header_Preview"]">
                             @if (!string.IsNullOrEmpty(context.ThumbnailBase64))
                             {
-                                <MudImage Src="@($"data:{context.MimeType};base64,{context.ThumbnailBase64}")" Width="64"
+                                @* Thumbnails are always generated as JPEG (GenerateThumbnailBase64Async),
+                                   while MimeType describes the original image (png/avif/...); the data
+                                   URI must always advertise the thumbnail's real format. *@
+                                <MudImage Src="@($"data:image/jpeg;base64,{context.ThumbnailBase64}")" Width="64"
                                     Height="64" ObjectFit="ObjectFit.Cover" Class="rounded cursor-pointer"
                                     @onclick="() => ShowImagePreview(context)" />
                             }
@@ -443,6 +451,31 @@
         catch (Exception ex)
         {
             Logger.LogError(ex, "Failed to queue image filter task for library {LibraryId}", LibraryId);
+            Snackbar.Add(Loc["Error_ApplyFailed"], Severity.Error);
+        }
+        finally
+        {
+            _isBusy = false;
+        }
+    }
+
+    private async Task UpdateFilterFingerprints()
+    {
+        if (_isBusy || Library == null)
+        {
+            return;
+        }
+
+        _isBusy = true;
+        try
+        {
+            await TaskQueue.EnqueueAsync(new UpdatePerceptualHashesTask());
+            Snackbar.Add(Loc["Snackbar_TaskQueued"], Severity.Info);
+        }
+        catch (Exception ex)
+        {
+            // The task updates fingerprints for every library, not just the current one.
+            Logger.LogError(ex, "Failed to queue global filter fingerprint update task");
             Snackbar.Add(Loc["Error_ApplyFailed"], Severity.Error);
         }
         finally

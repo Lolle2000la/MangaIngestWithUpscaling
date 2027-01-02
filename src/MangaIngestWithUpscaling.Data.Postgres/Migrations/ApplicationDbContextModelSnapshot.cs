@@ -589,6 +589,9 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                     b.Property<int>("ChapterId")
                         .HasColumnType("integer");
 
+                    b.Property<byte[]>("CoarseDescriptor")
+                        .HasColumnType("bytea");
+
                     b.Property<string>("ContentHash")
                         .HasColumnType("text");
 
@@ -624,6 +627,8 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                         .HasColumnType("integer");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("ContentHash");
 
                     b.HasIndex("ErrorKind")
                         .HasFilter("\"ErrorKind\" IS NOT NULL");
@@ -741,6 +746,9 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                     b.Property<DateTime>("DateAdded")
                         .HasColumnType("timestamp with time zone");
 
+                    b.Property<byte[]>("DenseDescriptor")
+                        .HasColumnType("bytea");
+
                     b.Property<string>("Description")
                         .HasColumnType("text");
 
@@ -765,6 +773,9 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
 
                     b.Property<decimal?>("PerceptualHash")
                         .HasColumnType("numeric(20,0)");
+
+                    b.Property<int>("PerceptualHashProvenance")
+                        .HasColumnType("integer");
 
                     b.Property<string>("ThumbnailBase64")
                         .HasColumnType("text");

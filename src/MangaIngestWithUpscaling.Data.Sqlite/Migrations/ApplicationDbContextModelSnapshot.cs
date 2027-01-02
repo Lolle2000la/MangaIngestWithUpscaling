@@ -568,6 +568,9 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                     b.Property<int>("ChapterId")
                         .HasColumnType("INTEGER");
 
+                    b.Property<byte[]>("CoarseDescriptor")
+                        .HasColumnType("BLOB");
+
                     b.Property<string>("ContentHash")
                         .HasColumnType("TEXT");
 
@@ -603,6 +606,8 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                         .HasColumnType("INTEGER");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("ContentHash");
 
                     b.HasIndex("ErrorKind")
                         .HasFilter("\"ErrorKind\" IS NOT NULL");
@@ -718,6 +723,9 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                     b.Property<DateTime>("DateAdded")
                         .HasColumnType("TEXT");
 
+                    b.Property<byte[]>("DenseDescriptor")
+                        .HasColumnType("BLOB");
+
                     b.Property<string>("Description")
                         .HasColumnType("TEXT");
 
@@ -741,6 +749,9 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                         .HasColumnType("TEXT");
 
                     b.Property<ulong?>("PerceptualHash")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<int>("PerceptualHashProvenance")
                         .HasColumnType("INTEGER");
 
                     b.Property<string>("ThumbnailBase64")

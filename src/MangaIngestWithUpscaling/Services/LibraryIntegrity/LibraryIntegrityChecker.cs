@@ -4182,8 +4182,9 @@ public partial class LibraryIntegrityChecker(
             return IntegrityCheckResult.Missing;
         }
 
-        // Best-effort one-time ChapterPage hash indexing for verified original archives; skips
-        // opening the CBZ when all existing rows already have both PerceptualHash and ContentHash.
+        // Best-effort one-time ChapterPage indexing for verified original archives; skips opening
+        // the CBZ when all healthy rows already have PerceptualHash, ContentHash and
+        // CoarseDescriptor (so legacy pages missing the coarse dense descriptor get re-indexed).
         if (pageIndexingService is not null)
         {
             string verifiedOriginalPath = ChapterArchivePath.In(
