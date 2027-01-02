@@ -110,28 +110,43 @@ def _assembly_from_path(path):
     return stem or None
 
 
-def _split_full_name(test_name):
-    """Split an xUnit TRX testName ('Ns.Class.Method(args)') into (class, method, params)."""
-    base, params = test_name, ""
-    if "(" in base:
-        head, _, tail = base.partition("(")
-        base, params = head, "(" + tail
-    if "." in base:
-        class_name, _, method = base.rpartition(".")
-    else:
-        class_name, method = "", base
-    return class_name, method, params
+def _flatten(value):
+    """Collapse line breaks and tabs so a value stays on one line/cell."""
+    text = "" if value is None else str(value)
+    return text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+
+
+def escape_markdown_cell(value):
+    """Render a value safely inside a markdown table cell.
+
+    A bare `|` would split the row into extra columns and a newline would end the
+    row, so both are neutralised; `<`/`>`/`&` are entity-escaped as before.
+    """
+    return escape(_flatten(value)).replace("|", "\\|")
 
 
 class Record:
-    __slots__ = ("assembly", "class_name", "method", "duration", "outcome")
+    __slots__ = ("assembly", "class_name", "method", "duration", "outcome", "raw_outcome")
 
-    def __init__(self, assembly, class_name, method, duration, outcome):
+    def __init__(self, assembly, class_name, method, duration, outcome, raw_outcome=""):
         self.assembly = assembly
         self.class_name = class_name
         self.method = method
         self.duration = duration
         self.outcome = outcome
+        self.raw_outcome = raw_outcome
+
+    @property
+    def outcome_label(self):
+        """Display form of the outcome.
+
+        Outcomes outside passed/failed/skipped keep their raw TRX name (error,
+        timeout, aborted, inconclusive, …) so the table shows what happened even
+        though they are counted together as `other`.
+        """
+        if self.outcome == "other" and self.raw_outcome:
+            return self.raw_outcome.lower()
+        return self.outcome
 
 
 def extract_records(path):
@@ -191,12 +206,14 @@ def extract_records(path):
             display += params
 
         duration = parse_duration(element.get("duration"))
+        raw_outcome = (element.get("outcome") or "").strip()
         record = Record(
             assembly or "unknown",
             class_name,
             display,
             duration if duration is not None else 0.0,
-            normalize_outcome(element.get("outcome")),
+            normalize_outcome(raw_outcome),
+            raw_outcome,
         )
         # Key on testId (the per-execution identity in xUnit TRX) so retries of one
         # test merge, while distinct theory rows that happen to share a display name
@@ -263,6 +280,15 @@ def _ranked_records(records):
     return sorted(records.values(), key=lambda r: (-r.duration, r.class_name or "", r.method or ""))
 
 
+def _outcome_counts(records):
+    """Count failed/skipped/other outcomes (`passed` is implied by the test count)."""
+    counts = {"failed": 0, "skipped": 0, "other": 0}
+    for record in records.values():
+        if record.outcome in counts:
+            counts[record.outcome] += 1
+    return counts
+
+
 def render_markdown(groups, top):
     lines = ["# Slowest tests (from TRX)", ""]
     total_tests = sum(len(r) for r in groups.values())
@@ -271,11 +297,10 @@ def render_markdown(groups, top):
     for assembly in _ranked_assemblies(groups):
         records = groups[assembly]
         total = sum(r.duration for r in records.values())
-        failed = sum(1 for r in records.values() if r.outcome == "failed")
-        skipped = sum(1 for r in records.values() if r.outcome == "skipped")
+        counts = _outcome_counts(records)
         lines.append(
             f"## {assembly} — {len(records)} tests, {format_duration(total)} total, "
-            f"{failed} failed, {skipped} skipped"
+            f"{counts['failed']} failed, {counts['skipped']} skipped, {counts['other']} other"
         )
         lines.append("")
         lines.append("| # | Class | Test | Duration | Outcome |")
@@ -283,8 +308,9 @@ def render_markdown(groups, top):
         ranked = _ranked_records(records)
         for i, r in enumerate(ranked[:top], 1):
             lines.append(
-                f"| {i} | {escape(r.class_name or '?')} | {escape(r.method or '?')} "
-                f"| {format_duration(r.duration)} | {r.outcome} |"
+                f"| {i} | {escape_markdown_cell(r.class_name or '?')} "
+                f"| {escape_markdown_cell(r.method or '?')} "
+                f"| {format_duration(r.duration)} | {escape_markdown_cell(r.outcome_label)} |"
             )
         if len(ranked) > top:
             lines.append("")
@@ -307,14 +333,15 @@ def render_plain(groups, top):
     for assembly in _ranked_assemblies(groups):
         records = groups[assembly]
         total = sum(r.duration for r in records.values())
-        failed = sum(1 for r in records.values() if r.outcome == "failed")
-        skipped = sum(1 for r in records.values() if r.outcome == "skipped")
+        counts = _outcome_counts(records)
         lines.append(
-            f"== {assembly}: {len(records)} tests, {total:.3f}s, {failed} failed, {skipped} skipped"
+            f"== {assembly}: {len(records)} tests, {total:.3f}s, "
+            f"{counts['failed']} failed, {counts['skipped']} skipped, {counts['other']} other"
         )
         for i, r in enumerate(_ranked_records(records)[:top], 1):
             lines.append(
-                f"{i}\t{r.class_name or '?'}\t{r.method or '?'}\t{r.duration * 1000.0:.1f}ms\t{r.outcome}"
+                f"{i}\t{_flatten(r.class_name or '?')}\t{_flatten(r.method or '?')}"
+                f"\t{r.duration * 1000.0:.1f}ms\t{r.outcome_label}"
             )
     return "\n".join(lines)
 

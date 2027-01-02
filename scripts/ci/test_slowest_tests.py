@@ -20,6 +20,9 @@ import slowest_tests as st
 
 TRX_NS = "http://microsoft.com/schemas/VisualStudio/TeamTest/2010"
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+REAL_FIXTURE = os.path.join(HERE, "fixtures", "xunit_v3_sample.trx")
+
 
 def build_trx(tests, with_result_summary=False):
     """Build a TRX document shaped like real xUnit v3 output.
@@ -386,6 +389,169 @@ class RealShapedFixtureTests(unittest.TestCase):
         self.assertEqual([r[2] for r in rows], ["Slow_One", "Failing_WithParam(true)", "Skipped_One"])
         self.assertEqual(rows[1][3], "1.12 s")
         self.assertEqual(rows[2][4], "skipped")
+
+
+class CommittedRealTrxFixtureTests(unittest.TestCase):
+    """Pin the parser against a fixture trimmed from a real xUnit v3 TRX run.
+
+    `build_trx()` below encodes this script's assumptions about the TRX shape; only a
+    real producer's file can catch an assumption that does not match xUnit v3 (a
+    different attribute, nesting or outcome spelling).
+    """
+
+    def test_real_fixture_parses_into_exact_records(self):
+        records = st.extract_records(REAL_FIXTURE)
+        assembly = "MangaIngestWithUpscaling.Tests.UI"
+        expected = [
+            # (testId, class, display name, duration seconds, outcome)
+            ("2d08cdba-6967-48f8-8a6a-06a6aee013d3",
+             "MangaIngestWithUpscaling.Tests.UI.DeleteDialogsTests",
+             "DeleteMangasDialog_DeclaresNonDismissibleDefaultOptionsAndCancelStillCloses",
+             5.37, "passed"),
+            ("5c669603-514b-4832-8ba0-bf25c7a6c674",
+             "MangaIngestWithUpscaling.Tests.UI.MangasRenameTests",
+             'Mangas_RowRename_TitleCollisionPromptRunsOutsideCircuitGateAndKeepsPersistedState'
+             '(collisionResolution: Cancelled, expectedMessage: "Rename cancelled", expectedSeverity: Warning)',
+             0.244, "passed"),
+            ("b5469c71-4c8d-49f7-bf4a-d68bc364026b",
+             "MangaIngestWithUpscaling.Tests.UI.BackgroundTaskQueue.TaskQueuesMangaGroupingUiTests",
+             "PendingJobs_ConsumerBoostAppliesAtLowWaterAndHighWater"
+             "(spoolBytes: 950, expectConsumerFirst: True)",
+             0.05, "passed"),
+            ("cc8584b3-0fb7-4207-92e7-2bf7e1a29ac2",
+             "MangaIngestWithUpscaling.Tests.UI.BackgroundTaskQueue.TaskQueuesMangaGroupingUiTests",
+             "PendingJobs_ConsumerBoostAppliesAtLowWaterAndHighWater"
+             "(spoolBytes: 800, expectConsumerFirst: True)",
+             0.063, "passed"),
+            ("46afd9ab-8e66-4d61-93fe-79efb1f0f4df",
+             "MangaIngestWithUpscaling.Tests.UI.Libraries.SimpleComponentTests",
+             "Libraries_ShouldRenderEmptyState",
+             0.0, "skipped"),
+        ]
+        self.assertEqual(len(records), len(expected))
+        for (key, record), (test_id, class_name, method, duration, outcome) in zip(records, expected):
+            with self.subTest(test_id=test_id):
+                self.assertEqual(key, (assembly, test_id))
+                self.assertEqual(record.assembly, assembly)
+                self.assertEqual(record.class_name, class_name)
+                self.assertEqual(record.method, method)
+                self.assertAlmostEqual(record.duration, duration, places=6)
+                self.assertEqual(record.outcome, outcome)
+
+    def test_real_fixture_summary_totals_and_ranking(self):
+        code, out = run_main(REAL_FIXTURE, "--top", "25")
+        self.assertEqual(code, 0)
+        # 5.370 + 0.244 + 0.063 + 0.050 + 0.000 = 5.727 s
+        self.assertIn(
+            "## MangaIngestWithUpscaling.Tests.UI — 5 tests, 5.73 s total, "
+            "0 failed, 1 skipped, 0 other",
+            out,
+        )
+        rows = table_rows(out)
+        self.assertEqual(
+            [(r[0], r[3], r[4]) for r in rows],
+            [
+                ("1", "5.37 s", "passed"),
+                ("2", "244.0 ms", "passed"),
+                ("3", "63.0 ms", "passed"),
+                ("4", "50.0 ms", "passed"),
+                ("5", "0.0 ms", "skipped"),
+            ],
+        )
+        # Theory rows sharing a method keep their parameters in the display name.
+        self.assertEqual(rows[2][2], rows[3][2].replace("950", "800"))
+
+    def test_real_fixture_parses_the_not_executed_output_block(self):
+        # The skipped test carries <Output><StdOut>…</StdOut></Output>; the parser must
+        # still read that UnitTestResult (a child element, not a self-closing one).
+        records = st.extract_records(REAL_FIXTURE)
+        key, record = records[-1]
+        self.assertEqual(key[1], "46afd9ab-8e66-4d61-93fe-79efb1f0f4df")
+        self.assertEqual(record.outcome, "skipped")
+        self.assertEqual(record.outcome_label, "skipped")
+
+
+class MarkdownEscapingTests(unittest.TestCase):
+    def test_pipes_and_line_breaks_cannot_break_the_table(self):
+        # A theory parameter carrying `|` or a line break must stay inside its cell;
+        # unescaped, `|` adds columns and a newline splits the row in the rendered
+        # $GITHUB_STEP_SUMMARY table. XML character references keep the newline/tab
+        # through the XML parser (literal ones would be normalised to spaces).
+        trx = (
+            f'<TestRun xmlns="{TRX_NS}"><TestDefinitions>'
+            '<UnitTest id="e1" name="Ns.Cl|ass.Theory(param: &quot;a|b&quot;)" '
+            'storage="/b/Escaping.Tests.dll">'
+            '<TestMethod codeBase="/b/Escaping.Tests.dll" className="Ns.Cl|ass" name="Theory"/>'
+            "</UnitTest></TestDefinitions><Results>"
+            '<UnitTestResult testName="Ns.Cl|ass.Theory(param: &quot;a|b&quot;)&#10;'
+            'second&#9;line" testId="e1" outcome="Passed" duration="00:00:01.0000000"/>'
+            "</Results></TestRun>"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            path = write_trx(d, "escaping.trx", trx)
+            code, out = run_main(path)
+        self.assertEqual(code, 0)
+        self.assertIn(
+            '| 1 | Ns.Cl\\|ass | Theory(param: "a\\|b") second line | 1.00 s | passed |',
+            out.splitlines(),
+        )
+        # No raw newline survived from the test name into a table row.
+        self.assertEqual([l for l in out.splitlines() if "second" in l], [
+            '| 1 | Ns.Cl\\|ass | Theory(param: "a\\|b") second line | 1.00 s | passed |'
+        ])
+
+
+class OtherOutcomeTests(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        tests = [
+            {"id": "o1", "name": "A.Tests.C.Errs", "outcome": "Error",
+             "duration": "00:00:01.0000000", "class_name": "A.Tests.C", "method": "Errs",
+             "assembly": "A.Tests"},
+            {"id": "o2", "name": "A.Tests.C.Slows", "outcome": "Timeout",
+             "duration": "00:00:01.0000000", "class_name": "A.Tests.C", "method": "Slows",
+             "assembly": "A.Tests"},
+            {"id": "o3", "name": "A.Tests.C.Aborts", "outcome": "Aborted",
+             "duration": "00:00:01.0000000", "class_name": "A.Tests.C", "method": "Aborts",
+             "assembly": "A.Tests"},
+            {"id": "o4", "name": "A.Tests.C.Inconclusive_One", "outcome": "Inconclusive",
+             "duration": "00:00:01.0000000", "class_name": "A.Tests.C",
+             "method": "Inconclusive_One", "assembly": "A.Tests"},
+            {"id": "o5", "name": "A.Tests.C.Passes", "outcome": "Passed",
+             "duration": "00:00:01.0000000", "class_name": "A.Tests.C", "method": "Passes",
+             "assembly": "A.Tests"},
+        ]
+        write_trx(self.dir, "other.trx", build_trx(tests))
+
+    def test_other_outcomes_are_counted_in_the_markdown_header(self):
+        # Catches outcomes outside Passed/Failed/NotExecuted disappearing from the
+        # totals: an `Error` must not be reported only as "0 failed".
+        code, out = run_main(self.dir)
+        self.assertEqual(code, 0)
+        self.assertIn("5 tests, 5.00 s total, 0 failed, 0 skipped, 4 other", out)
+
+    def test_other_outcomes_keep_their_raw_label_in_the_table(self):
+        code, out = run_main(self.dir)
+        self.assertEqual(code, 0)
+        labels = {row[2]: row[4] for row in table_rows(out)}
+        self.assertEqual(
+            labels,
+            {
+                "Aborts": "aborted",
+                "Errs": "error",
+                "Inconclusive_One": "inconclusive",
+                "Passes": "passed",
+                "Slows": "timeout",
+            },
+        )
+
+    def test_other_outcomes_are_counted_in_the_plain_header(self):
+        code, out = run_main(self.dir, "--format", "plain")
+        self.assertEqual(code, 0)
+        self.assertTrue(
+            out.startswith("== A.Tests: 5 tests, 5.000s, 0 failed, 0 skipped, 4 other")
+        )
+        self.assertIn("\terror", out)
 
 
 class PlainFormatTests(unittest.TestCase):

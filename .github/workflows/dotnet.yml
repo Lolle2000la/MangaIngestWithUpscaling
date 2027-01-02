@@ -33,6 +33,8 @@ jobs:
         run: |
           dotnet tool restore
           dotnet csharpier check src/ test/ tools/
+      - name: Test CI scripts
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/ci -p 'test_*.py'
       - name: Save NuGet cache
         if: steps.nuget-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
