@@ -13,26 +13,43 @@ ARG BASE_IMAGE=nvidia/cuda:13.5.1-cudnn-runtime-ubuntu24.04
 FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble AS dotnet-runtime
 
 # Stage 1: Build service
+#
+# TARGETARCH is passed to restore and publish so both resolve the same RuntimeIdentifier (the
+# csprojs pick the NetVips native package from the RID, so a mismatched restore runs twice).
+#
+# The NuGet global-packages folder is a BuildKit cache mount shared by restore and publish, keeping
+# it out of image layers; publish without --no-restore repopulates a cached-restore empty mount.
 FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0-noble AS build
 ARG BUILD_CONFIGURATION=Release
 ARG TARGETARCH
 WORKDIR /src
+# global.json pins the SDK, so it must be present for restore as well as for publish.
+COPY ["global.json", "global.json"]
 COPY ["src/MangaIngestWithUpscaling/MangaIngestWithUpscaling.csproj", "src/MangaIngestWithUpscaling/"]
 COPY ["src/MangaIngestWithUpscaling.Shared/MangaIngestWithUpscaling.Shared.csproj", "src/MangaIngestWithUpscaling.Shared/"]
 COPY ["src/MangaIngestWithUpscaling.Data/MangaIngestWithUpscaling.Data.csproj", "src/MangaIngestWithUpscaling.Data/"]
 COPY ["src/MangaIngestWithUpscaling.Data.Sqlite/MangaIngestWithUpscaling.Data.Sqlite.csproj", "src/MangaIngestWithUpscaling.Data.Sqlite/"]
 COPY ["src/MangaIngestWithUpscaling.Data.Postgres/MangaIngestWithUpscaling.Data.Postgres.csproj", "src/MangaIngestWithUpscaling.Data.Postgres/"]
 COPY ["tools/MangaIngestWithUpscaling.DbMigrator/MangaIngestWithUpscaling.DbMigrator.csproj", "tools/MangaIngestWithUpscaling.DbMigrator/"]
-RUN dotnet restore "./src/MangaIngestWithUpscaling/MangaIngestWithUpscaling.csproj" -p:OnnxRuntimeFlavor=Cuda
-RUN dotnet restore "./tools/MangaIngestWithUpscaling.DbMigrator/MangaIngestWithUpscaling.DbMigrator.csproj" -p:OnnxRuntimeFlavor=Cuda
-COPY . .
+RUN --mount=type=cache,id=nuget-packages,target=/root/.nuget/packages,sharing=locked dotnet restore "./src/MangaIngestWithUpscaling/MangaIngestWithUpscaling.csproj" -a $TARGETARCH -p:OnnxRuntimeFlavor=Cuda
+RUN --mount=type=cache,id=nuget-packages,target=/root/.nuget/packages,sharing=locked dotnet restore "./tools/MangaIngestWithUpscaling.DbMigrator/MangaIngestWithUpscaling.DbMigrator.csproj" -a $TARGETARCH -p:OnnxRuntimeFlavor=Cuda
+# Only the referenced projects are copied, not the whole context; `.git` is needed for SourceRevisionId.
+COPY ["src/MangaIngestWithUpscaling", "src/MangaIngestWithUpscaling"]
+COPY ["src/MangaIngestWithUpscaling.Shared", "src/MangaIngestWithUpscaling.Shared"]
+COPY ["src/MangaIngestWithUpscaling.Data", "src/MangaIngestWithUpscaling.Data"]
+COPY ["src/MangaIngestWithUpscaling.Data.Sqlite", "src/MangaIngestWithUpscaling.Data.Sqlite"]
+COPY ["src/MangaIngestWithUpscaling.Data.Postgres", "src/MangaIngestWithUpscaling.Data.Postgres"]
+COPY ["tools/MangaIngestWithUpscaling.DbMigrator", "tools/MangaIngestWithUpscaling.DbMigrator"]
+COPY [".git", ".git"]
 WORKDIR "/src/src/MangaIngestWithUpscaling"
-RUN dotnet build "./MangaIngestWithUpscaling.csproj" -c $BUILD_CONFIGURATION -o /app/build -p:OnnxRuntimeFlavor=Cuda
 
+# This stage publishes the service project; there is no separate `dotnet build` (publish compiles).
 FROM build AS publish
 ARG BUILD_CONFIGURATION=Release
-RUN dotnet publish "./MangaIngestWithUpscaling.csproj" -c $BUILD_CONFIGURATION -a $TARGETARCH -o /app/publish /p:UseAppHost=false -p:OnnxRuntimeFlavor=Cuda
-RUN dotnet publish "/src/tools/MangaIngestWithUpscaling.DbMigrator/MangaIngestWithUpscaling.DbMigrator.csproj" -c $BUILD_CONFIGURATION -a $TARGETARCH -o /app/migrator /p:UseAppHost=false -p:OnnxRuntimeFlavor=Cuda
+RUN --mount=type=cache,id=nuget-packages,target=/root/.nuget/packages,sharing=locked dotnet publish "./MangaIngestWithUpscaling.csproj" -c $BUILD_CONFIGURATION -a $TARGETARCH -o /app/publish /p:UseAppHost=false -p:OnnxRuntimeFlavor=Cuda
+# SQLite<->PostgreSQL migration CLI (~0.2 MB); run it with --entrypoint dotnet <image>
+# MangaIngestWithUpscaling.DbMigrator.dll <arguments>.
+RUN --mount=type=cache,id=nuget-packages,target=/root/.nuget/packages,sharing=locked dotnet publish "/src/tools/MangaIngestWithUpscaling.DbMigrator/MangaIngestWithUpscaling.DbMigrator.csproj" -c $BUILD_CONFIGURATION -a $TARGETARCH -o /app/migrator /p:UseAppHost=false -p:OnnxRuntimeFlavor=Cuda
 RUN cp -rn /app/migrator/. /app/publish/
 
 FROM ${BASE_IMAGE} AS final

@@ -95,7 +95,11 @@ public class ChapterListConcurrencyTests : BunitContext
             .Returns(Task.FromResult(new ExtractedMetadata("Test Series", "Test Chapter", "1")));
 #pragma warning disable xUnit1051 // Calls to methods which accept CancellationToken should use Xunit.TestContext.Current.CancellationToken
         _subMergeCoordinator
-            .GetPossibleMergeActionsAsync(Arg.Any<List<Chapter>>(), Arg.Any<bool>())
+            .GetPossibleMergeActionsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>()
+            )
             .Returns(new MergeActionInfo());
 #pragma warning restore xUnit1051
         _subLibraryIntegrityChecker
@@ -426,6 +430,114 @@ public class ChapterListConcurrencyTests : BunitContext
     }
 
     [Fact]
+    public async Task LoadChapters_WhenDisposedDuringCanRevertRead_CancelsDisposalTokenAndStopsQuietly()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        (Manga manga, _, _) = await CreateTestDataAsync();
+        var started = new TaskCompletionSource<CancellationToken>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var blocked = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        _subRevertService
+            .CanRevertChapterAsync(Arg.Any<Chapter>(), Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                CancellationToken token = call.ArgAt<CancellationToken>(1);
+                started.TrySetResult(token);
+                token.Register(() => blocked.TrySetCanceled(token));
+                return blocked.Task;
+            });
+
+        IRenderedComponent<ChapterList> component = RenderChapterList(manga);
+        try
+        {
+            CancellationToken token = await started.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            Assert.True(token.CanBeCanceled);
+            Assert.False(token.IsCancellationRequested);
+
+            component.Instance.Dispose();
+
+            Assert.True(token.IsCancellationRequested);
+            await component
+                .Instance.WaitForPendingOperationsAsync(ct)
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+            await component
+                .Instance.WaitForIntegrityGenerationsAsync(ct)
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            Assert.DoesNotContain(_logger.Entries, entry => entry.Level == LogLevel.Error);
+            _subSnackbar
+                .DidNotReceive()
+                .Add(Arg.Any<string>(), Arg.Any<Severity>(), Arg.Any<Action<SnackbarOptions>?>());
+        }
+        finally
+        {
+            component.Instance.Dispose();
+            blocked.TrySetResult(false);
+            await component.Instance.WaitForPendingOperationsAsync(ct);
+            await component.Instance.WaitForIntegrityGenerationsAsync(ct);
+        }
+    }
+
+    [Fact]
+    public async Task InitialMergePossibilitiesUpdate_WhenDisposedWhileBlocked_CancelsDisposalTokenAndStopsQuietly()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        (Manga manga, _, _) = await CreateTestDataAsync();
+        var started = new TaskCompletionSource<CancellationToken>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        var blocked = new TaskCompletionSource<MergeActionInfo>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+        _subMergeCoordinator
+            .GetPossibleMergeActionsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(call =>
+            {
+                CancellationToken token = call.ArgAt<CancellationToken>(2);
+                started.TrySetResult(token);
+                token.Register(() => blocked.TrySetCanceled(token));
+                return blocked.Task;
+            });
+
+        IRenderedComponent<ChapterList> component = RenderChapterList(manga);
+        try
+        {
+            CancellationToken token = await started.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            Assert.True(token.CanBeCanceled);
+            Assert.False(token.IsCancellationRequested);
+
+            component.Instance.Dispose();
+
+            Assert.True(token.IsCancellationRequested);
+            await component
+                .Instance.WaitForPendingOperationsAsync(ct)
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+            await component
+                .Instance.WaitForIntegrityGenerationsAsync(ct)
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            Assert.DoesNotContain(_logger.Entries, entry => entry.Level == LogLevel.Error);
+            _subSnackbar
+                .DidNotReceive()
+                .Add(Arg.Any<string>(), Arg.Any<Severity>(), Arg.Any<Action<SnackbarOptions>?>());
+        }
+        finally
+        {
+            component.Instance.Dispose();
+            blocked.TrySetResult(new MergeActionInfo());
+            await component.Instance.WaitForPendingOperationsAsync(ct);
+            await component.Instance.WaitForIntegrityGenerationsAsync(ct);
+        }
+    }
+
+    [Fact]
     public async Task IntegrityCheck_WhenLibraryChanged_ReloadsChaptersThroughGate()
     {
         CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
@@ -700,7 +812,11 @@ public class ChapterListConcurrencyTests : BunitContext
         );
 #pragma warning disable xUnit1051 // Calls to methods which accept CancellationToken should use Xunit.TestContext.Current.CancellationToken
         _subMergeCoordinator
-            .GetPossibleMergeActionsAsync(Arg.Any<List<Chapter>>(), Arg.Any<bool>())
+            .GetPossibleMergeActionsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>()
+            )
             .Returns(call =>
             {
                 bool includeLatest = call.ArgAt<bool>(1);
@@ -1187,7 +1303,9 @@ public class ChapterListConcurrencyTests : BunitContext
         (Manga manga, _, List<Chapter> chapters) = await CreateTestDataAsync();
         Chapter original = chapters[0];
 #pragma warning disable xUnit1051 // Calls to methods which accept CancellationToken should use Xunit.TestContext.Current.CancellationToken
-        _subRevertService.CanRevertChapterAsync(Arg.Any<Chapter>()).Returns(true);
+        _subRevertService
+            .CanRevertChapterAsync(Arg.Any<Chapter>(), Arg.Any<CancellationToken>())
+            .Returns(true);
 #pragma warning restore xUnit1051
         var checkStarted = new TaskCompletionSource<bool>(
             TaskCreationOptions.RunContinuationsAsynchronously
@@ -1320,7 +1438,11 @@ public class ChapterListConcurrencyTests : BunitContext
         List<Chapter>? mergedInput = null;
 #pragma warning disable xUnit1051 // Calls to methods which accept CancellationToken should use Xunit.TestContext.Current.CancellationToken
         _subMergeCoordinator
-            .GetPossibleMergeActionsAsync(Arg.Any<List<Chapter>>(), Arg.Any<bool>())
+            .GetPossibleMergeActionsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>()
+            )
             .Returns(call =>
             {
                 if (!call.ArgAt<bool>(1))
@@ -1381,6 +1503,89 @@ public class ChapterListConcurrencyTests : BunitContext
         {
             allowReload.TrySetResult(false);
             dialogResult.TrySetResult(false);
+            await component
+                .Instance.WaitForPendingOperationsAsync(ct)
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+            await component
+                .Instance.WaitForIntegrityGenerationsAsync(ct)
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+        }
+    }
+
+    [Fact]
+    public async Task UserInitiatedMergeSelected_UsesNonDisposalTokenForMergeQueries()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        (Manga manga, _, List<Chapter> chapters) = await CreateTestDataAsync();
+        var userTokens = new List<CancellationToken>();
+        bool captureUserTokens = false;
+        var initialMergeQuery = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
+#pragma warning disable xUnit1051 // Calls to methods which accept CancellationToken should use Xunit.TestContext.Current.CancellationToken
+        _subMergeCoordinator
+            .GetPossibleMergeActionsAsync(
+                Arg.Any<List<Chapter>>(),
+                Arg.Any<bool>(),
+                Arg.Any<CancellationToken>()
+            )
+            .Returns(call =>
+            {
+                if (!captureUserTokens)
+                {
+                    if (call.ArgAt<bool>(1))
+                    {
+                        initialMergeQuery.TrySetResult(true);
+                    }
+                }
+                else
+                {
+                    lock (userTokens)
+                    {
+                        userTokens.Add(call.ArgAt<CancellationToken>(2));
+                    }
+                }
+
+                return Task.FromResult(new MergeActionInfo());
+            });
+#pragma warning restore xUnit1051
+
+        IRenderedComponent<ChapterList> component = RenderChapterList(manga);
+        try
+        {
+            await initialMergeQuery.Task.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            component.WaitForAssertion(
+                () =>
+                {
+                    Assert.Contains("Chapter 1.1.cbz", component.Markup, StringComparison.Ordinal);
+                    Assert.Contains("Chapter 1.2.cbz", component.Markup, StringComparison.Ordinal);
+                },
+                TimeSpan.FromSeconds(10)
+            );
+            await component
+                .Instance.WaitForIntegrityGenerationsAsync(ct)
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            captureUserTokens = true;
+            SelectChapterItems(component, chapters[0].Id, chapters[1].Id);
+            await component
+                .InvokeAsync(() => InvokePrivateTask(component.Instance, "MergeSelectedChapters"))
+                .WaitAsync(TimeSpan.FromSeconds(10), ct);
+
+            Assert.NotEmpty(userTokens);
+            component.Instance.Dispose();
+
+            foreach (CancellationToken token in userTokens)
+            {
+                Assert.False(
+                    token.IsCancellationRequested,
+                    "User-initiated merge queries must not observe the component's disposal token."
+                );
+            }
+        }
+        finally
+        {
+            component.Instance.Dispose();
             await component
                 .Instance.WaitForPendingOperationsAsync(ct)
                 .WaitAsync(TimeSpan.FromSeconds(10), ct);

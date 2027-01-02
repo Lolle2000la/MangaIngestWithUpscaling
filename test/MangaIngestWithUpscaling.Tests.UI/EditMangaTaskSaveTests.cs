@@ -46,6 +46,7 @@ namespace MangaIngestWithUpscaling.Tests.UI;
 /// </summary>
 public class EditMangaTaskSaveTests : BunitContext
 {
+    private readonly BlockingQueryInterceptor _interceptor = new();
     private TestDatabaseHelper.TestDbContext _testDb = null!;
     private ApplicationDbContext _dbContext = null!;
     private IMangaMetadataChanger _metadataChanger = null!;
@@ -90,7 +91,7 @@ public class EditMangaTaskSaveTests : BunitContext
         _manualSplitService = Substitute.For<IManualSplitService>();
         _taskRegistry = TaskQueueUiTestSupport.CreateUnstartedRegistry();
 
-        _testDb = TestDatabaseHelper.CreateDatabase();
+        _testDb = TestDatabaseHelper.CreateDatabase(_interceptor);
         _dbContext = _testDb.Context;
 
         Services.AddMudServices();
@@ -765,6 +766,39 @@ public class EditMangaTaskSaveTests : BunitContext
     }
 
     [Fact]
+    public async Task LockRelease_DisposingRenderer_CancelsInFlightReload()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        await SeedMangaAsync();
+        IRenderedComponent<EditManga> component = RenderEditManga();
+        PersistedTask task = await QueuePendingRenameLockAsync();
+        component.WaitForAssertion(
+            () => Assert.Contains("A background task is modifying this manga.", component.Markup),
+            TimeSpan.FromSeconds(10)
+        );
+
+        _interceptor.ResetObservedQueries();
+        QueryGate gate = _interceptor.Block(c =>
+            c.CommandText.Contains("MangaSeries", StringComparison.OrdinalIgnoreCase)
+        );
+        await ReleaseMangaLockAsync(task);
+
+        // Wait until the detached reload query is in flight before disposing.
+        await gate.Started.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        Assert.Equal(1, _interceptor.ActiveQueries);
+
+        await DisposeComponentsAsync();
+
+        // The reload query must observe the disposal cancellation instead of outliving the renderer.
+        await gate.Canceled.WaitAsync(TimeSpan.FromSeconds(10), ct);
+        for (int attempt = 0; attempt < 200 && _interceptor.ActiveQueries > 0; attempt++)
+        {
+            await Task.Delay(10, ct);
+        }
+        Assert.Equal(0, _interceptor.ActiveQueries);
+    }
+
+    [Fact]
     public async Task LockReleaseAfterRowDeleted_NavigatesToMangas()
     {
         await SeedMangaAsync();
@@ -1093,6 +1127,59 @@ public class EditMangaTaskSaveTests : BunitContext
     }
 
     // ─────────────────────────── no-title save ───────────────────────────
+
+    [Fact]
+    public async Task Save_DisposingRenderer_DoesNotCancelInFlightSave()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        await SeedMangaAsync();
+        IRenderedComponent<EditManga> component = RenderEditManga();
+        await SetMergeChapterPartsAsync(component, true);
+
+        // Dispose while the save's UPDATE is in flight: an interactive save must not be cancelled.
+        QueryGate gate = _interceptor.Block(c =>
+            c.CommandText.Contains("UPDATE", StringComparison.OrdinalIgnoreCase)
+            && c.CommandText.Contains("MangaSeries", StringComparison.OrdinalIgnoreCase)
+        );
+
+        IRenderedComponent<MudButton> saveButton = component
+            .FindComponents<MudButton>()
+            .First(b => b.Markup.Contains("Save Changes"));
+        try
+        {
+            await component.InvokeAsync(() =>
+            {
+                _ = saveButton.Instance.OnClick.InvokeAsync(new MouseEventArgs());
+            });
+            await gate.Started.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            Assert.Equal(1, _interceptor.ActiveQueries);
+
+            await DisposeComponentsAsync();
+        }
+        finally
+        {
+            gate.Release();
+        }
+
+        await using ApplicationDbContext verify = _testDb.CreateContext();
+        Manga? persisted = null;
+        for (int attempt = 0; attempt < 200; attempt++)
+        {
+            persisted = await verify
+                .MangaSeries.AsNoTracking()
+                .SingleOrDefaultAsync(m => m.Id == 1, ct);
+            if (persisted?.MergeChapterParts == true && _interceptor.ActiveQueries == 0)
+            {
+                break;
+            }
+            await Task.Delay(50, ct);
+        }
+        Assert.True(
+            persisted?.MergeChapterParts == true,
+            "The in-flight save must persist after the renderer is disposed"
+        );
+        Assert.Equal(0, _interceptor.ActiveQueries);
+    }
 
     [Fact]
     public async Task SaveWithoutTitleChange_PersistsSettings_NavigatesToMangas()

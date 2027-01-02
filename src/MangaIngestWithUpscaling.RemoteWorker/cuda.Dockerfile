@@ -13,21 +13,34 @@ ARG BASE_IMAGE=nvidia/cuda:13.5.1-cudnn-runtime-ubuntu24.04
 FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble AS dotnet-runtime
 
 # Stage 1: Build the remote worker
+#
+# TARGETARCH is passed to restore as well as publish so both resolve the same RuntimeIdentifier
+# (the worker csproj defaults to linux-x64, so a linux/arm64 restore would otherwise differ).
+#
+# The NuGet global-packages folder is a BuildKit cache mount shared by restore and publish, keeping
+# it out of image layers; publish without --no-restore repopulates a cached-restore empty mount.
 FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0-noble AS build
 ARG BUILD_CONFIGURATION=Release
 ARG TARGETARCH
 WORKDIR /src
+# global.json pins the SDK, so it must be present for restore as well as for publish.
+COPY ["global.json", "global.json"]
 COPY ["src/MangaIngestWithUpscaling.RemoteWorker/MangaIngestWithUpscaling.RemoteWorker.csproj", "src/MangaIngestWithUpscaling.RemoteWorker/"]
 COPY ["src/MangaIngestWithUpscaling.Shared/MangaIngestWithUpscaling.Shared.csproj", "src/MangaIngestWithUpscaling.Shared/"]
-RUN dotnet restore "./src/MangaIngestWithUpscaling.RemoteWorker/MangaIngestWithUpscaling.RemoteWorker.csproj" -p:OnnxRuntimeFlavor=Cuda
-COPY . .
+RUN --mount=type=cache,id=nuget-packages,target=/root/.nuget/packages,sharing=locked dotnet restore "./src/MangaIngestWithUpscaling.RemoteWorker/MangaIngestWithUpscaling.RemoteWorker.csproj" -a $TARGETARCH -p:OnnxRuntimeFlavor=Cuda
+# Only what the worker builds is copied (worker, Shared, protos), not the whole context; `.git` is
+# needed for SourceRevisionId, which EngineIdentity hashes.
+COPY ["src/MangaIngestWithUpscaling.RemoteWorker", "src/MangaIngestWithUpscaling.RemoteWorker"]
+COPY ["src/MangaIngestWithUpscaling.Shared", "src/MangaIngestWithUpscaling.Shared"]
+COPY ["src/MangaIngestWithUpscaling/protos", "src/MangaIngestWithUpscaling/protos"]
+COPY [".git", ".git"]
 WORKDIR "/src/src/MangaIngestWithUpscaling.RemoteWorker"
-RUN dotnet build "./MangaIngestWithUpscaling.RemoteWorker.csproj" -c $BUILD_CONFIGURATION -o /app/build -p:OnnxRuntimeFlavor=Cuda
 
+# There is no separate `dotnet build`: its output was never consumed and publish compiles anyway.
 FROM build AS publish
 ARG BUILD_CONFIGURATION=Release
 ARG TARGETARCH
-RUN dotnet publish "./MangaIngestWithUpscaling.RemoteWorker.csproj" -c $BUILD_CONFIGURATION -a $TARGETARCH -o /app/publish /p:UseAppHost=false /p:PublishAot=false -p:OnnxRuntimeFlavor=Cuda
+RUN --mount=type=cache,id=nuget-packages,target=/root/.nuget/packages,sharing=locked dotnet publish "./MangaIngestWithUpscaling.RemoteWorker.csproj" -c $BUILD_CONFIGURATION -a $TARGETARCH -o /app/publish /p:UseAppHost=false /p:PublishAot=false -p:OnnxRuntimeFlavor=Cuda
 
 FROM ${BASE_IMAGE} AS final
 WORKDIR /app

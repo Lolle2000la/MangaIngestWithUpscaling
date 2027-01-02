@@ -33,6 +33,8 @@ jobs:
         run: |
           dotnet tool restore
           dotnet csharpier check src/ test/ tools/
+      - name: Test CI scripts
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/ci -p 'test_*.py'
       - name: Save NuGet cache
         if: steps.nuget-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
@@ -72,6 +74,10 @@ jobs:
           path: test-results/test-sqlite/
           retention-days: 7
           if-no-files-found: ignore
+      # Non-gating reporting: exits 0 even on bad TRX; `|| true` covers a missing step summary.
+      - name: Summarise slowest tests
+        if: always()
+        run: python3 scripts/ci/slowest_tests.py test-results/test-sqlite --top 25 >> "$GITHUB_STEP_SUMMARY" || true
 
   test-pg:
     runs-on: ubuntu-latest
@@ -99,6 +105,10 @@ jobs:
           path: test-results/test-pg/
           retention-days: 7
           if-no-files-found: ignore
+      # Non-gating reporting: exits 0 even on bad TRX; `|| true` covers a missing step summary.
+      - name: Summarise slowest tests
+        if: always()
+        run: python3 scripts/ci/slowest_tests.py test-results/test-pg --top 25 >> "$GITHUB_STEP_SUMMARY" || true
 
   test-pg-ui:
     runs-on: ubuntu-latest
@@ -126,6 +136,10 @@ jobs:
           path: test-results/test-pg-ui/
           retention-days: 7
           if-no-files-found: ignore
+      # Non-gating reporting: exits 0 even on bad TRX; `|| true` covers a missing step summary.
+      - name: Summarise slowest tests
+        if: always()
+        run: python3 scripts/ci/slowest_tests.py test-results/test-pg-ui --top 25 >> "$GITHUB_STEP_SUMMARY" || true
 
   # The images are only built by the release workflows, which run after the merge — so a Dockerfile
   # that no longer copies, restores or publishes is first noticed when a release is cut. The migration

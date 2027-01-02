@@ -38,7 +38,7 @@
             </MudItem>
             <MudItem xs="12" sm="6" lg="3">
                 <MudSelect Label="@Loc["LibraryToBrowse"]" T="Library ?" @bind-Value="selectedLibrary"
-                    @bind-Value:after="async () => await table.ReloadServerData()" Disabled="@_isProcessing">
+                    @bind-Value:after="ReloadTableAsync" Disabled="@_isProcessing">
                     <MudSelectItem T="Library?" Value="null">@Loc["Library_All"]</MudSelectItem>
                     @foreach (var library in libraries)
                     {
@@ -203,6 +203,10 @@
     // not marshal work into the dead circuit.
     private volatile bool _disposed;
 
+    // Cancelled by Dispose so detached row-edit work and queries stop with the component
+    // instead of outliving the renderer into teardown.
+    private readonly CancellationTokenSource _disposeCts = new();
+
     [Parameter]
     [SupplyParameterFromQuery(Name = "search")]
     public string SearchString { get; set; } = "";
@@ -271,6 +275,11 @@
             {
                 _ = InvokeAsync(async () =>
                 {
+                    if (_disposed)
+                    {
+                        return;
+                    }
+
                     CultureInfo.CurrentCulture = _runTimeCulture;
                     CultureInfo.CurrentUICulture = _runTimeCulture;
                     if (
@@ -289,8 +298,7 @@
                     else
                     {
                         // URL didn't change; still reload the table so results stay up to date.
-                        if (table != null)
-                            await table.ReloadServerData();
+                        await ReloadTableAsync();
                     }
                 });
             })
@@ -298,20 +306,37 @@
         _searchSubject.DisposeWith(disposables);
     }
 
-    protected override Task OnInitializedAsync() => _dbGate.RunAsync(LoadLibrariesAsync);
+    protected override async Task OnInitializedAsync()
+    {
+        try
+        {
+            await _dbGate.RunAsync(LoadLibrariesAsync, _disposeCts.Token);
+        }
+        catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
+        {
+            // The component was disposed while its initial load was queued or running.
+        }
+    }
 
-    private async Task LoadLibrariesAsync()
+    private async Task LoadLibrariesAsync(CancellationToken cancellationToken)
     {
         // Materialize the library list once. Enumerating DbContext.Libraries directly in the render
         // tree ran a synchronous query that could collide with the MudTable's ServerData query on
         // the same scoped context ("A second operation was started on this context instance").
         // OnInitializedAsync is still in flight at first render, when MudTable.OnAfterRenderAsync
         // already calls ServerData, so this read goes through the gate too.
-        libraries = await DbContext.Libraries.AsNoTracking().ToListAsync();
+        libraries = await DbContext
+            .Libraries.AsNoTracking()
+            .ToListAsync(cancellationToken);
     }
 
     private void OnLocationChanged(object? sender, LocationChangedEventArgs e)
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         // Ignore navigations that leave this page (e.g. clicking into mangas/{id}).
         // The component is about to be disposed; touching the table or _searchInput
         // would cause unnecessary DB work and potential exceptions during teardown.
@@ -330,7 +355,7 @@
             // user was typing.  Don't touch _searchInput — doing so would reset the
             // field and interrupt any ongoing IME composition.
             _isOwnNavigation = false;
-            _ = InvokeAsync(() => table?.ReloadServerData() ?? Task.CompletedTask);
+            _ = InvokeAsync(ReloadTableAsync);
             return;
         }
 
@@ -338,10 +363,18 @@
         // from the new URL and reload the table.
         _ = InvokeAsync(async () =>
         {
+            if (_disposed)
+            {
+                return;
+            }
+
             _searchInput =
                 HttpUtility.ParseQueryString(new Uri(e.Location).Query).Get("search") ?? "";
-            await (table?.ReloadServerData() ?? Task.CompletedTask);
-            StateHasChanged();
+            await ReloadTableAsync();
+            if (!_disposed)
+            {
+                StateHasChanged();
+            }
         });
     }
 
@@ -362,8 +395,45 @@
         _searchSubject.OnNext(_searchInput);
     }
 
-    private Task<TableData<Manga>> GetMangas(TableState state, CancellationToken cancellationToken) =>
-        _dbGate.RunAsync(() => GetMangasCore(state, cancellationToken), cancellationToken);
+    private Task<TableData<Manga>> GetMangas(TableState state, CancellationToken cancellationToken)
+    {
+        if (_disposed)
+        {
+            return Task.FromResult(EmptyTable());
+        }
+
+        // Link disposal so a load still in flight cancels at EF instead of outliving the
+        // component.
+        CancellationTokenSource linked = CancellationTokenSource.CreateLinkedTokenSource(
+            cancellationToken,
+            _disposeCts.Token
+        );
+        return GetMangasLinkedAsync(state, linked);
+    }
+
+    private async Task<TableData<Manga>> GetMangasLinkedAsync(
+        TableState state,
+        CancellationTokenSource linked
+    )
+    {
+        using (linked)
+        {
+            CancellationToken token = linked.Token;
+            try
+            {
+                return await _dbGate.RunAsync(() => GetMangasCore(state, token), token);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                // The component was disposed or the table abandoned the load: return an empty
+                // page quietly instead of reporting a cancellation as a load error.
+                return EmptyTable();
+            }
+        }
+    }
+
+    private static TableData<Manga> EmptyTable() =>
+        new() { Items = new List<Manga>(), TotalItems = 0 };
 
     private async Task<TableData<Manga>> GetMangasCore(TableState state, CancellationToken cancellationToken)
     {
@@ -401,11 +471,16 @@
             ResubscribeLocks(items);
             return new TableData<Manga> { Items = items, TotalItems = totalItems };
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Disposal or a superseding table load cancelled this query: not a load error.
+            return EmptyTable();
+        }
         catch (Exception e)
         {
             Snackbar.Add($"Error: {e.Message}", Severity.Error);
             Logger.LogError(e, Loc["Error_Loading"]);
-            return new TableData<Manga> { Items = new List<Manga>(), TotalItems = 0 };
+            return EmptyTable();
         }
     }
 
@@ -574,7 +649,7 @@
 
                 bool released = ApplyLockSnapshot(snapshot);
                 StateHasChanged();
-                if (released)
+                if (released && !_disposed)
                 {
                     _ = RequestCoalescedTableReloadAsync();
                 }
@@ -611,6 +686,11 @@
 
     private async Task RequestCoalescedTableReloadAsync()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
         if (_tableReloadInFlight)
         {
             // A reload is already running: remember the request so it runs once more afterwards
@@ -628,7 +708,7 @@
                 _tableReloadRequested = false;
                 await ReloadTableAsync();
             }
-            while (_tableReloadRequested);
+            while (_tableReloadRequested && !_disposed);
         }
         finally
         {
@@ -656,14 +736,14 @@
 
             if (result is { Canceled: false })
             {
-                await table.ReloadServerData();
+                await ReloadTableAsync();
             }
         }
         catch (Exception e)
         {
             Snackbar.Add($"Error: {e.Message}", Severity.Error);
             Logger.LogError(e, Loc["Error_Merging"]);
-            await table.ReloadServerData();
+            await ReloadTableAsync();
         }
         finally
         {
@@ -688,14 +768,14 @@
             var result = await dialog.Result;
             if (result is { Canceled: false })
             {
-                await table.ReloadServerData();
+                await ReloadTableAsync();
             }
         }
         catch (Exception e)
         {
             Snackbar.Add($"Error: {e.Message}", Severity.Error);
             Logger.LogError(e, Loc["Error_Moving"]);
-            await table.ReloadServerData();
+            await ReloadTableAsync();
         }
         finally
         {
@@ -726,14 +806,14 @@
             {
                 // The deletions run as background tasks; the rows stay until each task
                 // completes, which the lock subscription reloads the table for.
-                await table.ReloadServerData();
+                await ReloadTableAsync();
             }
         }
         catch (Exception e)
         {
             Snackbar.Add($"Error: {e.Message}", Severity.Error);
             Logger.LogError(e, Loc["Error_Deleting"]);
-            await table.ReloadServerData();
+            await ReloadTableAsync();
         }
         finally
         {
@@ -757,14 +837,14 @@
             var result = await dialog.Result;
             if (result is { Canceled: false })
             {
-                await table.ReloadServerData();
+                await ReloadTableAsync();
             }
         }
         catch (Exception e)
         {
             Snackbar.Add($"Error: {e.Message}", Severity.Error);
             Logger.LogError(e, Loc["Error_DeletingSingle"], manga.Id);
-            await table.ReloadServerData();
+            await ReloadTableAsync();
         }
         finally
         {
@@ -1034,19 +1114,36 @@
     {
         try
         {
-            await _dbGate.RunDetachedAsync(() =>
-            {
-                try
+            await _dbGate.RunDetachedAsync(
+                _ =>
                 {
-                    RestoreRowEditFromSnapshot(session);
-                }
-                finally
-                {
-                    RemovePendingRowRestore(session);
-                }
+                    try
+                    {
+                        if (_disposeCts.IsCancellationRequested)
+                        {
+                            // Disposal won the race with the gate grant: discard this late
+                            // restore's dirty row instead of leaving a clean tracked entity.
+                            TryDiscardRowEditTrackedState(session.Manga);
+                            return Task.CompletedTask;
+                        }
 
-                return Task.CompletedTask;
-            });
+                        RestoreRowEditFromSnapshot(session);
+                    }
+                    finally
+                    {
+                        RemovePendingRowRestore(session);
+                    }
+
+                    return Task.CompletedTask;
+                },
+                _disposeCts.Token
+            );
+        }
+        catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
+        {
+            // Disposed before the restore acquired the gate: discard the row's dirty state
+            // without the disposal token so it cannot persist on a later unrelated save.
+            await DiscardRowEditTrackedStateAsync(session.Manga);
         }
         catch (Exception e)
         {
@@ -1155,7 +1252,8 @@
 
     private async Task ReconcileRowEditWithPersistedStateAsync(
         RowEditSession session,
-        string? committedTitle = null
+        string? committedTitle = null,
+        CancellationToken cancellationToken = default
     )
     {
         Manga manga = session.Manga;
@@ -1173,7 +1271,7 @@
             .MangaSeries.AsNoTracking()
             .Include(m => m.OtherTitles)
             .Include(m => m.Chapters)
-            .FirstOrDefaultAsync(m => m.Id == manga.Id);
+            .FirstOrDefaultAsync(m => m.Id == manga.Id, cancellationToken);
 
         if (persisted is null)
         {
@@ -1343,6 +1441,20 @@
 
     private void DetachDeletedRow(Manga manga, EntityEntry<Manga> entry)
     {
+        DetachRowGraph(manga, entry);
+
+        foreach (Manga selected in selectedMangas
+            .Where(selected => ReferenceEquals(selected, manga) || selected.Id == manga.Id)
+            .ToList())
+        {
+            selectedMangas.Remove(selected);
+        }
+    }
+
+    // Detaches the tracked Manga and its related entries so a stale edit cannot persist on the
+    // shared context.
+    private void DetachRowGraph(Manga manga, EntityEntry<Manga> entry)
+    {
         foreach (
             EntityEntry<MangaAlternativeTitle> titleEntry in DbContext
                 .ChangeTracker.Entries<MangaAlternativeTitle>()
@@ -1383,12 +1495,36 @@
         {
             entry.State = EntityState.Detached;
         }
+    }
 
-        foreach (Manga selected in selectedMangas
-            .Where(selected => ReferenceEquals(selected, manga) || selected.Id == manga.Id)
-            .ToList())
+    private void TryDiscardRowEditTrackedState(Manga manga)
+    {
+        try
         {
-            selectedMangas.Remove(selected);
+            EntityEntry<Manga> entry = DbContext.Entry(manga);
+            DetachRowGraph(manga, entry);
+        }
+        catch (ObjectDisposedException) { }
+        catch (InvalidOperationException e)
+        {
+            Logger.LogWarning(e, "Failed to discard row edit state for manga {MangaId}", manga.Id);
+        }
+    }
+
+    private async Task DiscardRowEditTrackedStateAsync(Manga manga)
+    {
+        try
+        {
+            await _dbGate.RunDetachedAsync(() =>
+            {
+                TryDiscardRowEditTrackedState(manga);
+                return Task.CompletedTask;
+            });
+        }
+        catch (ObjectDisposedException) { }
+        catch (InvalidOperationException e)
+        {
+            Logger.LogWarning(e, "Failed to discard row edit state for manga {MangaId}", manga.Id);
         }
     }
 
@@ -1432,8 +1568,10 @@
             // the persisted old value: the rename runs as a background task and must not write
             // the title inline. Saved non-title edits then survive a declined merge, a failed
             // prompt or a rejected enqueue. A failed save must not queue the rename at all.
-            RowCommitPreSaveOutcome preSave = await _dbGate.RunAsync(() =>
-                OnCommitEditPreSaveAsync(manga, session, draftTitle)
+            // User-initiated: navigating away must not abandon the pre-save or the queued rename,
+            // so neither this call nor the prompt observes the disposal token.
+            RowCommitPreSaveOutcome preSave = await _dbGate.RunAsync(
+                () => OnCommitEditPreSaveAsync(manga, session, draftTitle)
             );
             if (preSave != RowCommitPreSaveOutcome.Saved)
             {
@@ -1480,9 +1618,14 @@
         }
         catch (Exception e)
         {
+            // Failure recovery must still reconcile the tracked row; only the interactive save
+            // and preflight ignore disposal, so this cleanup stops with the component.
             await CleanupFailedRowEditAsync(session);
-            Snackbar.Add($"Error: {e.Message}", Severity.Error);
-            Logger.LogError(e, Loc["Error_ChangingTitle"], manga.Id, manga.PrimaryTitle);
+            if (!_disposed)
+            {
+                Snackbar.Add($"Error: {e.Message}", Severity.Error);
+                Logger.LogError(e, Loc["Error_ChangingTitle"], manga.Id, manga.PrimaryTitle);
+            }
             await ReloadTableAsync();
         }
         finally
@@ -1500,13 +1643,33 @@
 
         try
         {
-            await _dbGate.RunAsync(async () =>
-            {
-                // Reconcile even when a newer session replaced this one while the failed commit
-                // was awaiting preflight: the row may still carry the failed edit's field values,
-                // and leaving them dirty would persist on the next unrelated save.
-                await ReconcileRowEditWithPersistedStateAsync(session);
-            });
+            await _dbGate.RunAsync(
+                async () =>
+                {
+                    // Reconcile even when a newer session replaced this one while the failed commit
+                    // was awaiting preflight: the row may still carry the failed edit's field values,
+                    // and leaving them dirty would persist on the next unrelated save.
+                    try
+                    {
+                        await ReconcileRowEditWithPersistedStateAsync(
+                            session,
+                            cancellationToken: _disposeCts.Token
+                        );
+                    }
+                    catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
+                    {
+                        // Disposal cancelled the reconcile: discard the tracked state while the
+                        // gate is still held so no stale edit survives on the shared context.
+                        TryDiscardRowEditTrackedState(session.Manga);
+                    }
+                },
+                _disposeCts.Token
+            );
+        }
+        catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
+        {
+            // Disposed before the gate was acquired: discard without the disposal token.
+            await DiscardRowEditTrackedStateAsync(session.Manga);
         }
         catch (Exception e)
         {
@@ -1520,10 +1683,16 @@
 
     private async Task ReloadTableAsync()
     {
+        if (_disposed || table is null)
+        {
+            return;
+        }
+
         try
         {
             await table.ReloadServerData();
         }
+        catch (OperationCanceledException) { }
         catch (ObjectDisposedException) { }
         catch (InvalidOperationException) { }
     }
@@ -1567,25 +1736,32 @@
 
             try
             {
-                await DbContext.SaveChangesAsync();
+                // User-initiated: never observe the disposal token so navigating away cannot
+                // abandon the save.
+                await DbContext.SaveChangesAsync(CancellationToken.None);
                 RecordRowFullSave(manga.Id);
             }
             catch (Exception e)
             {
                 Snackbar.Add($"Error: {e.Message}", Severity.Error);
                 Logger.LogError(e, Loc["Error_Saving"], manga.Id);
-                // A failed save must not queue the rename: reconcile the tracked state against
-                // the persisted row so no dirty mutation from this edit is left behind.
-                await ReconcileRowEditWithPersistedStateAsync(session);
+                // A failed save must not queue the rename: reconcile unconditionally so the row
+                // cannot be left dirty for the next unrelated SaveChangesAsync.
+                await ReconcileRowEditWithPersistedStateAsync(
+                    session,
+                    cancellationToken: CancellationToken.None
+                );
                 return RowCommitPreSaveOutcome.SaveFailed;
             }
 
             if (!IsCurrentRowEditSession(session) && HasActiveRowEditSession(manga.Id))
             {
-                // A new edit began on the same row while this commit was saving: move that
-                // session's baseline onto the committed persisted state without discarding
-                // edits the user made in the newer editor.
-                await ReconcileRowEditWithPersistedStateAsync(session);
+                // A new edit began during the save: move its baseline onto the committed state
+                // without discarding its edits, and do not skip this on disposal.
+                await ReconcileRowEditWithPersistedStateAsync(
+                    session,
+                    cancellationToken: CancellationToken.None
+                );
             }
 
             // The caller reloads the table after the gate is released so the table reflects
@@ -1626,6 +1802,9 @@
     public void Dispose()
     {
         _disposed = true;
+        // Cancel detached row-edit work and queries so they stop with the component; the
+        // source is not disposed because a concurrent table load may still link to its token.
+        _disposeCts.Cancel();
         NavigationManager.LocationChanged -= OnLocationChanged;
         disposables.Dispose();
         _lockSubscription?.Dispose();
