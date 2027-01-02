@@ -1119,6 +1119,14 @@
                 {
                     try
                     {
+                        if (_disposeCts.IsCancellationRequested)
+                        {
+                            // Disposal won the race with the gate grant: discard this late
+                            // restore's dirty row instead of leaving a clean tracked entity.
+                            TryDiscardRowEditTrackedState(session.Manga);
+                            return Task.CompletedTask;
+                        }
+
                         RestoreRowEditFromSnapshot(session);
                     }
                     finally

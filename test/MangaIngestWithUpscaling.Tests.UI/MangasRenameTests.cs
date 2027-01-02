@@ -19,6 +19,7 @@ using MangaIngestWithUpscaling.Tests.UI.Helpers;
 using Microsoft.AspNetCore.Components;
 using Microsoft.AspNetCore.Components.Web;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.ChangeTracking;
 using Microsoft.EntityFrameworkCore.Diagnostics;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Localization;
@@ -1097,27 +1098,30 @@ public class MangasRenameTests : BunitContext
         }
 
         await holder.WaitAsync(TimeSpan.FromSeconds(10), ct);
-        for (
-            int attempt = 0;
-            attempt < 200
-                && (
-                    _dbContext.ChangeTracker.HasChanges()
-                    || _dbContext.ChangeTracker.Entries<Manga>().Any(e => e.Entity.Id == 1)
-                );
-            attempt++
-        )
+        for (int attempt = 0; attempt < 200 && _dbContext.ChangeTracker.HasChanges(); attempt++)
         {
             await Task.Delay(10, ct);
         }
 
         Assert.False(_dbContext.ChangeTracker.HasChanges());
-        Assert.DoesNotContain(_dbContext.ChangeTracker.Entries<Manga>(), entry =>
-            entry.Entity.Id == 1
-        );
+
+        // Two post-disposal outcomes are valid: the disposal cancel detached the row, or the
+        // restore won the race against disposal and left the old snapshot tracked and clean.
+        // If it is still tracked, it must not carry the abandoned edit.
+        EntityEntry<Manga>? tracked = _dbContext
+            .ChangeTracker.Entries<Manga>()
+            .SingleOrDefault(entry => entry.Entity.Id == 1);
+        if (tracked is not null)
+        {
+            Assert.Equal(EntityState.Unchanged, tracked.State);
+            Assert.Equal("Old Title", tracked.Entity.PrimaryTitle);
+            Assert.False(tracked.Entity.ShouldUpscale);
+        }
 
         await using ApplicationDbContext verify = _testDb.CreateContext();
         Manga persisted = await verify.MangaSeries.AsNoTracking().SingleAsync(m => m.Id == 1, ct);
         Assert.Equal("Old Title", persisted.PrimaryTitle);
+        Assert.False(persisted.ShouldUpscale);
     }
 
     [Fact]
