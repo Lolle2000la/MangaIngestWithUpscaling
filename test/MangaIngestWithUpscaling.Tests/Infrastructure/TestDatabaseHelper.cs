@@ -77,8 +77,21 @@ public static class TestDatabaseHelper
         /// <summary>Runs the bounded idle wait the teardown uses, without disposing the database.</summary>
         internal Task<bool> WaitForIdleAsync() => _inFlightWork.WaitForIdleAsync();
 
+        /// <summary>True once teardown has begun and refuses new connection opens.</summary>
+        internal bool IsClosing => _inFlightWork.IsClosing;
+
         public async ValueTask DisposeAsync()
         {
+            // Close the tracker to new opens first. A detached task can reach its next query in the
+            // gap where the tracker observes idle (between two queries of the same operation, or
+            // after the renderer is disposed without awaiting its lifecycle): that open would then
+            // race the drop and context disposal below. Marking the tracker closing before the
+            // wait linearizes "in-flight and awaited" against "late and rejected": every counted
+            // open still finishes and is waited for, while any later open is refused by the
+            // interceptor before a connection enters Connecting. Components also cancel their
+            // detached work on Dispose, so the rejected path is a safety net.
+            _inFlightWork.BeginClosing();
+
             // Wait for any asynchronous database work the renderer started to finish before the
             // database is torn down. Components now cancel their detached work on Dispose, so the
             // wait normally observes no in-flight connection at all; it stays as a safety net for
@@ -116,7 +129,9 @@ public static class TestDatabaseHelper
     /// and an open that is still in progress when the context is disposed makes Npgsql throw
     /// "Can't close, connection is in state Connecting". The tracker counts connection opens and
     /// releases on the terminal connection hooks, so <see cref="WaitForIdleAsync"/> returns once the
-    /// shared context has no connection work outstanding.
+    /// shared context has no connection work outstanding. <see cref="BeginClosing"/> closes the
+    /// tracker to new opens at the start of teardown so an open cannot start after the idle check
+    /// (the gap between two queries of a detached operation) and race the context disposal.
     /// </summary>
     /// <remarks>
     /// Both the synchronous and the asynchronous connection hooks are overridden, because EF's
@@ -144,6 +159,7 @@ public static class TestDatabaseHelper
             ReferenceEqualityComparer.Instance
         );
         private int _inFlightOperations;
+        private bool _closing;
         private TaskCompletionSource? _idle;
 
         public int InFlightOperations
@@ -234,10 +250,46 @@ public static class TestDatabaseHelper
             return base.ConnectionCanceledAsync(connection, eventData, cancellationToken);
         }
 
+        /// <summary>True once teardown has refused new connection opens.</summary>
+        internal bool IsClosing
+        {
+            get
+            {
+                lock (_sync)
+                {
+                    return _closing;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Stops accepting new connection opens. Counted opens still finish and are waited for by
+        /// <see cref="WaitForIdleAsync"/>; an open that starts afterwards is rejected before the
+        /// underlying connection is touched.
+        /// </summary>
+        internal void BeginClosing()
+        {
+            lock (_sync)
+            {
+                _closing = true;
+            }
+        }
+
         private void Track(DbConnection connection)
         {
             lock (_sync)
             {
+                if (_closing)
+                {
+                    // Reject before EF touches the connection, so it never enters Connecting after
+                    // teardown started. The exception is the standard cancellation signal and
+                    // matches the cancellation paths the tracker already expects.
+                    throw new OperationCanceledException(
+                        "The shared test context is shutting down; no new database connection work "
+                            + "may start."
+                    );
+                }
+
                 _inFlightByConnection.TryGetValue(connection, out int count);
                 _inFlightByConnection[connection] = count + 1;
                 _inFlightOperations++;

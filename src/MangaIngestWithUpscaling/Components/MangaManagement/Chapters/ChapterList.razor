@@ -285,6 +285,11 @@
     private readonly object _lifecycleSync = new();
     private CancellationTokenSource? _integrityGeneration;
     private volatile bool _disposed;
+
+    // Cancelled by Dispose so detached lifecycle reads this component started stop at EF instead
+    // of outliving the renderer and racing the shared context's teardown. User-initiated
+    // mutations (merge, revert, rename, save) deliberately do not take this token.
+    private readonly CancellationTokenSource _disposeCts = new();
     private int _activeIntegrityGenerations;
     private TaskCompletionSource? _integrityGenerationsCompleted;
     private int _activeDetachedOperations;
@@ -1116,17 +1121,27 @@
             return;
         }
 
-        await TrackPendingOperationAsync(() =>
-            _dbGate.RunDetachedAsync(async () =>
-            {
-                if (_disposed)
-                {
-                    return;
-                }
+        try
+        {
+            await TrackPendingOperationAsync(() =>
+                _dbGate.RunDetachedAsync(
+                    async () =>
+                    {
+                        if (_disposed)
+                        {
+                            return;
+                        }
 
-                await OnInitializedCore();
-            })
-        );
+                        await OnInitializedCore(_disposeCts.Token);
+                    },
+                    _disposeCts.Token
+                )
+            );
+        }
+        catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
+        {
+            // The component was disposed while its initial load was queued or running.
+        }
         // Start the integrity check after the initialization gate is released: its completion may
         // need the gate to reload the chapters, and the gate is not re-entrant.
         if (!_disposed)
@@ -1156,26 +1171,36 @@
         _reloadingTrackedState = true;
         try
         {
-            await TrackPendingOperationAsync(() =>
-                _dbGate.RunDetachedAsync(async () =>
-                {
-                    if (_disposed)
-                    {
-                        return;
-                    }
+            try
+            {
+                await TrackPendingOperationAsync(() =>
+                    _dbGate.RunDetachedAsync(
+                        async () =>
+                        {
+                            if (_disposed)
+                            {
+                                return;
+                            }
 
-                    if (Disabled)
-                    {
-                        // A rename started again while this reload was queued. Restore the latch so
-                        // the next enable transition reloads tracked state and starts integrity.
-                        _loadedDisabledSnapshot = true;
-                        return;
-                    }
+                            if (Disabled)
+                            {
+                                // A rename started again while this reload was queued. Restore the latch so
+                                // the next enable transition reloads tracked state and starts integrity.
+                                _loadedDisabledSnapshot = true;
+                                return;
+                            }
 
-                    await OnInitializedCore();
-                    StateHasChanged();
-                })
-            );
+                            await OnInitializedCore(_disposeCts.Token);
+                            StateHasChanged();
+                        },
+                        _disposeCts.Token
+                    )
+                );
+            }
+            catch (OperationCanceledException) when (_disposeCts.IsCancellationRequested)
+            {
+                // The component was disposed while the reload was queued or running.
+            }
         }
         finally
         {
@@ -1188,19 +1213,21 @@
         }
     }
 
-    private async Task OnInitializedCore()
+    private async Task OnInitializedCore(CancellationToken cancellationToken)
     {
         if (!DbContext.Entry(Manga).Collection(m => m.Chapters).IsLoaded)
         {
-            await DbContext.Entry(Manga).Collection(m => m.Chapters).LoadAsync();
+            await DbContext.Entry(Manga).Collection(m => m.Chapters).LoadAsync(cancellationToken);
         }
 
         if (!DbContext.Entry(Manga).Reference(m => m.Library).IsLoaded)
         {
-            await DbContext.Entry(Manga).Reference(m => m.Library).LoadAsync();
+            await DbContext.Entry(Manga).Reference(m => m.Library).LoadAsync(cancellationToken);
         }
 
-        await LoadChapters();
+        await LoadChapters(cancellationToken);
+
+        cancellationToken.ThrowIfCancellationRequested();
 
         // Set up the reactive binding BEFORE updating merge cache so UI elements exist
         EnsureChaptersBound();
@@ -1480,8 +1507,9 @@
                         return;
                     }
 
-                    await RefreshChaptersAsync();
-                    await LoadChapters();
+                    await RefreshChaptersAsync(cancellationToken);
+                    await LoadChapters(cancellationToken);
+                    cancellationToken.ThrowIfCancellationRequested();
                     InvalidateMergePossibilitiesCache();
                     await UpdateMergePossibilitiesAsync();
                     StateHasChanged();
@@ -1602,9 +1630,14 @@
             generation?.Cancel();
         }
         catch (ObjectDisposedException) { }
+
+        // Cancel queued/running lifecycle reads and let them unwind before the renderer and shared
+        // context are torn down. The source is deliberately not disposed: a query already holding
+        // its token may still be unwinding.
+        _disposeCts.Cancel();
     }
 
-    private async Task RefreshChaptersAsync()
+    private async Task RefreshChaptersAsync(CancellationToken cancellationToken = default)
     {
         var chaptersEntry = DbContext.Entry(Manga).Collection(m => m.Chapters);
 
@@ -1619,10 +1652,10 @@
 
         Manga.Chapters.Clear();
         chaptersEntry.IsLoaded = false;
-        await chaptersEntry.LoadAsync();
+        await chaptersEntry.LoadAsync(cancellationToken);
     }
 
-    private async Task<bool> LoadChapters()
+    private async Task<bool> LoadChapters(CancellationToken cancellationToken = default)
     {
         bool loadingFailed = false;
         var loadedItems = new List<ChapterItem>();
@@ -1635,22 +1668,23 @@
 
         var splitStates = await DbContext.ChapterSplitProcessingStates
             .Where(s => s.Chapter.MangaId == Manga.Id)
-            .ToDictionaryAsync(s => s.ChapterId);
+            .ToDictionaryAsync(s => s.ChapterId, cancellationToken);
 
         var splitFindingsCounts = await DbContext.StripSplitFindings
             .Where(f => f.Chapter.MangaId == Manga.Id)
             .GroupBy(f => f.ChapterId)
             .Select(g => new { ChapterId = g.Key, Count = g.Count() })
-            .ToDictionaryAsync(x => x.ChapterId, x => x.Count);
+            .ToDictionaryAsync(x => x.ChapterId, x => x.Count, cancellationToken);
 
         foreach (var chapter in Manga.Chapters.ToList()) // ToList() を追加して、コレクションの変更を許可します
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var loadProfile = Task.FromResult(chapter.UpscalerProfile);
             if (chapter.UpscalerProfileId is not null && chapter.UpscalerProfile is null)
             {
                 // The following is used to ignore soft deleted profiles
                 loadProfile = DbContext.UpscalerProfiles.IgnoreQueryFilters()
-                    .FirstOrDefaultAsync(p => p.Id == chapter.UpscalerProfileId);
+                    .FirstOrDefaultAsync(p => p.Id == chapter.UpscalerProfileId, cancellationToken);
             }
 
             try
@@ -1672,6 +1706,7 @@
                     MetadataHandler.GetSeriesAndTitleFromComicInfoAsync(Path.Combine(Manga.Library.NotUpscaledLibraryPath,
                         chapter.RelativePath));
                 chapter.UpscalerProfile = await loadProfile;
+                cancellationToken.ThrowIfCancellationRequested();
 
                 // Check if this chapter is a merged chapter
                 var isMerged = await ChapterMergeRevertService.CanRevertChapterAsync(chapter);
@@ -1689,6 +1724,10 @@
                     SplitState = splitStates.GetValueOrDefault(chapter.Id),
                     SplitFindingsCount = splitFindingsCounts.GetValueOrDefault(chapter.Id)
                 });
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception e)
             {
