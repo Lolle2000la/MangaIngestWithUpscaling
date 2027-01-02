@@ -1575,9 +1575,11 @@
         catch (Exception e)
         {
             // A real failure (including a cancellation raised by the collision service) must
-            // still reconcile the tracked row against the persisted state; the component's own
-            // disposal token is not used by the commit's interactive work, so a disposed
-            // component cannot skip this cleanup.
+            // still attempt to reconcile the tracked row against the persisted state. Only the
+            // commit's interactive work (pre-save and collision preflight) ignores the disposal
+            // token so navigating away cannot abandon a save; the detached cleanup reconcile
+            // still uses the disposal token and stops with the component, whose reloaded
+            // persisted row is then the authority.
             await CleanupFailedRowEditAsync(session);
             if (!_disposed)
             {

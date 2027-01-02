@@ -62,8 +62,9 @@ internal sealed class InterceptingTestDatabase : IAsyncDisposable
 }
 
 /// <summary>
-/// DbCommand interceptor that can hold matching reader queries until a gate is released, and can
-/// throw for unexpected queries so a test fails loudly if a component starts querying.
+/// DbCommand interceptor that can hold matching reader queries or non-query write commands until
+/// a gate is released, and can throw for unexpected queries so a test fails loudly if a component
+/// starts querying.
 /// </summary>
 internal sealed class BlockingQueryInterceptor : DbCommandInterceptor
 {
@@ -82,12 +83,15 @@ internal sealed class BlockingQueryInterceptor : DbCommandInterceptor
 
     public int QueryCount => Volatile.Read(ref _queryCount);
 
-    /// <summary>Reader interceptions currently between entry and exit of ReaderExecutingAsync.</summary>
+    /// <summary>
+    /// Reader or non-query interceptions currently between entry and exit of their executing hook.
+    /// </summary>
     public int ActiveQueries => Volatile.Read(ref _activeQueries);
 
     /// <summary>
-    /// Highest number of reader interceptions that overlapped at the same time. It stays 1 when a
-    /// serialization gate keeps the second query from starting until the first operation finishes.
+    /// Highest number of reader and non-query interceptions that overlapped at the same time. It
+    /// stays 1 when a serialization gate keeps the second operation from starting until the first
+    /// finishes.
     /// </summary>
     public int MaxConcurrentQueries => Volatile.Read(ref _maxConcurrentQueries);
 
@@ -112,6 +116,10 @@ internal sealed class BlockingQueryInterceptor : DbCommandInterceptor
         }
     }
 
+    /// <summary>
+    /// Holds the first reader query or non-query command matching <paramref name="predicate" />
+    /// until the returned gate is released.
+    /// </summary>
     public QueryGate Block(Func<DbCommand, bool> predicate)
     {
         var gate = new QueryGate(predicate);
@@ -174,7 +182,7 @@ internal sealed class BlockingQueryInterceptor : DbCommandInterceptor
 
         try
         {
-            QueryGate? gate = Observe(command);
+            QueryGate? gate = Observe(command, isQuery: true);
             if (gate is not null)
             {
                 await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
@@ -187,9 +195,40 @@ internal sealed class BlockingQueryInterceptor : DbCommandInterceptor
         }
     }
 
-    private QueryGate? Observe(DbCommand command)
+    public override async ValueTask<InterceptionResult<int>> NonQueryExecutingAsync(
+        DbCommand command,
+        CommandEventData eventData,
+        InterceptionResult<int> result,
+        CancellationToken cancellationToken = default
+    )
     {
-        if (ThrowOnQuery || ThrowWhen?.Invoke(command) == true)
+        int active = Interlocked.Increment(ref _activeQueries);
+        lock (_sync)
+        {
+            if (active > _maxConcurrentQueries)
+            {
+                _maxConcurrentQueries = active;
+            }
+        }
+
+        try
+        {
+            QueryGate? gate = Observe(command, isQuery: false);
+            if (gate is not null)
+            {
+                await gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+            }
+            return result;
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _activeQueries);
+        }
+    }
+
+    private QueryGate? Observe(DbCommand command, bool isQuery)
+    {
+        if (isQuery && (ThrowOnQuery || ThrowWhen?.Invoke(command) == true))
         {
             Interlocked.Increment(ref _queryCount);
             throw new InvalidOperationException(
@@ -200,8 +239,11 @@ internal sealed class BlockingQueryInterceptor : DbCommandInterceptor
 
         lock (_sync)
         {
-            Interlocked.Increment(ref _queryCount);
-            _commands.Add(command.CommandText);
+            if (isQuery)
+            {
+                Interlocked.Increment(ref _queryCount);
+                _commands.Add(command.CommandText);
+            }
             foreach (QueryGate gate in _gates)
             {
                 if (!gate.Consumed && gate.Predicate(command))

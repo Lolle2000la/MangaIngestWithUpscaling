@@ -469,6 +469,65 @@ public class MangasRenameTests : BunitContext
     }
 
     [Fact]
+    public async Task Mangas_DisposingRenderer_DoesNotCancelInFlightCommitSave()
+    {
+        CancellationToken ct = Xunit.TestContext.Current.CancellationToken;
+        await SeedMangaAsync(shouldUpscale: false);
+
+        IRenderedComponent<Mangas> component = RenderMangas();
+        await OpenRowEditorAsync(component, "Old Title");
+        IRenderedComponent<MudCheckBox<bool?>> shouldUpscaleField = component
+            .FindComponents<MudCheckBox<bool?>>()
+            .Last();
+        await component.InvokeAsync(() =>
+            shouldUpscaleField.Instance.ValueChanged.InvokeAsync(true)
+        );
+
+        // Hold the pre-save's UPDATE in flight, then dispose the renderer while it is running:
+        // an interactive save must not observe the component's disposal token.
+        QueryGate gate = _interceptor.Block(c =>
+            c.CommandText.Contains("UPDATE", StringComparison.OrdinalIgnoreCase)
+            && c.CommandText.Contains("MangaSeries", StringComparison.OrdinalIgnoreCase)
+        );
+
+        IElement? commitButton = component
+            .FindAll("button")
+            .FirstOrDefault(b => b.GetAttribute("aria-label")?.Contains("Commit edit") == true);
+        Assert.NotNull(commitButton);
+        try
+        {
+            await component.InvokeAsync(() => commitButton!.Click(new MouseEventArgs()));
+            await gate.Started.WaitAsync(TimeSpan.FromSeconds(10), ct);
+            Assert.Equal(1, _interceptor.ActiveQueries);
+
+            await DisposeComponentsAsync();
+        }
+        finally
+        {
+            gate.Release();
+        }
+
+        await using ApplicationDbContext verify = _testDb.CreateContext();
+        Manga? persisted = null;
+        for (int attempt = 0; attempt < 200; attempt++)
+        {
+            persisted = await verify
+                .MangaSeries.AsNoTracking()
+                .SingleOrDefaultAsync(m => m.Id == 1, ct);
+            if (persisted?.ShouldUpscale == true && _interceptor.ActiveQueries == 0)
+            {
+                break;
+            }
+            await Task.Delay(50, ct);
+        }
+        Assert.True(
+            persisted?.ShouldUpscale == true,
+            "The in-flight commit save must persist after the renderer is disposed"
+        );
+        Assert.Equal(0, _interceptor.ActiveQueries);
+    }
+
+    [Fact]
     public async Task Mangas_PendingRenameCancelRequestsQueueCancellationAndReportsNotPendingAsWarning()
     {
         await SeedMangaAsync();
