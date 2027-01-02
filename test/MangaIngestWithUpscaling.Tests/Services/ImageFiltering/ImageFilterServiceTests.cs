@@ -323,6 +323,138 @@ public class ImageFilterServiceTests : IDisposable
     }
 
     [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyFiltersToChapterAsync_PerceptualMatchAtHammingDistanceTwo_RemovesPage()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] pageBytes = CreateNoiseTestImageBytes(seed: 12345);
+        ulong pageHash = _service.CalculatePerceptualHash(pageBytes);
+        Assert.True(ImageFilterMatchPolicy.IsUsablePerceptualHash(pageHash));
+        ulong filterHash = FlipOneSetAndOneClearBit(pageHash);
+        Assert.Equal(2, NetVipsPerceptualHash.CalculateHammingDistance(pageHash, filterHash));
+
+        string cbzPath = CreatePerceptualTestCbz(pageBytes);
+
+        FilteredImage filter = new()
+        {
+            OriginalFileName = "blocked.png",
+            ContentHash = "unrelated-content-hash",
+            PerceptualHash = filterHash,
+            Library = CreateTestLibrary(),
+        };
+
+        ImageFilterResult result = await _service.ApplyFiltersToChapterAsync(
+            cbzPath,
+            null,
+            [filter],
+            CreatePerceptualMutationScope(),
+            ct
+        );
+
+        Assert.Empty(result.ErrorMessages);
+        Assert.Equal(["blocked.png"], result.FilteredImageNames);
+        using ZipArchive archive = ZipFile.OpenRead(cbzPath);
+        Assert.Equal(["keep.png"], archive.Entries.Select(e => e.FullName));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyFiltersToChapterAsync_PerceptualHashAtHammingDistanceFour_DoesNotRemovePage()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] pageBytes = CreateNoiseTestImageBytes(seed: 12345);
+        ulong pageHash = _service.CalculatePerceptualHash(pageBytes);
+        Assert.True(ImageFilterMatchPolicy.IsUsablePerceptualHash(pageHash));
+        ulong filterHash = FlipTwoSetAndTwoClearBits(pageHash);
+        Assert.Equal(4, NetVipsPerceptualHash.CalculateHammingDistance(pageHash, filterHash));
+
+        string cbzPath = CreatePerceptualTestCbz(pageBytes);
+
+        FilteredImage filter = new()
+        {
+            OriginalFileName = "blocked.png",
+            ContentHash = "unrelated-content-hash",
+            PerceptualHash = filterHash,
+            Library = CreateTestLibrary(),
+        };
+
+        ImageFilterResult result = await _service.ApplyFiltersToChapterAsync(
+            cbzPath,
+            null,
+            [filter],
+            CreatePerceptualMutationScope(),
+            ct
+        );
+
+        Assert.Empty(result.ErrorMessages);
+        Assert.Equal(0, result.FilteredCount);
+        using ZipArchive archive = ZipFile.OpenRead(cbzPath);
+        Assert.Equal(["blocked.png", "keep.png"], archive.Entries.Select(e => e.FullName));
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyFiltersToChapterAsync_DegenerateFilterHashAtDistanceOne_DoesNotRemovePage()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] pageBytes = CreateNoiseTestImageBytes(seed: 12345);
+        ulong pageHash = _service.CalculatePerceptualHash(pageBytes);
+        Assert.True(ImageFilterMatchPolicy.IsUsablePerceptualHash(pageHash));
+        ulong filterHash = pageHash ^ 1UL;
+        Assert.False(ImageFilterMatchPolicy.IsUsablePerceptualHash(filterHash));
+        Assert.Equal(1, NetVipsPerceptualHash.CalculateHammingDistance(pageHash, filterHash));
+
+        string cbzPath = CreatePerceptualTestCbz(pageBytes);
+
+        FilteredImage filter = new()
+        {
+            OriginalFileName = "blocked.png",
+            ContentHash = "unrelated-content-hash",
+            PerceptualHash = filterHash,
+            Library = CreateTestLibrary(),
+        };
+
+        ImageFilterResult result = await _service.ApplyFiltersToChapterAsync(
+            cbzPath,
+            null,
+            [filter],
+            CreatePerceptualMutationScope(),
+            ct
+        );
+
+        Assert.Empty(result.ErrorMessages);
+        Assert.Equal(0, result.FilteredCount);
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task ApplyFiltersToChapterAsync_ExactContentHashStillMatchesWhenPerceptualHashIsDegenerate()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        byte[] pageBytes = CreateNoiseTestImageBytes(seed: 12345);
+        string cbzPath = CreatePerceptualTestCbz(pageBytes);
+
+        FilteredImage filter = new()
+        {
+            OriginalFileName = "blocked.png",
+            ContentHash = _service.CalculateContentHash(pageBytes),
+            PerceptualHash = 0UL,
+            Library = CreateTestLibrary(),
+        };
+
+        ImageFilterResult result = await _service.ApplyFiltersToChapterAsync(
+            cbzPath,
+            null,
+            [filter],
+            CreatePerceptualMutationScope(),
+            ct
+        );
+
+        Assert.Empty(result.ErrorMessages);
+        Assert.Equal(["blocked.png"], result.FilteredImageNames);
+    }
+
+    [Fact]
     [Trait("Category", "Unit")]
     public void CalculateContentHash_WithValidImageBytes_ShouldReturnConsistentHash()
     {
@@ -645,6 +777,87 @@ public class ImageFilterServiceTests : IDisposable
         Assert.NotNull(result.ContentHash);
         Assert.NotNull(result.PerceptualHash);
         Assert.NotNull(result.ThumbnailBase64);
+    }
+
+    private ImageFilterLibraryMutationScope CreatePerceptualMutationScope()
+    {
+        string libraryRoot = Path.Combine(_tempDir, "library-root");
+        Directory.CreateDirectory(libraryRoot);
+        return new ImageFilterLibraryMutationScope
+        {
+            Mode = ImageFilterMutationScopeMode.ScratchOutsideLibraryRoots,
+            LibraryRoots = [libraryRoot],
+        };
+    }
+
+    private string CreatePerceptualTestCbz(byte[] pageBytes)
+    {
+        string cbzPath = Path.Combine(_tempDir, $"perceptual-{Guid.NewGuid():N}.cbz");
+        CreateCbzWithEntries(
+            cbzPath,
+            ("blocked.png", pageBytes),
+            ("keep.png", CreateNoiseTestImageBytes(seed: 67890))
+        );
+        return cbzPath;
+    }
+
+    private static byte[] CreateNoiseTestImageBytes(int seed)
+    {
+        // Deterministic pseudo-random 64x64 grayscale image: distinct DCT coefficients produce a
+        // normal pHash with popcount 32, unlike flat or banded synthetic images.
+        const int width = 64;
+        const int height = 64;
+        byte[] pixels = new byte[width * height];
+        uint state = (uint)seed;
+        for (int i = 0; i < pixels.Length; i++)
+        {
+            state = unchecked((state * 1664525u) + 1013904223u);
+            pixels[i] = (byte)(state >> 24);
+        }
+
+        using Image image = Image.NewFromMemory(pixels, width, height, 1, Enums.BandFormat.Uchar);
+        return image.PngsaveBuffer();
+    }
+
+    private static ulong FlipOneSetAndOneClearBit(ulong hash)
+    {
+        // Flipping one set and one clear bit keeps the hash at popcount 32 while changing two bits.
+        int setBit = FindBit(hash, set: true, skip: []);
+        int clearBit = FindBit(hash, set: false, skip: []);
+        return hash ^ (1UL << setBit) ^ (1UL << clearBit);
+    }
+
+    private static ulong FlipTwoSetAndTwoClearBits(ulong hash)
+    {
+        // Flipping two set and two clear bits keeps the hash at popcount 32 while changing four
+        // bits, the smallest distance above the threshold reachable by two normal pHashes.
+        int firstSet = FindBit(hash, set: true, skip: []);
+        int secondSet = FindBit(hash, set: true, skip: [firstSet]);
+        int firstClear = FindBit(hash, set: false, skip: []);
+        int secondClear = FindBit(hash, set: false, skip: [firstClear]);
+        return hash
+            ^ (1UL << firstSet)
+            ^ (1UL << secondSet)
+            ^ (1UL << firstClear)
+            ^ (1UL << secondClear);
+    }
+
+    private static int FindBit(ulong hash, bool set, IReadOnlyCollection<int> skip)
+    {
+        for (int i = 0; i < 64; i++)
+        {
+            if (skip.Contains(i))
+            {
+                continue;
+            }
+
+            if (((hash >> i) & 1UL) == (set ? 1UL : 0UL))
+            {
+                return i;
+            }
+        }
+
+        throw new InvalidOperationException("Hash is missing a bit with the requested value.");
     }
 
     private ImageFilterLibraryMutationScope CreateMutationScope() =>

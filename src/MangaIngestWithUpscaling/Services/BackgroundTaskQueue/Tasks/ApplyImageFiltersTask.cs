@@ -260,7 +260,7 @@ public class ApplyImageFiltersTask : BaseTask
                             List<int> matchedPageIds = FindMatchedPageIds(
                                 chapterPages,
                                 libraryFilters,
-                                imageFilterService
+                                logger
                             );
 
                             if (matchedPageIds.Count == 0)
@@ -489,7 +489,7 @@ public class ApplyImageFiltersTask : BaseTask
     internal static List<int> FindMatchedPageIds(
         IReadOnlyCollection<ChapterPageHashProjection> chapterPages,
         IReadOnlyCollection<FilteredImage> filters,
-        IImageFilterService imageFilterService
+        ILogger? logger = null
     )
     {
         var matched = new List<int>();
@@ -519,16 +519,44 @@ public class ApplyImageFiltersTask : BaseTask
                 ulong pageHash = page.PerceptualHash.Value;
                 foreach (FilteredImage filter in filters)
                 {
+                    if (!filter.PerceptualHash.HasValue)
+                    {
+                        continue;
+                    }
+
+                    ulong filterHash = filter.PerceptualHash.Value;
                     if (
-                        filter.PerceptualHash.HasValue
-                        && imageFilterService.CalculateImageSimilarity(
+                        ImageFilterMatchPolicy.TryMatchPerceptualHash(
                             pageHash,
-                            filter.PerceptualHash.Value
-                        ) >= ImageFilterService.MinSimilarityPercentage
+                            filterHash,
+                            out int distance
+                        )
                     )
                     {
+                        logger?.LogDebug(
+                            "Found perceptual hash match for chapter page {PageId} ({EntryName}) against filter {FilterFileName}: distance={Distance}",
+                            page.Id,
+                            page.EntryName,
+                            filter.OriginalFileName,
+                            distance
+                        );
                         isMatch = true;
                         break;
+                    }
+
+                    if (
+                        !ImageFilterMatchPolicy.IsUsablePerceptualHash(pageHash)
+                        || !ImageFilterMatchPolicy.IsUsablePerceptualHash(filterHash)
+                    )
+                    {
+                        logger?.LogDebug(
+                            "Skipping perceptual hash match for chapter page {PageId} ({EntryName}) against filter {FilterFileName}: degenerate hash (pagePopcount={PagePopcount}, filterPopcount={FilterPopcount})",
+                            page.Id,
+                            page.EntryName,
+                            filter.OriginalFileName,
+                            System.Numerics.BitOperations.PopCount(pageHash),
+                            System.Numerics.BitOperations.PopCount(filterHash)
+                        );
                     }
                 }
             }

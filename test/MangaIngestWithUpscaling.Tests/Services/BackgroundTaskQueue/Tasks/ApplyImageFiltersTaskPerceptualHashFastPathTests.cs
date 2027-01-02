@@ -11,15 +11,23 @@ namespace MangaIngestWithUpscaling.Tests.Services.BackgroundTaskQueue.Tasks;
 
 public class ApplyImageFiltersTaskPerceptualHashFastPathTests
 {
+    // A normal 64-bit pHash has popcount 32. FilterHash has bits 16-31 and 48-63 set.
+    private const ulong FilterHash = 0xFFFF_0000_FFFF_0000UL;
+
+    // Distance 2 from FilterHash while keeping popcount 32: one set bit (16) turned off and
+    // one clear bit (0) turned on.
+    private const ulong PageHashAtDistanceTwo = FilterHash ^ 0x0000_0000_0001_0001UL;
+
+    // Distance 4 from FilterHash while keeping popcount 32: two set bits (16, 17) turned off and
+    // two clear bits (0, 1) turned on.
+    private const ulong PageHashAtDistanceFour = FilterHash ^ 0x0000_0000_0003_0003UL;
+
+    // Distance 1 from FilterHash, so popcount 33 (degenerate): impossible for a normal page hash.
+    private const ulong DegenerateHashAtDistanceOne = FilterHash ^ 0x0000_0000_0000_0001UL;
+
     [Fact]
     public void FindMatchedPageIds_MatchesExactContentHashAndPerceptualHash()
     {
-        IImageFilterService filterService = Substitute.For<IImageFilterService>();
-        filterService.CalculateImageSimilarity(0x1111UL, 0x9999UL).Returns(50.0);
-        filterService
-            .CalculateImageSimilarity(0x9999UL, 0x9999UL)
-            .Returns(ImageFilterService.MinSimilarityPercentage);
-
         var filters = new[]
         {
             new FilteredImage
@@ -27,7 +35,7 @@ public class ApplyImageFiltersTaskPerceptualHashFastPathTests
                 Library = new Library { Name = "L", NotUpscaledLibraryPath = "/orig" },
                 OriginalFileName = "ad.png",
                 ContentHash = "abc123",
-                PerceptualHash = 0x9999UL,
+                PerceptualHash = FilterHash,
             },
         };
 
@@ -37,28 +45,145 @@ public class ApplyImageFiltersTaskPerceptualHashFastPathTests
                 1,
                 10,
                 "001.jpg",
-                0x1111UL,
+                PageHashAtDistanceFour,
                 "other"
             ),
             new ApplyImageFiltersTask.ChapterPageHashProjection(
                 2,
                 10,
                 "002.jpg",
-                0x1111UL,
+                PageHashAtDistanceFour,
                 "abc123"
             ),
             new ApplyImageFiltersTask.ChapterPageHashProjection(
                 3,
                 10,
                 "003.jpg",
-                0x9999UL,
+                FilterHash,
                 "other2"
             ),
         };
 
-        List<int> matched = ApplyImageFiltersTask.FindMatchedPageIds(pages, filters, filterService);
+        List<int> matched = ApplyImageFiltersTask.FindMatchedPageIds(pages, filters);
         Assert.Equal([2, 3], matched);
     }
+
+    [Fact]
+    public void FindMatchedPageIds_MatchesPerceptualHashAtHammingDistanceTwo()
+    {
+        var filters = new[] { CreateFilter("ad.png", "unrelated", FilterHash) };
+        var pages = new[]
+        {
+            new ApplyImageFiltersTask.ChapterPageHashProjection(
+                7,
+                10,
+                "007.jpg",
+                PageHashAtDistanceTwo,
+                "page-content"
+            ),
+        };
+
+        List<int> matched = ApplyImageFiltersTask.FindMatchedPageIds(pages, filters);
+        Assert.Equal([7], matched);
+    }
+
+    [Fact]
+    public void FindMatchedPageIds_RejectsPerceptualHashAtHammingDistanceFour()
+    {
+        var filters = new[] { CreateFilter("ad.png", "unrelated", FilterHash) };
+        var pages = new[]
+        {
+            new ApplyImageFiltersTask.ChapterPageHashProjection(
+                7,
+                10,
+                "007.jpg",
+                PageHashAtDistanceFour,
+                "page-content"
+            ),
+        };
+
+        List<int> matched = ApplyImageFiltersTask.FindMatchedPageIds(pages, filters);
+        Assert.Empty(matched);
+    }
+
+    [Fact]
+    public void FindMatchedPageIds_RejectsDistanceOnePerceptualMatchBecauseHashesAreDegenerate()
+    {
+        var filters = new[] { CreateFilter("ad.png", "unrelated", FilterHash) };
+        var pages = new[]
+        {
+            new ApplyImageFiltersTask.ChapterPageHashProjection(
+                7,
+                10,
+                "007.jpg",
+                DegenerateHashAtDistanceOne,
+                "page-content"
+            ),
+        };
+
+        Assert.Equal(33, System.Numerics.BitOperations.PopCount(DegenerateHashAtDistanceOne));
+        List<int> matched = ApplyImageFiltersTask.FindMatchedPageIds(pages, filters);
+        Assert.Empty(matched);
+    }
+
+    [Fact]
+    public void FindMatchedPageIds_RejectsBlankPageHashSharedWithFilterAtDistanceZero()
+    {
+        const ulong blankHash = 0xF1D1_D0D0_2E28_0ED0UL;
+        var filters = new[] { CreateFilter("blank-page.png", "unrelated", blankHash) };
+        var pages = new[]
+        {
+            new ApplyImageFiltersTask.ChapterPageHashProjection(
+                11,
+                10,
+                "011.jpg",
+                blankHash,
+                "page-content"
+            ),
+            new ApplyImageFiltersTask.ChapterPageHashProjection(12, 10, "012.jpg", 0UL, "other"),
+        };
+        // Distance-zero blank pages must not match: the blank hash has popcount 27, not 32.
+        var zeroFilter = new[] { CreateFilter("zero.png", "unrelated", 0UL) };
+
+        Assert.Empty(ApplyImageFiltersTask.FindMatchedPageIds(pages, filters));
+        Assert.Empty(ApplyImageFiltersTask.FindMatchedPageIds(pages, zeroFilter));
+    }
+
+    [Fact]
+    public void FindMatchedPageIds_MatchesExactContentHashEvenWhenPerceptualHashesAreDegenerate()
+    {
+        var filters = new[]
+        {
+            CreateFilter("blank-page.png", "exact-md5", 0xF1D1_D0D0_2E28_0ED0UL),
+        };
+        var pages = new[]
+        {
+            new ApplyImageFiltersTask.ChapterPageHashProjection(
+                11,
+                10,
+                "011.jpg",
+                0xF1D1_D0D0_2E28_0ED0UL,
+                "exact-md5"
+            ),
+            new ApplyImageFiltersTask.ChapterPageHashProjection(12, 10, "012.jpg", 0UL, "other"),
+        };
+
+        List<int> matched = ApplyImageFiltersTask.FindMatchedPageIds(pages, filters);
+        Assert.Equal([11], matched);
+    }
+
+    private static FilteredImage CreateFilter(
+        string name,
+        string contentHash,
+        ulong perceptualHash
+    ) =>
+        new()
+        {
+            Library = new Library { Name = "L", NotUpscaledLibraryPath = "/orig" },
+            OriginalFileName = name,
+            ContentHash = contentHash,
+            PerceptualHash = perceptualHash,
+        };
 
     [Fact]
     public async Task ProcessAsync_SkipsUnhashedAndNonMatchingChapters_WithoutOpeningCbz()
@@ -122,7 +247,6 @@ public class ApplyImageFiltersTaskPerceptualHashFastPathTests
         await db.SaveChangesAsync(ct);
 
         IImageFilterService filterService = Substitute.For<IImageFilterService>();
-        filterService.CalculateImageSimilarity(Arg.Any<ulong>(), Arg.Any<ulong>()).Returns(10.0);
 
         var services = new ServiceCollection();
         services.AddSingleton(db);

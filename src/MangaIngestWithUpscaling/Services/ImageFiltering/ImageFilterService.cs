@@ -18,11 +18,10 @@ namespace MangaIngestWithUpscaling.Services.ImageFiltering;
 public class ImageFilterService : IImageFilterService
 {
     /// <summary>
-    /// Minimum perceptual hash similarity percentage (0-100) required to treat an image as a
-    /// filter match. Shared with <see cref="Services.BackgroundTaskQueue.Tasks.ApplyImageFiltersTask" />
-    /// so the fast path and full scan agree on the threshold.
+    /// Maximum Hamming distance at which a near-match is logged for diagnostics when tuning
+    /// <see cref="ImageFilterMatchPolicy.MaxPerceptualHashHammingDistance" />.
     /// </summary>
-    internal const double MinSimilarityPercentage = 98.5;
+    private const int NearMatchLogMaxHammingDistance = 16;
 
     private readonly ILogger<ImageFilterService> _logger;
     private readonly IStringLocalizer<ImageFilterService> _localizer;
@@ -1560,29 +1559,49 @@ public class ImageFilterService : IImageFilterService
         // If no exact match, try perceptual hash matching for visually similar images
         var perceptualHash = CalculatePerceptualHash(imageBytes);
 
-        // For manga images, use a high similarity threshold
-        // 90% similarity means very similar images (perfect for manga pages with slight differences)
         foreach (var filter in filters.Where(f => f.PerceptualHash.HasValue))
         {
-            var similarity = CalculateImageSimilarity(perceptualHash, filter.PerceptualHash!.Value);
-            if (similarity >= MinSimilarityPercentage)
+            ulong filterHash = filter.PerceptualHash!.Value;
+            if (
+                ImageFilterMatchPolicy.TryMatchPerceptualHash(
+                    perceptualHash,
+                    filterHash,
+                    out int distance
+                )
+            )
             {
+                var similarity = CalculateImageSimilarity(perceptualHash, filterHash);
                 _logger.LogInformation(
-                    "Found perceptual hash match for {ImageName}: similarity={Similarity:F1}%, filter={FilterFileName}",
+                    "Found perceptual hash match for {ImageName}: distance={Distance}, similarity={Similarity:F1}%, filter={FilterFileName}",
                     imageName,
+                    distance,
                     similarity,
                     filter.OriginalFileName
                 );
                 return Task.FromResult<FilteredImage?>(filter);
             }
-            else if (similarity > 70.0) // Log near-matches for debugging
+
+            if (
+                !ImageFilterMatchPolicy.IsUsablePerceptualHash(perceptualHash)
+                || !ImageFilterMatchPolicy.IsUsablePerceptualHash(filterHash)
+            )
             {
                 _logger.LogDebug(
-                    "Near match for {ImageName}: similarity={Similarity:F1}%, filter={FilterFileName} (threshold: {Threshold}%)",
+                    "Skipping perceptual hash match for {ImageName} against filter {FilterFileName}: degenerate hash (pagePopcount={PagePopcount}, filterPopcount={FilterPopcount})",
                     imageName,
-                    similarity,
                     filter.OriginalFileName,
-                    MinSimilarityPercentage
+                    System.Numerics.BitOperations.PopCount(perceptualHash),
+                    System.Numerics.BitOperations.PopCount(filterHash)
+                );
+            }
+            else if (distance <= NearMatchLogMaxHammingDistance)
+            {
+                _logger.LogDebug(
+                    "Near perceptual match for {ImageName}: distance={Distance}, filter={FilterFileName} (threshold: {Threshold})",
+                    imageName,
+                    distance,
+                    filter.OriginalFileName,
+                    ImageFilterMatchPolicy.MaxPerceptualHashHammingDistance
                 );
             }
         }

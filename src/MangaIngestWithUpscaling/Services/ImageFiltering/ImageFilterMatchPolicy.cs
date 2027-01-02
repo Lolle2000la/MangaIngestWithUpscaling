@@ -1,0 +1,81 @@
+using System.Numerics;
+
+namespace MangaIngestWithUpscaling.Services.ImageFiltering;
+
+/// <summary>
+/// Shared matching policy for deciding whether a page image matches a
+/// <see cref="MangaIngestWithUpscaling.Data.LibraryManagement.FilteredImage" />. Both the full
+/// archive scan (<see cref="ImageFilterService" />) and the DB-only fast path
+/// (<see cref="Services.BackgroundTaskQueue.Tasks.ApplyImageFiltersTask" />) must go through this
+/// class so the two paths never disagree on what counts as a match.
+/// </summary>
+/// <remarks>
+/// Exact MD5 (<c>ContentHash</c>) matching is unconditional and is always checked before the
+/// perceptual check. Only the perceptual fallback is gated here.
+/// </remarks>
+public static class ImageFilterMatchPolicy
+{
+    /// <summary>
+    /// Maximum Hamming distance between two perceptual hashes that still counts as a match.
+    /// Measured against live data (589,650 chapter pages against 30 filters): the nearest genuine
+    /// match at d=2 covered 29 pages, d=3..8 matched none, and the nearest non-match was d=14.
+    /// Do not loosen this further without new measurements.
+    /// </summary>
+    public const int MaxPerceptualHashHammingDistance = 2;
+
+    /// <summary>
+    /// Popcount of a normal 64-bit pHash: the hash sets one bit per DCT coefficient above the
+    /// median, so exactly half of the 64 coefficients (32) are set.
+    /// </summary>
+    /// <remarks>
+    /// Two popcount-32 hashes always differ by an even Hamming distance. An odd distance such as
+    /// 1 is only possible when at least one side is degenerate, so
+    /// <see cref="TryMatchPerceptualHash" /> rejects it via the degenerate-hash guard.
+    /// </remarks>
+    public const int ExpectedPerceptualHashPopcount = 32;
+
+    /// <summary>
+    /// Returns true when <paramref name="hammingDistance" /> is within the perceptual match
+    /// threshold. This checks the distance only; <see cref="TryMatchPerceptualHash" /> is the
+    /// full decision that also applies the degenerate-hash guard.
+    /// </summary>
+    /// <param name="hammingDistance">Number of differing bits between two hashes (0-64).</param>
+    public static bool IsWithinPerceptualThreshold(int hammingDistance) =>
+        hammingDistance >= 0 && hammingDistance <= MaxPerceptualHashHammingDistance;
+
+    /// <summary>
+    /// Returns true when <paramref name="hash" /> does not have the shape of a normal pHash
+    /// (popcount other than <see cref="ExpectedPerceptualHashPopcount" />). Examples seen in live
+    /// data: 0, and the blank-page hash <c>0xf1d1d0d02e280ed0</c> (popcount 27), shared by 164
+    /// pages.
+    /// </summary>
+    /// <remarks>
+    /// Such a hash can sit at distance 0 from many unrelated pages, so treating it as a match
+    /// would delete real pages. Never auto-remove a page on a perceptual match when either side
+    /// is degenerate.
+    /// </remarks>
+    public static bool IsDegeneratePerceptualHash(ulong hash) =>
+        BitOperations.PopCount(hash) != ExpectedPerceptualHashPopcount;
+
+    /// <summary>
+    /// Returns true when <paramref name="hash" /> has the expected popcount of a normal pHash
+    /// (see <see cref="IsDegeneratePerceptualHash" />).
+    /// </summary>
+    public static bool IsUsablePerceptualHash(ulong hash) => !IsDegeneratePerceptualHash(hash);
+
+    /// <summary>
+    /// Full perceptual match decision: returns true only when both hashes are usable
+    /// (popcount 32) and their Hamming distance is at most
+    /// <see cref="MaxPerceptualHashHammingDistance" />.
+    /// </summary>
+    /// <param name="pageHash">Perceptual hash of the chapter page image.</param>
+    /// <param name="filterHash">Perceptual hash stored on the filtered image.</param>
+    /// <param name="distance">Hamming distance between the two hashes, even when rejected.</param>
+    public static bool TryMatchPerceptualHash(ulong pageHash, ulong filterHash, out int distance)
+    {
+        distance = NetVipsPerceptualHash.CalculateHammingDistance(pageHash, filterHash);
+        return IsUsablePerceptualHash(pageHash)
+            && IsUsablePerceptualHash(filterHash)
+            && IsWithinPerceptualThreshold(distance);
+    }
+}
