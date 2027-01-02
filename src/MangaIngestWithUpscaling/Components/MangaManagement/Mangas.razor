@@ -1502,7 +1502,23 @@
         try
         {
             EntityEntry<Manga> entry = DbContext.Entry(manga);
-            DetachRowGraph(manga, entry);
+            if (entry.State == EntityState.Detached)
+            {
+                return;
+            }
+
+            // Detaching the row's Manga otherwise cascade-detaches its required chapters and alt
+            // titles, which other components on this circuit context may still be editing.
+            CascadeTiming cascadeTiming = DbContext.ChangeTracker.CascadeDeleteTiming;
+            DbContext.ChangeTracker.CascadeDeleteTiming = CascadeTiming.Never;
+            try
+            {
+                entry.State = EntityState.Detached;
+            }
+            finally
+            {
+                DbContext.ChangeTracker.CascadeDeleteTiming = cascadeTiming;
+            }
         }
         catch (ObjectDisposedException) { }
         catch (InvalidOperationException e)
