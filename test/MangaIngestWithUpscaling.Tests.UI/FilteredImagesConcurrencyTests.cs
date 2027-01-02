@@ -1225,7 +1225,7 @@ public class FilteredImagesConcurrencyTests : BunitContext
     }
 
     [Fact]
-    public async Task FilteredImages_UpdateFingerprints_DisabledWhenLibraryHasNoFilters()
+    public async Task FilteredImages_UpdateFingerprints_EnabledAndEnqueuesWhenLibraryHasNoFilters()
     {
         int libraryId;
         await using (ApplicationDbContext db = await _database.CreateContextAsync(Ct))
@@ -1242,12 +1242,13 @@ public class FilteredImagesConcurrencyTests : BunitContext
         }
 
         UseFactory();
+        _taskQueue.EnqueueAsync(Arg.Any<UpdatePerceptualHashesTask>()).Returns(Task.CompletedTask);
 
         IRenderedComponent<FilteredImages> component = Render<FilteredImages>(parameters =>
             parameters.Add(p => p.LibraryId, libraryId)
         );
         component.WaitForAssertion(() =>
-            Assert.True(
+            Assert.False(
                 ButtonByText(component, "Button_UpdateFilterFingerprints").Instance.Disabled
             )
         );
@@ -1256,9 +1257,13 @@ public class FilteredImagesConcurrencyTests : BunitContext
             ButtonByText(component, "Button_UpdateFilterFingerprints")
                 .Instance.OnClick.InvokeAsync(new MouseEventArgs())
         );
-        await _taskQueue.DidNotReceive().EnqueueAsync(Arg.Any<UpdatePerceptualHashesTask>());
-        Assert.DoesNotContain(_snackbar.ReceivedCalls(), call =>
-            call.GetMethodInfo().Name == nameof(ISnackbar.Add)
+        component.WaitForAssertion(
+            () =>
+            {
+                _taskQueue.Received(1).EnqueueAsync(Arg.Any<UpdatePerceptualHashesTask>());
+                _snackbar.Received(1).Add("Snackbar_TaskQueued", Severity.Info);
+            },
+            TimeSpan.FromSeconds(10)
         );
     }
 

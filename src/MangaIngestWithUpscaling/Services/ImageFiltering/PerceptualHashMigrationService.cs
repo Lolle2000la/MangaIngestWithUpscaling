@@ -39,7 +39,7 @@ public sealed record PerceptualHashBackfillResult(int Candidates, int Updated, i
 /// known to come from verified original page bytes. <see cref="PerceptualHashProvenance.LegacyUnknown" />
 /// rows are historical unverified hashes (they may have come from the original or the thumbnail);
 /// they stay eligible for perceptual matching at distance &lt;= 2 until this service (the Update
-/// Filter Fingerprints action) finds a verified original page and upgrades them to
+/// All Filter Fingerprints action) finds a verified original page and upgrades them to
 /// <see cref="PerceptualHashProvenance.Original" />. <see cref="PerceptualHashProvenance.ThumbnailDerived" />
 /// is reserved for hashes known to be thumbnail-derived, is excluded from perceptual auto-delete,
 /// and has no production writer today.

@@ -13,7 +13,7 @@ public enum PerceptualHashProvenance
     /// original page or from the lossy thumbnail, so exact provenance is unknown. It remains
     /// eligible for perceptual matching at Hamming distance &lt;= 2 for backwards compatibility
     /// (real legacy matches exist that must not regress to distance 0 only) and is upgraded to
-    /// <see cref="Original" /> by the verified-source backfill / Update Filter Fingerprints
+    /// <see cref="Original" /> by the verified-source backfill / Update All Filter Fingerprints
     /// action when a verified original page is found.
     /// </summary>
     LegacyUnknown = 0,

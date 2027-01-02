@@ -42,7 +42,7 @@ public sealed record PreparedPerceptualFilter(
 /// known to come from real decoded page bytes. Legacy pre-provenance rows
 /// (<see cref="PerceptualHashProvenance.LegacyUnknown" />) remain eligible in the same d&lt;=2
 /// window for backwards compatibility (historical matches include such rows) and are upgraded to
-/// <c>Original</c> by the verified-source backfill / Update Filter Fingerprints action.
+/// <c>Original</c> by the verified-source backfill / Update All Filter Fingerprints action.
 /// <see cref="PerceptualHashProvenance.ThumbnailDerived" /> is reserved and excluded from
 /// perceptual auto-delete; no production writer emits it today, and it is kept so a hash known to
 /// be derived from the lossy thumbnail can never silently auto-delete a page.

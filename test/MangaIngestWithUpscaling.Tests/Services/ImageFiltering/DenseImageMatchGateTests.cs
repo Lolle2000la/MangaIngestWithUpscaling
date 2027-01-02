@@ -88,8 +88,90 @@ public class DenseImageMatchGateTests
         );
         Assert.Equal("OrdinaryRejected", result.Reason);
         Assert.True(result.GlobalNcc512 < DenseImageMatchPolicy.GlobalNcc512Threshold);
-        Assert.True(result.TileNccMedian < DenseImageMatchPolicy.TileNccMedianThreshold);
-        Assert.True(result.GradientCosine < DenseImageMatchPolicy.GradientCosineThreshold);
+        // The global gate fails first, so the tile and gradient metrics are never computed.
+        Assert.Equal(0d, result.TileNccMedian);
+        Assert.Equal(0d, result.GradientCosine);
+    }
+
+    [Fact]
+    public void TryMatchDense_GlobalPassesButInformativeTileFailsShortCircuitsBeforeGradient()
+    {
+        const int grid = 512;
+        const int tileSize = 64;
+        const int tilesPerSide = grid / tileSize;
+        byte[] pageLuma = new byte[grid * grid];
+        byte[] filterLuma = new byte[grid * grid];
+        for (int ty = 0; ty < tilesPerSide; ty++)
+        {
+            for (int tx = 0; tx < tilesPerSide; tx++)
+            {
+                int tileIndex = (ty * tilesPerSide) + tx;
+                bool informative = tileIndex == 0;
+                int baseValue = informative ? 0 : tileIndex * 3;
+                for (int dy = 0; dy < tileSize; dy++)
+                {
+                    int rowOffset = ((ty * tileSize) + dy) * grid + (tx * tileSize);
+                    for (int dx = 0; dx < tileSize; dx++)
+                    {
+                        byte pageValue;
+                        byte filterValue;
+                        if (informative)
+                        {
+                            // A 0/30 checkerboard has page-side stddev 15 (> 5), so this tile is
+                            // informative; the filter is its exact inverse, giving tile NCC -1.
+                            bool high = ((dx + dy) & 1) == 0;
+                            pageValue = high ? (byte)30 : (byte)0;
+                            filterValue = high ? (byte)0 : (byte)30;
+                        }
+                        else
+                        {
+                            // A local 0..14 ramp keeps every other tile's page stddev at ~4.3
+                            // (<= 5, not informative), while the per-tile base makes the global
+                            // variance large. The two sides match here, so global NCC stays high.
+                            pageValue = (byte)(baseValue + (dx % 15));
+                            filterValue = pageValue;
+                        }
+
+                        pageLuma[rowOffset + dx] = pageValue;
+                        filterLuma[rowOffset + dx] = filterValue;
+                    }
+                }
+            }
+        }
+
+        var page = new PreparedDenseDescriptor(
+            new DenseImageDescriptor(
+                DenseImageClass.Ordinary,
+                new byte[256],
+                new byte[256 * 256],
+                pageLuma,
+                new byte[512 * 512]
+            )
+        );
+        var filter = new PreparedDenseDescriptor(
+            new DenseImageDescriptor(
+                DenseImageClass.Ordinary,
+                new byte[256],
+                new byte[256 * 256],
+                filterLuma,
+                new byte[512 * 512]
+            )
+        );
+
+        Assert.False(
+            DenseImageMatchPolicy.TryMatchDense(page, filter, out DenseMatchResult result)
+        );
+        Assert.Equal("OrdinaryRejected", result.Reason);
+        Assert.True(
+            result.GlobalNcc512 >= DenseImageMatchPolicy.GlobalNcc512Threshold,
+            $"global={result.GlobalNcc512}"
+        );
+        Assert.True(
+            result.TileNccMedian < DenseImageMatchPolicy.TileNccMedianThreshold,
+            $"tile={result.TileNccMedian}"
+        );
+        // The tile gate rejects before the gradient field is touched.
+        Assert.Equal(0d, result.GradientCosine);
     }
 
     [Fact]

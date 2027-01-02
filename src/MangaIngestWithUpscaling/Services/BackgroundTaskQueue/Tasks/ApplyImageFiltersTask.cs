@@ -566,6 +566,7 @@ public class ApplyImageFiltersTask : BaseTask
             )
             {
                 ulong pageHash = page.PerceptualHash.Value;
+                bool pageHashUsable = ImageFilterMatchPolicy.IsUsablePerceptualHash(pageHash);
                 foreach (PreparedPerceptualFilter prepared in preparedFilters)
                 {
                     FilteredImage filter = prepared.Filter;
@@ -577,13 +578,16 @@ public class ApplyImageFiltersTask : BaseTask
                         )
                     )
                     {
-                        logger?.LogDebug(
-                            "Found perceptual hash match for chapter page {PageId} ({EntryName}) against filter {FilterFileName}: distance={Distance}",
-                            page.Id,
-                            page.EntryName,
-                            filter.OriginalFileName,
-                            distance
-                        );
+                        if (logger is not null && logger.IsEnabled(LogLevel.Debug))
+                        {
+                            logger.LogDebug(
+                                "Found perceptual hash match for chapter page {PageId} ({EntryName}) against filter {FilterFileName}: distance={Distance}",
+                                page.Id,
+                                page.EntryName,
+                                filter.OriginalFileName,
+                                distance
+                            );
+                        }
                         isMatch = true;
                         break;
                     }
@@ -597,29 +601,32 @@ public class ApplyImageFiltersTask : BaseTask
                         filter.PerceptualHashProvenance == PerceptualHashProvenance.ThumbnailDerived
                     )
                     {
-                        logger?.LogDebug(
-                            "Skipping perceptual hash match for chapter page {PageId} ({EntryName}) against filter {FilterFileName}: hash was derived from the lossy thumbnail (provenance={Provenance})",
-                            page.Id,
-                            page.EntryName,
-                            filter.OriginalFileName,
-                            filter.PerceptualHashProvenance
-                        );
+                        if (logger is not null && logger.IsEnabled(LogLevel.Debug))
+                        {
+                            logger.LogDebug(
+                                "Skipping perceptual hash match for chapter page {PageId} ({EntryName}) against filter {FilterFileName}: hash was derived from the lossy thumbnail (provenance={Provenance})",
+                                page.Id,
+                                page.EntryName,
+                                filter.OriginalFileName,
+                                filter.PerceptualHashProvenance
+                            );
+                        }
                         continue;
                     }
 
-                    if (
-                        !ImageFilterMatchPolicy.IsUsablePerceptualHash(pageHash)
-                        || !prepared.IsHashUsable
-                    )
+                    if (!pageHashUsable || !prepared.IsHashUsable)
                     {
-                        logger?.LogDebug(
-                            "Skipping perceptual hash match for chapter page {PageId} ({EntryName}) against filter {FilterFileName}: degenerate hash (pagePopcount={PagePopcount}, filterPopcount={FilterPopcount})",
-                            page.Id,
-                            page.EntryName,
-                            filter.OriginalFileName,
-                            System.Numerics.BitOperations.PopCount(pageHash),
-                            System.Numerics.BitOperations.PopCount(filterHash)
-                        );
+                        if (logger is not null && logger.IsEnabled(LogLevel.Debug))
+                        {
+                            logger.LogDebug(
+                                "Skipping perceptual hash match for chapter page {PageId} ({EntryName}) against filter {FilterFileName}: degenerate hash (pagePopcount={PagePopcount}, filterPopcount={FilterPopcount})",
+                                page.Id,
+                                page.EntryName,
+                                filter.OriginalFileName,
+                                System.Numerics.BitOperations.PopCount(pageHash),
+                                System.Numerics.BitOperations.PopCount(filterHash)
+                            );
+                        }
                     }
                 }
             }
@@ -750,13 +757,6 @@ public class ApplyImageFiltersTask : BaseTask
         return mapped;
     }
 
-    /// <summary>
-    /// Streams the library's ChapterPages in keyset batches (by ascending Id) and returns the
-    /// chapter-id to page-id map of coarse dense candidates. Only the Id, ChapterId and
-    /// CoarseDescriptor columns are projected so the whole-library hash projection never carries
-    /// the descriptor blob. Null/unsupported descriptors are skipped; LowInk pages fail open as
-    /// candidates, Empty pages never become candidates.
-    /// </summary>
     /// <summary>Screen result of the coarse dense fast path, keyed by chapter id.</summary>
     /// <param name="CandidatePageIdsByChapter">Pages selected as coarse candidates for scanning.</param>
     /// <param name="EmptyPageIdsByChapter">
@@ -768,6 +768,18 @@ public class ApplyImageFiltersTask : BaseTask
         Dictionary<int, HashSet<int>> EmptyPageIdsByChapter
     );
 
+    /// <summary>
+    /// Streams the library's ChapterPages in keyset batches (by ascending Id) and returns the
+    /// chapter-id to page-id map of coarse dense candidates and Empty-class pages. Only the Id,
+    /// ChapterId, CoarseDescriptor and ErrorKind columns are projected so the whole-library hash
+    /// projection never carries the descriptor blob. Rows with a null descriptor stay in the
+    /// stream so healthy rows missing one (ErrorKind is null) are counted in the same single pass
+    /// and reported in one warning after it; rows with a null descriptor are skipped without
+    /// screening and ErrorKind rows are not counted as missing. Non-null rows are screened in
+    /// parallel per batch and merged deterministically in ascending Id order: unsupported/corrupt
+    /// descriptors are skipped, LowInk pages fail open as candidates, Empty pages never become
+    /// candidates, and other classes use the coarse NCC16 gate.
+    /// </summary>
     internal static async Task<DenseCoarseScreenResult> LoadDenseCandidatePageIdsAsync(
         ApplicationDbContext dbContext,
         int libraryId,

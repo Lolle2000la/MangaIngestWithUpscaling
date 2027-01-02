@@ -84,12 +84,16 @@ Pair branch selection: if either side is `Empty` -> no dense match; else if eith
 
 ### Coarse fast-path screen vs authoritative scan
 
-The DB-only fast path does **not** delete on dense matches. It only streams page-side coarse
-descriptors (`ChapterPages.CoarseDescriptor`, non-null rows in keyset batches of 2048 by `Id`,
-`AsNoTracking`, projecting only `Id`, `ChapterId`, `CoarseDescriptor` so the whole-library hash
-projection never carries descriptor blobs) and proposes candidate pages:
+The DB-only fast path does **not** delete on dense matches. It streams the library's
+`ChapterPages` in keyset batches of 2048 by `Id` (`AsNoTracking`), projecting only `Id`,
+`ChapterId`, `CoarseDescriptor` and `ErrorKind` so the whole-library hash projection never carries
+descriptor blobs. Rows with a null `CoarseDescriptor` stay in the stream so healthy rows missing one
+(`ErrorKind is null`) can be counted in the same single pass and reported in one aggregate warning
+after it; rows with a null descriptor are skipped without screening and `ErrorKind` rows are not
+counted as missing. Non-null rows are screened in parallel per batch and merged deterministically in
+ascending `Id` order. It proposes candidate pages:
 
-- missing/unsupported descriptor or either class `Empty` -> not a candidate;
+- null/unsupported descriptor or either class `Empty` -> not a candidate;
 - either class `LowInk` -> fails open as a candidate (0-5 pages in the measured sample);
 - otherwise candidate iff NCC16 `>= 0.95` (zero measured false negatives among full-gate
   positives, min NCC16 0.9927; 0 false candidate pages against 30 filters / 5,192 pages; 11 of

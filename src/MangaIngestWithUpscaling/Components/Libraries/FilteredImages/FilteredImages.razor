@@ -50,7 +50,7 @@
                         </MudButton>
                         <MudButton StartIcon="@Icons.Material.Filled.Refresh" Variant="Variant.Outlined"
                             Color="Color.Secondary" OnClick="UpdateFilterFingerprints"
-                            Disabled="@(!Library.FilteredImages.Any() || _isBusy)">
+                            Disabled="@_isBusy">
                             @Loc["Button_UpdateFilterFingerprints"]
                         </MudButton>
                         <MudSpacer />
@@ -461,7 +461,7 @@
 
     private async Task UpdateFilterFingerprints()
     {
-        if (_isBusy || Library == null || !Library.FilteredImages.Any())
+        if (_isBusy || Library == null)
         {
             return;
         }
