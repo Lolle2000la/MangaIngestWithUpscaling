@@ -4,6 +4,27 @@ using MangaIngestWithUpscaling.Data.LibraryManagement;
 namespace MangaIngestWithUpscaling.Services.ImageFiltering;
 
 /// <summary>
+/// Precomputed perceptual matching state for one filter. Preparing a filter once per scan or
+/// task run hoists the descriptor-header read and hash-popcount checks out of the hot
+/// page×filter loops.
+/// </summary>
+/// <param name="Filter">The filter entity.</param>
+/// <param name="FilterHash">The filter's perceptual hash, or null when it has none.</param>
+/// <param name="IsEligible">
+/// Same value as <see cref="ImageFilterMatchPolicy.IsPerceptualMatchEligible(FilteredImage)" />:
+/// the filter may take part in perceptual matching at all.
+/// </param>
+/// <param name="IsHashUsable">
+/// True when the filter carries a non-degenerate (popcount 32) perceptual hash.
+/// </param>
+public sealed record PreparedPerceptualFilter(
+    FilteredImage Filter,
+    ulong? FilterHash,
+    bool IsEligible,
+    bool IsHashUsable
+);
+
+/// <summary>
 /// Shared matching policy for deciding whether a page image matches a
 /// <see cref="MangaIngestWithUpscaling.Data.LibraryManagement.FilteredImage" />. Both the full
 /// archive scan (<see cref="ImageFilterService" />) and the DB-only fast path
@@ -16,6 +37,16 @@ namespace MangaIngestWithUpscaling.Services.ImageFiltering;
 /// dense luminance gate, implemented in <see cref="DenseImageMatchPolicy" /> (which exposes the
 /// measured thresholds, <c>IsDenseMatch</c>/<see cref="DenseImageMatchPolicy.TryMatchDense" /> and
 /// the coarse fast-path candidate predicate). Both paths call the same methods and constants.
+/// <para>
+/// Provenance guarantee: only <see cref="PerceptualHashProvenance.Original" /> means the hash is
+/// known to come from real decoded page bytes. Legacy pre-provenance rows
+/// (<see cref="PerceptualHashProvenance.LegacyUnknown" />) remain eligible in the same d&lt;=2
+/// window for backwards compatibility (historical matches include such rows) and are upgraded to
+/// <c>Original</c> by the verified-source backfill / Update Filter Fingerprints action.
+/// <see cref="PerceptualHashProvenance.ThumbnailDerived" /> is reserved and excluded from
+/// perceptual auto-delete; no production writer emits it today, and it is kept so a hash known to
+/// be derived from the lossy thumbnail can never silently auto-delete a page.
+/// </para>
 /// </remarks>
 public static class ImageFilterMatchPolicy
 {
@@ -92,29 +123,77 @@ public static class ImageFilterMatchPolicy
     /// dense descriptor header without inflating it) must only match by exact MD5. A corrupt or
     /// unreadable descriptor does not newly disable a legacy hash; only a valid Empty header does.
     /// </summary>
-    public static bool IsPerceptualMatchEligible(FilteredImage filter)
+    public static bool IsPerceptualMatchEligible(FilteredImage filter) =>
+        PreparePerceptualFilter(filter).IsEligible;
+
+    /// <summary>
+    /// Precomputes the eligibility and hash state of one filter for
+    /// <see cref="TryMatchPerceptualHash(ulong, PreparedPerceptualFilter, out int)" />.
+    /// </summary>
+    public static PreparedPerceptualFilter PreparePerceptualFilter(FilteredImage filter)
     {
-        if (
-            !filter.PerceptualHash.HasValue
-            || filter.PerceptualHashProvenance == PerceptualHashProvenance.ThumbnailDerived
-        )
+        ulong? filterHash = filter.PerceptualHash;
+        bool isEligible =
+            filterHash.HasValue
+            && filter.PerceptualHashProvenance != PerceptualHashProvenance.ThumbnailDerived
+            && !IsEmptyClassFilter(filter);
+        bool isHashUsable = filterHash.HasValue && IsUsablePerceptualHash(filterHash.Value);
+        return new PreparedPerceptualFilter(filter, filterHash, isEligible, isHashUsable);
+    }
+
+    /// <summary>
+    /// Prepares all <paramref name="filters" /> once so a scan or task run does not re-read each
+    /// descriptor header and re-popcount each hash for every page.
+    /// </summary>
+    public static IReadOnlyList<PreparedPerceptualFilter> PreparePerceptualFilters(
+        IEnumerable<FilteredImage> filters
+    )
+    {
+        List<PreparedPerceptualFilter> prepared = [];
+        foreach (FilteredImage filter in filters)
         {
+            prepared.Add(PreparePerceptualFilter(filter));
+        }
+
+        return prepared;
+    }
+
+    private static bool IsEmptyClassFilter(FilteredImage filter) =>
+        filter.DenseDescriptor is not null
+        && DenseDescriptorCodec.TryReadClass(
+            filter.DenseDescriptor,
+            out DenseImageClass filterClass
+        )
+        && filterClass == DenseImageClass.Empty;
+
+    /// <summary>
+    /// Filter-aware full perceptual match decision using precomputed filter state: requires the
+    /// prepared filter to be eligible and then applies the degenerate-hash guard plus Hamming
+    /// distance threshold, identical to the <see cref="FilteredImage" /> overload.
+    /// </summary>
+    /// <param name="pageHash">Perceptual hash of the chapter page image.</param>
+    /// <param name="filter">Prepared filter candidate.</param>
+    /// <param name="distance">
+    /// Hamming distance between the page hash and the filter's hash when it has one; <c>-1</c>
+    /// when the filter carries no perceptual hash.
+    /// </param>
+    public static bool TryMatchPerceptualHash(
+        ulong pageHash,
+        PreparedPerceptualFilter filter,
+        out int distance
+    )
+    {
+        if (filter.FilterHash is not ulong filterHash)
+        {
+            distance = -1;
             return false;
         }
 
-        if (
-            filter.DenseDescriptor is not null
-            && DenseDescriptorCodec.TryReadClass(
-                filter.DenseDescriptor,
-                out DenseImageClass filterClass
-            )
-            && filterClass == DenseImageClass.Empty
-        )
-        {
-            return false;
-        }
-
-        return true;
+        distance = NetVipsPerceptualHash.CalculateHammingDistance(pageHash, filterHash);
+        return filter.IsEligible
+            && filter.IsHashUsable
+            && IsUsablePerceptualHash(pageHash)
+            && IsWithinPerceptualThreshold(distance);
     }
 
     /// <summary>
@@ -133,23 +212,7 @@ public static class ImageFilterMatchPolicy
         ulong pageHash,
         FilteredImage filter,
         out int distance
-    )
-    {
-        if (!filter.PerceptualHash.HasValue)
-        {
-            distance = -1;
-            return false;
-        }
-
-        ulong filterHash = filter.PerceptualHash.Value;
-        distance = NetVipsPerceptualHash.CalculateHammingDistance(pageHash, filterHash);
-        if (!IsPerceptualMatchEligible(filter))
-        {
-            return false;
-        }
-
-        return TryMatchPerceptualHash(pageHash, filterHash, out distance);
-    }
+    ) => TryMatchPerceptualHash(pageHash, PreparePerceptualFilter(filter), out distance);
 
     /// <summary>
     /// Convenience entry point for the dense luminance gate, forwarding to

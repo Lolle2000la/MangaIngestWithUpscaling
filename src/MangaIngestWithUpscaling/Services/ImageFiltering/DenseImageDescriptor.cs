@@ -63,18 +63,24 @@ public static class CoarseDescriptorCodec
     /// <summary>Format version of the raw page-side coarse descriptor.</summary>
     public const byte FormatVersion = 1;
 
+    /// <summary>Length in bytes of the fixed header (<c>[version byte][class byte]</c>).</summary>
+    public const int HeaderLength = 2;
+
+    /// <summary>Length in bytes of the 16x16 luminance grid that follows the header.</summary>
+    public const int Grid16Length = DenseImageMetrics.Grid16 * DenseImageMetrics.Grid16;
+
     /// <summary>Size in bytes of the raw page-side coarse descriptor.</summary>
-    public const int Length = 2 + DenseImageMetrics.Grid16 * DenseImageMetrics.Grid16;
+    public const int Length = HeaderLength + Grid16Length;
 
     /// <summary>
-    /// Parses a stored <c>ChapterPage.CoarseDescriptor</c> blob. Returns false for null, wrong
-    /// length, an unknown format version, an undefined class or a missing grid.
+    /// Reads and validates only the fixed header of a stored coarse descriptor, without copying
+    /// the 256-byte grid. Returns false for a wrong length, an unknown format version or an
+    /// undefined class. The caller can slice the grid from the same span.
     /// </summary>
-    public static bool TryParse(byte[]? blob, out DenseImageClass imageClass, out byte[]? coarse16)
+    public static bool TryReadHeader(ReadOnlySpan<byte> blob, out DenseImageClass imageClass)
     {
         imageClass = DenseImageClass.Ordinary;
-        coarse16 = null;
-        if (blob is null || blob.Length != Length || blob[0] != FormatVersion)
+        if (blob.Length != Length || blob[0] != FormatVersion)
         {
             return false;
         }
@@ -85,8 +91,24 @@ public static class CoarseDescriptorCodec
             return false;
         }
 
-        byte[] grid = new byte[DenseImageMetrics.Grid16 * DenseImageMetrics.Grid16];
-        Buffer.BlockCopy(blob, 2, grid, 0, grid.Length);
+        imageClass = parsedClass;
+        return true;
+    }
+
+    /// <summary>
+    /// Parses a stored <c>ChapterPage.CoarseDescriptor</c> blob. Returns false for null, wrong
+    /// length, an unknown format version, an undefined class or a missing grid.
+    /// </summary>
+    public static bool TryParse(byte[]? blob, out DenseImageClass imageClass, out byte[]? coarse16)
+    {
+        imageClass = DenseImageClass.Ordinary;
+        coarse16 = null;
+        if (blob is null || !TryReadHeader(blob.AsSpan(), out DenseImageClass parsedClass))
+        {
+            return false;
+        }
+
+        byte[] grid = blob.AsSpan(HeaderLength, Grid16Length).ToArray();
         imageClass = parsedClass;
         coarse16 = grid;
         return true;

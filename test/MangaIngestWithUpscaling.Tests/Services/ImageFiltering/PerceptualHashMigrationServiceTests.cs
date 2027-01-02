@@ -349,6 +349,70 @@ public class PerceptualHashMigrationServiceTests : IDisposable
         Assert.Equal(PerceptualHashProvenance.LegacyUnknown, saved.PerceptualHashProvenance);
     }
 
+    [Fact]
+    public async Task UpdateExistingFilteredImagesAsync_DescriptorFailure_LeavesFilterUnchangedAndUnresolved()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await using TestDatabaseHelper.TestDbContext testDb = TestDatabaseHelper.CreateDatabase();
+        ApplicationDbContext db = testDb.Context;
+
+        // The verified bytes pass the MD5 check through the mocked service and yield a
+        // perceptual hash, but they are not a decodable image, so building the dense descriptor
+        // throws after the hash was already computed. The filter must keep every previous field.
+        byte[] corruptBytes = [1, 2, 3, 4, 5, 6, 7, 8];
+        const string contentHash = "corrupt-content-hash";
+        const ulong originalHash = 0xFFFF_0000_FFFF_0000UL;
+        byte[] originalDenseDescriptor = DenseDescriptorCodec.Encode(
+            new DenseImageDescriptor(
+                DenseImageClass.Ordinary,
+                new byte[256],
+                new byte[256 * 256],
+                new byte[512 * 512],
+                new byte[512 * 512]
+            )
+        );
+
+        Library library = await SeedLibraryAsync(db, _tempDir, ct);
+        await SeedIndexedOriginalPageAsync(
+            db,
+            library,
+            "Series/ch1.cbz",
+            "001.png",
+            corruptBytes,
+            contentHash,
+            ct
+        );
+        FilteredImage filter = AddFilter(
+            db,
+            library,
+            "001.png",
+            contentHash,
+            originalHash,
+            PerceptualHashProvenance.LegacyUnknown
+        );
+        filter.DenseDescriptor = originalDenseDescriptor;
+        await db.SaveChangesAsync(ct);
+
+        IImageFilterService failingService = Substitute.For<IImageFilterService>();
+        failingService.CalculateContentHash(Arg.Any<byte[]>()).Returns(contentHash);
+        failingService.CalculatePerceptualHash(Arg.Any<byte[]>()).Returns(0UL);
+        var service = new PerceptualHashMigrationService(db, failingService, _logger);
+
+        PerceptualHashBackfillResult result = await service.UpdateExistingFilteredImagesAsync(ct);
+
+        Assert.Equal(1, result.Candidates);
+        Assert.Equal(0, result.Updated);
+        Assert.Equal(1, result.Unresolved);
+
+        await using ApplicationDbContext verify = testDb.CreateContext();
+        FilteredImage saved = await verify
+            .FilteredImages.AsNoTracking()
+            .SingleAsync(f => f.Id == filter.Id, ct);
+        Assert.Equal(originalHash, saved.PerceptualHash);
+        Assert.Equal(PerceptualHashProvenance.LegacyUnknown, saved.PerceptualHashProvenance);
+        Assert.Equal(originalDenseDescriptor, saved.DenseDescriptor);
+    }
+
     private static async Task<Library> SeedLibraryAsync(
         ApplicationDbContext db,
         string notUpscaledRoot,

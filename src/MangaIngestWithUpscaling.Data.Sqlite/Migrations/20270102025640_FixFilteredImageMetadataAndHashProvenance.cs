@@ -21,7 +21,10 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
             // Legacy rows stored free-text human notes in MimeType instead of a MIME type. Move
             // the note into Description (preserving an existing Description) and then restore a
             // real MIME type from the original filename extension. Both statements use the same
-            // predicate, and the MimeType column is only rewritten after the note was copied.
+            // predicate, which mirrors ImageFilterService.IsPlausibleImageMimeType: the trimmed
+            // value must start with "image/" (case-insensitive), contain no whitespace, have
+            // exactly one '/' and a non-empty subtype. The MimeType column is only rewritten
+            // after the note was copied.
             migrationBuilder.Sql(
                 """
                 UPDATE "FilteredImages"
@@ -29,8 +32,20 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                     WHEN "Description" IS NULL OR TRIM("Description") = '' THEN "MimeType"
                     ELSE "Description" || ' — ' || "MimeType"
                 END
-                WHERE "MimeType" IS NOT NULL AND TRIM("MimeType") <> ''
-                  AND LOWER("MimeType") NOT LIKE 'image/%';
+                WHERE "MimeType" IS NOT NULL
+                  AND TRIM("MimeType", ' ' || CHAR(9) || CHAR(10) || CHAR(11) || CHAR(12) || CHAR(13)) <> ''
+                  AND NOT (
+                      LOWER(SUBSTR(TRIM("MimeType", ' ' || CHAR(9) || CHAR(10) || CHAR(11) || CHAR(12) || CHAR(13)), 1, 6)) = 'image/'
+                      AND LENGTH(TRIM("MimeType", ' ' || CHAR(9) || CHAR(10) || CHAR(11) || CHAR(12) || CHAR(13))) > 6
+                      AND LENGTH(TRIM("MimeType", ' ' || CHAR(9) || CHAR(10) || CHAR(11) || CHAR(12) || CHAR(13)))
+                          - LENGTH(REPLACE(TRIM("MimeType", ' ' || CHAR(9) || CHAR(10) || CHAR(11) || CHAR(12) || CHAR(13)), '/', '')) = 1
+                      AND INSTR(TRIM("MimeType", ' ' || CHAR(9) || CHAR(10) || CHAR(11) || CHAR(12) || CHAR(13)), ' ') = 0
+                      AND INSTR(TRIM("MimeType", ' ' || CHAR(9) || CHAR(10) || CHAR(11) || CHAR(12) || CHAR(13)), CHAR(9)) = 0
+                      AND INSTR(TRIM("MimeType", ' ' || CHAR(9) || CHAR(10) || CHAR(11) || CHAR(12) || CHAR(13)), CHAR(10)) = 0
+                      AND INSTR(TRIM("MimeType", ' ' || CHAR(9) || CHAR(10) || CHAR(11) || CHAR(12) || CHAR(13)), CHAR(11)) = 0
+                      AND INSTR(TRIM("MimeType", ' ' || CHAR(9) || CHAR(10) || CHAR(11) || CHAR(12) || CHAR(13)), CHAR(12)) = 0
+                      AND INSTR(TRIM("MimeType", ' ' || CHAR(9) || CHAR(10) || CHAR(11) || CHAR(12) || CHAR(13)), CHAR(13)) = 0
+                  );
                 """
             );
 
@@ -50,8 +65,20 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
                     WHEN LOWER("OriginalFileName") LIKE '%.avif' THEN 'image/avif'
                     ELSE NULL
                 END
-                WHERE "MimeType" IS NOT NULL AND TRIM("MimeType") <> ''
-                  AND LOWER("MimeType") NOT LIKE 'image/%';
+                WHERE "MimeType" IS NOT NULL
+                  AND TRIM("MimeType", ' ' || CHAR(9) || CHAR(10) || CHAR(11) || CHAR(12) || CHAR(13)) <> ''
+                  AND NOT (
+                      LOWER(SUBSTR(TRIM("MimeType", ' ' || CHAR(9) || CHAR(10) || CHAR(11) || CHAR(12) || CHAR(13)), 1, 6)) = 'image/'
+                      AND LENGTH(TRIM("MimeType", ' ' || CHAR(9) || CHAR(10) || CHAR(11) || CHAR(12) || CHAR(13))) > 6
+                      AND LENGTH(TRIM("MimeType", ' ' || CHAR(9) || CHAR(10) || CHAR(11) || CHAR(12) || CHAR(13)))
+                          - LENGTH(REPLACE(TRIM("MimeType", ' ' || CHAR(9) || CHAR(10) || CHAR(11) || CHAR(12) || CHAR(13)), '/', '')) = 1
+                      AND INSTR(TRIM("MimeType", ' ' || CHAR(9) || CHAR(10) || CHAR(11) || CHAR(12) || CHAR(13)), ' ') = 0
+                      AND INSTR(TRIM("MimeType", ' ' || CHAR(9) || CHAR(10) || CHAR(11) || CHAR(12) || CHAR(13)), CHAR(9)) = 0
+                      AND INSTR(TRIM("MimeType", ' ' || CHAR(9) || CHAR(10) || CHAR(11) || CHAR(12) || CHAR(13)), CHAR(10)) = 0
+                      AND INSTR(TRIM("MimeType", ' ' || CHAR(9) || CHAR(10) || CHAR(11) || CHAR(12) || CHAR(13)), CHAR(11)) = 0
+                      AND INSTR(TRIM("MimeType", ' ' || CHAR(9) || CHAR(10) || CHAR(11) || CHAR(12) || CHAR(13)), CHAR(12)) = 0
+                      AND INSTR(TRIM("MimeType", ' ' || CHAR(9) || CHAR(10) || CHAR(11) || CHAR(12) || CHAR(13)), CHAR(13)) = 0
+                  );
                 """
             );
         }

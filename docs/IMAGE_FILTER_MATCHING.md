@@ -26,9 +26,15 @@ A page matches a filter through three layers, shared by the full archive scan
    constants and `DenseImageMatchPolicy.TryMatchDense` / `PrepareUsableDenseFilters`.
 
 Perceptual matching is additionally gated by the filter's `PerceptualHashProvenance`: a filter
-whose hash is `ThumbnailDerived` is never matched perceptually. Dense matching additionally
-requires `PerceptualHashProvenance == Original`, a present/decodable dense descriptor and a
-non-`Empty` filter class (see below). Exact MD5 matching still applies to every filter.
+whose hash is `ThumbnailDerived` is never matched perceptually. Legacy pre-provenance rows
+(`LegacyUnknown`) remain eligible in the same d<=2 window for backwards compatibility and are
+upgraded to `Original` by the verified-source backfill / Update All Filter Fingerprints action;
+only `Original` guarantees the hash came from real decoded page bytes. `ThumbnailDerived` is
+reserved for a hash known to be thumbnail-derived, is excluded from perceptual auto-delete, and
+has no production writer today (it is produced only by tests/future code, kept so such a hash can
+never silently auto-delete). Dense matching additionally requires
+`PerceptualHashProvenance == Original`, a present/decodable dense descriptor and a non-`Empty`
+filter class (see below). Exact MD5 matching still applies to every filter.
 
 ### Dense luminance descriptors
 
@@ -92,13 +98,22 @@ projection never carries descriptor blobs) and proposes candidate pages:
 
 Any candidate chapter opens its original archive and the full scan is authoritative: it decides
 with MD5 -> pHash -> dense gate whether an entry is removed. Deletion of `ChapterPages` rows after
-the scan is mapped from the entries actually removed (`ImageFilterResult.FilteredImageNames`) to
-their page ids. The screened candidate list is only a fallback when the scan result carries no
-removed entry names at all (legacy/mocked caller); when removed names exist but map to no named
-row, only legacy unnamed (`EntryName is null`) candidate rows are returned (possibly none), never
-named candidate rows. A coarse-screen false positive therefore cannot delete an unrelated named
-page row. When a library has no usable dense filter descriptor, the fast path performs no coarse
-query at all.
+the scan is mapped from the entries actually removed from the original archive
+(`ImageFilterResult.RemovedImageNames`, a subset of the matched `FilteredImageNames` list) to
+their page ids with multiplicity, in `PageIndex`/`Id` order so duplicate entry names delete only
+as many rows as were removed. The mapping fails closed (deletes nothing) when `FilteredCount` is
+0 or no removed names were reported; the coarse candidate list is never deleted on its own. When
+a removed name still has unmatched occurrences, only legacy unnamed (`EntryName is null`) candidate
+rows are mapped, up to the remaining count; named rows are never deleted for a matched-but-missing
+name. A coarse-screen false positive therefore cannot delete an unrelated named page row. When a
+library has no usable dense filter descriptor, the fast path performs no coarse query at all.
+
+**LowInk fail-open cost:** either side being `LowInk` makes the coarse screen return candidate for
+every non-`Empty` page. While a `LowInk` filter exists (or a `LowInk` page is encountered), the DB
+fast path therefore opens/scans every chapter of the library, and the scan path's own coarse
+pre-screen also lets those pairs through to the full dense gate. This is a deliberate conservative
+trade-off for the unmeasured `0.001..0.0046` ink band: those pages are never silently dismissed by
+the cheap screen.
 
 ### Dense descriptor storage and legacy data
 
@@ -127,6 +142,12 @@ query at all.
   missing it when dense filters are configured. Existing filters keep `DenseDescriptor = NULL`
   until recreated or backfilled from a verified original page; they remain eligible for MD5/pHash
   matching but not dense auto-delete. Blobs are never built from thumbnails.
+- **One-time re-index cost (rollout note):** `IndexChapterIfMissingHashesAsync` treats a healthy
+  row whose `CoarseDescriptor` is missing as incomplete, so after upgrading, the next library
+  integrity scan re-indexes the whole library once (≈589,650 pages, roughly 3–6 CPU-hours plus
+  I/O depending on hardware/storage). Until that scan completes, dense screening skips those pages
+  (the aggregate warning above reports the count). Plan for this one-time cost so it is not a
+  surprise during/after deployment.
 
 ## Hash provenance
 
@@ -134,9 +155,9 @@ query at all.
 
 | Value | Meaning |
 | --- | --- |
-| `LegacyUnknown = 0` | Pre-provenance hash. Kept eligible for perceptual matching for backwards compatibility, and upgraded when the original page is verified. |
-| `Original = 1` | Computed from the real decoded image bytes (the original page). Safe for perceptual auto-delete. |
-| `ThumbnailDerived = 2` | Computed from the lossy 150 px JPEG thumbnail. A thumbnail shifts the pHash, so it **must not** be used for perceptual auto-delete (only exact MD5 matching remains). |
+| `LegacyUnknown = 0` | Historical unverified hash (could have come from the original page or from the lossy thumbnail). Kept eligible for perceptual matching at d<=2 for backwards compatibility, and upgraded to `Original` when a verified original page is found by the backfill / Update All Filter Fingerprints action. |
+| `Original = 1` | Computed from the real decoded image bytes (the original page). The **only** provenance that guarantees the hash came from a verified page image; safe for perceptual auto-delete and required for dense matching. |
+| `ThumbnailDerived = 2` | Reserved for a hash known to have been derived from the lossy 150 px JPEG thumbnail. A thumbnail shifts the pHash, so it **must not** be used for perceptual auto-delete (only exact MD5 matching remains). No production writer produces this value today (only tests/future code); it is kept so such a hash can never silently auto-delete a page. |
 
 New filters created from real image bytes (uploaded file, original CBZ page, or resolved original
 page) are always `Original`.
@@ -174,9 +195,12 @@ in `Description`.
 The `FixFilteredImageMetadataAndHashProvenance` migration repairs legacy rows where free-text notes
 were stored in `MimeType`: it moves the note into `Description` (appending with ` — ` when a
 description already exists) and then restores `MimeType` from `OriginalFileName`'s extension
-(`jpg`/`jpeg`, `png`, `webp`, `bmp`, `tif`/`tiff`, `avif`, else `NULL`). Genuine `image/%` values
-are left untouched. The same migration adds `PerceptualHashProvenance`, defaulting existing rows to
-`LegacyUnknown`.
+(`jpg`/`jpeg`, `png`, `webp`, `bmp`, `tif`/`tiff`, `avif`, else `NULL`). A value counts as a
+genuine MIME type only when its trimmed form starts with `image/` (case-insensitive), contains no
+whitespace, has exactly one `/` and a non-empty subtype — matching
+`ImageFilterService.IsPlausibleImageMimeType` — so note-like values such as
+`image/scan from publisher`, `image/png/extra`, `image/` or `image/ png` are repaired as well.
+The same migration adds `PerceptualHashProvenance`, defaulting existing rows to `LegacyUnknown`.
 
 ## Hash backfill (`UpdatePerceptualHashesTask` / `PerceptualHashMigrationService`)
 
@@ -195,10 +219,17 @@ missing `DenseDescriptor` stays `null` (no provisional thumbnail descriptor is e
 service never writes `ThumbnailDerived`.
 
 **Running the backfill:** the backfill is **not** automatic at startup and does not run on a
-schedule. An operator runs it by clicking **Update Filter Fingerprints** (`Button_UpdateFilterFingerprints`)
-on the library's Filtered Images page, which enqueues an `UpdatePerceptualHashesTask` (deduplicated
-and locked by the task catalog). Until then, legacy filters keep their legacy hash/eligibility but
-no dense descriptor.
+schedule. An operator runs it by clicking **Update All Filter Fingerprints**
+(`Button_UpdateFilterFingerprints`) on a library's Filtered Images page, which enqueues a global
+`UpdatePerceptualHashesTask` (deduplicated and locked by the task catalog). The task is not scoped
+to that library: it updates the filters of **all** libraries. Until then, legacy filters keep their
+legacy hash/eligibility but no dense descriptor.
+
+**Known follow-ups (not changed here):** the filter-side dense descriptor blob is materialized by
+`Include(FilteredImages)` and the decode cache is keyed by the materialized `byte[]` (a projection
+or lazy blob with a stable cache key would reduce memory), and the descriptor factory still
+allocates large grids (LOH churn) whose thresholds were measured against the current pipeline and
+must not be shifted without re-measuring.
 
 **Legacy upscaled-derived filters:** filters previously added from an upscaled CBZ or uploaded
 upscaled page (the known legacy rows, e.g. #19/#20/#24) carry the upscaled page's `ContentHash`.

@@ -35,6 +35,16 @@ public sealed record PerceptualHashBackfillResult(int Candidates, int Updated, i
 /// perceptual auto-delete (see <see cref="PerceptualHashProvenance" />).
 /// </para>
 /// <para>
+/// Provenance guarantee: only <see cref="PerceptualHashProvenance.Original" /> means the hash is
+/// known to come from verified original page bytes. <see cref="PerceptualHashProvenance.LegacyUnknown" />
+/// rows are historical unverified hashes (they may have come from the original or the thumbnail);
+/// they stay eligible for perceptual matching at distance &lt;= 2 until this service (the Update
+/// Filter Fingerprints action) finds a verified original page and upgrades them to
+/// <see cref="PerceptualHashProvenance.Original" />. <see cref="PerceptualHashProvenance.ThumbnailDerived" />
+/// is reserved for hashes known to be thumbnail-derived, is excluded from perceptual auto-delete,
+/// and has no production writer today.
+/// </para>
+/// <para>
 /// Instead, each candidate's <see cref="FilteredImage.ContentHash" /> is looked up in
 /// <c>ChapterPages</c> for the same library; the original CBZ is opened and the page bytes are read
 /// and MD5-verified against the filter's content hash before the perceptual hash is recomputed.
@@ -176,18 +186,22 @@ public class PerceptualHashMigrationService
     ///     Computes the fingerprints that require the real decoded original page bytes and marks
     ///     their source as verified. Callers must have verified <paramref name="verifiedOriginalBytes" />
     ///     against the filter's content hash. The perceptual hash and the dense luminance descriptor
-    ///     are computed from these same bytes here so they share one provenance.
+    ///     are computed from these same bytes here so they share one provenance. Both are computed
+    ///     into locals first: if either throws, the filter keeps its previous hash, descriptor and
+    ///     provenance untouched (no partial upgrade).
     /// </summary>
     private void ApplyVerifiedOriginalFingerprints(
         FilteredImage filter,
         byte[] verifiedOriginalBytes
     )
     {
-        filter.PerceptualHash = _imageFilterService.CalculatePerceptualHash(verifiedOriginalBytes);
-        filter.PerceptualHashProvenance = PerceptualHashProvenance.Original;
-        filter.DenseDescriptor = DenseDescriptorCodec.Encode(
+        ulong perceptualHash = _imageFilterService.CalculatePerceptualHash(verifiedOriginalBytes);
+        byte[] denseDescriptor = DenseDescriptorCodec.Encode(
             DenseImageDescriptorFactory.CreateFromImageBytes(verifiedOriginalBytes)
         );
+        filter.PerceptualHash = perceptualHash;
+        filter.DenseDescriptor = denseDescriptor;
+        filter.PerceptualHashProvenance = PerceptualHashProvenance.Original;
     }
 
     /// <summary>

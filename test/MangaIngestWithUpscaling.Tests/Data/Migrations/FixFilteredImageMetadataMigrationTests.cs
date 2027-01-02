@@ -98,6 +98,54 @@ public class FixFilteredImageMetadataMigrationTests
                 description: "keep",
                 ct
             );
+            await InsertFilteredImageRowAsync(
+                seed,
+                libraryId,
+                "note-with-space.png",
+                "image/scan from publisher",
+                description: null,
+                ct
+            );
+            await InsertFilteredImageRowAsync(
+                seed,
+                libraryId,
+                "extra-slash.png",
+                "image/png/extra",
+                description: null,
+                ct
+            );
+            await InsertFilteredImageRowAsync(
+                seed,
+                libraryId,
+                "empty-subtype.png",
+                "image/",
+                description: null,
+                ct
+            );
+            await InsertFilteredImageRowAsync(
+                seed,
+                libraryId,
+                "embedded-tab.png",
+                "image/\tpng",
+                description: null,
+                ct
+            );
+            await InsertFilteredImageRowAsync(
+                seed,
+                libraryId,
+                "uppercase.png",
+                "IMAGE/PNG",
+                description: "keep uppercase",
+                ct
+            );
+            await InsertFilteredImageRowAsync(
+                seed,
+                libraryId,
+                "trimmed.png",
+                "\t image/png \r\n",
+                description: "keep trimmed",
+                ct
+            );
         }
 
         await migrator.MigrateAsync(targetMigration: null, ct);
@@ -134,6 +182,32 @@ public class FixFilteredImageMetadataMigrationTests
         FilteredImage genuinePng = rows.Single(f => f.OriginalFileName == "foo.bin");
         Assert.Equal("keep", genuinePng.Description);
         Assert.Equal("image/png", genuinePng.MimeType);
+
+        // Note-like values that merely start with "image/" must be repaired too.
+        FilteredImage spaceNote = rows.Single(f => f.OriginalFileName == "note-with-space.png");
+        Assert.Equal("image/scan from publisher", spaceNote.Description);
+        Assert.Equal("image/png", spaceNote.MimeType);
+
+        FilteredImage extraSlash = rows.Single(f => f.OriginalFileName == "extra-slash.png");
+        Assert.Equal("image/png/extra", extraSlash.Description);
+        Assert.Equal("image/png", extraSlash.MimeType);
+
+        FilteredImage emptySubtype = rows.Single(f => f.OriginalFileName == "empty-subtype.png");
+        Assert.Equal("image/", emptySubtype.Description);
+        Assert.Equal("image/png", emptySubtype.MimeType);
+
+        FilteredImage embeddedTab = rows.Single(f => f.OriginalFileName == "embedded-tab.png");
+        Assert.Equal("image/\tpng", embeddedTab.Description);
+        Assert.Equal("image/png", embeddedTab.MimeType);
+
+        // Valid after trim and case-insensitive prefix check: untouched.
+        FilteredImage uppercase = rows.Single(f => f.OriginalFileName == "uppercase.png");
+        Assert.Equal("keep uppercase", uppercase.Description);
+        Assert.Equal("IMAGE/PNG", uppercase.MimeType);
+
+        FilteredImage trimmed = rows.Single(f => f.OriginalFileName == "trimmed.png");
+        Assert.Equal("keep trimmed", trimmed.Description);
+        Assert.Equal("\t image/png \r\n", trimmed.MimeType);
 
         Assert.All(rows, row =>
             Assert.Equal(PerceptualHashProvenance.LegacyUnknown, row.PerceptualHashProvenance)

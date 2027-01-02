@@ -10,13 +10,28 @@ namespace MangaIngestWithUpscaling.Services.ImageFiltering;
 public class ImageFilterResult
 {
     public int FilteredCount { get; set; }
+
+    /// <summary>
+    /// Entry names matched by a filter during the scan. This is the matched-name list; it can
+    /// contain a name that was not actually removed when a rewrite failed partway, so callers that
+    /// need to map deletions back to database rows must use <see cref="RemovedImageNames" />.
+    /// </summary>
     public List<string> FilteredImageNames { get; set; } = [];
+
+    /// <summary>
+    /// Entry names actually removed from the original archive by the rewrite (a subset of
+    /// <see cref="FilteredImageNames" />, in rewrite order, with one entry per removed archive
+    /// entry). Empty when nothing was removed or the rewrite failed before removal. Deletion of
+    /// <c>ChapterPages</c> rows must follow this list, never the matched-name list alone.
+    /// </summary>
+    public List<string> RemovedImageNames { get; set; } = [];
+
     public List<string> ErrorMessages { get; set; } = [];
 
     /// <summary>
     /// Subset of <see cref="ErrorMessages" /> caused by per-entry decode failures during filter
     /// scanning (as opposed to archive-open or removal failures). When all errors are decode-only,
-    /// entries in <see cref="FilteredImageNames" /> were still removed cleanly from disk.
+    /// entries in <see cref="RemovedImageNames" /> were still removed cleanly from disk.
     /// </summary>
     public List<string> DecodeErrorMessages { get; set; } = [];
 

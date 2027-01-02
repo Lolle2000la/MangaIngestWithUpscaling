@@ -628,6 +628,8 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("ContentHash");
+
                     b.HasIndex("ErrorKind")
                         .HasFilter("\"ErrorKind\" IS NOT NULL");
 

@@ -71,7 +71,7 @@
     <value>フィルターを遡及的に適用</value>
   </data>
   <data name="Button_UpdateFilterFingerprints" xml:space="preserve">
-    <value>フィルターのフィンガープリントを更新</value>
+    <value>全フィルターのフィンガープリントを更新</value>
   </data>
   <data name="Text_FilteredImagesCount" xml:space="preserve">
     <value>{0}</value>

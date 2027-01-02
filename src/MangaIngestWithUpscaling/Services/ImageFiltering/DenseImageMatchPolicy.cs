@@ -5,7 +5,9 @@ namespace MangaIngestWithUpscaling.Services.ImageFiltering;
 
 /// <summary>
 /// Result of the full dense luminance gate for one page/filter pair. The scores are populated only
-/// for the metrics evaluated on the selected branch; unused metrics stay 0.
+/// for the metrics evaluated on the selected branch; unused metrics stay 0. The ordinary branch
+/// short-circuits: once the global NCC or the tile median fails its gate, later metrics
+/// (gradients, and for the tile gate any further tile work) are not computed and stay 0.
 /// </summary>
 /// <param name="IsMatch">Whether the selected branch accepted the pair.</param>
 /// <param name="Reason">Branch and rule that decided the result (for logging and tests).</param>
@@ -431,12 +433,24 @@ public static class DenseImageMatchPolicy
             filter.Luma512,
             filter.Luma512Stats
         );
+        if (global < GlobalNcc512Threshold)
+        {
+            result = new DenseMatchResult(false, "OrdinaryRejected", global, 0, 0, 0, 0);
+            return false;
+        }
+
         double tile = DenseImageMetrics.TileNccMedian(
             page.Luma512,
             page.TileStats,
             filter.Luma512,
             filter.TileStats
         );
+        if (tile < TileNccMedianThreshold)
+        {
+            result = new DenseMatchResult(false, "OrdinaryRejected", global, tile, 0, 0, 0);
+            return false;
+        }
+
         var pageGradient = page.Gradient;
         var filterGradient = filter.Gradient;
         double gradient = DenseImageMetrics.GradientCosine(

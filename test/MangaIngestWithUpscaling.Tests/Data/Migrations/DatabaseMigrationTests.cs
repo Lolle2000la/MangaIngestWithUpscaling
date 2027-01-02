@@ -113,6 +113,30 @@ public class DatabaseMigrationTests
         );
     }
 
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task Migrate_OnFreshDatabase_CreatesTheChapterPageContentHashIndex()
+    {
+        await using TestDatabase database = TestDatabaseFactory.Create();
+        await using ApplicationDbContext context = await database.CreateContextAsync(
+            ensureSchema: false,
+            TestContext.Current.CancellationToken
+        );
+
+        await context.Database.MigrateAsync(TestContext.Current.CancellationToken);
+
+        Dictionary<string, string> definitions = await GetIndexDefinitionsAsync(
+            context,
+            "ChapterPages"
+        );
+        Assert.Contains("IX_ChapterPages_ContentHash", definitions.Keys);
+        Assert.Contains(
+            "ContentHash",
+            definitions["IX_ChapterPages_ContentHash"],
+            StringComparison.OrdinalIgnoreCase
+        );
+    }
+
     private static async Task<HashSet<string>> GetTableNamesAsync(ApplicationDbContext context)
     {
         string sql = IsPostgres(context)

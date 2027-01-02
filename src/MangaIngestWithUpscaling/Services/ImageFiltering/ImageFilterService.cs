@@ -98,9 +98,12 @@ public class ImageFilterService : IImageFilterService
             return result; // No filters to apply
         }
 
-        // Decode/prepare usable dense filter descriptors once per call, never per archive entry.
+        // Decode/prepare usable dense filter descriptors and perceptual eligibility once per call,
+        // never per archive entry.
         IReadOnlyList<PreparedDenseFilter> denseFilters =
             DenseImageMatchPolicy.PrepareUsableDenseFilters(filterList, _logger);
+        IReadOnlyList<PreparedPerceptualFilter> perceptualFilters =
+            ImageFilterMatchPolicy.PreparePerceptualFilters(filterList);
 
         try
         {
@@ -142,10 +145,11 @@ public class ImageFilterService : IImageFilterService
                         );
 
                         // Check if this image matches any filter
-                        var matchingFilter = await FindMatchingFilterAsync(
+                        FilteredImage? matchingFilter = FindMatchingFilter(
                             imageBytes,
                             entry.FullName,
                             filterList,
+                            perceptualFilters,
                             denseFilters
                         );
 
@@ -587,6 +591,9 @@ public class ImageFilterService : IImageFilterService
                     _logger
                 );
             result.FilteredCount += originalOutcome.Removed.Count;
+            // Only the entries actually removed from the archive may later map to ChapterPage
+            // rows; the matched-but-missing names stay out of this list.
+            result.RemovedImageNames.AddRange(originalOutcome.Removed);
         }
         catch (Exception ex)
         {
@@ -1777,10 +1784,11 @@ public class ImageFilterService : IImageFilterService
         return subtype.Length > 0 && !subtype.Contains('/');
     }
 
-    private Task<FilteredImage?> FindMatchingFilterAsync(
+    private FilteredImage? FindMatchingFilter(
         byte[] imageBytes,
         string imageName,
         List<FilteredImage> filters,
+        IReadOnlyList<PreparedPerceptualFilter> perceptualFilters,
         IReadOnlyList<PreparedDenseFilter> denseFilters
     )
     {
@@ -1794,158 +1802,251 @@ public class ImageFilterService : IImageFilterService
                 imageName,
                 contentHash
             );
-            return Task.FromResult<FilteredImage?>(exactMatch);
+            return exactMatch;
         }
 
-        // If no exact match, try perceptual hash matching for visually similar images
-        var perceptualHash = CalculatePerceptualHash(imageBytes);
-        bool? pageIsEmpty = null;
-
-        foreach (var filter in filters)
+        // Decode the entry once, lazily, only after an exact MD5 miss. The pHash, the Empty
+        // check and the dense descriptor all reuse this image so an entry is decoded once, not
+        // two or three times. Anything decoded here is disposed when this method returns; a
+        // decode failure propagates to the per-entry catch as before.
+        Image? decoded = null;
+        byte[]? pageCoarse = null;
+        Image GetDecoded()
         {
-            if (
-                ImageFilterMatchPolicy.TryMatchPerceptualHash(
-                    perceptualHash,
-                    filter,
-                    out int distance
-                )
-            )
+            if (decoded is null)
             {
-                pageIsEmpty ??=
-                    DenseImageDescriptorFactory.ClassifyImageBytes(imageBytes)
-                    == DenseImageClass.Empty;
-                if (pageIsEmpty.Value)
-                {
-                    // A blank/information-free page must never be perceptually auto-deleted;
-                    // only its exact MD5 match (checked above) may remove it. A flat image can
-                    // still produce a popcount-32 pHash that collides across unrelated blanks.
-                    _logger.LogDebug(
-                        "Skipping perceptual hash match for {ImageName} against filter {FilterFileName}: page is information-free (Empty); only exact MD5 may remove it",
-                        imageName,
-                        filter.OriginalFileName
-                    );
-                    return Task.FromResult<FilteredImage?>(null);
-                }
-
-                ulong filterHash = filter.PerceptualHash!.Value;
-                var similarity = CalculateImageSimilarity(perceptualHash, filterHash);
-                _logger.LogInformation(
-                    "Found perceptual hash match for {ImageName}: distance={Distance}, similarity={Similarity:F1}%, filter={FilterFileName}",
-                    imageName,
-                    distance,
-                    similarity,
-                    filter.OriginalFileName
-                );
-                return Task.FromResult<FilteredImage?>(filter);
+                decoded = Image.NewFromBuffer(imageBytes);
             }
 
-            if (!filter.PerceptualHash.HasValue)
-            {
-                continue;
-            }
-
-            if (filter.PerceptualHashProvenance == PerceptualHashProvenance.ThumbnailDerived)
-            {
-                _logger.LogDebug(
-                    "Skipping perceptual hash match for {ImageName} against filter {FilterFileName}: hash was derived from the lossy thumbnail and is not reliable (provenance={Provenance})",
-                    imageName,
-                    filter.OriginalFileName,
-                    filter.PerceptualHashProvenance
-                );
-                continue;
-            }
-
-            ulong unrelatedFilterHash = filter.PerceptualHash.Value;
-            if (
-                !ImageFilterMatchPolicy.IsUsablePerceptualHash(perceptualHash)
-                || !ImageFilterMatchPolicy.IsUsablePerceptualHash(unrelatedFilterHash)
-            )
-            {
-                _logger.LogDebug(
-                    "Skipping perceptual hash match for {ImageName} against filter {FilterFileName}: degenerate hash (pagePopcount={PagePopcount}, filterPopcount={FilterPopcount})",
-                    imageName,
-                    filter.OriginalFileName,
-                    System.Numerics.BitOperations.PopCount(perceptualHash),
-                    System.Numerics.BitOperations.PopCount(unrelatedFilterHash)
-                );
-            }
-            else if (distance <= NearMatchLogMaxHammingDistance)
-            {
-                _logger.LogDebug(
-                    "Near perceptual match for {ImageName}: distance={Distance}, filter={FilterFileName} (threshold: {Threshold})",
-                    imageName,
-                    distance,
-                    filter.OriginalFileName,
-                    ImageFilterMatchPolicy.MaxPerceptualHashHammingDistance
-                );
-            }
+            return decoded;
         }
 
-        // If no exact or perceptual hash match, verify against usable dense filter descriptors.
-        // The page descriptor is computed at most once per entry and only here, when needed.
-        if (denseFilters.Count > 0)
+        byte[] GetPageCoarse()
         {
-            DenseImageDescriptor pageDescriptor = DenseImageDescriptorFactory.CreateFromImageBytes(
-                imageBytes
-            );
-            if (pageDescriptor.Class == DenseImageClass.Empty)
+            if (pageCoarse is null)
             {
-                _logger.LogDebug(
-                    "Skipping dense filter matching for {ImageName}: page is information-free (Empty); only exact MD5 may remove it",
-                    imageName
-                );
+                pageCoarse = DenseImageDescriptorFactory.CreateCoarseDescriptor(GetDecoded());
             }
-            else
+
+            return pageCoarse;
+        }
+
+        DenseImageClass GetPageClass() =>
+            CoarseDescriptorCodec.TryReadHeader(GetPageCoarse().AsSpan(), out DenseImageClass cls)
+                ? cls
+                : DenseImageClass.Ordinary;
+
+        try
+        {
+            ulong perceptualHash;
+            try
             {
-                var preparedPage = new PreparedDenseDescriptor(pageDescriptor);
-                foreach (PreparedDenseFilter denseFilter in denseFilters)
-                {
-                    if (
-                        DenseImageMatchPolicy.TryMatchDense(
-                            preparedPage,
-                            denseFilter.Descriptor,
-                            out DenseMatchResult match
-                        )
+                perceptualHash = _perceptualHasher.Hash(GetDecoded(), _logger);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Error calculating perceptual hash");
+                throw;
+            }
+
+            bool? pageIsEmpty = null;
+
+            foreach (PreparedPerceptualFilter prepared in perceptualFilters)
+            {
+                FilteredImage filter = prepared.Filter;
+                if (
+                    ImageFilterMatchPolicy.TryMatchPerceptualHash(
+                        perceptualHash,
+                        prepared,
+                        out int distance
                     )
+                )
+                {
+                    pageIsEmpty ??= GetPageClass() == DenseImageClass.Empty;
+                    if (pageIsEmpty.Value)
                     {
-                        _logger.LogInformation(
-                            "Found dense luminance match for {ImageName}: reason={Reason}, ncc512={GlobalNcc:F4}, tileNcc={TileNcc:F4}, grad={Gradient:F4}, cropNcc={CropNcc:F4}, collapse32={CollapseNcc:F4}, pageClass={PageClass}, filterClass={FilterClass}, filter={FilterFileName}",
+                        // A blank/information-free page must never be perceptually auto-deleted;
+                        // only its exact MD5 match (checked above) may remove it. A flat image can
+                        // still produce a popcount-32 pHash that collides across unrelated blanks.
+                        _logger.LogDebug(
+                            "Skipping perceptual hash match for {ImageName} against filter {FilterFileName}: page is information-free (Empty); only exact MD5 may remove it",
                             imageName,
-                            match.Reason,
-                            match.GlobalNcc512,
-                            match.TileNccMedian,
-                            match.GradientCosine,
-                            match.CropNcc,
-                            match.Collapse32Ncc,
-                            pageDescriptor.Class,
-                            denseFilter.Descriptor.Class,
-                            denseFilter.Filter.OriginalFileName
+                            filter.OriginalFileName
                         );
-                        return Task.FromResult<FilteredImage?>(denseFilter.Filter);
+                        return null;
                     }
 
-                    _logger.LogDebug(
-                        "Dense luminance mismatch for {ImageName} against filter {FilterFileName}: reason={Reason}, ncc512={GlobalNcc:F4}, tileNcc={TileNcc:F4}, grad={Gradient:F4}, cropNcc={CropNcc:F4}, collapse32={CollapseNcc:F4}",
+                    ulong filterHash = prepared.FilterHash!.Value;
+                    var similarity = CalculateImageSimilarity(perceptualHash, filterHash);
+                    _logger.LogInformation(
+                        "Found perceptual hash match for {ImageName}: distance={Distance}, similarity={Similarity:F1}%, filter={FilterFileName}",
                         imageName,
-                        denseFilter.Filter.OriginalFileName,
-                        match.Reason,
-                        match.GlobalNcc512,
-                        match.TileNccMedian,
-                        match.GradientCosine,
-                        match.CropNcc,
-                        match.Collapse32Ncc
+                        distance,
+                        similarity,
+                        filter.OriginalFileName
                     );
+                    return filter;
+                }
+
+                if (prepared.FilterHash is not ulong unrelatedFilterHash)
+                {
+                    continue;
+                }
+
+                if (filter.PerceptualHashProvenance == PerceptualHashProvenance.ThumbnailDerived)
+                {
+                    if (_logger.IsEnabled(LogLevel.Debug))
+                    {
+                        _logger.LogDebug(
+                            "Skipping perceptual hash match for {ImageName} against filter {FilterFileName}: hash was derived from the lossy thumbnail and is not reliable (provenance={Provenance})",
+                            imageName,
+                            filter.OriginalFileName,
+                            filter.PerceptualHashProvenance
+                        );
+                    }
+                    continue;
+                }
+
+                if (_logger.IsEnabled(LogLevel.Debug))
+                {
+                    if (
+                        !ImageFilterMatchPolicy.IsUsablePerceptualHash(perceptualHash)
+                        || !prepared.IsHashUsable
+                    )
+                    {
+                        _logger.LogDebug(
+                            "Skipping perceptual hash match for {ImageName} against filter {FilterFileName}: degenerate hash (pagePopcount={PagePopcount}, filterPopcount={FilterPopcount})",
+                            imageName,
+                            filter.OriginalFileName,
+                            System.Numerics.BitOperations.PopCount(perceptualHash),
+                            System.Numerics.BitOperations.PopCount(unrelatedFilterHash)
+                        );
+                    }
+                    else if (distance <= NearMatchLogMaxHammingDistance)
+                    {
+                        _logger.LogDebug(
+                            "Near perceptual match for {ImageName}: distance={Distance}, filter={FilterFileName} (threshold: {Threshold})",
+                            imageName,
+                            distance,
+                            filter.OriginalFileName,
+                            ImageFilterMatchPolicy.MaxPerceptualHashHammingDistance
+                        );
+                    }
                 }
             }
-        }
 
-        _logger.LogDebug(
-            "No matching filter found for {ImageName} (content hash: {ContentHash}, perceptual hash: {PerceptualHash})",
-            imageName,
-            contentHash,
-            perceptualHash
-        );
-        return Task.FromResult<FilteredImage?>(null);
+            // If no exact or perceptual hash match, verify against usable dense filter descriptors.
+            // The coarse screen runs first on the same decoded image so the expensive 512/crop
+            // grids are only built when at least one filter passes the screen.
+            if (denseFilters.Count > 0)
+            {
+                byte[] pageCoarseBlob = GetPageCoarse();
+                if (
+                    !CoarseDescriptorCodec.TryReadHeader(
+                        pageCoarseBlob.AsSpan(),
+                        out DenseImageClass pageClass
+                    )
+                )
+                {
+                    _logger.LogDebug(
+                        "Skipping dense filter matching for {ImageName}: page coarse descriptor is unreadable",
+                        imageName
+                    );
+                }
+                else if (pageClass == DenseImageClass.Empty)
+                {
+                    _logger.LogDebug(
+                        "Skipping dense filter matching for {ImageName}: page is information-free (Empty); only exact MD5 may remove it",
+                        imageName
+                    );
+                }
+                else
+                {
+                    ReadOnlySpan<byte> pageCoarse16 = pageCoarseBlob.AsSpan(
+                        CoarseDescriptorCodec.HeaderLength,
+                        CoarseDescriptorCodec.Grid16Length
+                    );
+                    ByteGridStats pageStats = DenseImageMetrics.ComputeByteStats(pageCoarse16);
+                    var candidateFilters = new List<PreparedDenseFilter>();
+                    foreach (PreparedDenseFilter denseFilter in denseFilters)
+                    {
+                        if (
+                            DenseImageMatchPolicy.IsCoarseCandidate(
+                                pageClass,
+                                pageCoarse16,
+                                pageStats,
+                                denseFilter.Descriptor.Class,
+                                denseFilter.Descriptor.Coarse16Normalized,
+                                out _
+                            )
+                        )
+                        {
+                            candidateFilters.Add(denseFilter);
+                        }
+                    }
+
+                    if (candidateFilters.Count > 0)
+                    {
+                        DenseImageDescriptor pageDescriptor =
+                            DenseImageDescriptorFactory.CreateFromImage(GetDecoded());
+                        var preparedPage = new PreparedDenseDescriptor(pageDescriptor);
+                        foreach (PreparedDenseFilter denseFilter in candidateFilters)
+                        {
+                            if (
+                                DenseImageMatchPolicy.TryMatchDense(
+                                    preparedPage,
+                                    denseFilter.Descriptor,
+                                    out DenseMatchResult match
+                                )
+                            )
+                            {
+                                _logger.LogInformation(
+                                    "Found dense luminance match for {ImageName}: reason={Reason}, ncc512={GlobalNcc:F4}, tileNcc={TileNcc:F4}, grad={Gradient:F4}, cropNcc={CropNcc:F4}, collapse32={CollapseNcc:F4}, pageClass={PageClass}, filterClass={FilterClass}, filter={FilterFileName}",
+                                    imageName,
+                                    match.Reason,
+                                    match.GlobalNcc512,
+                                    match.TileNccMedian,
+                                    match.GradientCosine,
+                                    match.CropNcc,
+                                    match.Collapse32Ncc,
+                                    pageDescriptor.Class,
+                                    denseFilter.Descriptor.Class,
+                                    denseFilter.Filter.OriginalFileName
+                                );
+                                return denseFilter.Filter;
+                            }
+
+                            if (_logger.IsEnabled(LogLevel.Debug))
+                            {
+                                _logger.LogDebug(
+                                    "Dense luminance mismatch for {ImageName} against filter {FilterFileName}: reason={Reason}, ncc512={GlobalNcc:F4}, tileNcc={TileNcc:F4}, grad={Gradient:F4}, cropNcc={CropNcc:F4}, collapse32={CollapseNcc:F4}",
+                                    imageName,
+                                    denseFilter.Filter.OriginalFileName,
+                                    match.Reason,
+                                    match.GlobalNcc512,
+                                    match.TileNccMedian,
+                                    match.GradientCosine,
+                                    match.CropNcc,
+                                    match.Collapse32Ncc
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            _logger.LogDebug(
+                "No matching filter found for {ImageName} (content hash: {ContentHash}, perceptual hash: {PerceptualHash})",
+                imageName,
+                contentHash,
+                perceptualHash
+            );
+            return null;
+        }
+        finally
+        {
+            decoded?.Dispose();
+        }
     }
 
     private static string? GetMimeTypeFromExtension(string extension)

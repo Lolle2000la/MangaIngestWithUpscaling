@@ -4,8 +4,9 @@ namespace MangaIngestWithUpscaling.Services.BackgroundTaskQueue.Tasks;
 
 /// <summary>
 /// Background task to upgrade existing filtered images to perceptual hashes computed from a
-/// verified original page. Filters without a verified original source are left unchanged; the
-/// lossy thumbnail is never hashed.
+/// verified original page. The task is global: it scans the filters of every library, not only
+/// the library from whose page it was enqueued. Filters without a verified original source are
+/// left unchanged; the lossy thumbnail is never hashed.
 /// </summary>
 public class UpdatePerceptualHashesTask : BaseTask
 {

@@ -29,6 +29,9 @@ public class ApplyImageFiltersTask : BaseTask
     /// <summary>Upper bound on concurrent chapter filter workers.</summary>
     internal const int MaxChapterConcurrency = 8;
 
+    /// <summary>Keyset batch size for streaming <c>ChapterPages.CoarseDescriptor</c> rows.</summary>
+    internal const int DenseScreenBatchSize = 2048;
+
     public int LibraryId { get; set; }
     public string LibraryName { get; set; } = string.Empty;
 
@@ -104,6 +107,8 @@ public class ApplyImageFiltersTask : BaseTask
         string?[] originalLibraryRoots = [library.NotUpscaledLibraryPath];
         string?[] upscaledLibraryRoots = [library.UpscaledLibraryPath];
         FilteredImage[] libraryFilters = library.FilteredImages.ToArray();
+        IReadOnlyList<PreparedPerceptualFilter> perceptualFilters =
+            ImageFilterMatchPolicy.PreparePerceptualFilters(libraryFilters);
         var libraryFilterSet = new HashSet<FilteredImage>(
             libraryFilters,
             ReferenceEqualityComparer.Instance
@@ -300,7 +305,8 @@ public class ApplyImageFiltersTask : BaseTask
                                 chapterPages,
                                 libraryFilters,
                                 logger,
-                                knownEmptyPageIds
+                                knownEmptyPageIds,
+                                perceptualFilters
                             );
                             if (
                                 denseScreen is not null
@@ -493,7 +499,8 @@ public class ApplyImageFiltersTask : BaseTask
         string? EntryName,
         ulong? PerceptualHash,
         string? ContentHash,
-        ChapterPageErrorKind? ErrorKind = null
+        ChapterPageErrorKind? ErrorKind = null,
+        int PageIndex = 0
     );
 
     private static async Task<
@@ -513,7 +520,8 @@ public class ApplyImageFiltersTask : BaseTask
                 p.EntryName,
                 p.PerceptualHash,
                 p.ContentHash,
-                p.ErrorKind
+                p.ErrorKind,
+                p.PageIndex
             ))
             .ToListAsync(cancellationToken);
 
@@ -524,9 +532,11 @@ public class ApplyImageFiltersTask : BaseTask
         IReadOnlyCollection<ChapterPageHashProjection> chapterPages,
         IReadOnlyCollection<FilteredImage> filters,
         ILogger? logger = null,
-        IReadOnlySet<int>? knownEmptyPageIds = null
+        IReadOnlySet<int>? knownEmptyPageIds = null,
+        IReadOnlyList<PreparedPerceptualFilter>? preparedFilters = null
     )
     {
+        preparedFilters ??= ImageFilterMatchPolicy.PreparePerceptualFilters(filters);
         var matched = new List<int>();
         foreach (ChapterPageHashProjection page in chapterPages)
         {
@@ -556,12 +566,13 @@ public class ApplyImageFiltersTask : BaseTask
             )
             {
                 ulong pageHash = page.PerceptualHash.Value;
-                foreach (FilteredImage filter in filters)
+                foreach (PreparedPerceptualFilter prepared in preparedFilters)
                 {
+                    FilteredImage filter = prepared.Filter;
                     if (
                         ImageFilterMatchPolicy.TryMatchPerceptualHash(
                             pageHash,
-                            filter,
+                            prepared,
                             out int distance
                         )
                     )
@@ -577,7 +588,7 @@ public class ApplyImageFiltersTask : BaseTask
                         break;
                     }
 
-                    if (!filter.PerceptualHash.HasValue)
+                    if (prepared.FilterHash is not ulong filterHash)
                     {
                         continue;
                     }
@@ -596,10 +607,9 @@ public class ApplyImageFiltersTask : BaseTask
                         continue;
                     }
 
-                    ulong filterHash = filter.PerceptualHash.Value;
                     if (
                         !ImageFilterMatchPolicy.IsUsablePerceptualHash(pageHash)
-                        || !ImageFilterMatchPolicy.IsUsablePerceptualHash(filterHash)
+                        || !prepared.IsHashUsable
                     )
                     {
                         logger?.LogDebug(
@@ -648,12 +658,15 @@ public class ApplyImageFiltersTask : BaseTask
     }
 
     /// <summary>
-    /// Maps the entries actually removed by the archive scan to their <see cref="ChapterPage" />
-    /// ids. Falls back to the screened candidates only when the scan result carries no removed
-    /// entry names (legacy/mocked caller). When removed names exist but map to no named row, only
-    /// candidate rows that are legacy rows without an <see cref="ChapterPageHashProjection.EntryName" />
-    /// are returned (possibly none), so a coarse-screen false positive can never delete a named row
-    /// for a page that was not actually removed.
+    /// Maps the entries actually removed from the original archive (<see
+    /// cref="ImageFilterResult.RemovedImageNames" />) to their <see cref="ChapterPage" /> ids.
+    /// Fails closed (returns no ids) when nothing was removed or the removed-name list is empty,
+    /// because the coarse-screen candidate list is only a proposal and must never be deleted on
+    /// its own. Removed names are matched with multiplicity and in page order, so duplicate entry
+    /// names delete at most as many rows as were actually removed (the lowest PageIndex/Id rows).
+    /// Any removed occurrences still unmapped may map onto unnamed candidate rows (legacy rows
+    /// without an EntryName), ordered by PageIndex then Id, capped at the remaining count; named
+    /// rows are never deleted for a matched-but-missing name.
     /// </summary>
     internal static List<int> ResolveRemovedPageIds(
         IReadOnlyCollection<ChapterPageHashProjection> chapterPages,
@@ -661,33 +674,80 @@ public class ApplyImageFiltersTask : BaseTask
         IReadOnlyCollection<int> candidateMatchedPageIds
     )
     {
-        if (result.FilteredImageNames.Count == 0)
+        if (result.FilteredCount == 0 || result.RemovedImageNames.Count == 0)
         {
-            return candidateMatchedPageIds.ToList();
+            return [];
         }
 
-        var removedNames = new HashSet<string>(
-            result.FilteredImageNames.Select(n => n.Replace('\\', '/')),
+        var removedCounts = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (string name in result.RemovedImageNames)
+        {
+            string normalized = name.Replace('\\', '/');
+            removedCounts[normalized] = removedCounts.GetValueOrDefault(normalized) + 1;
+        }
+
+        var rowsByName = new Dictionary<string, List<ChapterPageHashProjection>>(
             StringComparer.Ordinal
         );
-        List<int> mapped = chapterPages
-            .Where(p =>
-                p.EntryName is not null && removedNames.Contains(p.EntryName.Replace('\\', '/'))
-            )
-            .Select(p => p.Id)
-            .ToList();
-        if (mapped.Count > 0)
+        foreach (ChapterPageHashProjection page in chapterPages)
         {
-            return mapped;
+            if (page.EntryName is null)
+            {
+                continue;
+            }
+
+            string normalized = page.EntryName.Replace('\\', '/');
+            if (!rowsByName.TryGetValue(normalized, out List<ChapterPageHashProjection>? rows))
+            {
+                rows = [];
+                rowsByName[normalized] = rows;
+            }
+
+            rows.Add(page);
         }
 
-        // Legacy rows without EntryName cannot be mapped by name; restrict the fallback to those
-        // unnamed candidate rows rather than every candidate in the chapter.
-        var candidates = new HashSet<int>(candidateMatchedPageIds);
-        return chapterPages
-            .Where(p => p.EntryName is null && candidates.Contains(p.Id))
-            .Select(p => p.Id)
-            .ToList();
+        var mapped = new List<int>();
+        int unmappedRemovals = 0;
+        foreach ((string name, int removedCount) in removedCounts)
+        {
+            if (!rowsByName.TryGetValue(name, out List<ChapterPageHashProjection>? rows))
+            {
+                unmappedRemovals += removedCount;
+                continue;
+            }
+
+            foreach (
+                ChapterPageHashProjection row in rows.OrderBy(p => p.PageIndex)
+                    .ThenBy(p => p.Id)
+                    .Take(removedCount)
+            )
+            {
+                mapped.Add(row.Id);
+            }
+
+            if (removedCount > rows.Count)
+            {
+                unmappedRemovals += removedCount - rows.Count;
+            }
+        }
+
+        if (unmappedRemovals > 0)
+        {
+            // Legacy rows without EntryName cannot be mapped by name; restrict the fallback to
+            // unnamed candidate rows and cap it at the number of removed occurrences still
+            // unaccounted for.
+            var candidates = new HashSet<int>(candidateMatchedPageIds);
+            mapped.AddRange(
+                chapterPages
+                    .Where(p => p.EntryName is null && candidates.Contains(p.Id))
+                    .OrderBy(p => p.PageIndex)
+                    .ThenBy(p => p.Id)
+                    .Take(unmappedRemovals)
+                    .Select(p => p.Id)
+            );
+        }
+
+        return mapped;
     }
 
     /// <summary>
@@ -725,44 +785,30 @@ public class ApplyImageFiltersTask : BaseTask
         }
 
         // Broken (error-kind) pages legitimately have no descriptor and are excluded from indexing
-        // completeness checks, so they must not inflate the missing-descriptor warning.
-        int missingCoarseCount = await dbContext
-            .ChapterPages.AsNoTracking()
-            .CountAsync(
-                p =>
-                    p.Chapter.Manga.LibraryId == libraryId
-                    && p.CoarseDescriptor == null
-                    && p.ErrorKind == null,
-                cancellationToken
-            );
-        if (missingCoarseCount > 0)
+        // completeness checks, so they must not inflate the missing-descriptor warning. The count
+        // is folded into the single keyset pass below instead of costing a whole-library CountAsync.
+        int missingCoarseCount = 0;
+        ParallelOptions parallelOptions = new()
         {
-            logger.LogWarning(
-                "{MissingCount} indexed chapter pages have no coarse dense descriptor; run the library integrity scan/re-index to enable dense filter screening for them ({DenseFilterCount} usable dense filters are configured)",
-                missingCoarseCount,
-                denseFilters.Count
-            );
-        }
+            CancellationToken = cancellationToken,
+            MaxDegreeOfParallelism = ResolveChapterConcurrency(Environment.ProcessorCount),
+        };
 
-        const int BatchSize = 2048;
         int lastId = 0;
         while (true)
         {
             var batch = await dbContext
                 .ChapterPages.AsNoTracking()
-                .Where(p =>
-                    p.Chapter.Manga.LibraryId == libraryId
-                    && p.CoarseDescriptor != null
-                    && p.Id > lastId
-                )
+                .Where(p => p.Chapter.Manga.LibraryId == libraryId && p.Id > lastId)
                 .OrderBy(p => p.Id)
                 .Select(p => new
                 {
                     p.Id,
                     p.ChapterId,
                     p.CoarseDescriptor,
+                    p.ErrorKind,
                 })
-                .Take(BatchSize)
+                .Take(DenseScreenBatchSize)
                 .ToListAsync(cancellationToken);
 
             if (batch.Count == 0)
@@ -770,41 +816,39 @@ public class ApplyImageFiltersTask : BaseTask
                 break;
             }
 
-            foreach (var row in batch)
+            // Per-row screen state: 0 = skipped (null/unreadable descriptor), 1 = Empty page,
+            // 2 = coarse candidate. The whole batch is in memory, so rows can be screened in
+            // parallel without touching the DbContext; the dictionaries are merged sequentially.
+            int count = batch.Count;
+            byte[] states = new byte[count];
+            Parallel.For(0, count, parallelOptions, index =>
             {
-                lastId = row.Id;
-                if (
-                    !CoarseDescriptorCodec.TryParse(
-                        row.CoarseDescriptor,
-                        out DenseImageClass pageClass,
-                        out byte[]? grid16
-                    ) || grid16 is null
-                )
+                var row = batch[index];
+                if (row.CoarseDescriptor is null)
+                {
+                    return;
+                }
+
+                ReadOnlySpan<byte> blob = row.CoarseDescriptor;
+                if (!CoarseDescriptorCodec.TryReadHeader(blob, out DenseImageClass pageClass))
                 {
                     logger.LogDebug(
                         "Skipping chapter page {PageId}: unsupported or corrupt coarse dense descriptor.",
                         row.Id
                     );
-                    continue;
+                    return;
                 }
 
                 if (pageClass == DenseImageClass.Empty)
                 {
-                    if (
-                        !emptyPagesByChapter.TryGetValue(
-                            row.ChapterId,
-                            out HashSet<int>? chapterEmptyIds
-                        )
-                    )
-                    {
-                        chapterEmptyIds = [];
-                        emptyPagesByChapter[row.ChapterId] = chapterEmptyIds;
-                    }
-
-                    chapterEmptyIds.Add(row.Id);
-                    continue;
+                    states[index] = 1;
+                    return;
                 }
 
+                ReadOnlySpan<byte> grid16 = blob.Slice(
+                    CoarseDescriptorCodec.HeaderLength,
+                    CoarseDescriptorCodec.Grid16Length
+                );
                 ByteGridStats pageStats = DenseImageMetrics.ComputeByteStats(grid16);
                 foreach (PreparedCoarseFilter filter in denseFilters)
                 {
@@ -819,22 +863,67 @@ public class ApplyImageFiltersTask : BaseTask
                         )
                     )
                     {
-                        if (
-                            !candidatesByChapter.TryGetValue(
-                                row.ChapterId,
-                                out HashSet<int>? chapterCandidateIds
-                            )
-                        )
-                        {
-                            chapterCandidateIds = [];
-                            candidatesByChapter[row.ChapterId] = chapterCandidateIds;
-                        }
-
-                        chapterCandidateIds.Add(row.Id);
-                        break;
+                        states[index] = 2;
+                        return;
                     }
                 }
+            });
+
+            for (int index = 0; index < count; index++)
+            {
+                var row = batch[index];
+                lastId = row.Id;
+                if (row.CoarseDescriptor is null)
+                {
+                    if (row.ErrorKind is null)
+                    {
+                        missingCoarseCount++;
+                    }
+
+                    continue;
+                }
+
+                byte state = states[index];
+                if (state == 1)
+                {
+                    if (
+                        !emptyPagesByChapter.TryGetValue(
+                            row.ChapterId,
+                            out HashSet<int>? chapterEmptyIds
+                        )
+                    )
+                    {
+                        chapterEmptyIds = [];
+                        emptyPagesByChapter[row.ChapterId] = chapterEmptyIds;
+                    }
+
+                    chapterEmptyIds.Add(row.Id);
+                }
+                else if (state == 2)
+                {
+                    if (
+                        !candidatesByChapter.TryGetValue(
+                            row.ChapterId,
+                            out HashSet<int>? chapterCandidateIds
+                        )
+                    )
+                    {
+                        chapterCandidateIds = [];
+                        candidatesByChapter[row.ChapterId] = chapterCandidateIds;
+                    }
+
+                    chapterCandidateIds.Add(row.Id);
+                }
             }
+        }
+
+        if (missingCoarseCount > 0)
+        {
+            logger.LogWarning(
+                "{MissingCount} indexed chapter pages have no coarse dense descriptor; run the library integrity scan/re-index to enable dense filter screening for them ({DenseFilterCount} usable dense filters are configured)",
+                missingCoarseCount,
+                denseFilters.Count
+            );
         }
 
         return screenResult;

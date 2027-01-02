@@ -21,7 +21,10 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
             // Legacy rows stored free-text human notes in MimeType instead of a MIME type. Move
             // the note into Description (preserving an existing Description) and then restore a
             // real MIME type from the original filename extension. Both statements use the same
-            // predicate, and the MimeType column is only rewritten after the note was copied.
+            // predicate, which mirrors ImageFilterService.IsPlausibleImageMimeType: the trimmed
+            // value must start with "image/" (case-insensitive), contain no whitespace, have
+            // exactly one '/' and a non-empty subtype. The MimeType column is only rewritten
+            // after the note was copied.
             migrationBuilder.Sql(
                 """
                 UPDATE "FilteredImages"
@@ -29,8 +32,11 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                     WHEN "Description" IS NULL OR TRIM("Description") = '' THEN "MimeType"
                     ELSE "Description" || ' — ' || "MimeType"
                 END
-                WHERE "MimeType" IS NOT NULL AND TRIM("MimeType") <> ''
-                  AND LOWER("MimeType") NOT LIKE 'image/%';
+                WHERE "MimeType" IS NOT NULL
+                  AND BTRIM("MimeType", E' \t\r\n\f' || CHR(11)) <> ''
+                  AND NOT (
+                      BTRIM("MimeType", E' \t\r\n\f' || CHR(11)) ~* '^image/[^/[:space:]]+$'
+                  );
                 """
             );
 
@@ -50,8 +56,11 @@ namespace MangaIngestWithUpscaling.Data.Postgres.Migrations
                     WHEN LOWER("OriginalFileName") LIKE '%.avif' THEN 'image/avif'
                     ELSE NULL
                 END
-                WHERE "MimeType" IS NOT NULL AND TRIM("MimeType") <> ''
-                  AND LOWER("MimeType") NOT LIKE 'image/%';
+                WHERE "MimeType" IS NOT NULL
+                  AND BTRIM("MimeType", E' \t\r\n\f' || CHR(11)) <> ''
+                  AND NOT (
+                      BTRIM("MimeType", E' \t\r\n\f' || CHR(11)) ~* '^image/[^/[:space:]]+$'
+                  );
                 """
             );
         }

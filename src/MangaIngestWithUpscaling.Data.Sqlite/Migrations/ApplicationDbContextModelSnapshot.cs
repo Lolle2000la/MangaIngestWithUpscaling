@@ -607,6 +607,8 @@ namespace MangaIngestWithUpscaling.Data.Sqlite.Migrations
 
                     b.HasKey("Id");
 
+                    b.HasIndex("ContentHash");
+
                     b.HasIndex("ErrorKind")
                         .HasFilter("\"ErrorKind\" IS NOT NULL");
 

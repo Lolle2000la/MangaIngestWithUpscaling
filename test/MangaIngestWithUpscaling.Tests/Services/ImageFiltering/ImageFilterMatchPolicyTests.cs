@@ -290,6 +290,88 @@ public class ImageFilterMatchPolicyTests
         Assert.Equal(-1, distance);
     }
 
+    [Fact]
+    public void PreparedPerceptualMatching_AgreesWithFilterOverloadAndPreparationAcrossProvenances()
+    {
+        FilteredImage emptyClassFilter = CreateFilter(
+            NormalHash,
+            PerceptualHashProvenance.Original
+        );
+        emptyClassFilter.DenseDescriptor = DenseDescriptorCodec.Encode(
+            new DenseImageDescriptor(
+                DenseImageClass.Empty,
+                new byte[256],
+                new byte[256 * 256],
+                new byte[512 * 512],
+                new byte[512 * 512]
+            )
+        );
+        FilteredImage corruptDescriptorFilter = CreateFilter(
+            NormalHash,
+            PerceptualHashProvenance.LegacyUnknown
+        );
+        corruptDescriptorFilter.DenseDescriptor = [1, 2, 3];
+
+        FilteredImage[] filters =
+        [
+            CreateFilter(NormalHash, PerceptualHashProvenance.Original),
+            CreateFilter(NormalHash, PerceptualHashProvenance.LegacyUnknown),
+            CreateFilter(NormalHash, PerceptualHashProvenance.ThumbnailDerived),
+            emptyClassFilter,
+            corruptDescriptorFilter,
+            CreateFilter(null, PerceptualHashProvenance.LegacyUnknown),
+        ];
+        ulong[] pageHashes = [NormalHash, NormalHashAtDistanceTwo, NormalHashAtDistanceFour];
+
+        IReadOnlyList<PreparedPerceptualFilter> preparedList =
+            ImageFilterMatchPolicy.PreparePerceptualFilters(filters);
+        Assert.Equal(filters.Length, preparedList.Count);
+
+        foreach (FilteredImage filter in filters)
+        {
+            PreparedPerceptualFilter prepared = ImageFilterMatchPolicy.PreparePerceptualFilter(
+                filter
+            );
+            Assert.Equal(
+                ImageFilterMatchPolicy.IsPerceptualMatchEligible(filter),
+                prepared.IsEligible
+            );
+            Assert.Equal(
+                filter.PerceptualHash.HasValue
+                    && ImageFilterMatchPolicy.IsUsablePerceptualHash(filter.PerceptualHash.Value),
+                prepared.IsHashUsable
+            );
+
+            foreach (ulong pageHash in pageHashes)
+            {
+                bool directMatch = ImageFilterMatchPolicy.TryMatchPerceptualHash(
+                    pageHash,
+                    filter,
+                    out int directDistance
+                );
+                bool preparedMatch = ImageFilterMatchPolicy.TryMatchPerceptualHash(
+                    pageHash,
+                    prepared,
+                    out int preparedDistance
+                );
+
+                Assert.Equal(directMatch, preparedMatch);
+                Assert.Equal(directDistance, preparedDistance);
+            }
+        }
+
+        // The batch preparation produces the same state as preparing each filter individually.
+        for (int i = 0; i < filters.Length; i++)
+        {
+            Assert.Equal(filters[i], preparedList[i].Filter);
+            Assert.Equal(filters[i].PerceptualHash, preparedList[i].FilterHash);
+            Assert.Equal(preparedList[i].IsEligible, Prepare(filters[i]).IsEligible);
+        }
+
+        static PreparedPerceptualFilter Prepare(FilteredImage filter) =>
+            ImageFilterMatchPolicy.PreparePerceptualFilter(filter);
+    }
+
     private static FilteredImage CreateFilter(
         ulong? perceptualHash,
         PerceptualHashProvenance provenance

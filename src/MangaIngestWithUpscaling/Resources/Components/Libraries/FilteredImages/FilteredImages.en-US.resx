@@ -71,7 +71,7 @@
     <value>Apply Filters Retroactively</value>
   </data>
   <data name="Button_UpdateFilterFingerprints" xml:space="preserve">
-    <value>Update Filter Fingerprints</value>
+    <value>Update All Filter Fingerprints</value>
   </data>
   <data name="Text_FilteredImagesCount" xml:space="preserve">
     <value>{0}</value>

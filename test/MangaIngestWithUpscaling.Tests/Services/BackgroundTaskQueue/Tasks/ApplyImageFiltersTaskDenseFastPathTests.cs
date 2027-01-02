@@ -44,6 +44,7 @@ public class ApplyImageFiltersTaskDenseFastPathTests : IAsyncDisposable
         };
         var result = new ImageFilterResult { FilteredCount = 1 };
         result.FilteredImageNames.Add("other.png");
+        result.RemovedImageNames.Add("other.png");
 
         // Page 1 was only a coarse-screen candidate; the scan actually removed other.png, so only
         // row 2 may be deleted. The coarse false positive must not delete a different page's row.
@@ -56,31 +57,123 @@ public class ApplyImageFiltersTaskDenseFastPathTests : IAsyncDisposable
     }
 
     [Fact]
-    public void ResolveRemovedPageIds_FallsBackToCandidatesOnlyWhenNamesAreUnavailableOrNull()
+    public void ResolveRemovedPageIds_FailsClosedWhenNothingWasRemovedOrNamesAreEmpty()
     {
-        var namedPages = new[]
+        var pages = new[]
         {
             new ApplyImageFiltersTask.ChapterPageHashProjection(1, 10, "a.png", 0, "h1"),
         };
-        var result = new ImageFilterResult { FilteredCount = 1 };
 
-        // No removed names (legacy/mocked caller) -> fall back to screened candidates.
-        Assert.Equal([1], ApplyImageFiltersTask.ResolveRemovedPageIds(namedPages, result, [1]));
+        // FilteredCount 0: nothing removed, never delete candidates.
+        var zeroCount = new ImageFilterResult { FilteredCount = 0 };
+        Assert.Empty(ApplyImageFiltersTask.ResolveRemovedPageIds(pages, zeroCount, [1]));
 
-        // Names present + legacy unnamed row + named candidate that does not match the removed
-        // name -> only the unnamed candidate may be deleted, never the unrelated named candidate.
-        var mixedPages = new[]
+        // FilteredCount > 0 but no removed names reported (matched-only or legacy/mocked caller):
+        // the coarse candidate list is only a proposal and must not be deleted.
+        var matchedOnly = new ImageFilterResult { FilteredCount = 1 };
+        matchedOnly.FilteredImageNames.Add("a.png");
+        Assert.Empty(ApplyImageFiltersTask.ResolveRemovedPageIds(pages, matchedOnly, [1]));
+    }
+
+    [Fact]
+    public void ResolveRemovedPageIds_MatchedNamesAndRemovedNamesAreDisjoint()
+    {
+        var pages = new[]
         {
-            new ApplyImageFiltersTask.ChapterPageHashProjection(1, 10, null, 0, "h1"),
-            new ApplyImageFiltersTask.ChapterPageHashProjection(2, 10, "candidate.png", 0, "h2"),
+            new ApplyImageFiltersTask.ChapterPageHashProjection(1, 10, "matched.png", 0, "h1"),
+            new ApplyImageFiltersTask.ChapterPageHashProjection(2, 10, "removed.png", 0, "h2"),
+            new ApplyImageFiltersTask.ChapterPageHashProjection(3, 10, "ghost.png", 0, "h3"),
         };
-        result.FilteredImageNames.Add("some-entry.png");
-        Assert.Equal([1], ApplyImageFiltersTask.ResolveRemovedPageIds(mixedPages, result, [1, 2]));
+        var result = new ImageFilterResult { FilteredCount = 1 };
+        result.FilteredImageNames.Add("matched.png");
+        result.FilteredImageNames.Add("ghost.png");
+        result.RemovedImageNames.Add("ghost.png");
 
-        // Names present + unnamed row exists but is not a candidate -> delete nothing.
-        Assert.Empty(ApplyImageFiltersTask.ResolveRemovedPageIds(mixedPages, result, [2]));
+        // matched.png was only matched, not removed -> its row survives. ghost.png was removed
+        // from the archive but has no surviving row, so it maps to nothing and no named row is
+        // deleted for it.
+        Assert.Equal([3], ApplyImageFiltersTask.ResolveRemovedPageIds(pages, result, [1, 2]));
+    }
 
-        // Names present + named row maps -> only the mapped row (unnamed rows stay untouched).
+    [Fact]
+    public void ResolveRemovedPageIds_DuplicateEntryNamesDeleteOnlyAsManyRowsAsRemoved()
+    {
+        var pages = new[]
+        {
+            new ApplyImageFiltersTask.ChapterPageHashProjection(
+                1,
+                10,
+                "dup.png",
+                0,
+                "h1",
+                PageIndex: 1
+            ),
+            new ApplyImageFiltersTask.ChapterPageHashProjection(
+                2,
+                10,
+                "dup.png",
+                0,
+                "h2",
+                PageIndex: 0
+            ),
+        };
+
+        // One occurrence removed, two rows share the name: only the lowest PageIndex row goes.
+        var oneRemoved = new ImageFilterResult { FilteredCount = 1 };
+        oneRemoved.RemovedImageNames.Add("dup.png");
+        Assert.Equal([2], ApplyImageFiltersTask.ResolveRemovedPageIds(pages, oneRemoved, [1, 2]));
+
+        // Two occurrences removed: both rows go in PageIndex/Id order.
+        var twoRemoved = new ImageFilterResult { FilteredCount = 2 };
+        twoRemoved.RemovedImageNames.Add("dup.png");
+        twoRemoved.RemovedImageNames.Add("dup.png");
+        Assert.Equal(
+            [2, 1],
+            ApplyImageFiltersTask.ResolveRemovedPageIds(pages, twoRemoved, [1, 2])
+        );
+    }
+
+    [Fact]
+    public void ResolveRemovedPageIds_NormalizesBackslashAndUnicodeEntryNames()
+    {
+        var pages = new[]
+        {
+            new ApplyImageFiltersTask.ChapterPageHashProjection(1, 10, "dir\\ページ.png", 0, "h1"),
+            new ApplyImageFiltersTask.ChapterPageHashProjection(2, 10, "other.png", 0, "h2"),
+        };
+        var result = new ImageFilterResult { FilteredCount = 1 };
+        result.RemovedImageNames.Add("dir/ページ.png");
+
+        Assert.Equal([1], ApplyImageFiltersTask.ResolveRemovedPageIds(pages, result, [1]));
+    }
+
+    [Fact]
+    public void ResolveRemovedPageIds_MapsRemainingUnmappedRemovalsOnlyToUnnamedCandidateRows()
+    {
+        var pages = new[]
+        {
+            new ApplyImageFiltersTask.ChapterPageHashProjection(1, 10, null, 0, "h1", PageIndex: 0),
+            new ApplyImageFiltersTask.ChapterPageHashProjection(2, 10, null, 0, "h2", PageIndex: 1),
+            new ApplyImageFiltersTask.ChapterPageHashProjection(
+                3,
+                10,
+                "candidate.png",
+                0,
+                "h3",
+                PageIndex: 2
+            ),
+        };
+        var result = new ImageFilterResult { FilteredCount = 1 };
+        result.RemovedImageNames.Add("some-entry.png");
+
+        // The removed name maps to no named row; only unnamed candidate rows may stand in, capped
+        // at the remaining removed count and ordered by PageIndex/Id.
+        Assert.Equal([1], ApplyImageFiltersTask.ResolveRemovedPageIds(pages, result, [1, 2, 3]));
+
+        // When only the named candidate is a candidate, nothing is deleted for the missing name.
+        Assert.Empty(ApplyImageFiltersTask.ResolveRemovedPageIds(pages, result, [3]));
+
+        // A mapped named row consumes the removal, so unnamed rows stay untouched.
         var matchingPages = new[]
         {
             new ApplyImageFiltersTask.ChapterPageHashProjection(1, 10, null, 0, "h1"),
@@ -90,9 +183,6 @@ public class ApplyImageFiltersTaskDenseFastPathTests : IAsyncDisposable
             [2],
             ApplyImageFiltersTask.ResolveRemovedPageIds(matchingPages, result, [1, 2])
         );
-
-        // Named rows with a removed name that matches no row -> delete nothing.
-        Assert.Empty(ApplyImageFiltersTask.ResolveRemovedPageIds(namedPages, result, [1]));
     }
 
     [Fact]
@@ -193,6 +283,7 @@ public class ApplyImageFiltersTaskDenseFastPathTests : IAsyncDisposable
             {
                 var result = new ImageFilterResult { FilteredCount = 1 };
                 result.FilteredImageNames.Add("blocked.png");
+                result.RemovedImageNames.Add("blocked.png");
                 return result;
             });
         await using ServiceProvider provider = BuildProvider(filterService);
@@ -306,6 +397,7 @@ public class ApplyImageFiltersTaskDenseFastPathTests : IAsyncDisposable
                 // The authoritative scan removed other.png, not the coarse-screen candidate.
                 var result = new ImageFilterResult { FilteredCount = 1 };
                 result.FilteredImageNames.Add("other.png");
+                result.RemovedImageNames.Add("other.png");
                 return result;
             });
         await using ServiceProvider provider = BuildProvider(filterService);
@@ -476,7 +568,10 @@ public class ApplyImageFiltersTaskDenseFastPathTests : IAsyncDisposable
         };
         await task.ProcessAsync(provider, ct);
 
-        Assert.True(counter.Count > 0);
+        // One keyset batch plus its empty terminator query: the missing-descriptor count is
+        // folded into the streamed pass instead of costing a separate COUNT query over
+        // CoarseDescriptor (which would make three commands for these two rows).
+        Assert.Equal(2, counter.Count);
         Assert.Contains(taskLogger.Entries, entry =>
             entry.Level == LogLevel.Warning
             && entry.Message.Contains(
@@ -593,6 +688,169 @@ public class ApplyImageFiltersTaskDenseFastPathTests : IAsyncDisposable
             result.CandidatePageIdsByChapter.TryGetValue(chapterId, out HashSet<int>? candidates)
                 && candidates!.Contains(emptyPageId)
         );
+    }
+
+    [Fact]
+    [Trait("Category", "Integration")]
+    public async Task LoadDenseCandidatePageIdsAsync_StreamsAcrossKeysetBatchBoundaryWithoutSkippingOrDuplicating()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        // More than two keyset batches (batch size 2048) with candidate, Empty and non-candidate
+        // rows on both sides of the 2047/2048 boundary.
+        const int totalPages = 2105;
+        const int batchBoundary = ApplyImageFiltersTask.DenseScreenBatchSize;
+        byte[] candidateGrid = CandidateCoarseGrid();
+        byte[] nonCandidateGrid = NonCandidateCoarseGrid();
+
+        int libraryId;
+        int chapterId;
+        int[] pageIds = new int[totalPages];
+        await using (ApplicationDbContext db = _database.CreateContext())
+        {
+            var library = new Library { Name = "BatchLib", NotUpscaledLibraryPath = "/orig" };
+            var manga = new Manga { PrimaryTitle = "BatchSeries", Library = library };
+            var chapter = new Chapter
+            {
+                Manga = manga,
+                FileName = "c.cbz",
+                RelativePath = "BatchSeries/c.cbz",
+            };
+            db.Libraries.Add(library);
+            db.Chapters.Add(chapter);
+            await db.SaveChangesAsync(ct);
+
+            var pages = new List<ChapterPage>(totalPages);
+            for (int i = 0; i < totalPages; i++)
+            {
+                DenseImageClass pageClass;
+                byte[] grid;
+                if (i == batchBoundary - 1)
+                {
+                    pageClass = DenseImageClass.Empty;
+                    grid = candidateGrid;
+                }
+                else if (i == batchBoundary)
+                {
+                    pageClass = DenseImageClass.Ordinary;
+                    grid = candidateGrid;
+                }
+                else if (i == batchBoundary - 2)
+                {
+                    pageClass = DenseImageClass.Ordinary;
+                    grid = nonCandidateGrid;
+                }
+                else if (i % 100 == 0)
+                {
+                    pageClass = DenseImageClass.Empty;
+                    grid = candidateGrid;
+                }
+                else if (i % 7 == 0)
+                {
+                    pageClass = DenseImageClass.Ordinary;
+                    grid = candidateGrid;
+                }
+                else
+                {
+                    pageClass = DenseImageClass.Ordinary;
+                    grid = nonCandidateGrid;
+                }
+
+                pages.Add(
+                    new ChapterPage
+                    {
+                        ChapterId = chapter.Id,
+                        PageIndex = i,
+                        EntryName = $"p{i}.png",
+                        ContentHash = $"hash-{i}",
+                        PerceptualHash = 0UL,
+                        CoarseDescriptor = CoarseDescriptorCodec.Encode(pageClass, grid),
+                    }
+                );
+            }
+
+            db.ChapterPages.AddRange(pages);
+            await db.SaveChangesAsync(ct);
+            for (int i = 0; i < totalPages; i++)
+            {
+                pageIds[i] = pages[i].Id;
+            }
+
+            libraryId = library.Id;
+            chapterId = chapter.Id;
+        }
+
+        var expectedCandidates = new List<int>();
+        var expectedEmpty = new List<int>();
+        for (int i = 0; i < totalPages; i++)
+        {
+            bool isEmpty = i == batchBoundary - 1 || i % 100 == 0;
+            bool isCandidate = !isEmpty && (i == batchBoundary || i % 7 == 0);
+            if (isEmpty)
+            {
+                expectedEmpty.Add(pageIds[i]);
+            }
+            else if (isCandidate)
+            {
+                expectedCandidates.Add(pageIds[i]);
+            }
+        }
+
+        var filter = new FilteredImage
+        {
+            Library = new Library { Name = "BatchFilterLib", NotUpscaledLibraryPath = "/orig" },
+            OriginalFileName = "filter.png",
+            PerceptualHashProvenance = PerceptualHashProvenance.Original,
+            DenseDescriptor = DenseDescriptorCodec.Encode(
+                new DenseImageDescriptor(
+                    DenseImageClass.Ordinary,
+                    candidateGrid,
+                    new byte[256 * 256],
+                    new byte[512 * 512],
+                    new byte[512 * 512]
+                )
+            ),
+        };
+        IReadOnlyList<PreparedCoarseFilter> coarseFilters =
+            DenseImageMatchPolicy.PrepareUsableCoarseFilters([filter]);
+        Assert.Single(coarseFilters);
+
+        await using ApplicationDbContext queryDb = _database.CreateContext();
+        ApplyImageFiltersTask.DenseCoarseScreenResult result =
+            await ApplyImageFiltersTask.LoadDenseCandidatePageIdsAsync(
+                queryDb,
+                libraryId,
+                coarseFilters,
+                new CapturingLogger<ApplyImageFiltersTask>(),
+                ct
+            );
+
+        Assert.True(
+            result.CandidatePageIdsByChapter.TryGetValue(chapterId, out HashSet<int>? candidateIds)
+        );
+        Assert.True(
+            result.EmptyPageIdsByChapter.TryGetValue(chapterId, out HashSet<int>? emptyIds)
+        );
+        Assert.Equal(expectedCandidates.OrderBy(id => id), candidateIds!.OrderBy(id => id));
+        Assert.Equal(expectedEmpty.OrderBy(id => id), emptyIds!.OrderBy(id => id));
+        Assert.Empty(candidateIds.Intersect(emptyIds));
+
+        // The rows immediately around the batch boundary.
+        Assert.Contains(pageIds[batchBoundary - 1], emptyIds); // PageIndex 2047
+        Assert.Contains(pageIds[batchBoundary], candidateIds); // PageIndex 2048
+        Assert.DoesNotContain(pageIds[batchBoundary - 2], candidateIds); // PageIndex 2046
+        Assert.DoesNotContain(pageIds[batchBoundary - 2], emptyIds);
+        Assert.Contains(expectedCandidates, id => id < pageIds[batchBoundary]);
+        Assert.Contains(expectedCandidates, id => id > pageIds[batchBoundary]);
+        Assert.Contains(expectedEmpty, id => id < pageIds[batchBoundary]);
+    }
+
+    private static byte[] CandidateCoarseGrid() =>
+        Enumerable.Range(0, 256).Select(i => (byte)((i * 5) % 251)).ToArray();
+
+    private static byte[] NonCandidateCoarseGrid()
+    {
+        byte[] candidate = CandidateCoarseGrid();
+        return candidate.Select(value => (byte)(255 - value)).ToArray();
     }
 
     private ServiceProvider BuildProvider(

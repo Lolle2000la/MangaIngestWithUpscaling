@@ -474,11 +474,8 @@
         }
         catch (Exception ex)
         {
-            Logger.LogError(
-                ex,
-                "Failed to queue perceptual hash update task for library {LibraryId}",
-                LibraryId
-            );
+            // The task updates fingerprints for every library, not just the current one.
+            Logger.LogError(ex, "Failed to queue global filter fingerprint update task");
             Snackbar.Add(Loc["Error_ApplyFailed"], Severity.Error);
         }
         finally
