@@ -189,7 +189,11 @@ public static class TestDatabaseFactory
             await PostgresTemplateDatabase
                 .EnsureCreatedAsync(baseConnectionString)
                 .ConfigureAwait(false);
-            return new PostgresTestServer(container, baseConnectionString);
+            // Created after the template build, whose ClearAllPools would otherwise drop this
+            // pool. Reusing one pooled data source for the admin database avoids opening a fresh
+            // physical connection for every test database create and drop.
+            NpgsqlDataSource adminDataSource = NpgsqlDataSource.Create(baseConnectionString);
+            return new PostgresTestServer(container, baseConnectionString, adminDataSource);
         }
         catch
         {
@@ -203,7 +207,8 @@ public static class TestDatabaseFactory
 
 internal sealed record PostgresTestServer(
     PostgreSqlContainer Container,
-    string BaseConnectionString
+    string BaseConnectionString,
+    NpgsqlDataSource AdminDataSource
 );
 
 /// <summary>
@@ -418,6 +423,8 @@ public sealed class TestDatabase : IAsyncDisposable
     /// <c>EnsureCreated</c> fallback.
     /// </summary>
     internal bool SchemaFromTemplate { get; private set; }
+
+    internal bool IsProvisioned => Volatile.Read(ref _databaseProvisioned) != 0;
 
     public string ConnectionString
     {
@@ -658,10 +665,12 @@ public sealed class TestDatabase : IAsyncDisposable
             Database = databaseName,
         }.ConnectionString;
 
+        TestDatabase? database = null;
+
         async Task<bool> ProvisionPostgres(bool wantsSchema, CancellationToken token)
         {
             await CreateDatabaseWithRetryAsync(
-                    baseConnectionString,
+                    server.AdminDataSource,
                     databaseName,
                     wantsSchema ? PostgresTemplateDatabase.Name : null,
                     token
@@ -672,6 +681,14 @@ public sealed class TestDatabase : IAsyncDisposable
 
         async Task Dispose(CancellationToken token)
         {
+            // A database that was never provisioned has nothing to drop: skip the pool clear and
+            // the admin checkout/round-trip entirely. DisposeAsync holds the init lock, so a
+            // provision cannot race this read.
+            if (database is { IsProvisioned: false })
+            {
+                return;
+            }
+
             // Best effort: a failed drop must not fail an otherwise passing test. The container is
             // ephemeral (WithCleanUp(true)), so any leftovers are reclaimed with it.
             try
@@ -685,9 +702,8 @@ public sealed class TestDatabase : IAsyncDisposable
                     NpgsqlConnection.ClearPool(poolKey);
                 }
 
-                await using var adminDataSource = NpgsqlDataSource.Create(baseConnectionString);
-                await using var adminConnection = await adminDataSource
-                    .OpenConnectionAsync(token)
+                await using var adminConnection = await server
+                    .AdminDataSource.OpenConnectionAsync(token)
                     .ConfigureAwait(false);
                 await using var dropDatabase = adminConnection.CreateCommand();
                 dropDatabase.CommandText =
@@ -697,31 +713,34 @@ public sealed class TestDatabase : IAsyncDisposable
             catch (Exception) when (!token.IsCancellationRequested) { }
         }
 
-        return new TestDatabase(
+        database = new TestDatabase(
             TestDatabaseBackend.Postgres,
             connectionString,
             builder => PostgresTemplateDatabase.ConfigureContextOptions(builder, connectionString),
             Dispose,
             ProvisionPostgres
         );
+        return database;
     }
 
     private static async Task CreateDatabaseWithRetryAsync(
-        string baseConnectionString,
+        NpgsqlDataSource adminDataSource,
         string databaseName,
         string? templateDatabaseName,
         CancellationToken cancellationToken
     )
     {
         const int maxAttempts = 3;
+        // FILE_COPY copies the template's files at the filesystem level instead of streaming the
+        // template through the WAL as WAL_LOG does (the PostgreSQL 15+ default), which is a large
+        // part of the clone cost for a schema template.
         string createSql = templateDatabaseName is null
             ? $"CREATE DATABASE \"{databaseName}\""
-            : $"CREATE DATABASE \"{databaseName}\" TEMPLATE \"{templateDatabaseName}\"";
+            : $"CREATE DATABASE \"{databaseName}\" TEMPLATE \"{templateDatabaseName}\" STRATEGY = FILE_COPY";
         for (int attempt = 1; ; attempt++)
         {
             try
             {
-                await using var adminDataSource = NpgsqlDataSource.Create(baseConnectionString);
                 await using var adminConnection = await adminDataSource
                     .OpenConnectionAsync(cancellationToken)
                     .ConfigureAwait(false);
